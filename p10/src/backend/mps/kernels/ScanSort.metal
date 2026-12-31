@@ -191,15 +191,17 @@ inline bool scan_is_nan(bfloat v) {
   return ((u & 0x7F80u) == 0x7F80u) && ((u & 0x007Fu) != 0u);
 }
 
-template <typename T>
+template <typename T, bool CheckNaN = true>
 inline bool sort_less(T a, T b, bool desc) {
-  // NaN takes the extreme position so the order stays a total order: last
-  // ascending, first descending. Without it equal-pair decisions disagree
-  // across lanes and the same position can be emitted twice.
-  const bool a_nan = scan_is_nan(a);
-  const bool b_nan = scan_is_nan(b);
-  if (a_nan || b_nan) {
-    return desc ? (a_nan && !b_nan) : (b_nan && !a_nan);
+  if IF_CONSTEXPR (CheckNaN && metal::is_floating_point_v<T>) {
+    // NaN takes the extreme position so the order stays a total order: last
+    // ascending, first descending. Without it equal-pair decisions disagree
+    // across lanes and the same position can be emitted twice.
+    const bool a_nan = scan_is_nan(a);
+    const bool b_nan = scan_is_nan(b);
+    if (a_nan || b_nan) {
+      return desc ? (a_nan && !b_nan) : (b_nan && !a_nan);
+    }
   }
   return desc ? (a > b) : (a < b);
 }
@@ -207,12 +209,18 @@ inline bool sort_less(T a, T b, bool desc) {
 // Total order over (value, original position). Positions are unique, so equal
 // values stay deterministic, and padding (the largest position) follows every
 // real element that shares its value.
-template <typename T>
+template <typename T, bool CheckNaN = true>
 inline bool sort_before(T va, uint ia, T vb, uint ib, bool desc) {
-  if (sort_less(va, vb, desc)) {
+  if IF_CONSTEXPR (!CheckNaN || !metal::is_floating_point_v<T>) {
+    if (va != vb) {
+      return desc ? (va > vb) : (va < vb);
+    }
+    return ia < ib;
+  }
+  if (sort_less<T, CheckNaN>(va, vb, desc)) {
     return true;
   }
-  if (sort_less(vb, va, desc)) {
+  if (sort_less<T, CheckNaN>(vb, va, desc)) {
     return false;
   }
   return ia < ib;
@@ -246,7 +254,7 @@ inline uint sort_shuffle_index(uint v, ushort delta) {
 }
 
 // Exchange partner elements held by the same thread.
-template <typename T, short TN, int K, int OFFSET>
+template <typename T, short TN, int K, int OFFSET, bool CheckNaN = true>
 inline void sort_substage_reg(thread T (&v)[TN], thread uint (&idx)[TN],
                               uint lane, bool desc) {
   const uint pbase = lane * TN;
@@ -255,7 +263,8 @@ inline void sort_substage_reg(thread T (&v)[TN], thread uint (&idx)[TN],
     const short pi = i ^ OFFSET;
     if (pi > i) {
       const bool ascending = (((pbase + i) & K) == 0);
-      const bool before = sort_before(v[i], idx[i], v[pi], idx[pi], desc);
+      const bool before =
+          sort_before<T, CheckNaN>(v[i], idx[i], v[pi], idx[pi], desc);
       const bool swap = ascending ? !before : before;
       const T tv = v[i];
       const uint ti = idx[i];
@@ -268,7 +277,7 @@ inline void sort_substage_reg(thread T (&v)[TN], thread uint (&idx)[TN],
 }
 
 // Exchange partner elements held by another lane of the SIMD group.
-template <typename T, short TN, int K, int OFFSET>
+template <typename T, short TN, int K, int OFFSET, bool CheckNaN = true>
 inline void sort_substage_simd(thread T (&v)[TN], thread uint (&idx)[TN],
                                uint lane, bool desc) {
   constexpr ushort kLaneOffset = OFFSET / TN;
@@ -278,7 +287,7 @@ inline void sort_substage_simd(thread T (&v)[TN], thread uint (&idx)[TN],
   for (short i = 0; i < TN; ++i) {
     const T vp = sort_shuffle(v[i], kLaneOffset);
     const uint ip = sort_shuffle_index(idx[i], kLaneOffset);
-    const bool first = sort_before(v[i], idx[i], vp, ip, desc);
+    const bool first = sort_before<T, CheckNaN>(v[i], idx[i], vp, ip, desc);
     const bool take = first != (ascending == low);
     v[i] = take ? vp : v[i];
     idx[i] = take ? ip : idx[i];
@@ -287,48 +296,48 @@ inline void sort_substage_simd(thread T (&v)[TN], thread uint (&idx)[TN],
 
 // Sort 32 lanes of TN elements: a bitonic network over 128 positions whose
 // cross-lane stages are register exchanges inside the SIMD group.
-template <typename T, short TN>
+template <typename T, short TN, bool CheckNaN = true>
 inline void sort_simd_group(thread T (&v)[TN], thread uint (&idx)[TN],
                             uint lane, bool desc) {
-  sort_substage_reg<T, TN, 2, 1>(v, idx, lane, desc);
+  sort_substage_reg<T, TN, 2, 1, CheckNaN>(v, idx, lane, desc);
 
-  sort_substage_reg<T, TN, 4, 2>(v, idx, lane, desc);
-  sort_substage_reg<T, TN, 4, 1>(v, idx, lane, desc);
+  sort_substage_reg<T, TN, 4, 2, CheckNaN>(v, idx, lane, desc);
+  sort_substage_reg<T, TN, 4, 1, CheckNaN>(v, idx, lane, desc);
 
-  sort_substage_simd<T, TN, 8, 4>(v, idx, lane, desc);
-  sort_substage_reg<T, TN, 8, 2>(v, idx, lane, desc);
-  sort_substage_reg<T, TN, 8, 1>(v, idx, lane, desc);
+  sort_substage_simd<T, TN, 8, 4, CheckNaN>(v, idx, lane, desc);
+  sort_substage_reg<T, TN, 8, 2, CheckNaN>(v, idx, lane, desc);
+  sort_substage_reg<T, TN, 8, 1, CheckNaN>(v, idx, lane, desc);
 
-  sort_substage_simd<T, TN, 16, 8>(v, idx, lane, desc);
-  sort_substage_simd<T, TN, 16, 4>(v, idx, lane, desc);
-  sort_substage_reg<T, TN, 16, 2>(v, idx, lane, desc);
-  sort_substage_reg<T, TN, 16, 1>(v, idx, lane, desc);
+  sort_substage_simd<T, TN, 16, 8, CheckNaN>(v, idx, lane, desc);
+  sort_substage_simd<T, TN, 16, 4, CheckNaN>(v, idx, lane, desc);
+  sort_substage_reg<T, TN, 16, 2, CheckNaN>(v, idx, lane, desc);
+  sort_substage_reg<T, TN, 16, 1, CheckNaN>(v, idx, lane, desc);
 
-  sort_substage_simd<T, TN, 32, 16>(v, idx, lane, desc);
-  sort_substage_simd<T, TN, 32, 8>(v, idx, lane, desc);
-  sort_substage_simd<T, TN, 32, 4>(v, idx, lane, desc);
-  sort_substage_reg<T, TN, 32, 2>(v, idx, lane, desc);
-  sort_substage_reg<T, TN, 32, 1>(v, idx, lane, desc);
+  sort_substage_simd<T, TN, 32, 16, CheckNaN>(v, idx, lane, desc);
+  sort_substage_simd<T, TN, 32, 8, CheckNaN>(v, idx, lane, desc);
+  sort_substage_simd<T, TN, 32, 4, CheckNaN>(v, idx, lane, desc);
+  sort_substage_reg<T, TN, 32, 2, CheckNaN>(v, idx, lane, desc);
+  sort_substage_reg<T, TN, 32, 1, CheckNaN>(v, idx, lane, desc);
 
-  sort_substage_simd<T, TN, 64, 32>(v, idx, lane, desc);
-  sort_substage_simd<T, TN, 64, 16>(v, idx, lane, desc);
-  sort_substage_simd<T, TN, 64, 8>(v, idx, lane, desc);
-  sort_substage_simd<T, TN, 64, 4>(v, idx, lane, desc);
-  sort_substage_reg<T, TN, 64, 2>(v, idx, lane, desc);
-  sort_substage_reg<T, TN, 64, 1>(v, idx, lane, desc);
+  sort_substage_simd<T, TN, 64, 32, CheckNaN>(v, idx, lane, desc);
+  sort_substage_simd<T, TN, 64, 16, CheckNaN>(v, idx, lane, desc);
+  sort_substage_simd<T, TN, 64, 8, CheckNaN>(v, idx, lane, desc);
+  sort_substage_simd<T, TN, 64, 4, CheckNaN>(v, idx, lane, desc);
+  sort_substage_reg<T, TN, 64, 2, CheckNaN>(v, idx, lane, desc);
+  sort_substage_reg<T, TN, 64, 1, CheckNaN>(v, idx, lane, desc);
 
-  sort_substage_simd<T, TN, 128, 64>(v, idx, lane, desc);
-  sort_substage_simd<T, TN, 128, 32>(v, idx, lane, desc);
-  sort_substage_simd<T, TN, 128, 16>(v, idx, lane, desc);
-  sort_substage_simd<T, TN, 128, 8>(v, idx, lane, desc);
-  sort_substage_simd<T, TN, 128, 4>(v, idx, lane, desc);
-  sort_substage_reg<T, TN, 128, 2>(v, idx, lane, desc);
-  sort_substage_reg<T, TN, 128, 1>(v, idx, lane, desc);
+  sort_substage_simd<T, TN, 128, 64, CheckNaN>(v, idx, lane, desc);
+  sort_substage_simd<T, TN, 128, 32, CheckNaN>(v, idx, lane, desc);
+  sort_substage_simd<T, TN, 128, 16, CheckNaN>(v, idx, lane, desc);
+  sort_substage_simd<T, TN, 128, 8, CheckNaN>(v, idx, lane, desc);
+  sort_substage_simd<T, TN, 128, 4, CheckNaN>(v, idx, lane, desc);
+  sort_substage_reg<T, TN, 128, 2, CheckNaN>(v, idx, lane, desc);
+  sort_substage_reg<T, TN, 128, 1, CheckNaN>(v, idx, lane, desc);
 }
 
 // Number of A elements among the first `diag` outputs of merging two ordered
 // runs of `asz` and `bsz` elements.
-template <typename T>
+template <typename T, bool CheckNaN = true>
 inline int sort_partition(threadgroup const T* A, threadgroup const uint* ai,
                           threadgroup const T* B, threadgroup const uint* bi,
                           int asz, int bsz, int diag, bool desc) {
@@ -336,7 +345,8 @@ inline int sort_partition(threadgroup const T* A, threadgroup const uint* ai,
   int hi = min(diag, asz);
   while (lo < hi) {
     const int m = lo + (hi - lo) / 2;
-    if (sort_before(B[diag - 1 - m], bi[diag - 1 - m], A[m], ai[m], desc)) {
+    if (sort_before<T, CheckNaN>(B[diag - 1 - m], bi[diag - 1 - m], A[m],
+                                 ai[m], desc)) {
       hi = m;
     } else {
       lo = m + 1;
@@ -346,7 +356,7 @@ inline int sort_partition(threadgroup const T* A, threadgroup const uint* ai,
 }
 
 // Merges TN consecutive outputs starting at the run-local offsets (a0, b0).
-template <typename T, short TN>
+template <typename T, short TN, bool CheckNaN = true>
 inline void sort_merge_step(threadgroup const T* A, threadgroup const uint* ai,
                             threadgroup const T* B, threadgroup const uint* bi,
                             int asz, int bsz, int a0, int b0,
@@ -357,7 +367,8 @@ inline void sort_merge_step(threadgroup const T* A, threadgroup const uint* ai,
 #pragma unroll
   for (short i = 0; i < TN; ++i) {
     const bool take_b =
-        b < bsz && (a >= asz || sort_before(B[b], bi[b], A[a], ai[a], desc));
+        b < bsz && (a >= asz ||
+                    sort_before<T, CheckNaN>(B[b], bi[b], A[a], ai[a], desc));
     v[i] = take_b ? B[min(b, bsz - 1)] : A[min(a, asz - 1)];
     idx[i] = take_b ? bi[min(b, bsz - 1)] : ai[min(a, asz - 1)];
     a += take_b ? 0 : 1;
@@ -367,7 +378,7 @@ inline void sort_merge_step(threadgroup const T* A, threadgroup const uint* ai,
 
 // Merges the two halves of every `MT * TN`-element group in threadgroup
 // memory; each thread emits its TN outputs into registers.
-template <typename T, short TN, int MT>
+template <typename T, short TN, int MT, bool CheckNaN = true>
 inline void sort_merge_pass(threadgroup T* tv, threadgroup uint* ti, uint lid,
                             thread T (&v)[TN], thread uint (&idx)[TN],
                             bool desc) {
@@ -377,10 +388,54 @@ inline void sort_merge_pass(threadgroup T* tv, threadgroup uint* ti, uint lid,
   const int st = kRun * int(grp);
   constexpr int kHalf = kRun / 2;
   const int diag = TN * int(lane);
-  const int p = sort_partition(tv + st, ti + st, tv + st + kHalf,
-                               ti + st + kHalf, kHalf, kHalf, diag, desc);
-  sort_merge_step<T, TN>(tv + st, ti + st, tv + st + kHalf, ti + st + kHalf,
-                         kHalf, kHalf, p, diag - p, v, idx, desc);
+  const int p = sort_partition<T, CheckNaN>(
+      tv + st, ti + st, tv + st + kHalf, ti + st + kHalf, kHalf, kHalf, diag,
+      desc);
+  sort_merge_step<T, TN, CheckNaN>(tv + st, ti + st, tv + st + kHalf,
+                                   ti + st + kHalf, kHalf, kHalf, p, diag - p,
+                                   v, idx, desc);
+}
+
+template <typename T, short TPTG, short TN, bool CheckNaN>
+inline void sort_merge_body(threadgroup T* local_vals,
+                            threadgroup uint* local_idx,
+                            thread T (&v)[TN],
+                            thread uint (&idx)[TN],
+                            uint tid, uint pos0, bool desc) {
+  sort_simd_group<T, TN, CheckNaN>(v, idx, tid & 31u, desc);
+
+  if (TPTG >= 64) {
+#pragma unroll
+    for (short i = 0; i < TN; ++i) {
+      local_vals[pos0 + i] = v[i];
+      local_idx[pos0 + i] = idx[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sort_merge_pass<T, TN, 64, CheckNaN>(local_vals, local_idx, tid, v, idx,
+                                         desc);
+  }
+  if (TPTG >= 128) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (short i = 0; i < TN; ++i) {
+      local_vals[pos0 + i] = v[i];
+      local_idx[pos0 + i] = idx[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sort_merge_pass<T, TN, 128, CheckNaN>(local_vals, local_idx, tid, v, idx,
+                                          desc);
+  }
+  if (TPTG >= 256) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (short i = 0; i < TN; ++i) {
+      local_vals[pos0 + i] = v[i];
+      local_idx[pos0 + i] = idx[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sort_merge_pass<T, TN, 256, CheckNaN>(local_vals, local_idx, tid, v, idx,
+                                          desc);
+  }
 }
 
 template <typename T, short TPTG, short TN>
@@ -399,17 +454,42 @@ kernel void sort_merge_kernel(
   const int base = (tgid / inner) * sort_size * inner + (tgid % inner);
   const bool desc = descending != 0;
   constexpr int kElems = TPTG * TN;
+  constexpr int kNumSG = (TPTG + 31) / 32;
   const uint pos0 = tid * TN;
 
   // Stage the slice through threadgroup memory with grid-stride copies, so
   // each global load and store of a SIMD group covers consecutive elements.
-  // The network below then reads each thread's four consecutive elements from
-  // threadgroup memory instead.
+  // Detect NaNs once during the load so clean slices run the fast NaN-free
+  // comparator throughout the bitonic network and merge passes.
+  threadgroup uint sg_nan[kNumSG];
+  bool local_nan = false;
   for (int i = int(tid); i < kElems; i += int(TPTG)) {
-    local_vals[i] = i < sort_size ? input[base + i * inner] : sentinel;
+    const T val = i < sort_size ? input[base + i * inner] : sentinel;
+    if IF_CONSTEXPR (metal::is_floating_point_v<T>) {
+      if (i < sort_size && scan_is_nan(val)) {
+        local_nan = true;
+      }
+    }
+    local_vals[i] = val;
     local_idx[i] = i < sort_size ? uint(i) : 0xFFFFFFFFu;
   }
+  if IF_CONSTEXPR (metal::is_floating_point_v<T>) {
+    const bool sg_has = simd_any(local_nan);
+    if ((tid & 31u) == 0u) {
+      sg_nan[tid >> 5] = sg_has ? 1u : 0u;
+    }
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  bool has_nan = false;
+  if IF_CONSTEXPR (metal::is_floating_point_v<T>) {
+    uint any_nan = 0u;
+#pragma unroll
+    for (int s = 0; s < kNumSG; ++s) {
+      any_nan |= sg_nan[s];
+    }
+    has_nan = (any_nan != 0u);
+  }
 
   thread T v[TN];
   thread uint idx[TN];
@@ -420,36 +500,12 @@ kernel void sort_merge_kernel(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  sort_simd_group<T, TN>(v, idx, tid & 31u, desc);
-
-  if (TPTG >= 64) {
-#pragma unroll
-    for (short i = 0; i < TN; ++i) {
-      local_vals[pos0 + i] = v[i];
-      local_idx[pos0 + i] = idx[i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    sort_merge_pass<T, TN, 64>(local_vals, local_idx, tid, v, idx, desc);
-  }
-  if (TPTG >= 128) {
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-#pragma unroll
-    for (short i = 0; i < TN; ++i) {
-      local_vals[pos0 + i] = v[i];
-      local_idx[pos0 + i] = idx[i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    sort_merge_pass<T, TN, 128>(local_vals, local_idx, tid, v, idx, desc);
-  }
-  if (TPTG >= 256) {
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-#pragma unroll
-    for (short i = 0; i < TN; ++i) {
-      local_vals[pos0 + i] = v[i];
-      local_idx[pos0 + i] = idx[i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    sort_merge_pass<T, TN, 256>(local_vals, local_idx, tid, v, idx, desc);
+  if (!has_nan) {
+    sort_merge_body<T, TPTG, TN, false>(local_vals, local_idx, v, idx, tid,
+                                        pos0, desc);
+  } else {
+    sort_merge_body<T, TPTG, TN, true>(local_vals, local_idx, v, idx, tid,
+                                       pos0, desc);
   }
 
   threadgroup_barrier(mem_flags::mem_threadgroup);

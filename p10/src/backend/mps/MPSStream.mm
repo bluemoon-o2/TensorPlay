@@ -627,6 +627,14 @@ MPSStream::MPSStream(Stream stream) : _stream(stream) {
     _errorBufferContents = static_cast<int64_t*>([_errorBuffer contents]);
     std::memset(_errorBufferContents, 0, 4 * sizeof(int64_t));
   }
+  // Paravirtualized Mac2 GPUs (no Apple7 family, e.g. macOS VM runners) pay
+  // extra virtio-gpu translation overhead for concurrent compute encoders and
+  // unretained command buffers; keep concurrent/unretained on native Apple
+  // Silicon while letting env overrides control either mode explicitly.
+  const bool is_native_apple_silicon =
+      [dev supportsFamily:MTLGPUFamilyApple7];
+  _useConcurrentEncoder = is_native_apple_silicon;
+  _useUnretainedCB = is_native_apple_silicon;
   if (const char* env_conc = std::getenv("TP_MPS_CONCURRENT_ENCODER")) {
     _useConcurrentEncoder = (std::strcmp(env_conc, "0") != 0);
   }

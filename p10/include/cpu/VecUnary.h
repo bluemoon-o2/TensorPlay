@@ -39,6 +39,9 @@
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #define TP_VECUNARY_SLEEF 1
+#elif defined(__aarch64__) && !defined(__ANDROID__) && \
+    (defined(__GNUC__) || defined(__clang__))
+#define TP_VECUNARY_NEON 1
 #endif
 
 // Portable per-function ISA target / noinline markers.
@@ -347,6 +350,8 @@ inline T scalar_apply(VOp op, VParams prm, T x) {
 inline bool vec_ready() {
 #ifdef TP_VECUNARY_SLEEF
     return avx2_available();
+#elif defined(TP_VECUNARY_NEON)
+    return true;
 #else
     return false;
 #endif

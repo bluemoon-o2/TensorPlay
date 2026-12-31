@@ -2719,7 +2719,19 @@ Tensor prelu_cpu(const Tensor& self, const Tensor& weight) {
     // (channel = dim 0 for 1-D input, dim 1 for >=2-D input).
     Tensor wc = weight.contiguous();
     if (wc.numel() == 1) {
-        double w = wc.data_ptr<double>() ? wc.item().toDouble() : 0.0;
+        double w = wc.item().toDouble();
+        const DType dt = self.dtype();
+        if (dt == DType::Float32 || dt == DType::Float64 ||
+            dt == DType::Float16 || dt == DType::BFloat16) {
+            return float_math_vec_kernel(
+                self,
+                [w](auto x) -> decltype(x) {
+                    using T = decltype(x);
+                    return x > T(0) ? x : static_cast<T>(w) * x;
+                },
+                "prelu", vecunary::VOp::LeakyRelu,
+                vecunary::VParams{w, 0.0, 0.0});
+        }
         return dtype_unary_kernel(self, [w](auto x) -> decltype(x) {
             using T = decltype(x);
             double v = static_cast<double>(x);

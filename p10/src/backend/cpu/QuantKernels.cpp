@@ -24,6 +24,8 @@
 
 #if defined(__x86_64__)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 namespace tensorplay {
@@ -88,32 +90,255 @@ inline float quantize_multiplier(double scale) {
 }
 
 inline int64_t grid_position(float value, float inv_scale) {
-    return static_cast<int64_t>(std::nearbyint(value * inv_scale));
+    const float scaled = value * inv_scale;
+    if (std::isnan(scaled)) return std::numeric_limits<int64_t>::min();
+    if (scaled >= 2147483648.0f) return std::numeric_limits<int32_t>::max();
+    if (scaled <= -2147483648.0f) return std::numeric_limits<int32_t>::min();
+    return static_cast<int64_t>(std::nearbyint(scaled));
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+inline bool quant_cpu_has_avx2() {
+    static const bool supported = __builtin_cpu_supports("avx2");
+    return supported;
+}
+
+template <bool UnsignedOut>
+__attribute__((target("avx2"), noinline))
+void quantize_f32_avx2_chunk(
+    const float* in,
+    std::conditional_t<UnsignedOut, uint8_t, int8_t>* out,
+    int64_t n, float inv_scale, int32_t zp, int32_t qmin, int32_t qmax) {
+    const __m256 vinv = _mm256_set1_ps(inv_scale);
+    const __m256 vlo = _mm256_set1_ps(static_cast<float>(qmin - zp) - 2.0f);
+    const __m256 vhi = _mm256_set1_ps(static_cast<float>(qmax - zp) + 2.0f);
+    const __m256i vzp = _mm256_set1_epi32(zp);
+    const __m256i vqmin = _mm256_set1_epi32(qmin);
+    const __m256i vqmax = _mm256_set1_epi32(qmax);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m256 x0 = _mm256_mul_ps(_mm256_loadu_ps(in + i), vinv);
+        __m256 x1 = _mm256_mul_ps(_mm256_loadu_ps(in + i + 8), vinv);
+        x0 = _mm256_min_ps(_mm256_max_ps(x0, vlo), vhi);
+        x1 = _mm256_min_ps(_mm256_max_ps(x1, vlo), vhi);
+        __m256i q0 = _mm256_add_epi32(_mm256_cvtps_epi32(x0), vzp);
+        __m256i q1 = _mm256_add_epi32(_mm256_cvtps_epi32(x1), vzp);
+        q0 = _mm256_min_epi32(_mm256_max_epi32(q0, vqmin), vqmax);
+        q1 = _mm256_min_epi32(_mm256_max_epi32(q1, vqmin), vqmax);
+        __m256i p16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q0, q1), 0xD8);
+        __m128i lo16 = _mm256_castsi256_si128(p16);
+        __m128i hi16 = _mm256_extracti128_si256(p16, 1);
+        __m128i packed = UnsignedOut ? _mm_packus_epi16(lo16, hi16)
+                                     : _mm_packs_epi16(lo16, hi16);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), packed);
+    }
+    for (; i < n; ++i) {
+        const int64_t rounded =
+            static_cast<int64_t>(zp) + grid_position(in[i], inv_scale);
+        const int64_t q =
+            std::min<int64_t>(qmax, std::max<int64_t>(qmin, rounded));
+        out[i] = static_cast<std::conditional_t<UnsignedOut, uint8_t, int8_t>>(q);
+    }
+}
+
+template <bool UnsignedIn>
+__attribute__((target("avx2"), noinline))
+void dequantize_to_f32_avx2_chunk(
+    const std::conditional_t<UnsignedIn, uint8_t, int8_t>* in,
+    float* out, int64_t n, float scale, int32_t zp) {
+    const __m256 vscale = _mm256_set1_ps(scale);
+    const __m256i vzp = _mm256_set1_epi32(zp);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i));
+        __m256i q0, q1;
+        if constexpr (UnsignedIn) {
+            q0 = _mm256_cvtepu8_epi32(raw);
+            q1 = _mm256_cvtepu8_epi32(_mm_srli_si128(raw, 8));
+        } else {
+            q0 = _mm256_cvtepi8_epi32(raw);
+            q1 = _mm256_cvtepi8_epi32(_mm_srli_si128(raw, 8));
+        }
+        __m256 f0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(q0, vzp)), vscale);
+        __m256 f1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(q1, vzp)), vscale);
+        _mm256_storeu_ps(out + i, f0);
+        _mm256_storeu_ps(out + i + 8, f1);
+    }
+    for (; i < n; ++i) {
+        out[i] = static_cast<float>(static_cast<int32_t>(in[i]) - zp) * scale;
+    }
+}
+#elif defined(__aarch64__)
+template <bool UnsignedOut>
+inline void quantize_f32_neon_chunk(
+    const float* in,
+    std::conditional_t<UnsignedOut, uint8_t, int8_t>* out,
+    int64_t n, float inv_scale, int32_t zp, int32_t qmin, int32_t qmax) {
+    const float32x4_t vinv = vdupq_n_f32(inv_scale);
+    const float32x4_t vlo = vdupq_n_f32(static_cast<float>(qmin - zp) - 2.0f);
+    const float32x4_t vhi = vdupq_n_f32(static_cast<float>(qmax - zp) + 2.0f);
+    const int32x4_t vzp = vdupq_n_s32(zp);
+    const int32x4_t vqmin = vdupq_n_s32(qmin);
+    const int32x4_t vqmax = vdupq_n_s32(qmax);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        float32x4_t x0 = vminnmq_f32(vmaxnmq_f32(vmulq_f32(vld1q_f32(in + i + 0), vinv), vlo), vhi);
+        float32x4_t x1 = vminnmq_f32(vmaxnmq_f32(vmulq_f32(vld1q_f32(in + i + 4), vinv), vlo), vhi);
+        float32x4_t x2 = vminnmq_f32(vmaxnmq_f32(vmulq_f32(vld1q_f32(in + i + 8), vinv), vlo), vhi);
+        float32x4_t x3 = vminnmq_f32(vmaxnmq_f32(vmulq_f32(vld1q_f32(in + i + 12), vinv), vlo), vhi);
+        int32x4_t q0 = vminq_s32(vmaxq_s32(vaddq_s32(vcvtnq_s32_f32(x0), vzp), vqmin), vqmax);
+        int32x4_t q1 = vminq_s32(vmaxq_s32(vaddq_s32(vcvtnq_s32_f32(x1), vzp), vqmin), vqmax);
+        int32x4_t q2 = vminq_s32(vmaxq_s32(vaddq_s32(vcvtnq_s32_f32(x2), vzp), vqmin), vqmax);
+        int32x4_t q3 = vminq_s32(vmaxq_s32(vaddq_s32(vcvtnq_s32_f32(x3), vzp), vqmin), vqmax);
+        int16x8_t s01 = vcombine_s16(vmovn_s32(q0), vmovn_s32(q1));
+        int16x8_t s23 = vcombine_s16(vmovn_s32(q2), vmovn_s32(q3));
+        if constexpr (UnsignedOut) {
+            uint8x16_t packed = vcombine_u8(
+                vmovn_u16(vreinterpretq_u16_s16(s01)),
+                vmovn_u16(vreinterpretq_u16_s16(s23)));
+            vst1q_u8(out + i, packed);
+        } else {
+            int8x16_t packed = vcombine_s8(vmovn_s16(s01), vmovn_s16(s23));
+            vst1q_s8(out + i, packed);
+        }
+    }
+    for (; i < n; ++i) {
+        const int64_t rounded =
+            static_cast<int64_t>(zp) + grid_position(in[i], inv_scale);
+        const int64_t q =
+            std::min<int64_t>(qmax, std::max<int64_t>(qmin, rounded));
+        out[i] = static_cast<std::conditional_t<UnsignedOut, uint8_t, int8_t>>(q);
+    }
+}
+
+template <bool UnsignedIn>
+inline void dequantize_to_f32_neon_chunk(
+    const std::conditional_t<UnsignedIn, uint8_t, int8_t>* in,
+    float* out, int64_t n, float scale, int32_t zp) {
+    const float32x4_t vscale = vdupq_n_f32(scale);
+    const int32x4_t vzp = vdupq_n_s32(zp);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        int32x4_t q0, q1, q2, q3;
+        if constexpr (UnsignedIn) {
+            uint8x16_t raw = vld1q_u8(in + i);
+            uint16x8_t lo16 = vmovl_u8(vget_low_u8(raw));
+            uint16x8_t hi16 = vmovl_u8(vget_high_u8(raw));
+            q0 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(lo16)));
+            q1 = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(lo16)));
+            q2 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(hi16)));
+            q3 = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(hi16)));
+        } else {
+            int8x16_t raw = vld1q_s8(in + i);
+            int16x8_t lo16 = vmovl_s8(vget_low_s8(raw));
+            int16x8_t hi16 = vmovl_s8(vget_high_s8(raw));
+            q0 = vmovl_s16(vget_low_s16(lo16));
+            q1 = vmovl_s16(vget_high_s16(lo16));
+            q2 = vmovl_s16(vget_low_s16(hi16));
+            q3 = vmovl_s16(vget_high_s16(hi16));
+        }
+        vst1q_f32(out + i + 0, vmulq_f32(vcvtq_f32_s32(vsubq_s32(q0, vzp)), vscale));
+        vst1q_f32(out + i + 4, vmulq_f32(vcvtq_f32_s32(vsubq_s32(q1, vzp)), vscale));
+        vst1q_f32(out + i + 8, vmulq_f32(vcvtq_f32_s32(vsubq_s32(q2, vzp)), vscale));
+        vst1q_f32(out + i + 12, vmulq_f32(vcvtq_f32_s32(vsubq_s32(q3, vzp)), vscale));
+    }
+    for (; i < n; ++i) {
+        out[i] = static_cast<float>(static_cast<int32_t>(in[i]) - zp) * scale;
+    }
+}
+#endif
+
+template <typename T, typename OutT>
+void quantize_byte_kernel(const T* input, OutT* output, int64_t numel,
+                          double scale, int64_t zero_point, int64_t quant_min,
+                          int64_t quant_max) {
+    const float inv_scale = quantize_multiplier(scale);
+    constexpr bool kUnsigned = std::is_same_v<OutT, uint8_t>;
+    if constexpr (std::is_same_v<T, float>) {
+        if (zero_point >= -1000000 && zero_point <= 1000000) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (quant_cpu_has_avx2() && std::fegetround() == FE_TONEAREST) {
+                parallel_for(0, numel, 32768, [&](int64_t begin, int64_t end) {
+                    quantize_f32_avx2_chunk<kUnsigned>(
+                        input + begin, output + begin, end - begin, inv_scale,
+                        static_cast<int32_t>(zero_point),
+                        static_cast<int32_t>(quant_min),
+                        static_cast<int32_t>(quant_max));
+                });
+                return;
+            }
+#elif defined(__aarch64__)
+            parallel_for(0, numel, 32768, [&](int64_t begin, int64_t end) {
+                quantize_f32_neon_chunk<kUnsigned>(
+                    input + begin, output + begin, end - begin, inv_scale,
+                    static_cast<int32_t>(zero_point),
+                    static_cast<int32_t>(quant_min),
+                    static_cast<int32_t>(quant_max));
+            });
+            return;
+#endif
+        }
+    }
+    parallel_for(0, numel, 32768, [&](int64_t begin, int64_t end) {
+        for (int64_t i = begin; i < end; ++i) {
+            const int64_t rounded =
+                static_cast<int64_t>(zero_point) +
+                grid_position(static_cast<float>(input[i]), inv_scale);
+            const int64_t q =
+                std::min<int64_t>(quant_max,
+                                  std::max<int64_t>(quant_min, rounded));
+            output[i] = static_cast<OutT>(q);
+        }
+    });
 }
 
 template <typename T>
 void quantize_kernel(const T* input, int8_t* output, int64_t numel,
                      double scale, int64_t zero_point, int64_t quant_min,
                      int64_t quant_max) {
-    const float inv_scale = quantize_multiplier(scale);
-    for (int64_t i = 0; i < numel; ++i) {
-        const int64_t rounded =
-            static_cast<int64_t>(zero_point) +
-            grid_position(static_cast<float>(input[i]), inv_scale);
-        const int64_t q =
-            std::min<int64_t>(quant_max,
-                              std::max<int64_t>(quant_min, rounded));
-        output[i] = static_cast<int8_t>(q);
+    quantize_byte_kernel<T, int8_t>(input, output, numel, scale, zero_point,
+                                    quant_min, quant_max);
+}
+
+template <typename InT, typename T>
+void dequantize_byte_kernel(const InT* input, T* output, int64_t numel,
+                            double scale, int64_t zero_point) {
+    constexpr bool kUnsigned = std::is_same_v<InT, uint8_t>;
+    if constexpr (std::is_same_v<T, float>) {
+        if (zero_point >= -1000000 && zero_point <= 1000000) {
+            const float fscale = static_cast<float>(scale);
+            const int32_t zp32 = static_cast<int32_t>(zero_point);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (quant_cpu_has_avx2()) {
+                parallel_for(0, numel, 32768, [&](int64_t begin, int64_t end) {
+                    dequantize_to_f32_avx2_chunk<kUnsigned>(
+                        input + begin, output + begin, end - begin, fscale,
+                        zp32);
+                });
+                return;
+            }
+#elif defined(__aarch64__)
+            parallel_for(0, numel, 32768, [&](int64_t begin, int64_t end) {
+                dequantize_to_f32_neon_chunk<kUnsigned>(
+                    input + begin, output + begin, end - begin, fscale, zp32);
+            });
+            return;
+#endif
+        }
     }
+    parallel_for(0, numel, 32768, [&](int64_t begin, int64_t end) {
+        for (int64_t i = begin; i < end; ++i) {
+            output[i] = static_cast<T>((static_cast<double>(input[i]) -
+                                        static_cast<double>(zero_point)) *
+                                       scale);
+        }
+    });
 }
 
 template <typename T>
 void dequantize_kernel(const int8_t* input, T* output, int64_t numel,
                        double scale, int64_t zero_point) {
-    for (int64_t i = 0; i < numel; ++i) {
-        output[i] = static_cast<T>((static_cast<double>(input[i]) -
-                                    static_cast<double>(zero_point)) * scale);
-    }
+    dequantize_byte_kernel<int8_t, T>(input, output, numel, scale, zero_point);
 }
 
 // Channel index of a contiguous element under `axis`-major layout.
@@ -1260,20 +1485,14 @@ Tensor quantize_per_tensor_quint8_cpu(const Tensor& self, double scale,
     check_storage_range(quant_min, quant_max, 0, 255);
     Tensor input = promote_to_compute_dtype(self);
     Tensor out = Tensor::empty(self.shape(), DType::QUInt8, self.device());
-    Tensor codes = Tensor::empty(self.shape(), DType::Int64, self.device());
     if (input.dtype() == DType::Float64) {
-        quantize_generic_kernel<double>(
-            input.data_ptr<double>(), codes.data_ptr<int64_t>(),
+        quantize_byte_kernel<double, uint8_t>(
+            input.data_ptr<double>(), out.data_ptr<uint8_t>(),
             input.numel(), scale, zero_point, quant_min, quant_max);
     } else {
-        quantize_generic_kernel<float>(
-            input.data_ptr<float>(), codes.data_ptr<int64_t>(),
+        quantize_byte_kernel<float, uint8_t>(
+            input.data_ptr<float>(), out.data_ptr<uint8_t>(),
             input.numel(), scale, zero_point, quant_min, quant_max);
-    }
-    const int64_t* pc = codes.data_ptr<int64_t>();
-    uint8_t* po = out.data_ptr<uint8_t>();
-    for (int64_t i = 0; i < codes.numel(); ++i) {
-        po[i] = static_cast<uint8_t>(pc[i]);
     }
     out.impl()->set_quantizer(
         make_per_tensor_affine_quantizer(scale, zero_point, DType::QUInt8));
@@ -1288,14 +1507,9 @@ Tensor dequantize_per_tensor_quint8_cpu(const Tensor& self, double scale,
     make_per_tensor_affine_quantizer(scale, zero_point, DType::QUInt8);
     const Tensor input = self.is_contiguous() ? self : self.contiguous();
     Tensor out = Tensor::empty(self.shape(), DType::Float32, self.device());
-    const uint8_t* pi = input.data_ptr<uint8_t>();
-    float* po = out.data_ptr<float>();
-    const int64_t numel = input.numel();
-    for (int64_t i = 0; i < numel; ++i) {
-        po[i] = static_cast<float>(
-            (static_cast<double>(pi[i]) - static_cast<double>(zero_point)) *
-            scale);
-    }
+    dequantize_byte_kernel<uint8_t, float>(
+        input.data_ptr<uint8_t>(), out.data_ptr<float>(), input.numel(),
+        scale, zero_point);
     return out;
 }
 
@@ -2909,37 +3123,165 @@ _fake_quantize_learnable_per_channel_affine_backward_cpu(
 
 namespace {
 
-std::pair<float, float> minmax_float32(const Tensor& input) {
-    using V = vec::Vectorized<float>;
-    V minimum(std::numeric_limits<float>::infinity());
-    V maximum(-std::numeric_limits<float>::infinity());
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2"), noinline))
+std::pair<float, float> minmax_f32_avx2_chunk(const float* p, int64_t n) {
+    __m256 mn0 = _mm256_set1_ps(std::numeric_limits<float>::infinity());
+    __m256 mn1 = mn0, mn2 = mn0, mn3 = mn0;
+    __m256 mx0 = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
+    __m256 mx1 = mx0, mx2 = mx0, mx3 = mx0;
+    __m256 tr0 = _mm256_setzero_ps(), tr1 = tr0;
     int64_t i = 0;
-    for (; i + V::size() <= input.numel(); i += V::size()) {
-        const V values = V::loadu(input.data_ptr<float>() + i);
-        minimum = vec::minimum(minimum, values);
-        maximum = vec::maximum(maximum, values);
+    for (; i + 32 <= n; i += 32) {
+        const __m256 v0 = _mm256_loadu_ps(p + i + 0);
+        const __m256 v1 = _mm256_loadu_ps(p + i + 8);
+        const __m256 v2 = _mm256_loadu_ps(p + i + 16);
+        const __m256 v3 = _mm256_loadu_ps(p + i + 24);
+        mn0 = _mm256_min_ps(mn0, v0); mx0 = _mm256_max_ps(mx0, v0);
+        mn1 = _mm256_min_ps(mn1, v1); mx1 = _mm256_max_ps(mx1, v1);
+        mn2 = _mm256_min_ps(mn2, v2); mx2 = _mm256_max_ps(mx2, v2);
+        mn3 = _mm256_min_ps(mn3, v3); mx3 = _mm256_max_ps(mx3, v3);
+        tr0 = _mm256_add_ps(tr0, _mm256_add_ps(v0, v1));
+        tr1 = _mm256_add_ps(tr1, _mm256_add_ps(v2, v3));
     }
-    alignas(64) float min_lanes[V::size()], max_lanes[V::size()];
-    minimum.store(min_lanes);
-    maximum.store(max_lanes);
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v0 = _mm256_loadu_ps(p + i);
+        mn0 = _mm256_min_ps(mn0, v0);
+        mx0 = _mm256_max_ps(mx0, v0);
+        tr0 = _mm256_add_ps(tr0, v0);
+    }
+    alignas(32) float tr[8];
+    _mm256_store_ps(tr, _mm256_add_ps(tr0, tr1));
+    bool maybe_nan = false;
+    for (int k = 0; k < 8; ++k) {
+        if (std::isnan(tr[k])) { maybe_nan = true; break; }
+    }
+    if (maybe_nan) {
+        float lo = std::numeric_limits<float>::infinity();
+        float hi = -std::numeric_limits<float>::infinity();
+        for (int64_t j = 0; j < n; ++j) {
+            if (std::isnan(p[j])) {
+                const float qnan = std::numeric_limits<float>::quiet_NaN();
+                return {qnan, qnan};
+            }
+            lo = std::min(lo, p[j]);
+            hi = std::max(hi, p[j]);
+        }
+        return {lo, hi};
+    }
+    mn0 = _mm256_min_ps(_mm256_min_ps(mn0, mn1), _mm256_min_ps(mn2, mn3));
+    mx0 = _mm256_max_ps(_mm256_max_ps(mx0, mx1), _mm256_max_ps(mx2, mx3));
+    alignas(32) float mnl[8], mxl[8];
+    _mm256_store_ps(mnl, mn0);
+    _mm256_store_ps(mxl, mx0);
+    float lo = std::numeric_limits<float>::infinity();
+    float hi = -std::numeric_limits<float>::infinity();
+    for (int k = 0; k < 8; ++k) {
+        lo = std::min(lo, mnl[k]);
+        hi = std::max(hi, mxl[k]);
+    }
+    for (; i < n; ++i) {
+        if (std::isnan(p[i])) {
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            return {qnan, qnan};
+        }
+        lo = std::min(lo, p[i]);
+        hi = std::max(hi, p[i]);
+    }
+    return {lo, hi};
+}
+#elif defined(__aarch64__)
+inline std::pair<float, float> minmax_f32_neon_chunk(const float* p, int64_t n) {
+    float32x4_t mn0 = vdupq_n_f32(std::numeric_limits<float>::infinity());
+    float32x4_t mn1 = mn0, mn2 = mn0, mn3 = mn0;
+    float32x4_t mx0 = vdupq_n_f32(-std::numeric_limits<float>::infinity());
+    float32x4_t mx1 = mx0, mx2 = mx0, mx3 = mx0;
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const float32x4_t v0 = vld1q_f32(p + i + 0);
+        const float32x4_t v1 = vld1q_f32(p + i + 4);
+        const float32x4_t v2 = vld1q_f32(p + i + 8);
+        const float32x4_t v3 = vld1q_f32(p + i + 12);
+        mn0 = vminq_f32(mn0, v0); mx0 = vmaxq_f32(mx0, v0);
+        mn1 = vminq_f32(mn1, v1); mx1 = vmaxq_f32(mx1, v1);
+        mn2 = vminq_f32(mn2, v2); mx2 = vmaxq_f32(mx2, v2);
+        mn3 = vminq_f32(mn3, v3); mx3 = vmaxq_f32(mx3, v3);
+    }
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t v0 = vld1q_f32(p + i);
+        mn0 = vminq_f32(mn0, v0);
+        mx0 = vmaxq_f32(mx0, v0);
+    }
+    float lo = vminvq_f32(vminq_f32(vminq_f32(mn0, mn1), vminq_f32(mn2, mn3)));
+    float hi = vmaxvq_f32(vmaxq_f32(vmaxq_f32(mx0, mx1), vmaxq_f32(mx2, mx3)));
+    if (std::isnan(lo) || std::isnan(hi)) {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        return {qnan, qnan};
+    }
+    for (; i < n; ++i) {
+        if (std::isnan(p[i])) {
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            return {qnan, qnan};
+        }
+        lo = std::min(lo, p[i]);
+        hi = std::max(hi, p[i]);
+    }
+    return {lo, hi};
+}
+#endif
+
+std::pair<float, float> minmax_float32(const Tensor& input) {
+    const float* data = input.data_ptr<float>();
+    const int64_t n = input.numel();
+    auto run_chunk = [&](int64_t begin, int64_t end) -> std::pair<float, float> {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (quant_cpu_has_avx2()) {
+            return minmax_f32_avx2_chunk(data + begin, end - begin);
+        }
+#elif defined(__aarch64__)
+        return minmax_f32_neon_chunk(data + begin, end - begin);
+#endif
+        float lo = std::numeric_limits<float>::infinity();
+        float hi = -std::numeric_limits<float>::infinity();
+        for (int64_t i = begin; i < end; ++i) {
+            if (std::isnan(data[i])) {
+                const float qnan = std::numeric_limits<float>::quiet_NaN();
+                return {qnan, qnan};
+            }
+            lo = std::min(lo, data[i]);
+            hi = std::max(hi, data[i]);
+        }
+        return {lo, hi};
+    };
+    const int64_t chunks = std::min<int64_t>(
+        std::max<int64_t>(1, get_num_threads()),
+        std::max<int64_t>(1, (n + 32767) / 32768));
+    if (chunks <= 1) {
+        return run_chunk(0, n);
+    }
+    const int64_t per = (n + chunks - 1) / chunks;
+    std::vector<float> los(static_cast<size_t>(chunks), std::numeric_limits<float>::infinity());
+    std::vector<float> his(static_cast<size_t>(chunks), -std::numeric_limits<float>::infinity());
+    parallel_for(0, chunks, 1, [&](int64_t bg, int64_t ed) {
+        for (int64_t c = bg; c < ed; ++c) {
+            const int64_t lo_i = c * per;
+            const int64_t hi_i = std::min(lo_i + per, n);
+            if (lo_i < hi_i) {
+                auto [l, h] = run_chunk(lo_i, hi_i);
+                los[static_cast<size_t>(c)] = l;
+                his[static_cast<size_t>(c)] = h;
+            }
+        }
+    });
     float lower = std::numeric_limits<float>::infinity();
     float upper = -std::numeric_limits<float>::infinity();
-    for (int lane = 0; lane < V::size(); ++lane) {
-        if (std::isnan(min_lanes[lane]) || std::isnan(max_lanes[lane])) {
-            const float nan = std::numeric_limits<float>::quiet_NaN();
-            return {nan, nan};
+    for (int64_t c = 0; c < chunks; ++c) {
+        if (std::isnan(los[static_cast<size_t>(c)]) || std::isnan(his[static_cast<size_t>(c)])) {
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            return {qnan, qnan};
         }
-        lower = std::min(lower, min_lanes[lane]);
-        upper = std::max(upper, max_lanes[lane]);
-    }
-    for (; i < input.numel(); ++i) {
-        const float value = input.data_ptr<float>()[i];
-        if (std::isnan(value)) {
-            const float nan = std::numeric_limits<float>::quiet_NaN();
-            return {nan, nan};
-        }
-        lower = std::min(lower, value);
-        upper = std::max(upper, value);
+        lower = std::min(lower, los[static_cast<size_t>(c)]);
+        upper = std::max(upper, his[static_cast<size_t>(c)]);
     }
     return {lower, upper};
 }
@@ -2958,30 +3300,44 @@ template <typename T>
 void dynamic_quantize_kernel_cpu(const float* input, T* output,
                                  int64_t numel, double scale,
                                  int64_t zero_point) {
-    const float inv_scale = quantize_multiplier(scale);
-    for (int64_t i = 0; i < numel; ++i) {
-        const int64_t rounded =
-            static_cast<int64_t>(zero_point) +
-            grid_position(input[i], inv_scale);
-        const int64_t q =
-            std::min<int64_t>(127, std::max<int64_t>(-128, rounded));
-        output[i] = static_cast<T>(q);
+    if constexpr (std::is_same_v<T, int8_t>) {
+        quantize_byte_kernel<float, int8_t>(input, output, numel, scale,
+                                            zero_point, -128, 127);
+        return;
     }
+    const float inv_scale = quantize_multiplier(scale);
+    parallel_for(0, numel, 32768, [&](int64_t begin, int64_t end) {
+        for (int64_t i = begin; i < end; ++i) {
+            const int64_t rounded =
+                static_cast<int64_t>(zero_point) +
+                grid_position(input[i], inv_scale);
+            const int64_t q =
+                std::min<int64_t>(127, std::max<int64_t>(-128, rounded));
+            output[i] = static_cast<T>(q);
+        }
+    });
 }
 
 template <typename T>
 void dynamic_quantize_unsigned_kernel_cpu(const float* input, T* output,
                                           int64_t numel, double scale,
                                           int64_t zero_point) {
-    const float inv_scale = quantize_multiplier(scale);
-    for (int64_t i = 0; i < numel; ++i) {
-        const int64_t rounded =
-            static_cast<int64_t>(zero_point) +
-            grid_position(input[i], inv_scale);
-        const int64_t q =
-            std::min<int64_t>(255, std::max<int64_t>(0, rounded));
-        output[i] = static_cast<T>(q);
+    if constexpr (std::is_same_v<T, uint8_t>) {
+        quantize_byte_kernel<float, uint8_t>(input, output, numel, scale,
+                                             zero_point, 0, 255);
+        return;
     }
+    const float inv_scale = quantize_multiplier(scale);
+    parallel_for(0, numel, 32768, [&](int64_t begin, int64_t end) {
+        for (int64_t i = begin; i < end; ++i) {
+            const int64_t rounded =
+                static_cast<int64_t>(zero_point) +
+                grid_position(input[i], inv_scale);
+            const int64_t q =
+                std::min<int64_t>(255, std::max<int64_t>(0, rounded));
+            output[i] = static_cast<T>(q);
+        }
+    });
 }
 
 } // namespace

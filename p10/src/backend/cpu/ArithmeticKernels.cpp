@@ -28,6 +28,8 @@
 #include <cstring>
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 #ifdef USE_ONEDNN
@@ -2141,7 +2143,357 @@ static bool narrow_binary_inplace(Tensor& self, const Tensor& other, int code,
 }
 
 }  // namespace
-#endif  // __x86_64__
+#elif defined(__aarch64__)
+namespace {
+
+constexpr int64_t kArithGrain = 8192;
+
+static void binary_f32_vec(int code, const float* a, const float* b, float* y,
+                           int64_t n, float alpha) {
+    int64_t i = 0;
+    if (code == BIN_ADD) {
+        if (alpha == 1.0f) {
+            for (; i + 16 <= n; i += 16) {
+                vst1q_f32(y + i + 0, vaddq_f32(vld1q_f32(a + i + 0), vld1q_f32(b + i + 0)));
+                vst1q_f32(y + i + 4, vaddq_f32(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4)));
+                vst1q_f32(y + i + 8, vaddq_f32(vld1q_f32(a + i + 8), vld1q_f32(b + i + 8)));
+                vst1q_f32(y + i + 12, vaddq_f32(vld1q_f32(a + i + 12), vld1q_f32(b + i + 12)));
+            }
+            for (; i + 4 <= n; i += 4)
+                vst1q_f32(y + i, vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)));
+        } else if (alpha == -1.0f) {
+            for (; i + 16 <= n; i += 16) {
+                vst1q_f32(y + i + 0, vsubq_f32(vld1q_f32(a + i + 0), vld1q_f32(b + i + 0)));
+                vst1q_f32(y + i + 4, vsubq_f32(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4)));
+                vst1q_f32(y + i + 8, vsubq_f32(vld1q_f32(a + i + 8), vld1q_f32(b + i + 8)));
+                vst1q_f32(y + i + 12, vsubq_f32(vld1q_f32(a + i + 12), vld1q_f32(b + i + 12)));
+            }
+            for (; i + 4 <= n; i += 4)
+                vst1q_f32(y + i, vsubq_f32(vld1q_f32(a + i), vld1q_f32(b + i)));
+        } else {
+            const float32x4_t va = vdupq_n_f32(alpha);
+            for (; i + 16 <= n; i += 16) {
+                vst1q_f32(y + i + 0, vfmaq_f32(vld1q_f32(a + i + 0), vld1q_f32(b + i + 0), va));
+                vst1q_f32(y + i + 4, vfmaq_f32(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4), va));
+                vst1q_f32(y + i + 8, vfmaq_f32(vld1q_f32(a + i + 8), vld1q_f32(b + i + 8), va));
+                vst1q_f32(y + i + 12, vfmaq_f32(vld1q_f32(a + i + 12), vld1q_f32(b + i + 12), va));
+            }
+            for (; i + 4 <= n; i += 4)
+                vst1q_f32(y + i, vfmaq_f32(vld1q_f32(a + i), vld1q_f32(b + i), va));
+        }
+    } else if (code == BIN_MUL) {
+        for (; i + 16 <= n; i += 16) {
+            vst1q_f32(y + i + 0, vmulq_f32(vld1q_f32(a + i + 0), vld1q_f32(b + i + 0)));
+            vst1q_f32(y + i + 4, vmulq_f32(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4)));
+            vst1q_f32(y + i + 8, vmulq_f32(vld1q_f32(a + i + 8), vld1q_f32(b + i + 8)));
+            vst1q_f32(y + i + 12, vmulq_f32(vld1q_f32(a + i + 12), vld1q_f32(b + i + 12)));
+        }
+        for (; i + 4 <= n; i += 4)
+            vst1q_f32(y + i, vmulq_f32(vld1q_f32(a + i), vld1q_f32(b + i)));
+    } else {
+        for (; i + 16 <= n; i += 16) {
+            vst1q_f32(y + i + 0, vdivq_f32(vld1q_f32(a + i + 0), vld1q_f32(b + i + 0)));
+            vst1q_f32(y + i + 4, vdivq_f32(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4)));
+            vst1q_f32(y + i + 8, vdivq_f32(vld1q_f32(a + i + 8), vld1q_f32(b + i + 8)));
+            vst1q_f32(y + i + 12, vdivq_f32(vld1q_f32(a + i + 12), vld1q_f32(b + i + 12)));
+        }
+        for (; i + 4 <= n; i += 4)
+            vst1q_f32(y + i, vdivq_f32(vld1q_f32(a + i), vld1q_f32(b + i)));
+    }
+    for (; i < n; ++i) {
+        y[i] = code == BIN_MUL ? a[i] * b[i]
+             : code == BIN_DIV ? a[i] / b[i]
+                               : a[i] + alpha * b[i];
+    }
+}
+
+static void binary_f32_vec_scalar_b(int code, const float* a, float b, float* y,
+                                    int64_t n, float alpha) {
+    int64_t i = 0;
+    if (code == BIN_ADD) {
+        const float32x4_t vb = vdupq_n_f32(alpha * b);
+        for (; i + 16 <= n; i += 16) {
+            vst1q_f32(y + i + 0, vaddq_f32(vld1q_f32(a + i + 0), vb));
+            vst1q_f32(y + i + 4, vaddq_f32(vld1q_f32(a + i + 4), vb));
+            vst1q_f32(y + i + 8, vaddq_f32(vld1q_f32(a + i + 8), vb));
+            vst1q_f32(y + i + 12, vaddq_f32(vld1q_f32(a + i + 12), vb));
+        }
+        for (; i + 4 <= n; i += 4) vst1q_f32(y + i, vaddq_f32(vld1q_f32(a + i), vb));
+    } else if (code == BIN_MUL) {
+        const float32x4_t vb = vdupq_n_f32(b);
+        for (; i + 16 <= n; i += 16) {
+            vst1q_f32(y + i + 0, vmulq_f32(vld1q_f32(a + i + 0), vb));
+            vst1q_f32(y + i + 4, vmulq_f32(vld1q_f32(a + i + 4), vb));
+            vst1q_f32(y + i + 8, vmulq_f32(vld1q_f32(a + i + 8), vb));
+            vst1q_f32(y + i + 12, vmulq_f32(vld1q_f32(a + i + 12), vb));
+        }
+        for (; i + 4 <= n; i += 4) vst1q_f32(y + i, vmulq_f32(vld1q_f32(a + i), vb));
+    } else {
+        const float32x4_t vb = vdupq_n_f32(b);
+        for (; i + 16 <= n; i += 16) {
+            vst1q_f32(y + i + 0, vdivq_f32(vld1q_f32(a + i + 0), vb));
+            vst1q_f32(y + i + 4, vdivq_f32(vld1q_f32(a + i + 4), vb));
+            vst1q_f32(y + i + 8, vdivq_f32(vld1q_f32(a + i + 8), vb));
+            vst1q_f32(y + i + 12, vdivq_f32(vld1q_f32(a + i + 12), vb));
+        }
+        for (; i + 4 <= n; i += 4) vst1q_f32(y + i, vdivq_f32(vld1q_f32(a + i), vb));
+    }
+    for (; i < n; ++i) {
+        y[i] = code == BIN_MUL ? a[i] * b
+             : code == BIN_DIV ? a[i] / b
+                               : a[i] + alpha * b;
+    }
+}
+
+static void binary_f32_vec_scalar_a(int code, float a, const float* b, float* y,
+                                    int64_t n, float alpha) {
+    int64_t i = 0;
+    const float32x4_t va = vdupq_n_f32(a);
+    if (code == BIN_ADD) {
+        if (alpha == 1.0f) {
+            for (; i + 16 <= n; i += 16) {
+                vst1q_f32(y + i + 0, vaddq_f32(va, vld1q_f32(b + i + 0)));
+                vst1q_f32(y + i + 4, vaddq_f32(va, vld1q_f32(b + i + 4)));
+                vst1q_f32(y + i + 8, vaddq_f32(va, vld1q_f32(b + i + 8)));
+                vst1q_f32(y + i + 12, vaddq_f32(va, vld1q_f32(b + i + 12)));
+            }
+            for (; i + 4 <= n; i += 4) vst1q_f32(y + i, vaddq_f32(va, vld1q_f32(b + i)));
+        } else {
+            const float32x4_t valpha = vdupq_n_f32(alpha);
+            for (; i + 16 <= n; i += 16) {
+                vst1q_f32(y + i + 0, vfmaq_f32(va, vld1q_f32(b + i + 0), valpha));
+                vst1q_f32(y + i + 4, vfmaq_f32(va, vld1q_f32(b + i + 4), valpha));
+                vst1q_f32(y + i + 8, vfmaq_f32(va, vld1q_f32(b + i + 8), valpha));
+                vst1q_f32(y + i + 12, vfmaq_f32(va, vld1q_f32(b + i + 12), valpha));
+            }
+            for (; i + 4 <= n; i += 4) vst1q_f32(y + i, vfmaq_f32(va, vld1q_f32(b + i), valpha));
+        }
+    } else if (code == BIN_MUL) {
+        for (; i + 16 <= n; i += 16) {
+            vst1q_f32(y + i + 0, vmulq_f32(va, vld1q_f32(b + i + 0)));
+            vst1q_f32(y + i + 4, vmulq_f32(va, vld1q_f32(b + i + 4)));
+            vst1q_f32(y + i + 8, vmulq_f32(va, vld1q_f32(b + i + 8)));
+            vst1q_f32(y + i + 12, vmulq_f32(va, vld1q_f32(b + i + 12)));
+        }
+        for (; i + 4 <= n; i += 4) vst1q_f32(y + i, vmulq_f32(va, vld1q_f32(b + i)));
+    } else {
+        for (; i + 16 <= n; i += 16) {
+            vst1q_f32(y + i + 0, vdivq_f32(va, vld1q_f32(b + i + 0)));
+            vst1q_f32(y + i + 4, vdivq_f32(va, vld1q_f32(b + i + 4)));
+            vst1q_f32(y + i + 8, vdivq_f32(va, vld1q_f32(b + i + 8)));
+            vst1q_f32(y + i + 12, vdivq_f32(va, vld1q_f32(b + i + 12)));
+        }
+        for (; i + 4 <= n; i += 4) vst1q_f32(y + i, vdivq_f32(va, vld1q_f32(b + i)));
+    }
+    for (; i < n; ++i) {
+        y[i] = code == BIN_MUL ? a * b[i]
+             : code == BIN_DIV ? a / b[i]
+                               : a + alpha * b[i];
+    }
+}
+
+static void binary_f64_vec(int code, const double* a, const double* b, double* y,
+                           int64_t n, double alpha) {
+    int64_t i = 0;
+    if (code == BIN_ADD) {
+        if (alpha == 1.0) {
+            for (; i + 8 <= n; i += 8) {
+                vst1q_f64(y + i + 0, vaddq_f64(vld1q_f64(a + i + 0), vld1q_f64(b + i + 0)));
+                vst1q_f64(y + i + 2, vaddq_f64(vld1q_f64(a + i + 2), vld1q_f64(b + i + 2)));
+                vst1q_f64(y + i + 4, vaddq_f64(vld1q_f64(a + i + 4), vld1q_f64(b + i + 4)));
+                vst1q_f64(y + i + 6, vaddq_f64(vld1q_f64(a + i + 6), vld1q_f64(b + i + 6)));
+            }
+            for (; i + 2 <= n; i += 2)
+                vst1q_f64(y + i, vaddq_f64(vld1q_f64(a + i), vld1q_f64(b + i)));
+        } else if (alpha == -1.0) {
+            for (; i + 8 <= n; i += 8) {
+                vst1q_f64(y + i + 0, vsubq_f64(vld1q_f64(a + i + 0), vld1q_f64(b + i + 0)));
+                vst1q_f64(y + i + 2, vsubq_f64(vld1q_f64(a + i + 2), vld1q_f64(b + i + 2)));
+                vst1q_f64(y + i + 4, vsubq_f64(vld1q_f64(a + i + 4), vld1q_f64(b + i + 4)));
+                vst1q_f64(y + i + 6, vsubq_f64(vld1q_f64(a + i + 6), vld1q_f64(b + i + 6)));
+            }
+            for (; i + 2 <= n; i += 2)
+                vst1q_f64(y + i, vsubq_f64(vld1q_f64(a + i), vld1q_f64(b + i)));
+        } else {
+            const float64x2_t va = vdupq_n_f64(alpha);
+            for (; i + 8 <= n; i += 8) {
+                vst1q_f64(y + i + 0, vfmaq_f64(vld1q_f64(a + i + 0), vld1q_f64(b + i + 0), va));
+                vst1q_f64(y + i + 2, vfmaq_f64(vld1q_f64(a + i + 2), vld1q_f64(b + i + 2), va));
+                vst1q_f64(y + i + 4, vfmaq_f64(vld1q_f64(a + i + 4), vld1q_f64(b + i + 4), va));
+                vst1q_f64(y + i + 6, vfmaq_f64(vld1q_f64(a + i + 6), vld1q_f64(b + i + 6), va));
+            }
+            for (; i + 2 <= n; i += 2)
+                vst1q_f64(y + i, vfmaq_f64(vld1q_f64(a + i), vld1q_f64(b + i), va));
+        }
+    } else if (code == BIN_MUL) {
+        for (; i + 8 <= n; i += 8) {
+            vst1q_f64(y + i + 0, vmulq_f64(vld1q_f64(a + i + 0), vld1q_f64(b + i + 0)));
+            vst1q_f64(y + i + 2, vmulq_f64(vld1q_f64(a + i + 2), vld1q_f64(b + i + 2)));
+            vst1q_f64(y + i + 4, vmulq_f64(vld1q_f64(a + i + 4), vld1q_f64(b + i + 4)));
+            vst1q_f64(y + i + 6, vmulq_f64(vld1q_f64(a + i + 6), vld1q_f64(b + i + 6)));
+        }
+        for (; i + 2 <= n; i += 2)
+            vst1q_f64(y + i, vmulq_f64(vld1q_f64(a + i), vld1q_f64(b + i)));
+    } else {
+        for (; i + 8 <= n; i += 8) {
+            vst1q_f64(y + i + 0, vdivq_f64(vld1q_f64(a + i + 0), vld1q_f64(b + i + 0)));
+            vst1q_f64(y + i + 2, vdivq_f64(vld1q_f64(a + i + 2), vld1q_f64(b + i + 2)));
+            vst1q_f64(y + i + 4, vdivq_f64(vld1q_f64(a + i + 4), vld1q_f64(b + i + 4)));
+            vst1q_f64(y + i + 6, vdivq_f64(vld1q_f64(a + i + 6), vld1q_f64(b + i + 6)));
+        }
+        for (; i + 2 <= n; i += 2)
+            vst1q_f64(y + i, vdivq_f64(vld1q_f64(a + i), vld1q_f64(b + i)));
+    }
+    for (; i < n; ++i) {
+        y[i] = code == BIN_MUL ? a[i] * b[i]
+             : code == BIN_DIV ? a[i] / b[i]
+                               : a[i] + alpha * b[i];
+    }
+}
+
+static void binary_f64_vec_scalar_b(int code, const double* a, double b, double* y,
+                                    int64_t n, double alpha) {
+    int64_t i = 0;
+    if (code == BIN_ADD) {
+        const float64x2_t vb = vdupq_n_f64(alpha * b);
+        for (; i + 2 <= n; i += 2) vst1q_f64(y + i, vaddq_f64(vld1q_f64(a + i), vb));
+    } else if (code == BIN_MUL) {
+        const float64x2_t vb = vdupq_n_f64(b);
+        for (; i + 2 <= n; i += 2) vst1q_f64(y + i, vmulq_f64(vld1q_f64(a + i), vb));
+    } else {
+        const float64x2_t vb = vdupq_n_f64(b);
+        for (; i + 2 <= n; i += 2) vst1q_f64(y + i, vdivq_f64(vld1q_f64(a + i), vb));
+    }
+    for (; i < n; ++i) {
+        y[i] = code == BIN_MUL ? a[i] * b
+             : code == BIN_DIV ? a[i] / b
+                               : a[i] + alpha * b;
+    }
+}
+
+static void binary_f64_vec_scalar_a(int code, double a, const double* b, double* y,
+                                    int64_t n, double alpha) {
+    int64_t i = 0;
+    const float64x2_t va = vdupq_n_f64(a);
+    if (code == BIN_ADD) {
+        const float64x2_t valpha = vdupq_n_f64(alpha);
+        for (; i + 2 <= n; i += 2) vst1q_f64(y + i, vfmaq_f64(va, vld1q_f64(b + i), valpha));
+    } else if (code == BIN_MUL) {
+        for (; i + 2 <= n; i += 2) vst1q_f64(y + i, vmulq_f64(va, vld1q_f64(b + i)));
+    } else {
+        for (; i + 2 <= n; i += 2) vst1q_f64(y + i, vdivq_f64(va, vld1q_f64(b + i)));
+    }
+    for (; i < n; ++i) {
+        y[i] = code == BIN_MUL ? a * b[i]
+             : code == BIN_DIV ? a / b[i]
+                               : a + alpha * b[i];
+    }
+}
+
+inline void binary_f32_contiguous(int code, const float* a, const float* b,
+                                  float* y, int64_t n, float alpha) {
+    parallel_for(0, n, kArithGrain, [&](int64_t begin, int64_t end) {
+        binary_f32_vec(code, a + begin, b + begin, y + begin, end - begin, alpha);
+    });
+}
+
+inline void binary_f64_contiguous(int code, const double* a, const double* b,
+                                  double* y, int64_t n, double alpha) {
+    parallel_for(0, n, kArithGrain, [&](int64_t begin, int64_t end) {
+        binary_f64_vec(code, a + begin, b + begin, y + begin, end - begin, alpha);
+    });
+}
+
+static void binary_f32_ti_2d(TensorIterator& iter, int code, float alpha) {
+    iter.for_each(
+        [code, alpha](char** data, const int64_t* strides, int64_t size0, int64_t size1) {
+            char* r_ptr = data[0];
+            const char* a_ptr = data[1];
+            const char* b_ptr = data[2];
+            const int64_t is0 = strides[0], is1 = strides[1], is2 = strides[2];
+            const int64_t os0 = strides[3], os1 = strides[4], os2 = strides[5];
+            if (is0 == 4 && is1 == 4 && is2 == 4) {
+                for (int64_t j = 0; j < size1; ++j) {
+                    binary_f32_vec(code, reinterpret_cast<const float*>(a_ptr),
+                                   reinterpret_cast<const float*>(b_ptr),
+                                   reinterpret_cast<float*>(r_ptr), size0, alpha);
+                    r_ptr += os0; a_ptr += os1; b_ptr += os2;
+                }
+            } else if (is0 == 4 && is1 == 4 && is2 == 0) {
+                for (int64_t j = 0; j < size1; ++j) {
+                    binary_f32_vec_scalar_b(code, reinterpret_cast<const float*>(a_ptr),
+                                            *reinterpret_cast<const float*>(b_ptr),
+                                            reinterpret_cast<float*>(r_ptr), size0, alpha);
+                    r_ptr += os0; a_ptr += os1; b_ptr += os2;
+                }
+            } else if (is0 == 4 && is1 == 0 && is2 == 4) {
+                for (int64_t j = 0; j < size1; ++j) {
+                    binary_f32_vec_scalar_a(code, *reinterpret_cast<const float*>(a_ptr),
+                                            reinterpret_cast<const float*>(b_ptr),
+                                            reinterpret_cast<float*>(r_ptr), size0, alpha);
+                    r_ptr += os0; a_ptr += os1; b_ptr += os2;
+                }
+            } else {
+                for (int64_t j = 0; j < size1; ++j) {
+                    for (int64_t i = 0; i < size0; ++i) {
+                        const float av = *reinterpret_cast<const float*>(a_ptr + i * is1);
+                        const float bv = *reinterpret_cast<const float*>(b_ptr + i * is2);
+                        *reinterpret_cast<float*>(r_ptr + i * is0) =
+                            code == BIN_MUL ? av * bv : code == BIN_DIV ? av / bv : av + alpha * bv;
+                    }
+                    r_ptr += os0; a_ptr += os1; b_ptr += os2;
+                }
+            }
+        },
+        kArithGrain);
+}
+
+static void binary_f64_ti_2d(TensorIterator& iter, int code, double alpha) {
+    iter.for_each(
+        [code, alpha](char** data, const int64_t* strides, int64_t size0, int64_t size1) {
+            char* r_ptr = data[0];
+            const char* a_ptr = data[1];
+            const char* b_ptr = data[2];
+            const int64_t is0 = strides[0], is1 = strides[1], is2 = strides[2];
+            const int64_t os0 = strides[3], os1 = strides[4], os2 = strides[5];
+            if (is0 == 8 && is1 == 8 && is2 == 8) {
+                for (int64_t j = 0; j < size1; ++j) {
+                    binary_f64_vec(code, reinterpret_cast<const double*>(a_ptr),
+                                   reinterpret_cast<const double*>(b_ptr),
+                                   reinterpret_cast<double*>(r_ptr), size0, alpha);
+                    r_ptr += os0; a_ptr += os1; b_ptr += os2;
+                }
+            } else if (is0 == 8 && is1 == 8 && is2 == 0) {
+                for (int64_t j = 0; j < size1; ++j) {
+                    binary_f64_vec_scalar_b(code, reinterpret_cast<const double*>(a_ptr),
+                                            *reinterpret_cast<const double*>(b_ptr),
+                                            reinterpret_cast<double*>(r_ptr), size0, alpha);
+                    r_ptr += os0; a_ptr += os1; b_ptr += os2;
+                }
+            } else if (is0 == 8 && is1 == 0 && is2 == 8) {
+                for (int64_t j = 0; j < size1; ++j) {
+                    binary_f64_vec_scalar_a(code, *reinterpret_cast<const double*>(a_ptr),
+                                            reinterpret_cast<const double*>(b_ptr),
+                                            reinterpret_cast<double*>(r_ptr), size0, alpha);
+                    r_ptr += os0; a_ptr += os1; b_ptr += os2;
+                }
+            } else {
+                for (int64_t j = 0; j < size1; ++j) {
+                    for (int64_t i = 0; i < size0; ++i) {
+                        const double av = *reinterpret_cast<const double*>(a_ptr + i * is1);
+                        const double bv = *reinterpret_cast<const double*>(b_ptr + i * is2);
+                        *reinterpret_cast<double*>(r_ptr + i * is0) =
+                            code == BIN_MUL ? av * bv : code == BIN_DIV ? av / bv : av + alpha * bv;
+                    }
+                    r_ptr += os0; a_ptr += os1; b_ptr += os2;
+                }
+            }
+        },
+        kArithGrain);
+}
+
+}  // namespace
+#endif  // __x86_64__ / __aarch64__
 
 // --- Helper for Binary Ops ---
 
@@ -2243,6 +2595,13 @@ Tensor binary_op_kernel_impl(const Tensor& self, const Tensor& other, Op op, Mkl
         
         #if defined(__x86_64__)
         if (vec_code >= 0 && (cpu_has_avx512() || cpu_has_avx2f())) {
+            binary_f32_contiguous(vec_code, self.data_ptr<float>(),
+                                  other.data_ptr<float>(),
+                                  result.data_ptr<float>(), self.numel(), 1.0f);
+            optimized = true;
+        }
+        #elif defined(__aarch64__)
+        if (vec_code >= 0) {
             binary_f32_contiguous(vec_code, self.data_ptr<float>(),
                                   other.data_ptr<float>(),
                                   result.data_ptr<float>(), self.numel(), 1.0f);
@@ -2394,6 +2753,17 @@ Tensor binary_op_kernel_impl(const Tensor& self, const Tensor& other, Op op, Mkl
             }
             return result;
         }
+#elif defined(__aarch64__)
+        if (vec_code >= 0 &&
+            (result_dtype == DType::Float32 || result_dtype == DType::Float64)) {
+            TensorIterator iter = TensorIterator::binary_op(result, self_casted, other_casted);
+            if (result_dtype == DType::Float32) {
+                binary_f32_ti_2d(iter, vec_code, 1.0f);
+            } else {
+                binary_f64_ti_2d(iter, vec_code, 1.0);
+            }
+            return result;
+        }
 #endif
 
         // Route through the shared TensorIterator: it broadcasts, reorders
@@ -2535,7 +2905,7 @@ bool try_add_float_out(const Tensor& self, const Tensor& other,
         const double* self_ptr = self.data_ptr<double>();
         const double* other_ptr = other.data_ptr<double>();
         double* out_ptr = out.data_ptr<double>();
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
         binary_f64_contiguous(BIN_ADD, self_ptr, other_ptr, out_ptr, n,
                               alpha_val);
 #else
@@ -2582,6 +2952,10 @@ bool try_add_float_out(const Tensor& self, const Tensor& other,
                               alpha_val);
         return true;
     }
+#elif defined(__aarch64__)
+    binary_f32_contiguous(BIN_ADD, self_ptr, other_ptr, out_ptr, n,
+                          alpha_val);
+    return true;
 #endif
 
     parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
@@ -2875,6 +3249,26 @@ Tensor add_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) 
             }
             return result;
         }
+    }
+#elif defined(__aarch64__)
+    if ((self.dtype() == DType::Float32 || self.dtype() == DType::Float64) &&
+        other.dtype() == self.dtype() && self.shape() == other.shape() &&
+        !alpha.isComplex() && self.is_contiguous() && other.is_contiguous()) {
+        Tensor result = Tensor::empty(
+            static_cast<std::vector<int64_t>>(self.shape()), self.dtype(),
+            self.device());
+        if (self.dtype() == DType::Float32) {
+            binary_f32_contiguous(BIN_ADD, self.data_ptr<float>(),
+                                  other.data_ptr<float>(),
+                                  result.data_ptr<float>(), self.numel(),
+                                  alpha.to<float>());
+        } else {
+            binary_f64_contiguous(BIN_ADD, self.data_ptr<double>(),
+                                  other.data_ptr<double>(),
+                                  result.data_ptr<double>(), self.numel(),
+                                  alpha.toDouble());
+        }
+        return result;
     }
 #endif
     #ifdef USE_ONEDNN
@@ -3520,6 +3914,24 @@ Tensor mul_kernel(const Tensor& self, const Tensor& other) {
             return result;
         }
     }
+#elif defined(__aarch64__)
+    if ((self.dtype() == DType::Float32 || self.dtype() == DType::Float64) &&
+        other.dtype() == self.dtype() && self.shape() == other.shape() &&
+        self.is_contiguous() && other.is_contiguous()) {
+        Tensor result = Tensor::empty(
+            static_cast<std::vector<int64_t>>(self.shape()), self.dtype(),
+            self.device());
+        if (self.dtype() == DType::Float32) {
+            binary_f32_contiguous(BIN_MUL, self.data_ptr<float>(),
+                                  other.data_ptr<float>(),
+                                  result.data_ptr<float>(), self.numel(), 1.0f);
+        } else {
+            binary_f64_contiguous(BIN_MUL, self.data_ptr<double>(),
+                                  other.data_ptr<double>(),
+                                  result.data_ptr<double>(), self.numel(), 1.0);
+        }
+        return result;
+    }
 #endif
     #ifdef USE_ONEDNN
     if (OneDNNContext::is_enabled()) {
@@ -3824,6 +4236,24 @@ Tensor div_kernel(const Tensor& self, const Tensor& other) {
             }
             return result;
         }
+    }
+#elif defined(__aarch64__)
+    if ((self.dtype() == DType::Float32 || self.dtype() == DType::Float64) &&
+        other.dtype() == self.dtype() && self.shape() == other.shape() &&
+        self.is_contiguous() && other.is_contiguous()) {
+        Tensor result = Tensor::empty(
+            static_cast<std::vector<int64_t>>(self.shape()), self.dtype(),
+            self.device());
+        if (self.dtype() == DType::Float32) {
+            binary_f32_contiguous(BIN_DIV, self.data_ptr<float>(),
+                                  other.data_ptr<float>(),
+                                  result.data_ptr<float>(), self.numel(), 1.0f);
+        } else {
+            binary_f64_contiguous(BIN_DIV, self.data_ptr<double>(),
+                                  other.data_ptr<double>(),
+                                  result.data_ptr<double>(), self.numel(), 1.0);
+        }
+        return result;
     }
 #endif
     #ifdef USE_ONEDNN

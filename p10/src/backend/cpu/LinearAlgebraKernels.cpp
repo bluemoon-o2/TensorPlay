@@ -11,6 +11,9 @@
 #include "DTypeNames.h"
 #include "Complex.h"
 #include "cpu/VecUnary.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <vector>
 #include <cmath>
 #include <memory>
@@ -3001,6 +3004,66 @@ Tensor outer_kernel(const Tensor& self, const Tensor& vec2) {
             return out;
         }
     }
+#elif defined(__aarch64__)
+        const int64_t rows = self.numel();
+        const int64_t cols = vec2.numel();
+        if (self.dtype() == vec2.dtype() && self.is_contiguous() &&
+            vec2.is_contiguous() && (rows == 0 || cols <= INT64_MAX / rows)) {
+            if (self.dtype() == DType::Float32) {
+                Tensor out = Tensor::empty({rows, cols}, DType::Float32, self.device());
+                if (rows > 0 && cols > 0) {
+                    const float* a = self.data_ptr<float>();
+                    const float* b = vec2.data_ptr<float>();
+                    float* o = out.data_ptr<float>();
+                    const int64_t row_grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(cols, 1));
+                    parallel_for(0, rows, row_grain, [&](int64_t r0, int64_t r1) {
+                        for (int64_t r = r0; r < r1; ++r) {
+                            const float32x4_t av = vdupq_n_f32(a[r]);
+                            float* dst = o + r * cols;
+                            int64_t c = 0;
+                            for (; c + 16 <= cols; c += 16) {
+                                vst1q_f32(dst + c,      vmulq_f32(av, vld1q_f32(b + c)));
+                                vst1q_f32(dst + c + 4,  vmulq_f32(av, vld1q_f32(b + c + 4)));
+                                vst1q_f32(dst + c + 8,  vmulq_f32(av, vld1q_f32(b + c + 8)));
+                                vst1q_f32(dst + c + 12, vmulq_f32(av, vld1q_f32(b + c + 12)));
+                            }
+                            for (; c + 4 <= cols; c += 4) {
+                                vst1q_f32(dst + c, vmulq_f32(av, vld1q_f32(b + c)));
+                            }
+                            for (; c < cols; ++c) dst[c] = a[r] * b[c];
+                        }
+                    });
+                }
+                return out;
+            }
+            if (self.dtype() == DType::Float64) {
+                Tensor out = Tensor::empty({rows, cols}, DType::Float64, self.device());
+                if (rows > 0 && cols > 0) {
+                    const double* a = self.data_ptr<double>();
+                    const double* b = vec2.data_ptr<double>();
+                    double* o = out.data_ptr<double>();
+                    const int64_t row_grain = std::max<int64_t>(1, 16384 / std::max<int64_t>(cols, 1));
+                    parallel_for(0, rows, row_grain, [&](int64_t r0, int64_t r1) {
+                        for (int64_t r = r0; r < r1; ++r) {
+                            const float64x2_t av = vdupq_n_f64(a[r]);
+                            double* dst = o + r * cols;
+                            int64_t c = 0;
+                            for (; c + 8 <= cols; c += 8) {
+                                vst1q_f64(dst + c,     vmulq_f64(av, vld1q_f64(b + c)));
+                                vst1q_f64(dst + c + 2, vmulq_f64(av, vld1q_f64(b + c + 2)));
+                                vst1q_f64(dst + c + 4, vmulq_f64(av, vld1q_f64(b + c + 4)));
+                                vst1q_f64(dst + c + 6, vmulq_f64(av, vld1q_f64(b + c + 6)));
+                            }
+                            for (; c + 2 <= cols; c += 2) {
+                                vst1q_f64(dst + c, vmulq_f64(av, vld1q_f64(b + c)));
+                            }
+                            for (; c < cols; ++c) dst[c] = a[r] * b[c];
+                        }
+                    });
+                }
+                return out;
+            }
+        }
 #endif
     // One entry of the product is one pair of readings, so the two vectors need
     // no shared element type; the broadcast product below decides the type its

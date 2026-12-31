@@ -14,6 +14,8 @@
 #include "cpu/SelectVecKernels.h"
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 #include <vector>
 #include <cmath>
@@ -819,6 +821,56 @@ Tensor where_kernel_impl(const Tensor& condition, const Tensor& self,
             tensorplay::parallel::parallel_for(0, n, 8192,
                 [&](int64_t begin, int64_t end) {
                     where_f64_avx2(cond, a, b, o, begin, end);
+                });
+            return result;
+        }
+#elif defined(__aarch64__)
+        if (common_dtype == DType::Float32) {
+            const float* a = self_casted.data_ptr<float>();
+            const float* b = other_casted.data_ptr<float>();
+            float* o = result.data_ptr<float>();
+            tensorplay::parallel::parallel_for(0, n, 8192,
+                [&](int64_t begin, int64_t end) {
+                    const uint8_t* cu = reinterpret_cast<const uint8_t*>(cond);
+                    const uint8x16_t z8 = vdupq_n_u8(0);
+                    int64_t i = begin;
+                    for (; i + 16 <= end; i += 16) {
+                        const uint8x16_t m8 = vtstq_u8(vld1q_u8(cu + i), vdupq_n_u8(0xFF));
+                        const uint16x8_t m16_lo = vmovl_u8(vget_low_u8(m8));
+                        const uint16x8_t m16_hi = vmovl_u8(vget_high_u8(m8));
+                        const uint32x4_t m0 = vtstq_u32(vmovl_u16(vget_low_u16(m16_lo)), vdupq_n_u32(1));
+                        const uint32x4_t m1 = vtstq_u32(vmovl_u16(vget_high_u16(m16_lo)), vdupq_n_u32(1));
+                        const uint32x4_t m2 = vtstq_u32(vmovl_u16(vget_low_u16(m16_hi)), vdupq_n_u32(1));
+                        const uint32x4_t m3 = vtstq_u32(vmovl_u16(vget_high_u16(m16_hi)), vdupq_n_u32(1));
+                        (void)z8;
+                        vst1q_f32(o + i,      vbslq_f32(m0, vld1q_f32(a + i),      vld1q_f32(b + i)));
+                        vst1q_f32(o + i + 4,  vbslq_f32(m1, vld1q_f32(a + i + 4),  vld1q_f32(b + i + 4)));
+                        vst1q_f32(o + i + 8,  vbslq_f32(m2, vld1q_f32(a + i + 8),  vld1q_f32(b + i + 8)));
+                        vst1q_f32(o + i + 12, vbslq_f32(m3, vld1q_f32(a + i + 12), vld1q_f32(b + i + 12)));
+                    }
+                    for (; i < end; ++i) o[i] = cond[i] ? a[i] : b[i];
+                });
+            return result;
+        }
+        if (common_dtype == DType::Float64) {
+            const double* a = self_casted.data_ptr<double>();
+            const double* b = other_casted.data_ptr<double>();
+            double* o = result.data_ptr<double>();
+            tensorplay::parallel::parallel_for(0, n, 8192,
+                [&](int64_t begin, int64_t end) {
+                    const uint8_t* cu = reinterpret_cast<const uint8_t*>(cond);
+                    int64_t i = begin;
+                    for (; i + 4 <= end; i += 4) {
+                        const uint64_t m0 = cu[i + 0] ? ~uint64_t(0) : uint64_t(0);
+                        const uint64_t m1 = cu[i + 1] ? ~uint64_t(0) : uint64_t(0);
+                        const uint64_t m2 = cu[i + 2] ? ~uint64_t(0) : uint64_t(0);
+                        const uint64_t m3 = cu[i + 3] ? ~uint64_t(0) : uint64_t(0);
+                        const uint64x2_t v0 = vsetq_lane_u64(m1, vdupq_n_u64(m0), 1);
+                        const uint64x2_t v1 = vsetq_lane_u64(m3, vdupq_n_u64(m2), 1);
+                        vst1q_f64(o + i,     vbslq_f64(v0, vld1q_f64(a + i),     vld1q_f64(b + i)));
+                        vst1q_f64(o + i + 2, vbslq_f64(v1, vld1q_f64(a + i + 2), vld1q_f64(b + i + 2)));
+                    }
+                    for (; i < end; ++i) o[i] = cond[i] ? a[i] : b[i];
                 });
             return result;
         }

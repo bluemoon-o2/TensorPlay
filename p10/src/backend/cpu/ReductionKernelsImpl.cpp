@@ -6783,6 +6783,97 @@ inline Vectorized<double> extremum_vec(const Vectorized<double>& acc,
 // on a run that holds a NaN or an infinity pair.
 template <typename ctype, bool WantMax>
 inline ctype fold_run_extremum(const ctype* data, int64_t n) {
+#if defined(__aarch64__)
+    // ARMv8 fmax/fmin (vmaxq/vminq) natively propagate NaN in a single
+    // instruction, so no auxiliary trace sum or NaN-emulation sequence is needed.
+    if constexpr (std::is_same_v<ctype, float>) {
+        const float32x4_t seed = vdupq_n_f32(extrema_identity<float>(WantMax));
+        float32x4_t a0 = seed, a1 = seed, a2 = seed, a3 = seed;
+        float32x4_t a4 = seed, a5 = seed, a6 = seed, a7 = seed;
+        int64_t i = 0;
+        for (; i + 32 <= n; i += 32) {
+            const float32x4_t v0 = vld1q_f32(data + i + 0);
+            const float32x4_t v1 = vld1q_f32(data + i + 4);
+            const float32x4_t v2 = vld1q_f32(data + i + 8);
+            const float32x4_t v3 = vld1q_f32(data + i + 12);
+            const float32x4_t v4 = vld1q_f32(data + i + 16);
+            const float32x4_t v5 = vld1q_f32(data + i + 20);
+            const float32x4_t v6 = vld1q_f32(data + i + 24);
+            const float32x4_t v7 = vld1q_f32(data + i + 28);
+            if constexpr (WantMax) {
+                a0 = vmaxq_f32(a0, v0); a1 = vmaxq_f32(a1, v1);
+                a2 = vmaxq_f32(a2, v2); a3 = vmaxq_f32(a3, v3);
+                a4 = vmaxq_f32(a4, v4); a5 = vmaxq_f32(a5, v5);
+                a6 = vmaxq_f32(a6, v6); a7 = vmaxq_f32(a7, v7);
+            } else {
+                a0 = vminq_f32(a0, v0); a1 = vminq_f32(a1, v1);
+                a2 = vminq_f32(a2, v2); a3 = vminq_f32(a3, v3);
+                a4 = vminq_f32(a4, v4); a5 = vminq_f32(a5, v5);
+                a6 = vminq_f32(a6, v6); a7 = vminq_f32(a7, v7);
+            }
+        }
+        for (; i + 4 <= n; i += 4) {
+            const float32x4_t v0 = vld1q_f32(data + i);
+            a0 = WantMax ? vmaxq_f32(a0, v0) : vminq_f32(a0, v0);
+        }
+        if constexpr (WantMax) {
+            a0 = vmaxq_f32(vmaxq_f32(a0, a1), vmaxq_f32(a2, a3));
+            a4 = vmaxq_f32(vmaxq_f32(a4, a5), vmaxq_f32(a6, a7));
+            float best = vmaxvq_f32(vmaxq_f32(a0, a4));
+            for (; i < n; ++i) best = nan_max(best, data[i]);
+            return best;
+        } else {
+            a0 = vminq_f32(vminq_f32(a0, a1), vminq_f32(a2, a3));
+            a4 = vminq_f32(vminq_f32(a4, a5), vminq_f32(a6, a7));
+            float best = vminvq_f32(vminq_f32(a0, a4));
+            for (; i < n; ++i) best = nan_min(best, data[i]);
+            return best;
+        }
+    } else if constexpr (std::is_same_v<ctype, double>) {
+        const float64x2_t seed = vdupq_n_f64(extrema_identity<double>(WantMax));
+        float64x2_t a0 = seed, a1 = seed, a2 = seed, a3 = seed;
+        float64x2_t a4 = seed, a5 = seed, a6 = seed, a7 = seed;
+        int64_t i = 0;
+        for (; i + 16 <= n; i += 16) {
+            const float64x2_t v0 = vld1q_f64(data + i + 0);
+            const float64x2_t v1 = vld1q_f64(data + i + 2);
+            const float64x2_t v2 = vld1q_f64(data + i + 4);
+            const float64x2_t v3 = vld1q_f64(data + i + 6);
+            const float64x2_t v4 = vld1q_f64(data + i + 8);
+            const float64x2_t v5 = vld1q_f64(data + i + 10);
+            const float64x2_t v6 = vld1q_f64(data + i + 12);
+            const float64x2_t v7 = vld1q_f64(data + i + 14);
+            if constexpr (WantMax) {
+                a0 = vmaxq_f64(a0, v0); a1 = vmaxq_f64(a1, v1);
+                a2 = vmaxq_f64(a2, v2); a3 = vmaxq_f64(a3, v3);
+                a4 = vmaxq_f64(a4, v4); a5 = vmaxq_f64(a5, v5);
+                a6 = vmaxq_f64(a6, v6); a7 = vmaxq_f64(a7, v7);
+            } else {
+                a0 = vminq_f64(a0, v0); a1 = vminq_f64(a1, v1);
+                a2 = vminq_f64(a2, v2); a3 = vminq_f64(a3, v3);
+                a4 = vminq_f64(a4, v4); a5 = vminq_f64(a5, v5);
+                a6 = vminq_f64(a6, v6); a7 = vminq_f64(a7, v7);
+            }
+        }
+        for (; i + 2 <= n; i += 2) {
+            const float64x2_t v0 = vld1q_f64(data + i);
+            a0 = WantMax ? vmaxq_f64(a0, v0) : vminq_f64(a0, v0);
+        }
+        if constexpr (WantMax) {
+            a0 = vmaxq_f64(vmaxq_f64(a0, a1), vmaxq_f64(a2, a3));
+            a4 = vmaxq_f64(vmaxq_f64(a4, a5), vmaxq_f64(a6, a7));
+            double best = vmaxvq_f64(vmaxq_f64(a0, a4));
+            for (; i < n; ++i) best = nan_max(best, data[i]);
+            return best;
+        } else {
+            a0 = vminq_f64(vminq_f64(a0, a1), vminq_f64(a2, a3));
+            a4 = vminq_f64(vminq_f64(a4, a5), vminq_f64(a6, a7));
+            double best = vminvq_f64(vminq_f64(a0, a4));
+            for (; i < n; ++i) best = nan_min(best, data[i]);
+            return best;
+        }
+    }
+#endif
     using Vec = Vectorized<ctype>;
     constexpr int64_t lanes = Vec::size();
     Vec acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7;
