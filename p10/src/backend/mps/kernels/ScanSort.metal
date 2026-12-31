@@ -501,6 +501,20 @@ kernel void sort_merge_kernel(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (!has_nan) {
+    if IF_CONSTEXPR (metal::is_floating_point_v<T>) {
+      // Host passes NaN as the float sentinel so padding trails even NaNs in
+      // the CheckNaN=true path. When the slice has no NaNs, substitute
+      // +-INFINITY for padding so the fast NaN-free comparator orders every
+      // real value (including +-INFINITY, via idx < 0xFFFFFFFFu) before it.
+      const T pad_val = desc ? static_cast<T>(-INFINITY)
+                             : static_cast<T>(INFINITY);
+#pragma unroll
+      for (short i = 0; i < TN; ++i) {
+        if (idx[i] == 0xFFFFFFFFu) {
+          v[i] = pad_val;
+        }
+      }
+    }
     sort_merge_body<T, TPTG, TN, false>(local_vals, local_idx, v, idx, tid,
                                         pos0, desc);
   } else {
