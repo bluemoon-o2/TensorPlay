@@ -30,7 +30,7 @@ TensorPlay 引入驱动级虚拟内存管理分页缓存（\tpcode{VMMPagedCache
 
 \begin{itemize}
   \item \textbf{活跃推理阶段：}启动期仅预留连续固定虚拟地址窗口，物理显存占用严格为 \tpnum{0 B}；随着序列增长按需映射 \tpnum{2 MiB} 物理页，并结合前缀树实现页级写时复制（CoW）共享 \cite{zheng2024radix}。
-  \item \textbf{挂起让渡阶段：}在训练接管算力或服务休眠时，驱动层直接解除物理页映射，使物理显存占用严格归零，同时保持虚拟地址空间恒定不变。
+  \item \textbf{挂起让渡与统一块池交接阶段：}在训练接管算力或服务休眠时，驱动层调用 \tpcode{unmap\_vmm}（启用 \tpcode{recycle=True}）直接解除物理页映射，并将活跃 2 MiB 物理块零拷贝交接回每卡统一的 \tpcode{VMMPhysicalChunkPool}，供动态分配器执行 Tier-1 虚拟整理拼接；推理侧物理显存占用严格归零，同时保持虚拟地址空间恒定不变。
   \item \textbf{瞬时恢复阶段：}恢复服务时仅需向原虚拟地址重映射物理页，已捕获的 CUDA Graph 指针 \tpnum{100\%} 保持有效，无需任何计算图重录。
 \end{itemize}
 
@@ -60,7 +60,7 @@ TensorPlay 引入驱动级虚拟内存管理分页缓存（\tpcode{VMMPagedCache
   \item \textbf{配置优先的 Day-0 免白名单编译：}传统推理引擎往往需要为每个模型家族手工维护数十个模型实现文件。MegaInfer 通过 Rust 编写的 Manifest-First 编译器，在冷启动期直接解析权重目录中的 \tpcode{config.json} 与 \tpcode{safetensors} 文件头，自动推导出层序、注意力拓扑、MoE 布局与并行约束，生成经 SHA-256 摘要校验的 \tpcode{manifest.json} 与统一 \tpcode{ExecutionPlan}（见图~\ref{fig:day0-pipeline}）。实测针对 \tpnum{60.16 GB} 的 \tpterm{Qwen4-35B-A3B-FP8} 权重，清单推导与 SHA-256 校验仅耗时 \tpnum{0.69 s}，且以零模型专属文件覆盖 \tpnum{80\%+} 主流语言与多模态骨干网络；服务就绪后热路径彻底消除按模型名分支与在线搜索。
   \item \textbf{高可靠零拷贝控制通道：}采用紧凑二进制协议与基于 \tpcode{memfd} 及 \tpcode{SCM\_RIGHTS} 的进程间零拷贝传递；内置 \tpnum{500 ms} 张量并行健康守护，配合六阶段确定性启动与驱动级 VMM 零重录热更新，保障长稳生产运行。
   \item \textbf{五级主动显存回收状态机：}面向高并发长上下文压力，MegaInfer 在触发显存溢出前依次执行五级渐进式治理：（1）淘汰空闲前缀缓存块；（2）将冷键值页异步换出至显存、锁页主机内存与本地高速文件构成的三层分级存储；（3）对非活跃请求执行分页压缩，并支持 6 种在线键值量化模式与随机哈达玛变换以抑制离群值；（4）适度退让局部解码批次规模；（5）安全抢占低优先级请求并在资源恢复后无损续跑。
-  \item \textbf{多租户与投机加速：}支持固定槽位多 LoRA 适配器热切换池，以及通过统一 \tpcode{DraftSource} 抽象接入的树形投机解码框架。
+  \item \textbf{多租户、异构 PD 分离与投机加速：}支持固定槽位多 LoRA 适配器热切换池、基于 Layer 0 \tpcode{kv\_put\_batch}/\tpcode{kv\_recv\_batch} 与异构感知 Rust \tpcode{DistributedRadixRouter} 的跨芯片 PD 分离传输（\tpcode{HeteroKVConnector}，含自适应 INT8/FP8 线缆压缩与 Apple Silicon 统一内存零拷贝接收），以及通过统一 \tpcode{DraftSource} 抽象接入的树形投机解码框架。
 \end{itemize}
 
 \begin{figure}[tbp]

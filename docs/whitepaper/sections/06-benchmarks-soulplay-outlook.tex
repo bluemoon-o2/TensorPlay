@@ -19,7 +19,7 @@
 \begin{itemize}
   \item \textbf{视觉与多模态中心（\tpcode{tensorplay.vision}）：}基于 Hub v2 声明式 TOML 索引，收录 \tpnum{25} 个经典与前沿视觉家族（17 类图像分类、3 类语义分割、4 类视频识别与 1 类光流）共 \tpnum{139} 份预训练制品，全程执行 SHA-256 校验、离线优先、零加载期代码执行与多镜像源切换，配套主机 SIMD 及设备硬件并行图像批编解码。
   \item \textbf{科学计算与前沿探索套件：}脉冲神经网络模块 \tpcode{tensorplay.snn} 原生提供 15 种替代梯度与多步反向传播（CUDA 吞吐约 \tpnum{31 Gspikes/s}、CPU 约 \tpnum{250 Mspikes/s}）；量子计算模块 \tpcode{tensorplay.quantum} 支持量子线路、变分 ansatz、局部 Kraus 噪声信道、Lindblad 演化与解析参数移位梯度；机制可解释性模块 \tpcode{tensorplay.lumen} 提供 \tpnum{80+} 标准接口（涵盖积分梯度、DeepLIFT、SHAP、稀疏自编码器 SAE、跨层转码器、归因图与因果追踪）；评测指标套件 \tpcode{tensorplay.metrics} 覆盖 8 大领域，CPU 融合双输入归约在 MSE、MAE 与 Kendall tau-b 上分别提速 \tpnum{3.3$\times$}、\tpnum{2.8$\times$} 与 \tpnum{26$\times$}。
-  \item \textbf{工程质量门禁与供应链安全：}核心代码库持续运行 \tpnum{18,814} 项 pytest 自动化测试与 \tpnum{129} 项核心算子契约测试；CI 矩阵覆盖 Linux、macOS 与 Windows 及多代异构工具链（含 19 个 CPU 分片、49 个自托管 GPU 分片及 macOS MPS 性能底线看护）；全线发布制品通过 Sigstore Cosign 无密钥签名与 SLSA 供应链溯源验证，并同步维护面向人类与智能体检索的同源文档体系。
+  \item \textbf{工程质量门禁与供应链安全：}核心代码库持续运行 \tpnum{19,300} 项 pytest 自动化测试与 \tpnum{129} 项核心算子契约测试；CI 矩阵覆盖 Linux、macOS 与 Windows 及多代异构工具链（含 19 个 CPU 分片、49 个自托管 GPU 分片及 macOS MPS 性能底线看护）；全线发布制品通过 Sigstore Cosign 无密钥签名与 SLSA 供应链溯源验证，并同步维护面向人类与智能体检索的同源文档体系。
 \end{itemize}
 
 \section{标杆实证：SoulPlay-27B 与三大国产算力同源闭环}
@@ -77,7 +77,7 @@
     \tpheadrow \tpth{受限维度} & \tpth{当前实测边界与根因} & \tpth{下一阶段演进方向} \\
     \tpmidrule
     MegaInfer 预填充与 $B=8$ & 2$\times$RTX 5090 大尺寸 Prefill（6.7k--12.9k vs 14.4k--24.0k tok/s）、$B=8$（0.88$\times$）与 $B=1, S=2048$（138.1 vs 200.5 tok/s）暂落后于特化引擎。 & 落地通用分块预填充与自动专家 GEMM 分块，坚持零硬编码。 \\
-    前沿注意力与巨核重叠 & 尚未内置绑定 Hopper FA-3 与 Blackwell FA-4（2-CTA MMA、TMEM、TMA），多卡巨核内计算通信重叠仍在研。 & 将前沿硬件原语接入 Stax 多 DSL 后端，补齐核内通信重叠。 \\
+    前沿注意力与跨机实测 & 尚未内置绑定 Hopper FA-3 与 Blackwell FA-4（2-CTA MMA、TMEM、TMA）；单节点 \tpcode{device\_comm} 融合 \tpcode{GEMM+put+signal} 与原生 C++ \tpcode{ProcessGroupHetero} RDMA/UCX 数据面已落地，跨厂商多节点物理 RDMA 集群吞吐与 SM90+ PDL 待目标真机实测。 & 将前沿硬件原语接入 Stax 多 DSL 后端，在 Hopper/Blackwell 与跨厂商 IB/RoCEv2 集群完成实机回归。 \\
     TensorRT NVFP4 校准 & 离线未校准 NVFP4 单层余弦相似度达 0.9910，但多层连续块衰减至 \tpnum{0.8719}。 & 生产启用须配合校准集 PTQ 或 QAT，强化自动敏感度护栏。 \\
     树外插件与驱动边角 & 4 大插件纯 C11 边界切换持续推进；海光 DTK 26.04 下 HIP VMM 预留存在 OOM（关闭后 0 OOM）；C550 全 64L 原型图存 3.61 单步偏差。 & 推进厂商驱动协同修复与全量实机回归，完成 C550 全图数值收口。 \\
     动态维与移动 NPU & 含数据依赖无界动态维度的子图自动跳过设备图捕获；\tpcode{.play v2} 移动 NPU 委派（QNN、CoreML、Ethos-U）尚在路线图阶段。 & 扩展符号形状边界推导覆盖面，分批开放移动 NPU 委派。 \\

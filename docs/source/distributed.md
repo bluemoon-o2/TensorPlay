@@ -86,6 +86,11 @@ In the past, we were often asked: "which backend should I use?".
     Gloo in the upcoming releases.
 - CPU hosts with Ethernet interconnect
   - Use Gloo, unless you have specific reasons to use MPI.
+- Cross-vendor heterogeneous clusters (e.g., NVIDIA CUDA + MetaX C550 / Ascend NPU / AMD ROCm / Hygon DCU / Apple MPS)
+  - Use the native C++ **`hetero`** backend (`ProcessGroupHetero`):
+    - **Zero-link-dependency DMA ABI** (`HeteroDeviceAdapterV1`): dynamically probes and loads CUDA (+ DMA-BUF), Apple Silicon MPS unified memory (zero-copy), MetaX HPCC async DMA (`hcHostAlloc_v0`), Ascend NPU, Moore Threads MUSA, and ROCm/DCU adapters via runtime `dlopen`.
+    - **3-stage overlapped DMA & 1-RTT hierarchical C2C**: pipelines H2D/D2H transfers over pinned host staging (8.27 GB/s on CUDA, 1.78× over unpipelined staging), performs 1-RTT topology/RDMA capability discovery, and automatically runs two-level intra-vendor xCCL + cross-vendor C2C leader collectives.
+    - **RDMA / UCX one-sided KV data plane & NAT binding**: supports Linux IB/RoCEv2 GPUDirect RDMA and UCX one-sided batched KV transfer (`kv_register_buffer`, `kv_put_batch`, `kv_recv_batch`) with adaptive INT8/FP8 wire codecs, plus deterministic `TP_TB_PORT` port binding for NAT/SSH-tunnelled deployments.
 
 #### Choosing the network interface to use
 

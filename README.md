@@ -29,7 +29,7 @@
     <a href="https://github.com/bluemoon-o2/TensorPlay/actions/workflows/lint.yml"><img src="https://img.shields.io/github/actions/workflow/status/bluemoon-o2/TensorPlay/lint.yml?style=flat-square&label=lint&color=23347A&labelColor=11B5D1&logo=githubactions&logoColor=white" alt="Lint"></a>
     <!-- tp-stats:tests-badge:begin -->
     <a href="https://github.com/bluemoon-o2/TensorPlay/actions/workflows/trunk.yml">
-        <img src="https://img.shields.io/badge/tests-18814%20defined-23347A?style=flat-square&labelColor=11B5D1&logo=pytest&logoColor=white" alt="Tests">
+        <img src="https://img.shields.io/badge/tests-19300%20defined-23347A?style=flat-square&labelColor=11B5D1&logo=pytest&logoColor=white" alt="Tests">
     </a>
     <!-- tp-stats:tests-badge:end -->
     <a href="https://github.com/bluemoon-o2/TensorPlay/stargazers"><img src="https://img.shields.io/github/stars/bluemoon-o2/TensorPlay?style=flat-square&color=23347A&labelColor=11B5D1&logo=github&logoColor=white" alt="GitHub Stars"></a>
@@ -77,11 +77,11 @@ TensorPlay combines a C++20 tensor core (`P10`), lock-free autograd (`TPX`), a w
 
 | Dimension | TensorPlay | Conventional Stacks |
 | --- | --- | --- |
-| **Core & ABI** | C++20 `P10` engine, 128-bit lock-free dispatcher, versioned **C11/C++17 Stable ABI v1.0** | Tightly coupled C++ internals; out-of-tree plugins break across releases |
+| **Core & ABI** | C++20 `P10` engine, 128-bit lock-free dispatcher, versioned **C11/C++17 Stable ABI v1.0**, unified **`VMMPhysicalChunkPool`** + Tier-1 zero-copy virtual defrag, native C++ **`ProcessGroupHetero`** (RDMA/UCX) | Tightly coupled C++ internals; out-of-tree plugins break across releases |
 | **Autograd (`TPX`)** | Explicit DAG, lock-free single-producer / parallel backward, instant activation release, **Compiled Autograd**, **302-op nested Forward AD** | Implicit tape & lock contention; higher small-graph overhead |
 | **Frontend & IR** | Native C++20 `GraphCore` IR, PEP 523 `eval_frame`, `PyDict_Watch` **34 ns** guards, zero-frame dispatch, cross-break Autograd | Pure-Python graph tracing, slower cold compile & guard evaluation |
-| **Compiler (`Stax Gen-3`)** | **32-target** registry, fork-free multi-DSL (Triton / TileLang / CuTeDSL / TLE / Edge C++20), **persistent megakernels**, white-box `StageCheckpoint`, 3-tier SASS/HPCC LLIR static analysis | Single-DSL lowering and opaque compilation pipelines |
-| **Cloud → Edge** | Single-launch decode megakernels (Dense, 14-op GQA, Paged-KV W4A16, Sparse MoE) + **zero-Python C11 `.play v2`** (`AVX2` / `NEON` / `RVV Q4_0`) | Separate server and edge export runtimes |
+| **Compiler (`Stax Gen-3`)** | **32-target** registry, fork-free multi-DSL (Triton / TileLang / CuTeDSL / TLE / Edge C++20), **persistent megakernels**, device-initiated **`device_comm`** (`GEMM+put+signal`), white-box `StageCheckpoint`, 3-tier SASS/HPCC LLIR static analysis | Single-DSL lowering and opaque compilation pipelines |
+| **Cloud → Edge** | Native Layer 0 sharded-norm decode GEMV & single-launch persistent megakernels (Dense, 14-op GQA, Paged-KV W4A16, Sparse MoE) + **zero-Python C11 `.play v2`** (`AVX2` / `AVX-VNNI` / `NEON` / `RVV Q4_0`) | Separate server and edge export runtimes |
 | **KV Serving & Hardware** | Built-in `VMMPagedCache` / `VMMPrefixCache` + non-CUDA `SlabPagedCache` (`create_paged_cache`), unified `tp.accelerator.Graph()`, 13 canonical `tensorplay.ops.mega` primitives; **Multiple backends** | External KV managers; single-vendor optimization focus |
 
 <p align="center">
@@ -313,7 +313,7 @@ Every benchmark in [`benchmark/`](benchmark/) runs both runtimes from identical 
 | **Cold Compile Latency (single graph / 2-subgraph Graph Break)** | **0.956 / 1.378 ms** | 19.698 / 43.311 ms | **20.61× / 31.44× faster** |
 | **2-Subgraph Graph Break CUDA Inference / Train fwd+bwd** | **0.032 / 0.223 ms** | 0.040 / 0.517 ms | **1.25× / 2.31× faster** |
 
-Reproduce: [`bench_nextgen_proof.py`](benchmark/bench_nextgen_proof.py) · [`bench_graph_vs_fx.py`](benchmark/bench_graph_vs_fx.py) · [`bench_compile_vs_inductor.py`](benchmark/bench_compile_vs_inductor.py) · [`bench_ao_nextgen.py`](benchmark/bench_ao_nextgen.py) · Full logs & methodology: [`benchmark/README.md`](benchmark/README.md) · [`devdoc/upgrade_to_v2/status.md`](devdoc/upgrade_to_v2/status.md).
+Reproduce: [`bench_nextgen_proof.py`](benchmark/bench_nextgen_proof.py) · [`bench_graph_vs_fx.py`](benchmark/bench_graph_vs_fx.py) · [`bench_compile_vs_inductor.py`](benchmark/bench_compile_vs_inductor.py) · [`bench_ao_nextgen.py`](benchmark/bench_ao_nextgen.py) · Full logs & methodology: [`benchmark/README.md`](benchmark/README.md).
 
 ### Stax Gen-3 Cloud-to-Edge Real Silicon (RTX 3090 · MetaX C550 · ARM64 NEON)
 
@@ -331,6 +331,9 @@ Reproduce: [`bench_nextgen_proof.py`](benchmark/bench_nextgen_proof.py) · [`ben
 | **28L `Qwen3-0.6B` Decode — Stax Paged-KV W4A16** (`pos=255`) | MetaX C550 (64-lane) | **5.116 ms · 195.5 tok/s** (28 launches) | **10.01× vs eager** · `spills=0`, `ld128=9`, `rel_err=3.29e-3` |
 | **28L `Qwen3-0.6B` Decode — Stax Mega 4L×7 BF16** (`pos=255`) | MetaX C550 (64-lane) | **6.797 ms · 147.1 tok/s** (7 launches) | **7.53× vs eager** · 3 waves/SM auto-admitted |
 | **28L `Qwen3-0.6B` Decode — Stax Paged-KV W4A16** (`pos=255`) | NVIDIA RTX 3090 (SM86) | **1.313 ms · 761.6 tok/s** | **9.56× vs eager** · `18.67 MB/bucket` shared arena |
+| **16L `Llama-3.2-1B` + LM Head — Native `p10` Sharded Decode** (`seq=256`, BF16) | NVIDIA RTX 3090 (SM86) | **3.240 ms · 308.7 tok/s · 765.5 GB/s** | **+20% vs Eager+Graph** · zero Triton JIT · LM Head **93.6%** HBM peak (`876.5 GB/s`) |
+| **Vectorized Layer 0 CUDA (`RMSNorm` / `SwiGLU` / Infer `F.cross_entropy`)** | NVIDIA RTX 3090 (SM86) | **771 / 829 / 799–843 GB/s** | **~100% of `clone()`** · `SwiGLU` **1.66×** · `CE` **1.83×–1.99×** |
+| **Stax `device_comm` Fused `GEMM+put+signal`** (FP16/BF16) | NVIDIA RTX 3090 (SM86) | L2-swizzled Tensor Core + CUDA IPC | **1.07×–1.10×** vs unfused `mm+copy+signal` |
 | **`MiniCPM5-15B-A2.5B` Sparse MoE (`160E/Top16 + Shared`)** | MetaX C550 (64-lane) | **188.8 us BF16 / 178.4 us W4A16** (1 launch) | **23.27× / 24.63× vs eager** · `spills=0`, `rel_err=3.55e-3` |
 | **`Qwen3-0.6B` L0 Batched `B=8` TC Decode MLP** | MetaX C550 (64-lane) | **78.2 us · 241.3 GB/s** (1 launch) | **5.29× vs eager** (`B=1`: **3.87×–4.10×**) |
 | **Prefill `fused_swiglu_gemm` (`Qwen3-0.6B/1.7B/4B`)** | NVIDIA RTX 3090 (SM86) | Coalesced `[BLOCK_N, BLOCK_K]` + `tl.trans` | **1.05×–1.27×** vs cuBLASLt + Triton `silu_and_mul` |
@@ -361,15 +364,15 @@ Full MetaX blueprint, roofline charts, and build guide: [**docs/metax.md**](docs
 
 ### Coverage & Verification Snapshot
 
-From the [TensorPlay & Mega White Paper](docs/whitepaper/main.pdf) (13 chapters + appendix, `v1.5.0a0`): dispatcher adds sub-1% overhead across CPU, CUDA, and Vulkan; Vulkan now ships **576** registered ops across **302** GLSL shaders (25.7k lines); Apple MPS ships **282** ops across 38 `.mm` + 24 `.metal` kernels with CI regression floors ([`bench_mps_operator.py`](benchmark/bench_mps_operator.py), [`mps-benchmark.yml`](.github/workflows/mps-benchmark.yml)). Fused CPU regression metrics beat reference baselines by **3.3×** (MSE 10k×64), **2.8×** (MAE 10k×64), and **26×** (Kendall tau-b, n=200). The pytest suite defines <!-- tp-stats:tests-collected:begin -->18,814<!-- tp-stats:tests-collected:end --> test functions.
+From the [TensorPlay & Mega White Paper](docs/whitepaper/main.pdf) (6 chapters + appendix, `v1.5.0a0`): dispatcher adds sub-1% overhead across CPU, CUDA, and Vulkan; Vulkan now ships **576** registered ops across **302** GLSL shaders (25.7k lines); Apple MPS ships **282** ops across 38 `.mm` + 24 `.metal` kernels with CI regression floors ([`bench_mps_operator.py`](benchmark/bench_mps_operator.py), [`mps-benchmark.yml`](.github/workflows/mps-benchmark.yml)). Fused CPU regression metrics beat reference baselines by **3.3×** (MSE 10k×64), **2.8×** (MAE 10k×64), and **26×** (Kendall tau-b, n=200). The pytest suite defines <!-- tp-stats:tests-collected:begin -->19,300<!-- tp-stats:tests-collected:end --> test functions.
 
 ## Architecture & Domain Stacks
 
 | Pillar | What Lives Inside |
 | --- | --- |
-| **`p10`** | C++20 core: 128-bit lock-free dispatcher, C11/C++17 Stable ABI v1.0, VMM arena allocator, `cuBLASLt` autotuned GEMM, native `_grouped_mm` / `_scaled_grouped_mm`, CUTLASS SM86 2:4 sparse GEMM, 322 `vmap` rules, native CuTe FlashAttention (GQA/Varlen/Paged/ALiBi/softcap/zero-copy `dQKV`), cuSOLVER complex linalg, NCCL FP8/Complex |
+| **`p10`** | C++20 core: 128-bit lock-free dispatcher, C11/C++17 Stable ABI v1.0, unified `VMMPhysicalChunkPool` + Tier-1 zero-copy virtual defrag, `cuBLASLt` autotuned GEMM, native `_grouped_mm` / `_scaled_grouped_mm`, CUTLASS SM86 2:4 sparse GEMM, native sharded-norm decode GEMV & vectorized norm/SwiGLU/CE, native CPU serving ops + lock-free thread pool, 322 `vmap` rules, native CuTe FlashAttention (GQA/Varlen/Paged/ALiBi/softcap/zero-copy `dQKV`), cuSOLVER complex linalg, NCCL FP8/Complex, native C++ `ProcessGroupHetero` (`HeteroDeviceAdapterV1` DMA ABI, 1-RTT hierarchical C2C, IB/RoCEv2 GPUDirect RDMA + UCX) |
 | **`tpx`** | Decoupled autograd: explicit DAG, lock-free single-producer / parallel backward, instant activation release, Compiled Autograd, 302-op nested Forward AD, `Function.jvp` / `Function.vmap` |
-| **`graph & stax`** | Native C++20 `GraphCore` IR, PEP 523 `eval_frame`, `PyDict_Watch` guards, 32-target multi-DSL compiler, persistent megakernels, `StageCheckpoint`, 3-tier static analyzer, `SharedScratchArena`, PDL `ProgramDAG`, zero-Python C11 `.play v2`, `tp-opt` |
+| **`graph & stax`** | Native C++20 `GraphCore` IR, PEP 523 `eval_frame`, `PyDict_Watch` guards, 32-target multi-DSL compiler, persistent megakernels + native Layer 0 sharded decode elevation, device-initiated `device_comm` (`SymmetricBuffer` / fused `GEMM+put+signal`), CUDAGraph clone-cost gate, `StageCheckpoint`, 3-tier static analyzer, `SharedScratchArena`, PDL `ProgramDAG`, zero-Python C11 `.play v2`, `tp-opt` |
 | **`nn / ops.mega / serve`** | Modern LLM blocks, `Module`, `DataLoader`, optimizers (`AdamW`, `Lion`, `Muon`, `Adafactor`, `AdamWScheduleFree`, `LBFGS`), 13 canonical Layer 0 `tensorplay.ops.mega` primitives, unified `tp.accelerator.Graph()`, in-process `tensorplay.serve.GraphRuntime` (CNN/Swin/ViT/5-D Conv3d VLM), Hub v2 TOML `tensorplay.vision`, custom ops & cross-platform `cpp_extension` |
 
 Built-in domain suites — no extra runtimes to wire up:

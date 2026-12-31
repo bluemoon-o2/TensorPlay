@@ -50,6 +50,12 @@ Stax Gen-3 is organized around five composable pillars:
        W4A16 INT4) & `PersistentMultiLayerTransformer` (multi-layer chaining)
      - `PersistentDecodeMoELayer` & `PersistentDecodeMoELayer_W4A16` (in-kernel
        exact Top-K routing + multi-expert + shared expert)
+     - `ShardedDecodeMLP`, `ShardedMultiLayerMLP`, and
+       `ShardedDecodeTransformerLayer` (native Layer 0 `p10` CUDA C++
+       sharded-norm multi-CTA decode GEMV & layer pipeline with epilogue
+       sharded `sum_sq` handoff, wave-aligned `ld.global.cs` weight streaming,
+       and GPU `pos_tensor` single-graph multi-step decode — zero Triton JIT
+       overhead)
      - `fused_swiglu_gemm` (coalesced `[BLOCK_N, BLOCK_K]` + `tl.trans`
        autotuned prefill GEMM + SiLU*Up epilogue)
    - **64-lane warp-invariant geometry & post-compile residency admission**:
@@ -63,7 +69,15 @@ Stax Gen-3 is organized around five composable pillars:
    - Passing `options={"stax.megakernel": True}` to `tp.compile` automatically
      recognizes and elevates Dense SwiGLU, Sparse MoE, and 14-op GQA
      Transformer graphs (including functionalized KV-cache mutations) and
-     composes cleanly with `stax.cudagraphs=True`.
+     composes cleanly with `stax.cudagraphs=True` (which applies an output-clone
+     cost gate in `CudagraphCompiledCallable` to skip capture on single-op large
+     outputs where clone overhead outweighs launch savings).
+   - **Device-initiated communication & fused compute-comm**
+     (`tensorplay.compiler.backends.stax.device_comm`): provides
+     `SymmetricBuffer`, `DeviceCommContext`, CUDA IPC symmetric-heap export/open,
+     L2-swizzled FP16/BF16 Tensor Core `fused_matmul_put_signal` (1.07–1.10× on
+     RTX 3090), and link-RTT/FLOP cost-gated tile-pipelined
+     `fused_mm_all_reduce` / `fused_mm_reduce_scatter`.
 
 3. **Whole-Program Scheduling, Multi-Bucket Memory Planning & Mesh SBP**
    - `ProgramGraph` & `ProgramDAG` verify joint multi-CTA residency using Dinic
@@ -93,9 +107,11 @@ Stax Gen-3 is organized around five composable pillars:
 
 5. **Zero-Python Edge C++20 Codegen, `.play v2` Fat Archives & `tp-opt`**
    - `tensorplay.compiler.backends.stax.codegen.edge_cpp` emits standalone
-     C++20 micro-tensor kernels with AVX2, ARM64 NEON, and RISC-V RVV 1.0 SIMD
-     plus OpenMP (`-Wl,-z,nodelete` for safe `dlclose` under embedded runtimes)
-     for both FP32 and `Q4_0` block quantization.
+     C++20 micro-tensor kernels with AVX2/AVX-VNNI (vectorized `Q8_0` row
+     quantization, `Q4_0xQ8_0` dot products, and multi-head parallel SIMD GQA
+     decode), ARM64 NEON, and RISC-V RVV 1.0 SIMD plus OpenMP
+     (`-Wl,-z,nodelete` for safe `dlclose` under embedded runtimes) for both
+     FP32 and `Q4_0` block quantization.
    - `tensorplay.export.play` packages cloud + edge artifacts into `.play v2`
      fat archives verifiable offline via `python3 -m tensorplay.export.play verify`
      and executable from pure C11 (`libp10.so`, `zero_copy_mmap=1`, bit-exact).

@@ -29,7 +29,7 @@
     <a href="https://github.com/bluemoon-o2/TensorPlay/actions/workflows/lint.yml"><img src="https://img.shields.io/github/actions/workflow/status/bluemoon-o2/TensorPlay/lint.yml?style=flat-square&label=lint&color=23347A&labelColor=11B5D1&logo=githubactions&logoColor=white" alt="Lint"></a>
     <!-- tp-stats:tests-badge:begin -->
     <a href="https://github.com/bluemoon-o2/TensorPlay/actions/workflows/trunk.yml">
-        <img src="https://img.shields.io/badge/tests-18814%20defined-23347A?style=flat-square&labelColor=11B5D1&logo=pytest&logoColor=white" alt="Tests">
+        <img src="https://img.shields.io/badge/tests-19300%20defined-23347A?style=flat-square&labelColor=11B5D1&logo=pytest&logoColor=white" alt="Tests">
     </a>
     <!-- tp-stats:tests-badge:end -->
     <a href="https://github.com/bluemoon-o2/TensorPlay/stargazers"><img src="https://img.shields.io/github/stars/bluemoon-o2/TensorPlay?style=flat-square&color=23347A&labelColor=11B5D1&logo=github&logoColor=white" alt="GitHub Stars"></a>
@@ -77,11 +77,11 @@ TensorPlay 在单一开源代码库内集成 C++20 张量核（`P10`）、无锁
 
 | 维度 | TensorPlay | 传统框架栈 |
 | --- | --- | --- |
-| **核心与 ABI** | C++20 `P10` 引擎、128-bit 无锁分发器、版本化 **C11/C++17 Stable ABI v1.0** | C++ 内部符号紧耦合；树外插件随小版本易失效 |
+| **核心与 ABI** | C++20 `P10` 引擎、128-bit 无锁分发器、版本化 **C11/C++17 Stable ABI v1.0**、统一 **`VMMPhysicalChunkPool`** + Tier-1 零拷贝虚拟整理、原生 C++ **`ProcessGroupHetero`**（RDMA/UCX） | C++ 内部符号紧耦合；树外插件随小版本易失效 |
 | **自动微分（`TPX`）** | 显式 DAG、无锁单生产者/节点并行反向、即时释放激活、**Compiled Autograd**、**302 算子嵌套前向 AD** | 隐式 tape 与锁竞争；小图调度开销高 |
 | **前端与 IR** | 原生 C++20 `GraphCore` IR、PEP 523 `eval_frame`、`PyDict_Watch` **34 ns** 守卫、零帧分发、跨断点 Autograd | 纯 Python 构图追踪，冷编译与守卫开销偏高 |
-| **编译器（`Stax Gen-3`）** | **32 目标**注册表、无分叉多 DSL 协商（Triton / TileLang / CuTeDSL / TLE / Edge C++20）、**持久巨核**、白盒 `StageCheckpoint`、3 层 SASS/HPCC LLIR 静态分析 | 单一 DSL 降级、编译流程黑盒化 |
-| **云 → 端部署** | 单次启动解码巨核（Dense、14 算子 GQA、Paged-KV W4A16、稀疏 MoE）+ **零 Python C11 `.play v2`**（`AVX2` / `NEON` / `RVV Q4_0`） | 云端推理引擎与端侧导出运行时割裂 |
+| **编译器（`Stax Gen-3`）** | **32 目标**注册表、无分叉多 DSL 协商（Triton / TileLang / CuTeDSL / TLE / Edge C++20）、**持久巨核**、设备侧主动通信 **`device_comm`**（`GEMM+put+signal`）、白盒 `StageCheckpoint`、3 层 SASS/HPCC LLIR 静态分析 | 单一 DSL 降级、编译流程黑盒化 |
+| **云 → 端部署** | Layer 0 原生分片归一化解码 GEMV 与单次启动持久巨核（Dense、14 算子 GQA、Paged-KV W4A16、稀疏 MoE）+ **零 Python C11 `.play v2`**（`AVX2` / `AVX-VNNI` / `NEON` / `RVV Q4_0`） | 云端推理引擎与端侧导出运行时割裂 |
 | **KV 服务与硬件** | 内置 `VMMPagedCache` / `VMMPrefixCache` + 非 CUDA `SlabPagedCache`（`create_paged_cache`）、统一 `tp.accelerator.Graph()`、13 个标准 `tensorplay.ops.mega` 原语；**多种硬件后端** | 依赖外部 KV 管理器；围绕单一厂商生态优化 |
 
 <p align="center">
@@ -313,7 +313,7 @@ out = generate(model, (tp.arange(8) % model.vocab_size).unsqueeze(0), max_new_to
 | **冷编译延迟（单图 / 2 子图 Graph Break）** | **0.956 / 1.378 ms** | 19.698 / 43.311 ms | **快 20.61× / 31.44×** |
 | **2 子图 Graph Break CUDA 推理 / 训练前+反向** | **0.032 / 0.223 ms** | 0.040 / 0.517 ms | **快 1.25× / 2.31×** |
 
-复现脚本：[`bench_nextgen_proof.py`](benchmark/bench_nextgen_proof.py) · [`bench_graph_vs_fx.py`](benchmark/bench_graph_vs_fx.py) · [`bench_compile_vs_inductor.py`](benchmark/bench_compile_vs_inductor.py) · [`bench_ao_nextgen.py`](benchmark/bench_ao_nextgen.py) · 完整日志与口径：[`benchmark/README.md`](benchmark/README.md) · [`devdoc/upgrade_to_v2/status.md`](devdoc/upgrade_to_v2/status.md)。
+复现脚本：[`bench_nextgen_proof.py`](benchmark/bench_nextgen_proof.py) · [`bench_graph_vs_fx.py`](benchmark/bench_graph_vs_fx.py) · [`bench_compile_vs_inductor.py`](benchmark/bench_compile_vs_inductor.py) · [`bench_ao_nextgen.py`](benchmark/bench_ao_nextgen.py) · 完整日志与口径：[`benchmark/README.md`](benchmark/README.md)。
 
 ### Stax Gen-3 云到端真机实测（RTX 3090 · MetaX C550 · ARM64 NEON）
 
@@ -331,6 +331,9 @@ out = generate(model, (tp.arange(8) % model.vocab_size).unsqueeze(0), max_new_to
 | **28L `Qwen3-0.6B` 解码 — Stax Paged-KV W4A16**（`pos=255`） | MetaX C550（64 线程束） | **5.116 ms · 195.5 tok/s**（28 次启动） | **10.01× vs eager** · `spills=0`, `ld128=9`, `rel_err=3.29e-3` |
 | **28L `Qwen3-0.6B` 解码 — Stax Mega 4L×7 BF16**（`pos=255`） | MetaX C550（64 线程束） | **6.797 ms · 147.1 tok/s**（7 次启动） | **7.53× vs eager** · 3 waves/SM 自动准入 |
 | **28L `Qwen3-0.6B` 解码 — Stax Paged-KV W4A16**（`pos=255`） | NVIDIA RTX 3090（SM86） | **1.313 ms · 761.6 tok/s** | **9.56× vs eager** · `18.67 MB/bucket` 共享 arena |
+| **16L `Llama-3.2-1B` + LM Head — 原生 `p10` 分片解码**（`seq=256`，BF16） | NVIDIA RTX 3090（SM86） | **3.240 ms · 308.7 tok/s · 765.5 GB/s** | **+20% vs Eager+Graph** · 零 Triton JIT · LM Head 达 **93.6%** HBM 峰值（`876.5 GB/s`） |
+| **Layer 0 向量化 CUDA（`RMSNorm` / `SwiGLU` / 推理 `F.cross_entropy`）** | NVIDIA RTX 3090（SM86） | **771 / 829 / 799–843 GB/s** | **逼近 100% `clone()`** · `SwiGLU` **1.66×** · `CE` **1.83×–1.99×** |
+| **Stax `device_comm` 融合 `GEMM+put+signal`**（FP16/BF16） | NVIDIA RTX 3090（SM86） | L2-swizzle Tensor Core + CUDA IPC | **1.07×–1.10×**（对比未融合 `mm+copy+signal`） |
 | **`MiniCPM5-15B-A2.5B` 稀疏 MoE（`160E/Top16 + Shared`）** | MetaX C550（64 线程束） | **188.8 us BF16 / 178.4 us W4A16**（1 次启动） | **23.27× / 24.63× vs eager** · `spills=0`, `rel_err=3.55e-3` |
 | **`Qwen3-0.6B` L0 批处理 `B=8` TC 解码 MLP** | MetaX C550（64 线程束） | **78.2 us · 241.3 GB/s**（1 次启动） | **5.29× vs eager**（`B=1`：**3.87×–4.10×**） |
 | **Prefill `fused_swiglu_gemm`（`Qwen3-0.6B/1.7B/4B`）** | NVIDIA RTX 3090（SM86） | 合并 `[BLOCK_N, BLOCK_K]` + `tl.trans` | **1.05×–1.27×**（对比 cuBLASLt + Triton `silu_and_mul`） |
@@ -361,15 +364,15 @@ out = generate(model, (tp.arange(8) % model.vocab_size).unsqueeze(0), max_new_to
 
 ### 覆盖度与验证快照
 
-来自 [TensorPlay 与 Mega 生态技术白皮书](docs/whitepaper/main.pdf)（13 章 + 附录，`v1.5.0a0`）：dispatcher 在 CPU、CUDA 与 Vulkan 路径上开销均低于 1%；Vulkan 现已交付 **576** 条算子注册与 **302** 个 GLSL 计算着色器（25.7k 行）；Apple MPS 交付 **282** 条算子（38 个 `.mm` + 24 个 `.metal`）并在 CI 中维护性能底线（[`bench_mps_operator.py`](benchmark/bench_mps_operator.py)、[`mps-benchmark.yml`](.github/workflows/mps-benchmark.yml)）。CPU 融合回归指标较参考实现分别加速 **3.3×**（MSE 10k×64）、**2.8×**（MAE 10k×64）与 **26×**（Kendall tau-b, n=200）。pytest 套件共定义 <!-- tp-stats:tests-collected:begin -->18,814<!-- tp-stats:tests-collected:end --> 个测试函数。
+来自 [TensorPlay 与 Mega 生态技术白皮书](docs/whitepaper/main.pdf)（6 章 + 附录，`v1.5.0a0`）：dispatcher 在 CPU、CUDA 与 Vulkan 路径上开销均低于 1%；Vulkan 现已交付 **576** 条算子注册与 **302** 个 GLSL 计算着色器（25.7k 行）；Apple MPS 交付 **282** 条算子（38 个 `.mm` + 24 个 `.metal`）并在 CI 中维护性能底线（[`bench_mps_operator.py`](benchmark/bench_mps_operator.py)、[`mps-benchmark.yml`](.github/workflows/mps-benchmark.yml)）。CPU 融合回归指标较参考实现分别加速 **3.3×**（MSE 10k×64）、**2.8×**（MAE 10k×64）与 **26×**（Kendall tau-b, n=200）。pytest 套件共定义 <!-- tp-stats:tests-collected:begin -->19,300<!-- tp-stats:tests-collected:end --> 个测试函数。
 
 ## 核心架构与领域套件
 
 | 核心模块 | 职责 |
 | --- | --- |
-| **`p10`** | C++20 核心引擎：128-bit 无锁分发器、C11/C++17 Stable ABI v1.0、VMM arena 分配器、`cuBLASLt` 自动调优 GEMM、原生 `_grouped_mm` / `_scaled_grouped_mm`、CUTLASS SM86 2:4 稀疏 GEMM、322 条 `vmap` 规则、原生 CuTe FlashAttention（GQA/Varlen/Paged/ALiBi/softcap/零拷贝 `dQKV`）、cuSOLVER 复数线代、NCCL FP8/复数 |
+| **`p10`** | C++20 核心引擎：128-bit 无锁分发器、C11/C++17 Stable ABI v1.0、统一 `VMMPhysicalChunkPool` + Tier-1 零拷贝虚拟整理、`cuBLASLt` 自动调优 GEMM、原生 `_grouped_mm` / `_scaled_grouped_mm`、CUTLASS SM86 2:4 稀疏 GEMM、原生分片归一化解码 GEMV 与向量化 norm/SwiGLU/CE、原生 CPU 服务算子与无锁线程池、322 条 `vmap` 规则、原生 CuTe FlashAttention（GQA/Varlen/Paged/ALiBi/softcap/零拷贝 `dQKV`）、cuSOLVER 复数线代、NCCL FP8/复数、原生 C++ `ProcessGroupHetero`（`HeteroDeviceAdapterV1` DMA ABI、1-RTT 分层 C2C、IB/RoCEv2 GPUDirect RDMA + UCX） |
 | **`tpx`** | 独立自动微分引擎：显式 DAG、无锁单生产者/节点并行反向、即时释放激活、Compiled Autograd、302 算子嵌套前向 AD、`Function.jvp` / `Function.vmap` |
-| **`graph & stax`** | 原生 C++20 `GraphCore` IR、PEP 523 `eval_frame`、`PyDict_Watch` 守卫、32 目标多 DSL 编译器、持久巨核、`StageCheckpoint`、3 层静态分析、`SharedScratchArena`、PDL `ProgramDAG`、零 Python C11 `.play v2`、`tp-opt` |
+| **`graph & stax`** | 原生 C++20 `GraphCore` IR、PEP 523 `eval_frame`、`PyDict_Watch` 守卫、32 目标多 DSL 编译器、持久巨核 + Layer 0 原生分片解码提升、设备侧主动通信 `device_comm`（`SymmetricBuffer` / 融合 `GEMM+put+signal`）、CUDAGraph 克隆代价门控、`StageCheckpoint`、3 层静态分析、`SharedScratchArena`、PDL `ProgramDAG`、零 Python C11 `.play v2`、`tp-opt` |
 | **`nn / ops.mega / serve`** | 现代 LLM 模块、`Module`、`DataLoader`、优化器（`AdamW`、`Lion`、`Muon`、`Adafactor`、`AdamWScheduleFree`、`LBFGS`）、13 个 Layer 0 `tensorplay.ops.mega` 原语、统一 `tp.accelerator.Graph()`、进程内 `tensorplay.serve.GraphRuntime`（CNN/Swin/ViT/5-D Conv3d VLM）、Hub v2 TOML `tensorplay.vision`、自定义算子与跨平台 `cpp_extension` |
 
 内置领域栈，无需拼装第三方运行时：

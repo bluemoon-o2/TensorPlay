@@ -63,7 +63,7 @@ TensorPlay 放弃了纯 Python 层的缓慢图表示，直接在 C++20 中实现
     分析型瓦片选型（视觉融合冷编译） & \tpnum{143.8 ms} & 3,394 ms（穷举调优） & 冷编译 \tpnum{23.6$\times$}，稳态 \tpnum{1.23$\times$} \\
     \tpbottomrule
   \end{tabularx}
-  \tptablenote{注：参考框架版本为 2.13.0+cu130；CUDA C++ Wrapper 在 10L 链与动态 4L MLP 上分别实现 1.12$\times$ 与 1.05$\times$ 提速；分析型瓦片选型在稠密矩阵乘上冷编译仅 115.2 ms、稳态达 1.44$\times$--1.53$\times$。}
+  \tptablenote{注：参考框架版本为 2.13.0+cu130；CUDA C++ Wrapper 在 10L 链与动态 4L MLP 上分别实现 1.12$\times$ 与 1.05$\times$ 提速；\tpcode{CudagraphCompiledCallable} 引入输出克隆代价门控，单算子大输出延迟降低 39.8\%--46.3\%；分析型瓦片选型在稠密矩阵乘上冷编译仅 115.2 ms、稳态达 1.44$\times$--1.53$\times$。}
 \end{table}
 
 \section{Stax Gen-3 多 DSL 融合与持久协作巨核}
@@ -87,6 +87,8 @@ Stax Gen-3 内置覆盖 \tpnum{32} 种计算目标的统一硬件注册表（包
 
 配合六阶段编译检查点、覆盖调度至底层汇编指令（SASS 与 HPCC LLIR）的三层静态分析器、固定桶复用暂存区（每桶约 18.67 MB）以及 8 目标异构泛化寻优门禁，Stax Gen-3 实现了完全白盒、可审计的高性能内核生成。如图~\ref{fig:stax-gen3} 所示，在 64 线程束国产沐曦 C550 上，160 专家稀疏 MoE 巨核单步提速高达 \tpnum{24.63$\times$}（W4A16 仅 178.4 $\mu$s），28 层 Qwen3-0.6B 解码内核启动次数从 392 次压至 28 次、提速 \tpnum{10.84$\times$}；在 RTX 3090 上，Paged-KV W4A16 28 层解码提速 \tpnum{9.56$\times$}（761.6 tok/s），Prefill 融合 SwiGLU 矩阵乘较 cuBLASLt 加 Triton 基线再快 1.05$\times$--1.27$\times$。
 
+进一步地，Stax Gen-3 在最新演进中向微架构深水区拓展了两项原生能力：其一是\tpterm{Layer 0 原生分片归一化多 CTA 解码流水线}（\tpcode{DecodeGemvKernels.cu} 与 \tpcode{ShardedDecodeTransformerLayer}），在无 Triton JIT 冷编译开销的前提下，通过尾声分片 \tpcode{sum\_sq} 零栅栏交接消除独立 RMSNorm 发射、以波对齐多 CTA 与流式权重指令 \tpcode{ld.global.cs} 逼近 HBM 物理带宽上限，并凭借设备侧 \tpcode{pos\_tensor} 实现单图多步解码——在 RTX 3090 上 16 层 \tpterm{Llama-3.2-1B} 加 LM Head（\tpcode{seq=256}，ABBA 计时）实测 \tpnum{3.240 ms}（\tpnum{308.7 tok/s}、\tpnum{765.5 GB/s}，较 Eager+Graph 提速 \tpnum{+20\%}），LM Head 单独触达 \tpnum{876.5 GB/s}（HBM 峰值 \tpnum{93.6\%}）；其二是\tpterm{设备侧主动通信与计算通信融合（\tpcode{device\_comm}）}，提供 \tpcode{SymmetricBuffer}、\tpcode{DeviceCommContext}、CUDA IPC 对称堆导出及基于链路 RTT/FLOP 代价门控的瓦片流水融合集合通信，其 L2 交错 FP16/BF16 Tensor Core \tpcode{fused\_matmul\_put\_signal} 在 RTX 3090 上较未融合路径提速 \tpnum{1.07$\times$--1.10$\times$}。
+
 \begin{figure}[htbp]
   \centering
   \includegraphics[width=\textwidth]{figures/chart_stax_gen3.pdf}
@@ -102,7 +104,7 @@ Stax Gen-3 内置覆盖 \tpnum{32} 种计算目标的统一硬件注册表（包
 
 \tpcode{.play v2} 是面向云边端同源交付设计的开放二进制容器格式：文件头按 64 字节对齐，权重张量与预编译硬件胖二进制按 4 KB 操作系统页边界严格对齐；容器彻底杜绝 pickle 任意代码执行风险，内建基于 SHA-256 的权重去重与全文 CRC32 完整性校验。
 
-在边缘与嵌入式目标上，纯 C11 零依赖运行时通过操作系统零拷贝内存映射（\tpcode{mmap}）直接挂载权重页，调度针对 AVX-512、AVX2、ARM64 NEON 与 RISC-V RVV 静态特化的零堆分配微核。实测表明，在 ARM64 平台上运行 Qwen3-0.6B 首层 \tpcode{Q4\_0} 量化解码，单层耗时从 FP32 的 0.672 ms 降至 \tpnum{0.367 ms}（\tpnum{1.83$\times$}），文件体积从 36 MB 级压至 \tpnum{5.62 MB}（压缩 \tpnum{6.40$\times$}），且与离线参考反量化数值误差严格为 \tpnum{0.00e+00}；面向机载控制端的静态机器人运动策略 AOT 产物更可小至 \tpnum{24 KB}，实现亚毫秒级零 Python 确定性控制。
+在边缘与嵌入式目标上，纯 C11 零依赖运行时通过操作系统零拷贝内存映射（\tpcode{mmap}）直接挂载权重页，调度针对 AVX-512、AVX2/AVX-VNNI（含向量化 \tpcode{Q8\_0} 行量化、\tpcode{Q4\_0$\times$Q8\_0} 点积与多头并行 SIMD GQA 解码）、ARM64 NEON 与 RISC-V RVV 静态特化的零堆分配微核。实测表明，在 ARM64 平台上运行 Qwen3-0.6B 首层 \tpcode{Q4\_0} 量化解码，单层耗时从 FP32 的 0.672 ms 降至 \tpnum{0.367 ms}（\tpnum{1.83$\times$}），文件体积从 36 MB 级压至 \tpnum{5.62 MB}（压缩 \tpnum{6.40$\times$}），且与离线参考反量化数值误差严格为 \tpnum{0.00e+00}；面向机载控制端的静态机器人运动策略 AOT 产物更可小至 \tpnum{24 KB}，实现亚毫秒级零 Python 确定性控制。
 
 \subsection{原生 TensorRT v0.4.0 混合切分引擎}
 
@@ -121,7 +123,10 @@ Stax Gen-3 内置覆盖 \tpnum{32} 种计算目标的统一硬件注册表（包
   \centering
   \caption{Stax Gen-3 持久协作巨核、端侧 \tpcode{.play v2} 与 TensorRT v0.4.0 实测总览}
   \label{tab:stax-trt-bench}
-  \begin{tabularx}{\textwidth}{p{2.35cm} L R H}
+  \fontsize{8.0}{10.8}\selectfont
+  \renewcommand{\arraystretch}{1.12}
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabularx}{\textwidth}{p{2.25cm} L R H}
     \tptoprule
     \tpheadrow
     \tpth{硬件平台} & \tpth{执行路径与模型负载} & \tpth{实测延迟 / 吞吐} & \tpth{加速比与保真度校验} \\
@@ -130,6 +135,8 @@ Stax Gen-3 内置覆盖 \tpnum{32} 种计算目标的统一硬件注册表（包
     MetaX C550 & Qwen3-0.6B 28L 解码（Mega 1L / Paged W4A16） & \tpnum{211.8 / 195.5 tok/s} & \tpnum{10.84$\times$ / 10.01$\times$}（误差 $3.3 \times 10^{-3}$） \\
     MetaX C550 & Qwen3-0.6B L0 批解码 MLP（$B=8$） & \tpnum{78.2 $\mu$s}（241.3 GB/s） & \tpnum{5.29$\times$}（$B=1$ 达 3.87$\times$--4.10$\times$） \\
     RTX 3090 & Qwen3-0.6B 28L Paged-KV W4A16 解码 & \tpnum{1.313 ms}（761.6 tok/s） & \tpnum{9.56$\times$}（显存复用 2.75$\times$） \\
+    RTX 3090 & Llama-3.2-1B 16L+LMHead 原生分片解码（BF16） & \tpnum{3.240 ms}（308.7 tok/s） & \tpnum{+20\%} vs Eager+Graph（765.5 GB/s，零 Triton JIT） \\
+    RTX 3090 & Stax \tpcode{device\_comm} 融合 \tpcode{GEMM+put+signal} & FP16/BF16 Tensor Core & \tpnum{1.07$\times$--1.10$\times$}（CUDA IPC + 代价门控） \\
     ARM64 NEON & Qwen3-0.6B L0 \tpcode{Q4\_0} \tpcode{.play v2} & \tpnum{0.367 ms}（5.62 MB） & \tpnum{1.83$\times$}，体积缩 \tpnum{6.40$\times$}，误差 \tpnum{0.00e+00} \\
     RTX 5090 & TensorRT LLaMA Block（FP16 / FP8 / INT8+SQ） & \tpnum{0.133 / 0.111 / 0.095 ms} & \tpnum{5.65$\times$ / 6.80$\times$ / 7.97$\times$}（CosSim $\ge 0.9978$） \\
     RTX 5090 & TensorRT LLaMA Block（NVFP4 Block-16） & \tpnum{0.078 ms}（7.15 MB） & \tpnum{9.62$\times$}（未校准多层 0.8719，需校准/QAT） \\

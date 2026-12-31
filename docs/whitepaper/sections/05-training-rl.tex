@@ -10,7 +10,7 @@
 
 megaTrain 通过统一的 \tpcode{ParallelPlan} 抽象覆盖 \tpnum{11} 种主流并行组合——包括单卡、数据并行（DDP）、全分片数据并行（FSDP）、混合分片（HSDP）、张量并行（TP）、TP 与 FSDP 联合、流水线并行（PP）、PP 与 FSDP 联合、上下文并行（CP）、专家并行（EP）及高维复合拓扑——并正交提供序列并行（SP）、ZeRO-1、词表并行与稀疏逐层词法嵌入（PLE）分片 4 项开关，以及 \tpcode{Schedule1F1B}、\tpcode{ZeroBubble} 与 \tpcode{ScheduleDualPipeV} 三类流水调度器。
 
-在初始化路径上，系统严格执行“先按 \tpcode{DeviceMesh} 完成参数分片、后实例化本地优化器状态”的顺序协议，从根源消除多卡启动期的瞬时显存尖峰。针对长稳训练与下游微调，megaTrain 原生提供基于 \tpcode{.mega} 格式的原子化分布式检查点（完整保留设备、主机与数据加载器随机数状态，并与 Hugging Face \tpcode{safetensors} 双向互通），以及包含 LoRA、QLoRA（实现 \tpnum{3.85$\times$} 显存压缩）、DoRA 与 LoRA+ 的正交高效微调套件。
+在初始化路径上，系统严格执行“先按 \tpcode{DeviceMesh} 完成参数分片、后实例化本地优化器状态”的顺序协议，从根源消除多卡启动期的瞬时显存尖峰。针对长稳训练与下游微调，megaTrain 原生提供基于 \tpcode{.mega} 格式的原子化分布式检查点（完整保留设备、主机与数据加载器随机数状态，并与 Hugging Face \tpcode{safetensors} 双向互通），以及包含 LoRA、QLoRA（实现 \tpnum{3.85$\times$} 显存压缩）、DoRA、LoRA+、基座不可变正交 SVD 初始化（\tpcode{milora\_zero}/\tpcode{pissa\_zero}）、多 LoRA 事后合并（\tpcode{linear}/\tpcode{ties}/\tpcode{dare\_ties}）与流形约束超连接残差（\tpcode{mHC}）的正交高效微调套件。
 
 \subsection{面向混合 MoE 架构的三大热路径突破}
 
@@ -82,7 +82,7 @@ TensorPlay 从架构根源解决了这一顽疾。\tpterm{megaRL} 不再拼装�
 
 \subsection{统一策略优化族与 veRL 0.10.0 实证对比}
 
-在算法表达层，megaRL 将主流后训练与强化学习范式收敛为单一策略优化套件，原生内置 \tpnum{11} 种策略目标——涵盖 GRPO \cite{shao2024grpo}、BNPO、Dr.GRPO、DAPO、PPO、CISPO、SAPO、GSPO、VESPO、DPO 与 OPD——并配合 \tpcode{CoFork} 共享前缀分叉调度显著降低多候选采样计算冗余。针对前沿研究方向，独立隔离配方仓 \tpcode{megarl-recipes} 已覆盖 10 篇扩散语言模型（dLLM）强化学习算法、视觉语言动作模型（VLA）、计算机操控智能体（CUA 2.0）及标准化交互环境套件 \tpcode{rl\_envs}。
+在算法表达层，megaRL 将主流后训练与强化学习范式收敛为单一策略优化套件，原生内置 \tpnum{11} 种策略目标——涵盖 GRPO \cite{shao2024grpo}、BNPO、Dr.GRPO、DAPO、PPO、CISPO、SAPO、GSPO、VESPO、DPO 与 OPD——并配套声明式在线蒸馏管线（分块 Top-K 提取、断点续传 \tpcode{safetensors} 缓存、广义 Skew-JSD OPD 与实时可观测性熔断器）及 \tpcode{CoFork} 共享前缀分叉调度，显著降低多候选采样计算冗余。针对前沿研究方向，独立隔离配方仓 \tpcode{megarl-recipes} 已覆盖 10 篇扩散语言模型（dLLM）强化学习算法、视觉语言动作模型（VLA）、计算机操控智能体（CUA 2.0）及标准化交互环境套件 \tpcode{rl\_envs}。
 
 图~\ref{fig:megarl-vs-verl} 与表~\ref{tab:megarl-bench} 呈现了 megaRL 全栈在 2$\times$RTX 5090 实机上与官方 \tpterm{veRL 0.10.0}（基于 Ray 与 vLLM 组合）的端到端对比。在真实权重 \tpterm{Qwen3-1.7B} GRPO 闭环中，megaRL 将冷启动至首步就绪耗时由约 \tpnum{120.0 s} 压降至 \tpnum{2.09 s}（提速 \tpnum{57.4$\times$}）；3.44 GB 权重同步耗时由 \tpnum{749.3 ms} 降至 \tpnum{70.4 ms}（有效带宽达 \tpnum{48.89 GB/s}，提速 \tpnum{10.64$\times$}）；整步中位耗时由 \tpnum{4,134.3 ms} 降至 \tpnum{866.3 ms}（提速 \tpnum{4.77$\times$}），单卡有效吞吐达 \tpnum{923.5 tok/s/GPU}（提速 \tpnum{4.98$\times$}）。在 \tpterm{Qwen4-MoE 220M} 分离式 GRPO 场景下，单步总耗时由 \tpnum{403.03 ms} 压缩至 \tpnum{60.90 ms}（提速 \tpnum{6.55$\times$}）。此外，该完整闭环亦已在 ARM64 架构的国产沐曦 MetaX C550 节点上完成 \tpterm{Qwen3-0.6B} 端到端 GRPO 验证（16 条轨迹采样后 \tpnum{512.5 ms} 完成 LoRA 策略更新）。
 

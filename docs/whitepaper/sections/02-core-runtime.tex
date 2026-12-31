@@ -27,8 +27,8 @@ P10 为全部核心运行时对象统一采用 64 位单字侵入式引用计数
 面向异构计算图录制与超长上下文负载，P10 在显存层实施\tpterm{物理隔离的双通道治理}：
 
 \begin{itemize}
-  \item \tpterm{流序缓存分配器}：按 1 MiB 阈值隔离大小块，在同计算流内实现零主机同步的即时复用；在显存高压区间启用驱动级可扩展虚拟内存段，显著缓解碎片引起的假性显存溢出。
-  \item \tpterm{驱动级 VMM Arena}：为分页 KV 缓存与静态工作区预留 2 MiB 对齐的具名固定虚拟地址窗口，与动态流序张量池物理隔离。由于虚拟地址在显存换出与恢复期间恒定不变，已录制的计算图无需重新捕获即可直接安全复播。
+  \item \tpterm{流序缓存分配器与统一物理块池}：按 1 MiB 阈值隔离大小块，在同计算流内实现零主机同步的即时复用；在显存高压区间启用驱动级可扩展虚拟内存段，并通过每卡统一的 \tpcode{VMMPhysicalChunkPool}（2 MiB 粒度对齐）在动态分配器与 \tpcode{VMMArena} 间共享物理页块，支持 Tier-1 零拷贝虚拟整理拼接（免 \tpcode{cuMemRelease}/\tpcode{cuMemCreate} 往返）、跨池 OOM 自动回收及零链接依赖的多厂商 VMM 符号解析（CUDA、ROCm/DCU HIP 与 MetaX \tpcode{hcMem*}）。
+  \item \tpterm{驱动级 VMM Arena}：为分页 KV 缓存与静态工作区预留 2 MiB 对齐的具名固定虚拟地址窗口，与动态流序张量池在虚拟地址空间物理隔离、在底层物理块池弹性互通。由于虚拟地址在显存换出与恢复期间恒定不变，已录制的计算图无需重新捕获即可直接安全复播。
 \end{itemize}
 
 \section{128-bit 无锁分发与纯 C11 Stable ABI}
@@ -98,7 +98,7 @@ P10 的分发键集由一对 64 位寄存器字构成，借助硬件前导零计
 \end{equation}
 实现零遗漏覆盖；\tpterm{向量化批处理（\tpcode{vmap}）} 覆盖跨 6 类后端的 \tpnum{322} 条批处理规则，为科学计算、雅可比矩阵求取与集成采样提供原生加速。
 
-在算子与通信支柱层面，底座内置了五组关键原生内核：零主机同步的持久调度分组矩阵乘（支持 4 种转置布局与计算图录制）、SM86 2:4 半结构化稀疏核、统一 CuTe FlashAttention（头维 32 至 256，原生涵盖 GQA、变长序列、分页 KV、滑动窗口与确定性反向~\cite{dao2023fa2}）、一等原生分块门控增量网络（GatedDeltaNet，GDN）前反向核~\cite{yang2024gdn}、较主机回退提速 \tpnum{1,481$\times$--1,950$\times$} 的 cuSOLVER 复数线性代数，以及内置独立看门狗、环形飞行记录器与原生 FP8 集合通信的 NCCL 进程组。
+在算子与通信支柱层面，底座内置了六组关键原生内核与数据面：零主机同步的持久调度分组矩阵乘（支持 4 种转置布局与计算图录制）、SM86 2:4 半结构化稀疏核、统一 CuTe FlashAttention（头维 32 至 256，原生涵盖 GQA、变长序列、分页 KV、滑动窗口与确定性反向~\cite{dao2023fa2}）、一等原生分块门控增量网络（GatedDeltaNet，GDN）前反向核~\cite{yang2024gdn}、128-bit 向量化 CUDA 核心原语（\tpcode{RMSNorm}/\tpcode{LayerNorm} 带宽逼近 100\% \tpcode{clone()}，\tpcode{ops.mega.swiglu} 达 829 GB/s，融合交叉熵达 799--843 GB/s）及无锁代次计数器 CPU 线程池与原生 CPU 服务算子，以及较主机回退提速 \tpnum{1,481$\times$--1,950$\times$} 的 cuSOLVER 复数线性代数。在通信面，除内置独立看门狗、环形飞行记录器与原生 FP8 集合通信的 NCCL 进程组外，底座进一步提供纯原生 C++ 异构通信后端 \tpcode{ProcessGroupHetero}：基于零链接依赖的 \tpcode{HeteroDeviceAdapterV1} C ABI 在运行期动态加载 CUDA/DMA-BUF、Apple MPS 统一内存、MetaX HPCC 异步 DMA、昇腾 NPU、摩尔线程 MUSA 与 ROCm/DCU 适配器，融合三阶段异步锁页 DMA 流水线（\tpnum{8.27 GB/s}、\tpnum{1.78$\times$}）、1-RTT 双层分层集合通信（域内 xCCL + 跨厂商 C2C 领队）以及 Linux IB/RoCEv2 GPUDirect RDMA 与 UCX 单边批式 KV 传输。
 
 \section{Layer 0 统一硬件原语与设备无关图捕获}
 
@@ -125,6 +125,8 @@ P10 的分发键集由一对 64 位寄存器字构成，借助硬件前导零计
     TPX 反向传播（CPU 200$\times$ 链） & \tpnum{0.38 ms} & 1.28 ms & \tpnum{3.39$\times$}（显式无锁 DAG 调度） \\
     TPX 反向传播（CUDA 30$\times$ 菱形） & \tpnum{0.47 ms} & 0.81 ms & \tpnum{1.73$\times$}（无全局锁梯度累加） \\
     GPU 复数线性代数（cuSOLVER） & 原生设备执行 & 主机回退路径 & \tpnum{1,481$\times$--1,950$\times$} 加速 \\
+    Layer 0 向量化 CUDA 核（RTX 3090） & \tpnum{771 / 829 / 799--843 GB/s} & 拆分子算子基线 & \tpcode{RMSNorm} 近 100\% \tpcode{clone()}，\tpcode{SwiGLU} \tpnum{1.66$\times$}，推理 CE \tpnum{1.83$\times$--1.99$\times$} \\
+    原生 C++ \tpcode{ProcessGroupHetero} DMA & \tpnum{8.27 GB/s} & Python 分阶段中转 & \tpnum{1.78$\times$}（3 阶段异步流水 + 1-RTT 建群 + RDMA/UCX） \\
     \tpbottomrule
   \end{tabularx}
   \tptablenote{注：分发与自动微分微基准在同机环境对照参考框架 2.13.0+cu130 测得；复数线代对比无原生例程时的主机回退执行路径。}

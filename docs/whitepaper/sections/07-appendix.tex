@@ -11,7 +11,7 @@
   \tptoprule
   \tpheadrow \tpth{仓库或模块层} & \tpth{核心职责与公开子目录映射} \\
   \tpmidrule
-  核心底座（\tpcode{tensorplay-main}） & \tpcode{p10/}（张量模型、128 位分发、\tpcode{stable/c\_api.h} 84 符号、VMM 与融合核）；\tpcode{tpx/}（显式 DAG 反向与前向 AD）；\tpcode{ops/mega.py}（13 加速契约）；\tpcode{accelerator/graphs.py}（设备无关图）；\tpcode{compiler/backends/stax/}（Stax Gen-3）；\tpcode{export/play/}（\tpcode{.play v2}）；\tpcode{serve/}（\tpcode{GraphRuntime}、\tpcode{DynamicBatcher}、\tpcode{GraphEnsemble}）；\tpcode{nn/}（VMM 与 Slab 缓存）；\tpcode{ao}、\tpcode{vision}、\tpcode{snn}、\tpcode{quantum}、\tpcode{lumen} 与 \tpcode{metrics}。 \\
+  核心底座（\tpcode{tensorplay-main}） & \tpcode{p10/}（张量模型、128 位分发、\tpcode{stable/c\_api.h} 84 符号、统一 \tpcode{VMMPhysicalChunkPool}、原生分片解码与融合核、原生 C++ \tpcode{ProcessGroupHetero}）；\tpcode{tpx/}（显式 DAG 反向与前向 AD）；\tpcode{ops/mega.py}（13 加速契约）；\tpcode{accelerator/graphs.py}（设备无关图）；\tpcode{compiler/backends/stax/}（Stax Gen-3 与 \tpcode{device\_comm}）；\tpcode{export/play/}（\tpcode{.play v2}）；\tpcode{serve/}（\tpcode{GraphRuntime}、\tpcode{DynamicBatcher}、\tpcode{GraphEnsemble}）；\tpcode{nn/}（VMM 与 Slab 缓存）；\tpcode{ao}、\tpcode{vision}、\tpcode{snn}、\tpcode{quantum}、\tpcode{lumen} 与 \tpcode{metrics}。 \\
   分布式训练（\tpcode{megaTrain}） & \tpcode{src/megatrain/}（\tpcode{TrainRuntime}、\tpcode{StepExecutor}、\tpcode{ParallelPlan}、\tpcode{BaseTrainer.for\_vision}）；\tpcode{packages/mega-model/}（纯标准库 \tpcode{mega\_spec} 与纯模型 \tpcode{mega\_models}）；\tpcode{recipes/}（隔离训练配方）。 \\
   推理服务（\tpcode{megaInfer}） & \tpcode{src/megainfer/}（\tpcode{TokenRuntime}、\tpcode{DraftSource}）；\tpcode{rust/control-plane/}（5 个 Rust Crates：\tpcode{protocol}、\tpcode{observability}、\tpcode{radix}、\tpcode{router}、\tpcode{gateway}）；\tpcode{recipes/}（扩散、具身、物理与 CUA 配方）。 \\
   强化学习（\tpcode{megaRL}） & \tpcode{src/megarl/}（\tpcode{OrchestrationRuntime}、\tpcode{WeightDeltaStream} \tpcode{MGWS} v1、\tpcode{UnifiedRuntimeLifecycle}、\tpcode{CoForkCoordinator}）；\tpcode{rust/}（9 个底层 Crates）；\tpcode{recipes/}（10 篇 dLLM RL、VLA、CUA 2.0 与 \tpcode{rl\_envs}）。 \\
@@ -34,6 +34,7 @@
   \tpcode{TP\_CUDA\_ALLOC\_CONF} 与 \tpcode{TP\_NPU\_ALLOC\_CONF} & 显存分配策略；设 \tpcode{expandable\_segments:True} 启用可扩展虚拟段（海光 DTK 26.04 建议关闭）。 \\
   \tpcode{TP\_TUNABLEOP\_*} & 在线算子寻优控制组，含 \tpcode{ENABLED}、\tpcode{TUNING} 与持久化路径 \tpcode{FILENAME}。 \\
   \tpcode{TP\_NCCL\_TRACE\_BUFFER\_SIZE} & 配置原生 NCCL 飞行记录器环形缓冲区容量，便于死锁与通信故障回溯。 \\
+  \tpcode{TP\_TB\_PORT} & 指定异构 \tpcode{ProcessGroupHetero} / TB 传输层在 NAT 或 SSH 隧道环境下的确定性绑定起始端口（自动递增）。 \\
   {\fontsize{6.8}{9.2}\selectfont\tpcode{TENSORPLAY\_DEVICE\_BACKEND\_AUTOLOAD}} & 控制树外 \tpcode{PrivateUse1} 硬件插件自动发现与按需加载。 \\
   {\fontsize{6.8}{9.2}\selectfont\tpcode{TENSORPLAY\_VISION\_MANIFEST}} 与 {\fontsize{6.8}{9.2}\selectfont\tpcode{TENSORPLAY\_VISION\_MIRROR}} & 覆盖 Hub v2 视觉清单路径与镜像源协议（支持 \tpcode{https://}、\tpcode{mega://} 与 \tpcode{file://}）。 \\
   \tpcode{MAX\_JOBS} 与 \tpcode{DEBUG} & 控制源码并行编译并发度与调试符号开关。 \\
