@@ -166,6 +166,22 @@ class TestReduction(TestCase):
         strided = tp.tensor(wide.copy(), device=device).t()
         self.assertEqual(strided.norm().item(), expected, atol=1e-4, rtol=1e-4)
 
+    @onlyCPU
+    def test_norm_dim_reduced_floats_match_float32(self, device):
+        # Guards non-x86_64 architectures (e.g. aarch64) against falling out of
+        # the x86-only BFloat16/Float16 trailing-axis fast path into Float64.
+        arr = (np.random.RandomState(7).standard_normal((64, 128)) * 0.5).astype("float32")
+        for dtype in (tp.bfloat16, tp.float16):
+            x = tp.tensor(arr.copy(), dtype=dtype, device=device)
+            ref = x.to(tp.float32)
+            for dim in (0, 1):
+                for p in (1.0, 2.0):
+                    got = tp.linalg.vector_norm(x, p, dim=dim).to(tp.float32)
+                    want = tp.linalg.vector_norm(ref, p, dim=dim)
+                    np.testing.assert_allclose(
+                        got.numpy(), want.numpy(), rtol=3e-2, atol=3e-2
+                    )
+
     # ---- sum and mean over a chosen set of axes ---------------------------
 
     def _np(self, tensor):

@@ -1935,10 +1935,14 @@ inline std::optional<Tensor> try_norm_totals_dim(
     const int64_t nd = self.dim();
     const int64_t d = dim < 0 ? dim + nd : dim;
     if (d < 0 || d >= nd) return std::nullopt;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     const bool reduced_fast =
         dt == DType::BFloat16 ||
         (dt == DType::Float16 &&
          tensorplay::cpu::vecreduced::f16c_available());
+#else
+    const bool reduced_fast = false;
+#endif
     if (!reduced_fast && (dt == DType::Float16 || dt == DType::BFloat16)) {
         return std::nullopt;
     }
@@ -2048,10 +2052,14 @@ Tensor norm_dim_kernel_impl(const Tensor& self,
     // pass and takes a single square root, while a pass per reduced dimension
     // reaches only a fraction of that rate.
     const int64_t nd = self.dim();
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     const bool reduced_fast =
         self.dtype() == DType::BFloat16 ||
         (self.dtype() == DType::Float16 &&
          tensorplay::cpu::vecreduced::f16c_available());
+#else
+    const bool reduced_fast = false;
+#endif
     if ((p == 1.0 || p == 2.0) && self.is_contiguous() && self.numel() > 0 &&
         nd >= 1 && !dims.empty() &&
         (self.dtype() == DType::Float32 || self.dtype() == DType::Float64 ||
@@ -2159,7 +2167,7 @@ Tensor norm_dim_kernel_impl(const Tensor& self,
                             : vec::sum_of_abs(in + r * row, 0, row);
                     }
                 });
-            } else {
+            } else if (self.dtype() == DType::Float64) {
                 const double* in = self.data_ptr<double>();
                 double* op = out.data_ptr<double>();
                 parallel_for(0, outer, row_grain, [&](int64_t b, int64_t e) {
@@ -2169,6 +2177,9 @@ Tensor norm_dim_kernel_impl(const Tensor& self,
                             : vec::sum_of_abs(in + r * row, 0, row);
                     }
                 });
+            } else {
+                TP_THROW(RuntimeError,
+                         "norm_dim trailing fast path reached unsupported dtype");
             }
             return out;
         }
