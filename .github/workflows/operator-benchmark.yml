@@ -6,6 +6,16 @@ on:
       - "ciflow/op-benchmark/*"
   workflow_dispatch:
     inputs:
+      wheel_source:
+        description: >-
+          Wheel source: `nightly` installs the latest prebuilt nightly CPU
+          wheel directly on the runner; `build` compiles from source.
+        required: false
+        type: choice
+        options:
+          - nightly
+          - build
+        default: nightly
       test_mode:
         description: CPU operator benchmark suite size
         required: false
@@ -67,8 +77,10 @@ on:
       - "benchmark/test_bench_ci.py"
       - "tools/publish_bench_data.py"
       - ".github/workflows/operator-benchmark.yml"
+      - ".github/actions/install-nightly-wheel/**"
       - ".github/actions/run-benchmarks/**"
       - ".github/actions/publish-bench-data/**"
+      - ".github/scripts/install_nightly_wheel.py"
 permissions: read-all
 
 concurrency:
@@ -76,8 +88,60 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  cpu-operator-benchmark-nightly:
+    name: cpu-operator-benchmark (nightly)
+    if: >-
+      github.event_name != 'pull_request'
+      && (inputs.wheel_source || 'nightly') == 'nightly'
+    runs-on: ${{ inputs.runs_on || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: false
+          show-progress: false
+
+      - name: Install Linux CPU runtime dependencies
+        if: ${{ runner.os == 'Linux' }}
+        shell: bash
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+            /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libopenblas0
+
+      - name: Install nightly CPU wheel
+        uses: ./.github/actions/install-nightly-wheel
+        with:
+          variant: cpu
+          arch: ${{ inputs.runs_on == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }}
+          python-version: "3.12"
+          gh-token: ${{ github.token }}
+
+      - name: Run CPU benchmarks and performance floor
+        uses: ./.github/actions/run-benchmarks
+        with:
+          mode: cpu
+          arch: ${{ inputs.runs_on == 'ubuntu-24.04-arm' && 'cpu-arm64' || 'cpu' }}
+          suite: ${{ inputs.test_mode || 'short' }}
+          build-name: ${{ inputs.runs_on == 'ubuntu-24.04-arm' && 'tensorplay-cpu-arm64-operator' || 'tensorplay-cpu-operator' }}
+          gh-token: ${{ github.token }}
+          enforce-floor: ${{ inputs.enforce_floor == true }}
+          cpu-compare-reference: ${{ github.event_name != 'workflow_dispatch' || inputs.compare_reference == true }}
+          cpu-reference-requirement: ${{ inputs.reference_requirement || 'torch' }}
+          cpu-reference-index-url: ${{ inputs.reference_index_url || 'https://download.pytorch.org/whl/cpu' }}
+          cpu-reference-skip-cases: ${{ inputs.reference_skip_cases || '' }}
+          cpu-require-speedup-win: ${{ inputs.require_speedup_win == true }}
+
   cpu-operator-benchmark:
     name: cpu-operator-benchmark
+    if: >-
+      github.event_name == 'pull_request'
+      || inputs.wheel_source == 'build'
     # The permissions must cover the reusable workflow's release job
     # (contents/id-token/attestations write), even though that job is
     # disabled here via upload_release: false; GitHub rejects the whole
@@ -112,11 +176,17 @@ jobs:
     # website benchmark page can fetch it directly. Scheduled, tagged, and
     # main-branch dispatched runs publish; pull requests and feature branches
     # never do.
-    needs: cpu-operator-benchmark
+    needs:
+      - cpu-operator-benchmark-nightly
+      - cpu-operator-benchmark
     if: >-
-      github.event_name != 'pull_request'
+      always()
+      && !cancelled()
+      && github.event_name != 'pull_request'
       && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/ciflow/op-benchmark/'))
-      && needs.cpu-operator-benchmark.result == 'success'
+      && (needs.cpu-operator-benchmark-nightly.result == 'success' || needs.cpu-operator-benchmark.result == 'success')
+      && needs.cpu-operator-benchmark-nightly.result != 'failure'
+      && needs.cpu-operator-benchmark.result != 'failure'
     concurrency:
       group: publish-bench-data
       cancel-in-progress: false

@@ -6,6 +6,16 @@ on:
       - "ciflow/mps-bench/*"
   workflow_dispatch:
     inputs:
+      wheel_source:
+        description: >-
+          Wheel source: `nightly` installs the latest prebuilt nightly macOS
+          arm64 wheel directly on the runner; `build` compiles from source.
+        required: false
+        type: choice
+        options:
+          - nightly
+          - build
+        default: nightly
       test_mode:
         description: MPS operator benchmark suite size
         required: false
@@ -85,8 +95,10 @@ on:
       - "tools/publish_bench_data.py"
       - ".github/workflows/mps-benchmark.yml"
       - ".github/workflows/_binary-build-test.yml"
+      - ".github/actions/install-nightly-wheel/**"
       - ".github/actions/run-benchmarks/**"
       - ".github/actions/publish-bench-data/**"
+      - ".github/scripts/install_nightly_wheel.py"
 permissions: read-all
 
 concurrency:
@@ -94,8 +106,52 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  mps-operator-benchmark-nightly:
+    name: mps-operator-benchmark (nightly)
+    if: >-
+      github.event_name != 'pull_request'
+      && (inputs.wheel_source || 'nightly') == 'nightly'
+    runs-on: ${{ startsWith(inputs.runs_on || 'macos-26', '[') && fromJSON(inputs.runs_on || 'macos-26') || (inputs.runs_on || 'macos-26') }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: false
+          show-progress: false
+
+      - name: Install nightly macOS arm64 wheel
+        uses: ./.github/actions/install-nightly-wheel
+        with:
+          variant: mps
+          python-version: "3.12"
+          gh-token: ${{ github.token }}
+
+      - name: Run MPS benchmarks and performance floor
+        uses: ./.github/actions/run-benchmarks
+        with:
+          mode: mps
+          arch: mps
+          suite: ${{ inputs.test_mode || 'short' }}
+          build-name: tensorplay-mps-operator
+          gh-token: ${{ github.token }}
+          enforce-floor: ${{ inputs.enforce_floor == true }}
+          mps-dtype: ${{ inputs.dtype || 'f32' }}
+          mps-chain-reps: ${{ inputs.chain_reps || '1' }}
+          mps-compare-reference: "true"
+          mps-reference-requirement: ${{ inputs.reference_requirement || 'torch' }}
+          mps-reference-skip-cases: ${{ inputs.reference_skip_cases || 'layer_norm[64x1024],constant_pad_nd[64x64x64]' }}
+          mps-require-speedup-win: ${{ inputs.require_speedup_win == true }}
+          mps-run-nextgen-e2e: ${{ inputs.run_nextgen_e2e == true }}
+
   mps-operator-benchmark:
     name: mps-operator-benchmark
+    if: >-
+      github.event_name == 'pull_request'
+      || inputs.wheel_source == 'build'
     # The permissions must cover the reusable workflow's release job
     # (contents/id-token/attestations write), even though that job is
     # disabled here via upload_release: false; GitHub rejects the whole
@@ -134,12 +190,18 @@ jobs:
     # website benchmark page can fetch it directly. Scheduled, tagged, and
     # main-branch dispatched runs (using canonical f32 + chain_reps=1) publish;
     # pull requests and branch experiments never do.
-    needs: mps-operator-benchmark
+    needs:
+      - mps-operator-benchmark-nightly
+      - mps-operator-benchmark
     if: >-
-      github.event_name != 'pull_request'
+      always()
+      && !cancelled()
+      && github.event_name != 'pull_request'
       && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/ciflow/mps-bench/'))
       && (github.event_name != 'workflow_dispatch' || ((inputs.chain_reps || '1') == '1' && (inputs.dtype || 'f32') == 'f32'))
-      && needs.mps-operator-benchmark.result == 'success'
+      && (needs.mps-operator-benchmark-nightly.result == 'success' || needs.mps-operator-benchmark.result == 'success')
+      && needs.mps-operator-benchmark-nightly.result != 'failure'
+      && needs.mps-operator-benchmark.result != 'failure'
     concurrency:
       group: publish-bench-data
       cancel-in-progress: false

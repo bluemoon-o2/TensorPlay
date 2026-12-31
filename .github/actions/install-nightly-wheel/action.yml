@@ -1,0 +1,70 @@
+name: Install Prebuilt Nightly TensorPlay Wheel
+description: >-
+  Set up Python 3.12 in an isolated per-job virtual environment, download and
+  install the latest matching TensorPlay nightly wheel from the rolling nightly
+  GitHub Release, and smoke-test the installed package.
+
+inputs:
+  variant:
+    description: Wheel variant ("cu132", "cpu", or "mps").
+    required: true
+  arch:
+    description: Optional target architecture ("x86_64" or "aarch64"; defaults to runner host).
+    required: false
+    default: ""
+  python-version:
+    description: Python version to provision for the benchmark venv.
+    required: false
+    default: "3.12"
+  gh-token:
+    description: GitHub token used for authenticated GitHub Release API requests.
+    required: true
+
+outputs:
+  wheel-name:
+    description: Filename of the installed nightly wheel.
+    value: ${{ steps.install.outputs.wheel_name }}
+  wheel-updated-at:
+    description: Publish timestamp of the installed nightly wheel.
+    value: ${{ steps.install.outputs.wheel_updated_at }}
+  tensorplay-version:
+    description: Installed tensorplay.__version__.
+    value: ${{ steps.install.outputs.tensorplay_version }}
+  git-version:
+    description: Installed tensorplay.version.git_version metadata.
+    value: ${{ steps.install.outputs.git_version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python ${{ inputs.python-version }}
+      uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Create isolated benchmark venv
+      shell: bash
+      run: |
+        set -euo pipefail
+        venv_dir="${RUNNER_TEMP}/bench-venv"
+        rm -rf "$venv_dir"
+        python -m venv "$venv_dir"
+        echo "${venv_dir}/bin" >> "$GITHUB_PATH"
+
+    - name: Download, install, and verify nightly wheel
+      id: install
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.gh-token }}
+        VARIANT: ${{ inputs.variant }}
+        TARGET_ARCH: ${{ inputs.arch }}
+        PIP_DEFAULT_TIMEOUT: "120"
+        PIP_RETRIES: "5"
+        UV_HTTP_TIMEOUT: "120"
+      run: |
+        set -euo pipefail
+        args=(--variant "$VARIANT")
+        if [[ -n "$TARGET_ARCH" ]]; then
+          args+=(--arch "$TARGET_ARCH")
+        fi
+        python .github/scripts/install_nightly_wheel.py "${args[@]}"

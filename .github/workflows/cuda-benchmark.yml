@@ -5,6 +5,12 @@ name: cuda_benchmark
 # tensorplay-runner), records CUDA-event timings and optional paired reference
 # comparisons, enforces same-GPU historical regression floors, and publishes
 # the `cuda` arch section to the `bench-data` branch.
+#
+# By default (`wheel_source: nightly`), workflow_dispatch and ciflow tag runs
+# install the latest prebuilt nightly CUDA wheel directly on the GPU runner to
+# avoid compiling C++/CUDA from source. Select `wheel_source: build` (or open a
+# PR touching benchmark/workflow files) to compile from source via
+# `_binary-build-test.yml`.
 
 on:
   push:
@@ -12,6 +18,16 @@ on:
       - "ciflow/cuda-bench/*"
   workflow_dispatch:
     inputs:
+      wheel_source:
+        description: >-
+          Wheel source: `nightly` installs the latest prebuilt nightly CUDA
+          wheel directly on the GPU runner; `build` compiles from source.
+        required: false
+        type: choice
+        options:
+          - nightly
+          - build
+        default: nightly
       runs_on:
         description: >-
           Runner label or JSON array of a machine with a visible CUDA GPU
@@ -27,7 +43,7 @@ on:
           - cu132
         default: cu132
       cuda_toolkit:
-        description: CUDA Toolkit version matching cuda_variant
+        description: CUDA Toolkit version matching cuda_variant (used when wheel_source=build)
         required: false
         type: string
         default: "13.2.2"
@@ -83,8 +99,10 @@ on:
       - "benchmark/test_bench_ci.py"
       - "tools/publish_bench_data.py"
       - ".github/workflows/cuda-benchmark.yml"
+      - ".github/actions/install-nightly-wheel/**"
       - ".github/actions/run-benchmarks/**"
       - ".github/actions/publish-bench-data/**"
+      - ".github/scripts/install_nightly_wheel.py"
 
 permissions: read-all
 
@@ -93,13 +111,52 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  cuda-operator-benchmark:
-    name: cuda-operator-benchmark
-    # Only run on PRs when an internal self-hosted CUDA runner is configured
-    # via repository variable TP_CUDA_TEST_RUNNER.
+  cuda-operator-benchmark-nightly:
+    name: cuda-operator-benchmark (nightly)
     if: >-
       github.event_name != 'pull_request'
-      || (vars.TP_CUDA_TEST_RUNNER != '' && github.event.pull_request.head.repo.full_name == github.repository)
+      && (inputs.wheel_source || 'nightly') == 'nightly'
+    runs-on: ${{ startsWith(inputs.runs_on || vars.TP_CUDA_TEST_RUNNER || 'tensorplay-runner', '[') && fromJSON(inputs.runs_on || vars.TP_CUDA_TEST_RUNNER || 'tensorplay-runner') || (inputs.runs_on || vars.TP_CUDA_TEST_RUNNER || 'tensorplay-runner') }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: false
+          show-progress: false
+
+      - name: Install nightly CUDA wheel
+        uses: ./.github/actions/install-nightly-wheel
+        with:
+          variant: ${{ inputs.cuda_variant || 'cu132' }}
+          python-version: "3.12"
+          gh-token: ${{ github.token }}
+
+      - name: Run CUDA benchmarks and performance floor
+        uses: ./.github/actions/run-benchmarks
+        with:
+          mode: cuda
+          arch: cuda
+          suite: ${{ inputs.test_mode || 'short' }}
+          build-name: tensorplay-cuda-operator
+          gh-token: ${{ github.token }}
+          enforce-floor: ${{ inputs.enforce_floor == true }}
+          cuda-dtype: ${{ inputs.dtype || 'f16' }}
+          cuda-compare-reference: ${{ inputs.compare_reference == true }}
+          cuda-reference-requirement: ${{ inputs.reference_requirement || '' }}
+          cuda-reference-skip-cases: ${{ inputs.reference_skip_cases || '' }}
+          cuda-require-speedup-win: ${{ inputs.require_speedup_win == true }}
+
+  cuda-operator-benchmark:
+    name: cuda-operator-benchmark
+    # Runs when `wheel_source == 'build'`, or on internal PRs when
+    # TP_CUDA_TEST_RUNNER is configured.
+    if: >-
+      (github.event_name == 'pull_request' && vars.TP_CUDA_TEST_RUNNER != '' && github.event.pull_request.head.repo.full_name == github.repository)
+      || (github.event_name != 'pull_request' && inputs.wheel_source == 'build')
     permissions:
       contents: write
       actions: read
@@ -127,12 +184,18 @@ jobs:
 
   publish-bench-data:
     name: publish-bench-data
-    needs: cuda-operator-benchmark
+    needs:
+      - cuda-operator-benchmark-nightly
+      - cuda-operator-benchmark
     if: >-
-      github.event_name != 'pull_request'
+      always()
+      && !cancelled()
+      && github.event_name != 'pull_request'
       && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/ciflow/cuda-bench/'))
       && (github.event_name != 'workflow_dispatch' || (inputs.dtype || 'f16') == 'f16')
-      && needs.cuda-operator-benchmark.result == 'success'
+      && (needs.cuda-operator-benchmark-nightly.result == 'success' || needs.cuda-operator-benchmark.result == 'success')
+      && needs.cuda-operator-benchmark-nightly.result != 'failure'
+      && needs.cuda-operator-benchmark.result != 'failure'
     concurrency:
       group: publish-bench-data
       cancel-in-progress: false
