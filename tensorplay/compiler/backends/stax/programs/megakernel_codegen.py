@@ -1017,9 +1017,173 @@ def fused_swiglu_gemm(
     return dst
 
 
+class ShardedDecodeMLP:
+    """Zero-barrier wave-aligned multi-CTA CUDA decode MLP with epilogue sharded norm stats.
+
+    Uses Layer 0 native CUDA kernels (``_cuda_rms_gate_up_swiglu_gemv`` +
+    ``_cuda_gemv_residual_norm_stats``) backed by ``SharedScratchArena``:
+    - Zero Triton JIT compile time and zero cooperative grid barriers.
+    - 128-bit streaming weight loads (``ld.global.cs``) keeping activations/KV hot in L2.
+    - Optional ``sharded_sq_in`` consumption and ``sharded_sq`` emission for
+      cross-layer RMSNorm elimination (zero ``atomicAdd``).
+    - Supports BF16 and FP16 for ``B = 1..16``.
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        *,
+        max_batch: int = 4,
+        eps: float = 1e-6,
+        has_rmsnorm: bool = True,
+        has_residual: bool = True,
+        dtype: tp.dtype = tp.bfloat16,
+        arena: SharedScratchArena | None = None,
+        pool_key: str = "stax_sharded_decode_mlp",
+    ) -> None:
+        self.hidden_size = int(hidden_size)
+        self.intermediate_size = int(intermediate_size)
+        self.max_batch = max(1, int(max_batch))
+        self.eps = float(eps)
+        self.has_rmsnorm = bool(has_rmsnorm)
+        self.has_residual = bool(has_residual)
+        self.dtype = dtype
+        self._num_shards = (self.hidden_size + 3) // 4
+        elem_bytes = 2
+        self._hidden_off = 0
+        self._sq_off = align_up(self.max_batch * self.intermediate_size * elem_bytes, 256)
+        self._total_scratch = align_up(
+            self._sq_off + self.max_batch * self._num_shards * 4, 256
+        )
+        self.arena = arena or get_shared_scratch_arena(
+            self._total_scratch, device="cuda", pool_key=pool_key
+        )
+        self.arena.ensure_capacity(self._total_scratch)
+
+    def __call__(
+        self,
+        x: tp.Tensor,
+        w_gu: tp.Tensor,
+        w_down: tp.Tensor,
+        rms_w: tp.Tensor | None = None,
+        *,
+        sharded_sq_in: tp.Tensor | None = None,
+        out: tp.Tensor | None = None,
+        emit_sharded_sq: bool = False,
+    ) -> tp.Tensor | tuple[tp.Tensor, tp.Tensor]:
+        if x.ndim == 1:
+            bsz = 1
+            x_in = x
+        elif x.ndim == 2:
+            bsz = int(x.shape[0])
+            x_in = x
+        else:
+            raise ValueError(f"ShardedDecodeMLP expects 1-D or 2-D x, got {tuple(x.shape)}")
+        if bsz > self.max_batch:
+            self.max_batch = bsz
+            self._sq_off = align_up(self.max_batch * self.intermediate_size * 2, 256)
+            self._total_scratch = align_up(
+                self._sq_off + self.max_batch * self._num_shards * 4, 256
+            )
+            self.arena.ensure_capacity(self._total_scratch)
+
+        h_shape = (self.intermediate_size,) if x.ndim == 1 else (bsz, self.intermediate_size)
+        h_buf = self.arena.view(self._hidden_off, h_shape, x.dtype)
+        tp._C._cuda_rms_gate_up_swiglu_gemv(
+            x_in,
+            rms_w if self.has_rmsnorm else None,
+            w_gu,
+            sharded_sq_in,
+            h_buf,
+            self.eps,
+            self.has_rmsnorm,
+        )
+        sq_buf = (
+            self.arena.view(
+                self._sq_off,
+                (self._num_shards,) if x.ndim == 1 else (bsz, self._num_shards),
+                tp.float32,
+            )
+            if emit_sharded_sq
+            else None
+        )
+        res_arg = x_in if self.has_residual else None
+        y, sq = tp._C._cuda_gemv_residual_norm_stats(
+            h_buf, w_down, res_arg, out, sq_buf, emit_sharded_sq
+        )
+        return (y, sq) if emit_sharded_sq else y
+
+
+class ShardedMultiLayerMLP:
+    """Multi-layer zero-barrier CUDA decode MLP chain using epilogue sharded-norm handoff."""
+
+    def __init__(
+        self,
+        num_layers: int,
+        hidden_size: int,
+        intermediate_size: int,
+        *,
+        eps: float = 1e-6,
+        dtype: tp.dtype = tp.bfloat16,
+        arena: SharedScratchArena | None = None,
+        pool_key: str = "stax_sharded_multilayer_mlp",
+    ) -> None:
+        self.num_layers = int(num_layers)
+        self.hidden_size = int(hidden_size)
+        self.intermediate_size = int(intermediate_size)
+        self.eps = float(eps)
+        self.dtype = dtype
+        self._num_shards = (self.hidden_size + 3) // 4
+        self._ping_off = 0
+        self._pong_off = align_up(self.hidden_size * 2, 256)
+        self._hidden_off = align_up(self._pong_off + self.hidden_size * 2, 256)
+        self._sq_off = align_up(self._hidden_off + self.intermediate_size * 2, 256)
+        self._total_scratch = align_up(self._sq_off + self._num_shards * 4, 256)
+        self.arena = arena or get_shared_scratch_arena(
+            self._total_scratch, device="cuda", pool_key=pool_key
+        )
+        self.arena.ensure_capacity(self._total_scratch)
+
+    def __call__(
+        self,
+        x: tp.Tensor,
+        rms_stack: tp.Tensor,
+        w_gu_stack: tp.Tensor,
+        w_dn_stack: tp.Tensor,
+        out: tp.Tensor | None = None,
+    ) -> tp.Tensor:
+        out_shape = tuple(int(d) for d in x.shape)
+        cur = x.view(1, self.hidden_size)
+        ping = self.arena.view(self._ping_off, (1, self.hidden_size), x.dtype)
+        pong = self.arena.view(self._pong_off, (1, self.hidden_size), x.dtype)
+        h_buf = self.arena.view(self._hidden_off, (1, self.intermediate_size), x.dtype)
+        sq_buf = self.arena.view(self._sq_off, (1, self._num_shards), tp.float32)
+        sq_in: tp.Tensor | None = None
+        last_dst = (
+            out.view(1, self.hidden_size)
+            if out is not None
+            else tp.empty((1, self.hidden_size), dtype=x.dtype, device=x.device)
+        )
+        for layer in range(self.num_layers):
+            is_last = layer + 1 == self.num_layers
+            dst = last_dst if is_last else (ping if (layer % 2) == 0 else pong)
+            tp._C._cuda_rms_gate_up_swiglu_gemv(
+                cur, rms_stack[layer], w_gu_stack[layer], sq_in, h_buf, self.eps, True
+            )
+            tp._C._cuda_gemv_residual_norm_stats(
+                h_buf, w_dn_stack[layer], cur, dst, sq_buf if not is_last else None, not is_last
+            )
+            cur = dst
+            sq_in = sq_buf
+        return cur.view(out_shape)
+
+
 __all__ = [
     "MegakernelLaunchInfo",
     "PersistentDecodeMLP",
     "PersistentMultiLayerMLP",
+    "ShardedDecodeMLP",
+    "ShardedMultiLayerMLP",
     "fused_swiglu_gemm",
 ]

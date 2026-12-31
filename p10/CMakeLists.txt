@@ -377,6 +377,7 @@ if(USE_CUDA OR USE_ROCM OR USE_DCU OR USE_METAX OR USE_COREX)
         src/backend/cuda/ActivationThresholdMapKernels.cu
         src/backend/cuda/ActivationGradientKernels.cu
         src/backend/cuda/ActivationFusedKernels.cu
+        src/backend/cuda/DecodeGemvKernels.cu
         src/backend/cuda/ActivationPreluKernels.cu
         src/backend/cuda/SoftmaxKernels.cu
         src/backend/cuda/norm/LayerNormKernels.cu

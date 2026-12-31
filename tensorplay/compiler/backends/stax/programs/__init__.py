@@ -4,6 +4,8 @@ from .megakernel_codegen import (
     MegakernelLaunchInfo,
     PersistentDecodeMLP,
     PersistentMultiLayerMLP,
+    ShardedDecodeMLP,
+    ShardedMultiLayerMLP,
     fused_swiglu_gemm,
 )
 from .mesh_sbp import (
@@ -57,6 +59,7 @@ from .moe_megakernel import (
 )
 from .transformer_megakernel import (
     PersistentDecodeTransformerLayer,
+    ShardedDecodeTransformerLayer,
     TransformerLayerConfig,
 )
 from .transformer_paged_w4a16 import (
@@ -86,6 +89,9 @@ __all__ = [
     "PersistentDecodeTransformerLayer_PagedW4A16",
     "PersistentMultiLayerMLP",
     "PersistentMultiLayerTransformer",
+    "ShardedDecodeMLP",
+    "ShardedDecodeTransformerLayer",
+    "ShardedMultiLayerMLP",
     "ProgramNode",
     "ProgramPlan",
     "ReduceKind",

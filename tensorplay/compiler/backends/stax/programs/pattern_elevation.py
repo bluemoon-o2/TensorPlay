@@ -29,7 +29,11 @@ import tensorplay.nn.functional as F
 from ..checkpoint import CheckpointSession, StageSelectionDecision
 from ..runtime import triton_compat
 from ..target_registry import TargetSpec, detect_active_target
-from .megakernel_codegen import PersistentDecodeMLP, fused_swiglu_gemm
+from .megakernel_codegen import (
+    PersistentDecodeMLP,
+    ShardedDecodeMLP,
+    fused_swiglu_gemm,
+)
 from .moe_megakernel import MoELayerConfig, PersistentDecodeMoELayer
 from .quant_megakernel import PersistentBatchedDecodeMLP
 from .transformer_megakernel import (
@@ -220,7 +224,43 @@ def _unwrap_identity_slices(node: Any, linear_gu: Any) -> tuple[Any, int | None,
 
 
 def _match_silu_mul_pair(mul_node: Any, inter: int) -> tuple[Any, Any] | None:
-    """Match ``silu(gate) * up`` or ``(gate * sigmoid(gate)) * up`` from one ``linear_gu``."""
+    """Match ``silu(gate) * up``, ``(gate * sigmoid(gate)) * up``, or fused ``silu_mul``/``fused_swiglu``."""
+    # Direct fused SwiGLU op form: fused_swiglu(gate, up) / silu_mul(gate, up)
+    if (
+        _is_op(mul_node, "fused_swiglu.default", "fused_swiglu", "silu_mul.default", "silu_mul")
+        and len(mul_node.args) == 2
+    ):
+        gate_node, up_node = mul_node.args
+        if (
+            _target_name(gate_node) == "getitem"
+            and _target_name(up_node) == "getitem"
+            and len(gate_node.args) == 2
+            and len(up_node.args) == 2
+            and gate_node.args[0] is up_node.args[0]
+            and gate_node.args[1] == 0
+            and up_node.args[1] == 1
+        ):
+            chunk_node = gate_node.args[0]
+            if (
+                _is_op(chunk_node, "chunk.default", "chunk")
+                and len(chunk_node.args) >= 2
+                and int(chunk_node.args[1]) == 2
+            ):
+                lin_gu = chunk_node.args[0]
+                if _is_op(lin_gu, "linear.default", "linear"):
+                    return lin_gu, gate_node
+        root_g, sg, eg = _unwrap_identity_slices(gate_node, None)
+        root_u, su, eu = _unwrap_identity_slices(up_node, None)
+        if (
+            root_g is root_u
+            and _is_op(root_g, "linear.default", "linear")
+            and sg == 0
+            and eg == inter
+            and su == inter
+            and (eu is None or eu >= 2 * inter)
+        ):
+            return root_g, gate_node
+        return None
     if not _is_op(mul_node, "mul.Tensor", "mul") or len(mul_node.args) != 2:
         return None
     a, b = mul_node.args
@@ -1172,7 +1212,32 @@ def try_elevate_megakernel(
     block_n_dn = 2 if H <= 1024 else 4
 
     decode1_runner: list[PersistentDecodeMLP | None] = [None]
+    sharded_runner: list[ShardedDecodeMLP | None] = [None]
     batched_runner: list[PersistentBatchedDecodeMLP | None] = [None]
+
+    has_native_sharded = (
+        x_ex.device.type == "cuda"
+        and not has_bias
+        and (H % 8 == 0)
+        and (I % 8 == 0)
+        and hasattr(tp._C, "_cuda_rms_gate_up_swiglu_gemv")
+        and hasattr(tp._C, "_cuda_gemv_residual_norm_stats")
+    )
+
+    def _get_sharded() -> ShardedDecodeMLP:
+        r = sharded_runner[0]
+        if r is None:
+            r = ShardedDecodeMLP(
+                H,
+                I,
+                max_batch=4,
+                eps=matched.eps,
+                has_rmsnorm=matched.has_rmsnorm,
+                has_residual=matched.has_residual,
+                dtype=x_ex.dtype,
+            )
+            sharded_runner[0] = r
+        return r
 
     def _get_decode1() -> PersistentDecodeMLP:
         r = decode1_runner[0]
@@ -1236,6 +1301,13 @@ def try_elevate_megakernel(
         orig_shape = tuple(int(d) for d in x.shape)
         x_2d = x if x.ndim == 2 else x.reshape(-1, H)
         tokens = int(x_2d.shape[0])
+        can_use_sharded = (
+            has_native_sharded
+            and x_2d.dtype in (tp.bfloat16, tp.float16)
+            and w_gu.dtype == x_2d.dtype
+            and w_dn.dtype == x_2d.dtype
+            and tokens <= 4
+        )
         can_use_coop = (
             plan.use_triton_cooperative
             and not has_bias
@@ -1244,7 +1316,9 @@ def try_elevate_megakernel(
             and w_dn.dtype == tp.bfloat16
         )
 
-        if can_use_coop and tokens == 1:
+        if can_use_sharded:
+            out_2d = _get_sharded()(x_2d, w_gu, w_dn, rms_w)
+        elif can_use_coop and tokens == 1:
             out_2d = _get_decode1()(x_2d, w_gu, w_dn, rms_w)
         elif can_use_coop and tokens <= 16:
             out_2d = _get_batched()(x_2d, w_gu, w_dn, rms_w)
@@ -1301,6 +1375,13 @@ def try_elevate_megakernel(
         except Exception:
             return False
 
+    can_use_sharded_ex = (
+        has_native_sharded
+        and x_ex.dtype in (tp.bfloat16, tp.float16)
+        and w_gu_ex.dtype == x_ex.dtype
+        and w_dn_ex.dtype == x_ex.dtype
+        and ex_tokens <= 4
+    )
     can_use_coop_ex = (
         plan.use_triton_cooperative
         and not has_bias
@@ -1308,7 +1389,10 @@ def try_elevate_megakernel(
         and w_gu_ex.dtype == tp.bfloat16
         and w_dn_ex.dtype == tp.bfloat16
     )
-    if can_use_coop_ex and ex_tokens == 1:
+    if can_use_sharded_ex:
+        chosen_tier = "sharded_decode_native"
+        _get_sharded()
+    elif can_use_coop_ex and ex_tokens == 1:
         chosen_tier = "persistent_decode_b1"
         _get_decode1()
     elif can_use_coop_ex and ex_tokens <= 16:

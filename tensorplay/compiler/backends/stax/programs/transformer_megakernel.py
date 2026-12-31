@@ -546,7 +546,117 @@ class PersistentDecodeTransformerLayer:
         return dst
 
 
+class ShardedDecodeTransformerLayer:
+    """Zero-barrier 5-kernel native CUDA GQA Transformer decode layer with sharded-norm handoff.
+
+    Replaces the 4-barrier cooperative megakernel with five wave-aligned Layer 0
+    CUDA kernels backed by ``SharedScratchArena`` (zero Triton JIT cold-start,
+    zero per-step allocations, 100% CUDA Graph safe with GPU-resident ``pos_tensor``):
+      1. ``_cuda_rms_qkv_rope_kv_scatter_gemv`` (consumes optional ``sharded_sq_in``)
+      2. ``_cuda_gqa_decode_attention`` (split-free warp-striped online softmax)
+      3. ``_cuda_gemv_residual_norm_stats`` (O-proj + Residual 1 -> ``sharded_sq_mid``)
+      4. ``_cuda_rms_gate_up_swiglu_gemv`` (consumes ``sharded_sq_mid``)
+      5. ``_cuda_gemv_residual_norm_stats`` (Down-proj + Residual 2 -> optional ``sharded_sq_out``)
+    """
+
+    def __init__(
+        self,
+        cfg: TransformerLayerConfig,
+        *,
+        max_batch: int = 4,
+        dtype: tp.dtype = tp.bfloat16,
+        arena: SharedScratchArena | None = None,
+        pool_key: str = "stax_sharded_transformer_layer",
+    ) -> None:
+        if cfg.head_dim not in (64, 128, 256):
+            raise ValueError(f"head_dim must be 64, 128, or 256, got {cfg.head_dim}")
+        if cfg.num_q_heads % cfg.num_kv_heads != 0:
+            raise ValueError("num_q_heads must be divisible by num_kv_heads")
+        self.cfg = cfg
+        self.max_batch = max(1, int(max_batch))
+        self.dtype = dtype
+        self.sm_scale = 1.0 / math.sqrt(float(cfg.head_dim))
+        self._num_shards = (cfg.hidden_size + 3) // 4
+
+        q_dim = cfg.num_q_heads * cfg.head_dim
+        off = 0
+        self._q_off = off; off = align_up(off + self.max_batch * q_dim * 2, 256)
+        self._attn_off = off; off = align_up(off + self.max_batch * q_dim * 2, 256)
+        self._xmid_off = off; off = align_up(off + self.max_batch * cfg.hidden_size * 2, 256)
+        self._mlph_off = off; off = align_up(off + self.max_batch * cfg.intermediate_size * 2, 256)
+        self._sq_mid_off = off; off = align_up(off + self.max_batch * self._num_shards * 4, 256)
+        self._sq_out_off = off; off = align_up(off + self.max_batch * self._num_shards * 4, 256)
+        self._total_scratch = off
+
+        self.arena = arena or get_shared_scratch_arena(
+            self._total_scratch, device="cuda", pool_key=pool_key
+        )
+        self.arena.ensure_capacity(self._total_scratch)
+
+    def __call__(
+        self,
+        x: tp.Tensor,
+        norm1_w: tp.Tensor,
+        w_qkv: tp.Tensor,
+        cos: tp.Tensor,
+        sin: tp.Tensor,
+        k_cache: tp.Tensor,
+        v_cache: tp.Tensor,
+        w_o: tp.Tensor,
+        norm2_w: tp.Tensor,
+        w_gu: tp.Tensor,
+        w_dn: tp.Tensor,
+        pos: int | tp.Tensor,
+        out: tp.Tensor | None = None,
+        *,
+        sharded_sq_in: tp.Tensor | None = None,
+        emit_sharded_sq: bool = False,
+    ) -> tp.Tensor | tuple[tp.Tensor, tp.Tensor]:
+        c = self.cfg
+        is_1d = x.ndim == 1
+        bsz = 1 if is_1d else int(x.shape[0])
+        q_dim = c.num_q_heads * c.head_dim
+
+        q_shape = (q_dim,) if is_1d else (bsz, q_dim)
+        h_shape = (c.hidden_size,) if is_1d else (bsz, c.hidden_size)
+        i_shape = (c.intermediate_size,) if is_1d else (bsz, c.intermediate_size)
+        sq_shape = (self._num_shards,) if is_1d else (bsz, self._num_shards)
+
+        q_buf = self.arena.view(self._q_off, q_shape, x.dtype)
+        attn_buf = self.arena.view(self._attn_off, q_shape, x.dtype)
+        x_mid = self.arena.view(self._xmid_off, h_shape, x.dtype)
+        mlp_h = self.arena.view(self._mlph_off, i_shape, x.dtype)
+        sq_mid = self.arena.view(self._sq_mid_off, sq_shape, tp.float32)
+        sq_out = self.arena.view(self._sq_out_off, sq_shape, tp.float32) if emit_sharded_sq else None
+
+        pos_tensor = pos if isinstance(pos, tp.Tensor) else None
+        pos_scalar = 0 if pos_tensor is not None else int(pos)
+
+        tp._C._cuda_rms_qkv_rope_kv_scatter_gemv(
+            x, norm1_w, w_qkv, cos, sin, k_cache, v_cache,
+            sharded_sq_in, pos_tensor, q_buf,
+            c.num_q_heads, c.num_kv_heads, c.head_dim,
+            pos_scalar, c.eps, True,
+        )
+        tp._C._cuda_gqa_decode_attention(
+            q_buf, k_cache, v_cache, pos_tensor, attn_buf,
+            c.num_q_heads, c.num_kv_heads, c.head_dim,
+            pos_scalar, self.sm_scale,
+        )
+        tp._C._cuda_gemv_residual_norm_stats(
+            attn_buf, w_o, x, x_mid, sq_mid, True
+        )
+        tp._C._cuda_rms_gate_up_swiglu_gemv(
+            x_mid, norm2_w, w_gu, sq_mid, mlp_h, c.eps, True
+        )
+        y, sq = tp._C._cuda_gemv_residual_norm_stats(
+            mlp_h, w_dn, x_mid, out, sq_out, emit_sharded_sq
+        )
+        return (y, sq) if emit_sharded_sq else y
+
+
 __all__ = [
     "PersistentDecodeTransformerLayer",
+    "ShardedDecodeTransformerLayer",
     "TransformerLayerConfig",
 ]

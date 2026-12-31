@@ -865,6 +865,95 @@ void init_ops(py::module_& m) {
           "logits"_a, "target"_a, "maxes"_a, "sums"_a, "grad_out"_a,
           "ignore_index"_a = -100);
 
+    // Layer 0 native CUDA sharded-norm multi-CTA decode GEMV primitives.
+    m.def("_cuda_rms_gate_up_swiglu_gemv",
+          [](const Tensor& x, std::optional<Tensor> rms_w, const Tensor& w_gu,
+             std::optional<Tensor> sharded_sq, std::optional<Tensor> out,
+             double eps, bool has_rms) {
+              auto key = tensorplay::computeDispatchKey(x.device());
+              return tensorplay::DispatchStub<
+                  Tensor, const Tensor&, const std::optional<Tensor>&,
+                  const Tensor&, const std::optional<Tensor>&,
+                  const std::optional<Tensor>&, double, bool>::call(
+                  "_cuda_rms_gate_up_swiglu_gemv", key, x, rms_w, w_gu,
+                  sharded_sq, out, eps, has_rms);
+          },
+          "x"_a, "rms_w"_a, "w_gu"_a, "sharded_sq"_a = py::none(),
+          "out"_a = py::none(), "eps"_a = 1e-6, "has_rms"_a = true);
+
+    m.def("_cuda_gemv_residual_norm_stats",
+          [](const Tensor& x, const Tensor& w, std::optional<Tensor> residual,
+             std::optional<Tensor> out, std::optional<Tensor> sharded_sq,
+             bool emit_sharded_sq) {
+              auto key = tensorplay::computeDispatchKey(x.device());
+              return tensorplay::DispatchStub<
+                  std::tuple<Tensor, Tensor>, const Tensor&, const Tensor&,
+                  const std::optional<Tensor>&, const std::optional<Tensor>&,
+                  const std::optional<Tensor>&, bool>::call(
+                  "_cuda_gemv_residual_norm_stats", key, x, w, residual, out,
+                  sharded_sq, emit_sharded_sq);
+          },
+          "x"_a, "w"_a, "residual"_a = py::none(), "out"_a = py::none(),
+          "sharded_sq"_a = py::none(), "emit_sharded_sq"_a = true);
+
+    m.def("_cuda_rms_proj_gemv",
+          [](const Tensor& x, std::optional<Tensor> rms_w, const Tensor& w,
+             std::optional<Tensor> sharded_sq, std::optional<Tensor> out,
+             double eps, bool has_rms) {
+              auto key = tensorplay::computeDispatchKey(x.device());
+              return tensorplay::DispatchStub<
+                  Tensor, const Tensor&, const std::optional<Tensor>&,
+                  const Tensor&, const std::optional<Tensor>&,
+                  const std::optional<Tensor>&, double, bool>::call(
+                  "_cuda_rms_proj_gemv", key, x, rms_w, w, sharded_sq, out, eps,
+                  has_rms);
+          },
+          "x"_a, "rms_w"_a, "w"_a, "sharded_sq"_a = py::none(),
+          "out"_a = py::none(), "eps"_a = 1e-6, "has_rms"_a = true);
+
+    m.def("_cuda_rms_qkv_rope_kv_scatter_gemv",
+          [](const Tensor& x, std::optional<Tensor> rms_w, const Tensor& w_qkv,
+             const Tensor& cos_table, const Tensor& sin_table, Tensor k_cache,
+             Tensor v_cache, std::optional<Tensor> sharded_sq,
+             std::optional<Tensor> pos_tensor, std::optional<Tensor> q_out,
+             int64_t num_q_heads, int64_t num_kv_heads, int64_t head_dim,
+             int64_t pos_scalar, double eps, bool has_rms) {
+              auto key = tensorplay::computeDispatchKey(x.device());
+              return tensorplay::DispatchStub<
+                  Tensor, const Tensor&, const std::optional<Tensor>&,
+                  const Tensor&, const Tensor&, const Tensor&, Tensor, Tensor,
+                  const std::optional<Tensor>&, const std::optional<Tensor>&,
+                  const std::optional<Tensor>&, int64_t, int64_t, int64_t,
+                  int64_t, double, bool>::call(
+                  "_cuda_rms_qkv_rope_kv_scatter_gemv", key, x, rms_w, w_qkv,
+                  cos_table, sin_table, k_cache, v_cache, sharded_sq,
+                  pos_tensor, q_out, num_q_heads, num_kv_heads, head_dim,
+                  pos_scalar, eps, has_rms);
+          },
+          "x"_a, "rms_w"_a, "w_qkv"_a, "cos_table"_a, "sin_table"_a,
+          "k_cache"_a, "v_cache"_a, "sharded_sq"_a = py::none(),
+          "pos_tensor"_a = py::none(), "q_out"_a = py::none(),
+          "num_q_heads"_a, "num_kv_heads"_a, "head_dim"_a,
+          "pos_scalar"_a = 0, "eps"_a = 1e-6, "has_rms"_a = true);
+
+    m.def("_cuda_gqa_decode_attention",
+          [](const Tensor& q, const Tensor& k_cache, const Tensor& v_cache,
+             std::optional<Tensor> pos_tensor, std::optional<Tensor> out,
+             int64_t num_q_heads, int64_t num_kv_heads, int64_t head_dim,
+             int64_t pos_scalar, double sm_scale) {
+              auto key = tensorplay::computeDispatchKey(q.device());
+              return tensorplay::DispatchStub<
+                  Tensor, const Tensor&, const Tensor&, const Tensor&,
+                  const std::optional<Tensor>&, const std::optional<Tensor>&,
+                  int64_t, int64_t, int64_t, int64_t, double>::call(
+                  "_cuda_gqa_decode_attention", key, q, k_cache, v_cache,
+                  pos_tensor, out, num_q_heads, num_kv_heads, head_dim,
+                  pos_scalar, sm_scale);
+          },
+          "q"_a, "k_cache"_a, "v_cache"_a, "pos_tensor"_a = py::none(),
+          "out"_a = py::none(), "num_q_heads"_a, "num_kv_heads"_a,
+          "head_dim"_a, "pos_scalar"_a = 0, "sm_scale"_a = 1.0);
+
     // Layer 0 native CPU serving primitives (fused_add_rms_norm, SwiGLU, NeoX
     // RoPE + KV cache scatter, paged decode attention, varlen paged prefill).
     m.def("_cpu_fused_add_rms_norm",
