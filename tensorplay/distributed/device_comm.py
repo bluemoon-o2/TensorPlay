@@ -33,21 +33,30 @@ def _try_import_triton():
         return None, None
 
 
-_TRITON, _TL = _try_import_triton()
+_TRITON_PROBED = False
+_TRITON = None
+_TL = None
 _TRITON_PUT_SIGNAL_KERNEL = None
 _TRITON_FUSED_MM_PUT_KERNEL_LOWP = None
 _TRITON_FUSED_MM_PUT_KERNEL_FP32 = None
 _CUDART_LIB = None
 
 
+def _ensure_triton():
+    """Import Triton lazily on first GPU device-comm use (keeps import-time clean)."""
+    global _TRITON_PROBED, _TRITON, _TL
+    if not _TRITON_PROBED:
+        _TRITON, _TL = _try_import_triton()
+        _TRITON_PROBED = True
+    return _TRITON, _TL
+
+
 def is_triton_device_comm_available() -> bool:
     """Return True when Triton GPU-initiated device-comm kernels can run."""
-    return (
-        _TRITON is not None
-        and _TL is not None
-        and hasattr(tp, "cuda")
-        and tp.cuda.is_available()
-    )
+    if not (hasattr(tp, "cuda") and tp.cuda.is_available()):
+        return False
+    triton, tl = _ensure_triton()
+    return triton is not None and tl is not None
 
 
 # ---------------------------------------------------------------------------
@@ -138,9 +147,9 @@ def _get_triton_put_signal_kernel():
     global _TRITON_PUT_SIGNAL_KERNEL
     if _TRITON_PUT_SIGNAL_KERNEL is not None:
         return _TRITON_PUT_SIGNAL_KERNEL
-    if _TRITON is None or _TL is None:
+    triton, tl = _ensure_triton()
+    if triton is None or tl is None:
         raise RuntimeError("Triton is required for GPU-initiated put+signal kernels")
-    triton, tl = _TRITON, _TL
 
     @triton.jit
     def _tp_device_put_signal_kernel(
@@ -170,9 +179,9 @@ def _get_triton_fused_mm_put_kernel_lowp():
     global _TRITON_FUSED_MM_PUT_KERNEL_LOWP
     if _TRITON_FUSED_MM_PUT_KERNEL_LOWP is not None:
         return _TRITON_FUSED_MM_PUT_KERNEL_LOWP
-    if _TRITON is None or _TL is None:
+    triton, tl = _ensure_triton()
+    if triton is None or tl is None:
         raise RuntimeError("Triton is required for fused matmul+put kernels")
-    triton, tl = _TRITON, _TL
 
     @triton.autotune(
         configs=[
@@ -267,9 +276,9 @@ def _get_triton_fused_mm_put_kernel_fp32():
     global _TRITON_FUSED_MM_PUT_KERNEL_FP32
     if _TRITON_FUSED_MM_PUT_KERNEL_FP32 is not None:
         return _TRITON_FUSED_MM_PUT_KERNEL_FP32
-    if _TRITON is None or _TL is None:
+    triton, tl = _ensure_triton()
+    if triton is None or tl is None:
         raise RuntimeError("Triton is required for fused matmul+put kernels")
-    triton, tl = _TRITON, _TL
 
     @triton.jit
     def _tp_fused_mm_put_fp32_kernel(
