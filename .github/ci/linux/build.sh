@@ -25,10 +25,8 @@ if [[ -d "${HOME}/.local/bin" ]]; then
   export PATH="${HOME}/.local/bin:${PATH}"
 fi
 
-# Start one cache server before Ninja launches parallel compiler
-# clients; the script retries transient startup failures instead of
-# aborting the build.
-bash "${SCRIPTPATH}/../../scripts/warm_sccache.sh"
+# Verify ccache + ccache-storage-s3 and zero per-job stats before Ninja fans out.
+bash "${SCRIPTPATH}/../../scripts/warm_ccache.sh"
 
 cd "${REPO_ROOT}"
 if [[ "${1:-}" == "shard" ]]; then

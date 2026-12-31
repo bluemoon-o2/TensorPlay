@@ -137,10 +137,10 @@ def main() -> None:
     # lane. ccache only supports the nvcc driver experimentally and every
     # .cu request misses, so a mixed fleet would make lane behavior depend
     # on the launcher; removing ccache keeps the selection deterministic
-    # Install the selected S3 compiler cache launcher (sccache or ccache +
-    # ccache-storage-s3). Remove any preinstalled distro ccache first so the
-    # launcher choice is unambiguous and ccache lanes always get 4.14+ (CRSH).
-    cache_backend = os.environ.get("TP_CACHE_BACKEND", "sccache").strip() or "sccache"
+    # Install ccache 4.14+ and ccache-storage-s3 side-by-side so every Linux
+    # lane (CPU, CUDA, ROCm, DCU) shares the object-store compiler cache.
+    # Remove any older distro ccache first so CRSH storage helpers are always
+    # supported.
     apt_prefix = [] if os.geteuid() == 0 else ["sudo"]
     install_dir = (
         Path("/usr/local/bin")
@@ -150,122 +150,84 @@ def main() -> None:
     install_dir.mkdir(parents=True, exist_ok=True)
     machine = platform.machine()
 
-    if cache_backend == "ccache":
-        ccache_version = "4.14.4"
-        helper_version = "0.1.0"
-        ccache_arch = {
-            "x86_64": "linux-x86_64-musl-static",
-            "aarch64": "linux-aarch64-musl-static",
-        }.get(machine)
-        helper_arch = {
-            "x86_64": "linux-amd64",
-            "aarch64": "linux-arm64",
-        }.get(machine)
-        if ccache_arch is None or helper_arch is None:
-            sys.exit(f"no ccache/helper tarball mapping for {machine}")
+    ccache_version = "4.14.4"
+    helper_version = "0.1.0"
+    ccache_arch = {
+        "x86_64": "linux-x86_64-musl-static",
+        "aarch64": "linux-aarch64-musl-static",
+    }.get(machine)
+    helper_arch = {
+        "x86_64": "linux-amd64",
+        "aarch64": "linux-arm64",
+    }.get(machine)
+    if ccache_arch is None or helper_arch is None:
+        sys.exit(f"no ccache/helper tarball mapping for {machine}")
 
-        existing_ccache = shutil.which("ccache")
-        if existing_ccache and not str(Path(existing_ccache).resolve()).startswith(str(install_dir.resolve())):
-            subprocess.run(
-                apt_prefix + ["apt-get", "remove", "-y", "-qq", "ccache"],
-                check=False,
-            )
+    existing_ccache = shutil.which("ccache")
+    if existing_ccache and not str(Path(existing_ccache).resolve()).startswith(str(install_dir.resolve())):
+        subprocess.run(
+            apt_prefix + ["apt-get", "remove", "-y", "-qq", "ccache"],
+            check=False,
+        )
 
-        ccache_bin = install_dir / "ccache"
-        need_ccache = True
-        if ccache_bin.is_file():
-            ver_out = subprocess.run(
-                [str(ccache_bin), "--version"],
-                capture_output=True,
-                text=True,
-                check=False,
-            ).stdout
-            if f"ccache version {ccache_version}" in ver_out:
-                need_ccache = False
-        if need_ccache:
-            workdir = Path("ccache-extract")
-            shutil.rmtree(workdir, ignore_errors=True)
-            workdir.mkdir(exist_ok=True)
-            tarball = workdir / "ccache.tar.gz"
-            url = (
-                "https://github.com/ccache/ccache/releases/download/"
-                f"v{ccache_version}/ccache-{ccache_version}-{ccache_arch}.tar.gz"
-            )
-            download_file(url, tarball)
-            with tarfile.open(tarball) as archive:
-                archive.extractall(workdir)
-            payload = next((p for p in workdir.rglob("ccache") if p.is_file()), None)
-            if payload is None or not payload.is_file():
-                sys.exit("ccache extraction did not produce ccache binary")
-            retry(["install", "-m", "0755", str(payload), str(ccache_bin)])
-            shutil.rmtree(workdir, ignore_errors=True)
+    ccache_bin = install_dir / "ccache"
+    need_ccache = True
+    if ccache_bin.is_file():
+        ver_out = subprocess.run(
+            [str(ccache_bin), "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+        if f"ccache version {ccache_version}" in ver_out:
+            need_ccache = False
+    if need_ccache:
+        workdir = Path("ccache-extract")
+        shutil.rmtree(workdir, ignore_errors=True)
+        workdir.mkdir(exist_ok=True)
+        tarball = workdir / "ccache.tar.gz"
+        url = (
+            "https://github.com/ccache/ccache/releases/download/"
+            f"v{ccache_version}/ccache-{ccache_version}-{ccache_arch}.tar.gz"
+        )
+        download_file(url, tarball)
+        with tarfile.open(tarball) as archive:
+            archive.extractall(workdir)
+        payload = next((p for p in workdir.rglob("ccache") if p.is_file()), None)
+        if payload is None:
+            sys.exit("ccache extraction did not produce ccache binary")
+        retry(["install", "-m", "0755", str(payload), str(ccache_bin)])
+        shutil.rmtree(workdir, ignore_errors=True)
 
-        helper_bin = install_dir / "ccache-storage-s3"
-        need_helper = True
-        if helper_bin.is_file():
-            ver_out = subprocess.run(
-                [str(helper_bin), "--version"],
-                capture_output=True,
-                text=True,
-                check=False,
-            ).stdout
-            if f"ccache-storage-s3 {helper_version}" in ver_out:
-                need_helper = False
-        if need_helper:
-            workdir = Path("ccache-storage-s3-extract")
-            shutil.rmtree(workdir, ignore_errors=True)
-            workdir.mkdir(exist_ok=True)
-            tarball = workdir / "ccache-storage-s3.tar.gz"
-            url = (
-                "https://github.com/bluemoon-o2/ccache-storage-s3/releases/download/"
-                f"v{helper_version}/ccache-storage-s3-{helper_version}-{helper_arch}.tar.gz"
-            )
-            download_file(url, tarball)
-            with tarfile.open(tarball) as archive:
-                archive.extractall(workdir)
-            payload = next((p for p in workdir.rglob("ccache-storage-s3") if p.is_file()), None)
-            if payload is None or not payload.is_file():
-                sys.exit("ccache-storage-s3 extraction did not produce binary")
-            retry(["install", "-m", "0755", str(payload), str(helper_bin)])
-            shutil.rmtree(workdir, ignore_errors=True)
-        print(f"ccache v{ccache_version} + ccache-storage-s3 v{helper_version} ready in {install_dir}")
-    else:
-        if shutil.which("ccache") is not None:
-            subprocess.run(
-                apt_prefix + ["apt-get", "remove", "-y", "-qq", "ccache"],
-                check=False,
-            )
-        if shutil.which("ccache") is not None:
-            sys.exit("ccache is still on PATH; the launcher choice would be ambiguous")
-
-        sccache_arch = {
-            "x86_64": "x86_64-unknown-linux-musl",
-            "aarch64": "aarch64-unknown-linux-musl",
-        }.get(machine)
-        if sccache_arch is None:
-            sys.exit(f"no sccache tarball mapping for {machine}")
-        found = shutil.which("sccache")
-        if found is None:
-            sccache_bin = install_dir / "sccache"
-            if not sccache_bin.exists():
-                version = "0.23.0"
-                workdir = Path("sccache-extract")
-                workdir.mkdir(exist_ok=True)
-                tarball = workdir / "sccache.tar.gz"
-                url = (
-                    "https://github.com/mozilla/sccache/releases/download/"
-                    f"v{version}/sccache-v{version}-{sccache_arch}.tar.gz"
-                )
-                download_file(url, tarball)
-                with tarfile.open(tarball) as archive:
-                    archive.extractall(workdir)
-                payload = (
-                    workdir / f"sccache-v{version}-{sccache_arch}" / "sccache"
-                )
-                if not payload.is_file():
-                    sys.exit(f"sccache extraction did not produce {payload}")
-                retry(["install", "-m", "0755", str(payload), str(sccache_bin)])
-                shutil.rmtree(workdir, ignore_errors=True)
+    helper_bin = install_dir / "ccache-storage-s3"
+    need_helper = True
+    if helper_bin.is_file():
+        ver_out = subprocess.run(
+            [str(helper_bin), "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+        if f"ccache-storage-s3 {helper_version}" in ver_out:
+            need_helper = False
+    if need_helper:
+        workdir = Path("ccache-storage-s3-extract")
+        shutil.rmtree(workdir, ignore_errors=True)
+        workdir.mkdir(exist_ok=True)
+        tarball = workdir / "ccache-storage-s3.tar.gz"
+        url = (
+            "https://github.com/bluemoon-o2/ccache-storage-s3/releases/download/"
+            f"v{helper_version}/ccache-storage-s3-{helper_version}-{helper_arch}.tar.gz"
+        )
+        download_file(url, tarball)
+        with tarfile.open(tarball) as archive:
+            archive.extractall(workdir)
+        payload = next((p for p in workdir.rglob("ccache-storage-s3") if p.is_file()), None)
+        if payload is None:
+            sys.exit("ccache-storage-s3 extraction did not produce binary")
+        retry(["install", "-m", "0755", str(payload), str(helper_bin)])
+        shutil.rmtree(workdir, ignore_errors=True)
+    print(f"ccache v{ccache_version} + ccache-storage-s3 v{helper_version} ready in {install_dir}")
 
     if platform.machine() == "aarch64" or os.environ.get("GPU_ARCH_TYPE", "cpu") == "rocm":
         # Redirection is shell syntax and must not leak into argv: an arg

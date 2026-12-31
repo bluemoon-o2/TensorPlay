@@ -48,8 +48,6 @@ CUDA_CUDNN_PACKAGES = {
 
 
 LIBUV_URL = "https://s3.amazonaws.com/ossci-windows/libuv-1.40.0-h8ffe710_0.tar.bz2"
-# Mozilla's prebuilt release; the same channel the build ecosystems use.
-SCCACHE_URL = "https://github.com/mozilla/sccache/releases/download/v0.23.0/sccache-v0.23.0-x86_64-pc-windows-msvc.zip"
 CCACHE_URL = "https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-windows-x86_64.zip"
 CCACHE_STORAGE_S3_URL = "https://github.com/bluemoon-o2/ccache-storage-s3/releases/download/v0.1.0/ccache-storage-s3-0.1.0-windows-amd64.zip"
 
@@ -169,32 +167,6 @@ def install_libuv(workdir: Path, python_prefix: Path) -> Path:
     return libuv_root
 
 
-def install_sccache(workdir: Path) -> dict[str, str]:
-    """Unpack sccache into a private directory and put it on PATH.
-
-    Returns the env diff for --env-out. CMake's USE_SCCACHE block wires the
-    compiler launchers through this binary; sccache itself keeps its cache
-    in SCCACHE_DIR (pinned by the workflow).
-    """
-    sccache_dir = workdir / "sccache-bin"
-    sccache_dir.mkdir(parents=True, exist_ok=True)
-    archive = workdir / "sccache.zip"
-    download(SCCACHE_URL, archive)
-    # 7-Zip is preinstalled on the Windows CI runners.
-    subprocess.run(
-        ["7z", "x", "-aoa", str(archive), f"-o{sccache_dir}"], check=True
-    )
-    sccache_exe = sccache_dir / "sccache.exe"
-    if not sccache_exe.is_file():
-        # The archive nests the payload under a versioned top-level folder.
-        for candidate in sccache_dir.rglob("sccache.exe"):
-            candidate.replace(sccache_exe)
-            break
-    if not sccache_exe.is_file():
-        sys.exit(f"sccache extraction did not produce {sccache_exe}")
-    return {"PATH": f"{sccache_dir};{os.environ.get('PATH', '')}"}
-
-
 def install_ccache(workdir: Path) -> dict[str, str]:
     """Unpack ccache + ccache-storage-s3 side-by-side and put them on PATH.
 
@@ -239,11 +211,7 @@ def main() -> None:
     install_cuda_runtime()
 
     env_out: dict[str, str] = {}
-    cache_backend = os.environ.get("TP_CACHE_BACKEND", "sccache").strip() or "sccache"
-    if cache_backend == "ccache":
-        env_out.update(install_ccache(Path(__file__).resolve().parent))
-    else:
-        env_out.update(install_sccache(Path(__file__).resolve().parent))
+    env_out.update(install_ccache(Path(__file__).resolve().parent))
 
     libuv_root = install_libuv(Path(__file__).resolve().parent, Path(sys.prefix))
 

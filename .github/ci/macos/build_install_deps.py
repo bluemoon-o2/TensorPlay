@@ -65,40 +65,47 @@ def main() -> None:
     os.chdir(args.package_dir)
     pip_install("-q", *BUILD_PACKAGES)
 
-    # Only stage sccache when a remote S3 cache bucket is configured; local and
-    # snapshot builds use ccache instead (preserves depfiles and caches ObjC++).
-    use_s3_cache = os.environ.get("TP_S3_CACHE") == "1" or bool(
-        os.environ.get("SCCACHE_BUCKET")
-    )
-    if use_s3_cache:
+    # Stage ccache 4.14+ and ccache-storage-s3 side-by-side when a remote S3
+    # cache bucket is configured so macOS arm64 shares the same object-store
+    # compiler cache as Linux and Windows (and caches ObjC++ .mm TUs too).
+    if os.environ.get("TP_S3_CACHE") == "1":
         machine = platform.machine()
         if machine != "arm64":
             sys.exit(f"macOS build supports Apple Silicon (arm64) only, got {machine}")
-        sccache_arch = "aarch64-apple-darwin"
-        version = "0.23.0"
+        ccache_version = "4.14.4"
+        helper_version = "0.1.0"
         install_dir = (
-            Path(args.package_dir) / ".github" / "ci" / "macos" / "sccache-bin"
+            Path(args.package_dir) / ".github" / "ci" / "macos" / "ccache-bin"
         )
         install_dir.mkdir(parents=True, exist_ok=True)
-        sccache_bin = install_dir / "sccache"
-        if not sccache_bin.exists():
-            workdir = Path("sccache-extract")
-            workdir.mkdir(exist_ok=True)
-            tarball = workdir / "sccache.tar.gz"
-            url = (
-                "https://github.com/mozilla/sccache/releases/download/"
-                f"v{version}/sccache-v{version}-{sccache_arch}.tar.gz"
-            )
-            urllib.request.urlretrieve(url, tarball)
-            with tarfile.open(tarball) as archive:
-                archive.extractall(workdir)
-            payload = workdir / f"sccache-v{version}-{sccache_arch}" / "sccache"
-            if not payload.is_file():
-                sys.exit(f"sccache extraction did not produce {payload}")
-            sccache_bin.write_bytes(payload.read_bytes())
-            sccache_bin.chmod(0o755)
-            shutil.rmtree(workdir, ignore_errors=True)
-        print(f"sccache pinned to v{version} at {sccache_bin}")
+        for url, bin_name in (
+            (
+                "https://github.com/ccache/ccache/releases/download/"
+                f"v{ccache_version}/ccache-{ccache_version}-darwin.tar.gz",
+                "ccache",
+            ),
+            (
+                "https://github.com/bluemoon-o2/ccache-storage-s3/releases/download/"
+                f"v{helper_version}/ccache-storage-s3-{helper_version}-darwin-arm64.tar.gz",
+                "ccache-storage-s3",
+            ),
+        ):
+            target = install_dir / bin_name
+            if not target.is_file():
+                workdir = Path(f"{bin_name}-extract")
+                shutil.rmtree(workdir, ignore_errors=True)
+                workdir.mkdir(exist_ok=True)
+                tarball = workdir / f"{bin_name}.tar.gz"
+                urllib.request.urlretrieve(url, tarball)
+                with tarfile.open(tarball) as archive:
+                    archive.extractall(workdir)
+                payload = next((p for p in workdir.rglob(bin_name) if p.is_file()), None)
+                if payload is None:
+                    sys.exit(f"{bin_name} extraction did not produce binary")
+                target.write_bytes(payload.read_bytes())
+                target.chmod(0o755)
+                shutil.rmtree(workdir, ignore_errors=True)
+        print(f"ccache v{ccache_version} + ccache-storage-s3 v{helper_version} pinned at {install_dir}")
 
     # OpenMP is optional on Apple Silicon: prefer OMP_PREFIX / ~/.local/llvm-openmp
     # / /opt/llvm-openmp when staged, and otherwise build cleanly with p10's

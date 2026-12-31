@@ -9,7 +9,7 @@ ROCm 10.2 (`rocm102`), Hygon DCU DTK 26.10 (`dtk2610`), OIDC Trusted Publishing,
 - `actions/` — Reusable Composite Actions keeping workflows modular and DRY:
   - `setup-cuda/` — Preinstalled toolkit detection, `jimver/cuda-toolkit` install, and cuDNN/NCCL runtime setup
   - `setup-dcu/` — DTK 26.10 tarball download, checksum verification, caching, and runtime library preload setup
-  - `setup-sccache/` — Mandatory object-storage `sccache` configuration
+  - `setup-ccache/` — Mandatory object-storage `ccache` + `ccache-storage-s3` configuration
   - `resolve-version/` — PEP 440 version resolution for release tags, RCs, and nightlies
   - `run-benchmarks/` — CPU (`x86_64` / `arm64`), Apple MPS (operator + optional Next-Gen E2E), and CUDA operator/Layer-0 benchmarks, self-tests, and two-run regression floors
   - `publish-bench-data/` — Merge benchmark artifacts into multi-arch `bench-data` snapshots with atomic compare-and-swap (`--force-with-lease`) retry
@@ -20,7 +20,7 @@ ROCm 10.2 (`rocm102`), Hygon DCU DTK 26.10 (`dtk2610`), OIDC Trusted Publishing,
   - `dcu-variants.json` — Active Hygon DCU release variant (`dtk2610` / DTK `26.10`, `gfx928;gfx936;gfx938`)
   - `labels.yml`, `labeler.yml` — Repository labels and PR auto-labeling rules
 - `ci/{linux,macos,windows}/` — Per-platform build, dependency (`uv`-accelerated), sharded prewarm, and wheel packaging scripts
-- `scripts/` — Shared release helpers (`filter_published_wheels.py`, `nightly_version.py`, `prune_superseded_wheels.py`, `restore-vendored-deps.sh`, `warm_sccache.sh`)
+- `scripts/` — Shared release helpers (`filter_published_wheels.py`, `nightly_version.py`, `prune_superseded_wheels.py`, `restore-vendored-deps.sh`, `warm_ccache.sh`)
 - `workflows/` — Flat GitHub Actions entrypoints grouped by role:
   - **Core engine**: `_binary-build-test.yml`, `_prewarm-shards.yml`, `auto-retry-timeout.yml`
   - **Code & PR gates**: `pull.yml`, `trunk.yml`, `lint.yml`

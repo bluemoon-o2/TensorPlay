@@ -378,14 +378,6 @@ on:
         description: >-
           TENSORPLAY_BUILD_NUMBER for the nightly channel. Values greater than
           1 append a .post<N> suffix, allowing a same-day republish.
-      cache_backend:
-        required: false
-        type: string
-        default: ""
-        description: >-
-          Compiler cache backend ('ccache' or 'sccache'). Empty auto-selects
-          'ccache' (with ccache-storage-s3) on CUDA lanes to cache full .cu
-          compiles in direct mode, and 'sccache' on all other lanes.
 
 jobs:
   build:
@@ -478,7 +470,6 @@ jobs:
             $env:pythonLocation,
             "C:\hostedtoolcache",
             "C:\Program Files\NVIDIA GPU Computing Toolkit",
-            (Join-Path $env:LOCALAPPDATA "Mozilla\sccache"),
             (Join-Path $env:LOCALAPPDATA "ccache")
           ) | Where-Object { $_ } | Select-Object -Unique
           foreach ($p in $paths) {
@@ -531,15 +522,13 @@ jobs:
         shell: bash
         run: bash .github/scripts/restore-vendored-deps.sh
 
-      # Compiler cache lives outside the checkout. CUDA lanes default to
-      # ccache 4.14+ with ccache-storage-s3 (direct mode caches the full
-      # .cu -> .cu.obj artifact in one S3 object, avoiding sccache's uncached
-      # nvcc --dryrun + preprocess + fatbinary overhead). Other lanes keep
-      # sccache. Set cache_backend='sccache' to force fallback on any lane.
+      # Every lane builds through ccache 4.14+ with ccache-storage-s3 backed by
+      # the shared object store (direct mode caches full C/C++/ObjC++/CUDA/HIP
+      # compiles in a single S3 object). A missing secret is a configuration
+      # error, not permission to compile without a cache.
       - name: Configure S3 compiler cache
-        uses: ./.github/actions/setup-sccache
+        uses: ./.github/actions/setup-ccache
         with:
-          backend: ${{ inputs.cache_backend != '' && inputs.cache_backend || (inputs.cuda != 'cpu' && 'ccache' || 'sccache') }}
           s3-cache: ${{ inputs.s3_cache }}
           bucket: ${{ secrets.S3_CACHE_BUCKET }}
           endpoint: ${{ secrets.S3_CACHE_ENDPOINT }}
@@ -670,7 +659,6 @@ jobs:
           FLASH_ATTENTION_MAX_JOBS: ${{ inputs.cuda != 'cpu' && (contains(runner.name, 'tensorplay-runner-48c') && '8' || contains(runner.name, 'tensorplay-runner') && '3' || '2') || '' }}
           TP_CUDA_COMPILE_JOBS: ${{ inputs.cuda != 'cpu' && contains(runner.name, 'tensorplay-runner-48c') && '6' || '' }}
           CCACHE_MAXSIZE: 2G
-          SCCACHE_CACHE_SIZE: 20G
         run: |
           # Leave the driving shell and I/O a core of headroom; fat device
           # compiles push memory hard at full parallelism. macOS has no
@@ -688,12 +676,11 @@ jobs:
             ncpu="$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 4)"
             export MAX_JOBS=$(( ncpu > 1 ? ncpu - 1 : 1 ))
           fi
-          # sccache keys hash the absolute paths in compiler arguments and
-          # preprocessed source. The checkout, the runner temp dir (the
-          # Linux build venv) and the interpreter prefix (the pip-installed
-          # cuDNN headers on Windows) sit at different roots across runners
-          # and Python versions, so strip them and let lanes share entries.
-          # The build scripts restart the server, which reads this at start.
+          # ccache keys hash absolute paths in compiler arguments and headers.
+          # The checkout, the runner temp dir (the Linux build venv) and the
+          # interpreter prefix (the pip-installed cuDNN headers on Windows) sit
+          # at different roots across runners and Python versions, so rewrite
+          # them to relative paths and let lanes share cache entries.
           basedirs=("$GITHUB_WORKSPACE" "$RUNNER_TEMP")
           if [[ -n "${CUDA_PATH:-}" ]]; then
             basedirs+=("$CUDA_PATH")
@@ -708,11 +695,9 @@ jobs:
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             sep=';'
           fi
-          SCCACHE_BASEDIRS="$(IFS="$sep"; echo "${basedirs[*]}")"
-          export SCCACHE_BASEDIRS
-          CCACHE_BASEDIR="$SCCACHE_BASEDIRS"
+          CCACHE_BASEDIR="$(IFS="$sep"; echo "${basedirs[*]}")"
           export CCACHE_BASEDIR
-          echo "SCCACHE_BASEDIRS=$SCCACHE_BASEDIRS"
+          echo "CCACHE_BASEDIR=$CCACHE_BASEDIR"
           case "$RUNNER_OS" in
             Linux)
               if [[ "${{ inputs.prewarm_only }}" == "true" ]]; then
@@ -779,32 +764,21 @@ jobs:
         if: always()
         shell: bash
         run: |
-          if [[ "${TP_CACHE_BACKEND:-sccache}" == "ccache" ]]; then
-            if [[ -d "$HOME/.local/bin" ]]; then
-              export PATH="$HOME/.local/bin:$PATH"
-            fi
-            if command -v ccache >/dev/null 2>&1; then
-              ccache --show-stats --verbose || true
-            elif [[ "$RUNNER_OS" == "Windows" ]] &&
-                 [[ -f .github/ci/windows/ccache-bin/ccache.exe ]]; then
-              .github/ci/windows/ccache-bin/ccache.exe --show-stats --verbose || true
-            fi
-            if [[ -n "${CRSH_LOGFILE:-}" && -s "$CRSH_LOGFILE" ]]; then
-              echo "--- ccache-storage-s3 log (tail -n 40) ---"
-              tail -n 40 "$CRSH_LOGFILE" || true
-            fi
-          else
-            if command -v sccache >/dev/null 2>&1; then
-              sccache --show-stats || true
-            fi
-            if [[ "$RUNNER_OS" == "Windows" ]] &&
-               [[ -f .github/ci/windows/sccache-bin/sccache.exe ]]; then
-              .github/ci/windows/sccache-bin/sccache.exe --show-stats || true
-            fi
-            if [[ -n "${SCCACHE_ERROR_LOG:-}" && -s "$SCCACHE_ERROR_LOG" ]]; then
-              echo "--- sccache error log (tail -n 40) ---"
-              tail -n 40 "$SCCACHE_ERROR_LOG" || true
-            fi
+          if [[ -d "$HOME/.local/bin" ]]; then
+            export PATH="$HOME/.local/bin:$PATH"
+          fi
+          if [[ "$RUNNER_OS" == "macOS" && -d .github/ci/macos/ccache-bin ]]; then
+            export PATH="$PWD/.github/ci/macos/ccache-bin:$PATH"
+          fi
+          if command -v ccache >/dev/null 2>&1; then
+            ccache --show-stats --verbose || true
+          elif [[ "$RUNNER_OS" == "Windows" ]] &&
+               [[ -f .github/ci/windows/ccache-bin/ccache.exe ]]; then
+            .github/ci/windows/ccache-bin/ccache.exe --show-stats --verbose || true
+          fi
+          if [[ -n "${CRSH_LOGFILE:-}" && -s "$CRSH_LOGFILE" ]]; then
+            echo "--- ccache-storage-s3 log (tail -n 40) ---"
+            tail -n 40 "$CRSH_LOGFILE" || true
           fi
 
       - name: Save compiler cache

@@ -38,11 +38,10 @@ source "$ENV_FILE"
 
 python3 "${SCRIPTPATH}/build_install_deps.py" "${REPO_ROOT}"
 
-# Only warm sccache when a remote S3 cache bucket is active; local/snapshot
-# builds use ccache instead.
-if [[ "${TP_S3_CACHE:-0}" == "1" || -n "${SCCACHE_BUCKET:-}" ]]; then
-    export PATH="${REPO_ROOT}/.github/ci/macos/sccache-bin:${PATH}"
-    bash "${SCRIPTPATH}/../../scripts/warm_sccache.sh"
+# Put staged ccache + ccache-storage-s3 on PATH when a remote S3 cache bucket is active.
+if [[ "${TP_S3_CACHE:-0}" == "1" ]]; then
+    export PATH="${REPO_ROOT}/.github/ci/macos/ccache-bin:${PATH}"
+    bash "${SCRIPTPATH}/../../scripts/warm_ccache.sh"
 fi
 
 cd "${REPO_ROOT}"

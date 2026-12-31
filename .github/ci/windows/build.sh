@@ -39,10 +39,8 @@ python "$CI_DIR/build_install_deps.py" --env-out "$ENV_FILE"
 # shellcheck source=/dev/null
 source "$ENV_FILE"
 
-# Start one cache server before Ninja launches parallel compiler
-# clients; the script retries transient startup failures instead of
-# aborting the build.
-bash "$CI_DIR/../../scripts/warm_sccache.sh"
+# Verify ccache + ccache-storage-s3 and zero per-job stats before Ninja fans out.
+bash "$CI_DIR/../../scripts/warm_ccache.sh"
 
 cd "$REPO_ROOT"
 if [[ "${1:-dist}" == "shard" ]]; then

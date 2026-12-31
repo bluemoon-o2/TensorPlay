@@ -120,17 +120,14 @@ def main() -> None:
     if codec_prefix := find_codec_prefix():
         env_out["TP_CODEC_PREFIX"] = str(codec_prefix)
 
-    # Prefer ccache for local/snapshot builds (preserves depfiles and caches
-    # ObjC++ .mm TUs); keep sccache only when an S3 cache bucket is configured.
-    use_s3 = os.environ.get("TP_S3_CACHE") == "1" or bool(
-        os.environ.get("SCCACHE_BUCKET")
-    )
-    if not use_s3 and (
-        shutil.which("ccache")
+    # Enable ccache across both S3-backed CI and local/snapshot builds
+    # (preserves depfiles and caches ObjC++ .mm TUs).
+    if (
+        os.environ.get("TP_S3_CACHE") == "1"
+        or shutil.which("ccache")
         or (Path.home() / ".local" / "bin" / "ccache").is_file()
     ):
         env_out["USE_CCACHE"] = "ON"
-        env_out["USE_SCCACHE"] = "OFF"
 
     if args.env_out is not None:
         args.env_out.write_text("\n".join(shell_export_lines(env_out)) + "\n")

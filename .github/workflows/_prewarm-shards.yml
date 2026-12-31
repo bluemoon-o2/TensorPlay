@@ -1,6 +1,6 @@
 name: prewarm-shards
 
-# Reusable 6-shard sccache prewarm workflow shared by trunk, nightly, and
+# Reusable 6-shard ccache prewarm workflow shared by trunk, nightly, and
 # publish. Fans heavy multi-arch CUDA/ROCm/DCU compiles across 6 parallel runners
 # via _binary-build-test.yml (prewarm_only=true) so downstream wheel builds
 # reuse cached objects without hitting the 6-hour GitHub Actions job timeout.
@@ -109,10 +109,6 @@ on:
         required: false
         type: string
         default: ""
-      cache_backend:
-        required: false
-        type: string
-        default: ""
       fail_fast:
         required: false
         type: boolean
@@ -156,7 +152,6 @@ jobs:
       release_tag_name: ${{ inputs.release_tag_name }}
       max_jobs: ${{ inputs.max_jobs }}
       s3_cache: ${{ inputs.s3_cache }}
-      cache_backend: ${{ inputs.cache_backend }}
       upload_release: false
       save_cache: false
       prewarm_only: true
