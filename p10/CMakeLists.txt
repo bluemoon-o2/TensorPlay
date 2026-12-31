@@ -1853,13 +1853,13 @@ if(MSVC AND USE_CUDA)
     target_compile_definitions(p10_cuda PRIVATE "$<TARGET_PROPERTY:p10,COMPILE_DEFINITIONS>")
     target_compile_options(p10_cuda PRIVATE "$<TARGET_PROPERTY:p10,COMPILE_OPTIONS>")
 endif()
-# Whole-program optimization (/GL + lib.exe /LTCG) is what keeps the combined
-# p10 archive under lib.exe's 4 GiB COFF image ceiling on MSVC: /GL emits
-# compact intermediate objects instead of fully expanded code, and lib.exe
-# /LTCG folds them while archiving.  Without it the expanded p10 objects exceed
-# the COFF limit.  The object libraries are not archived, but keep IPO on them
-# too so their objects stay small and reuse the compiler cache.
-if(MSVC)
+# Whole-program optimization (/GL + lib.exe /LTCG) was originally used when all
+# of p10 lived in a single static archive to stay under lib.exe's 4 GiB COFF
+# ceiling. When lld-link is selected (TP_LLD_LINK_EXECUTABLE), disable /GL:
+# lld-link only links native COFF objects and rejects MSVC /GL CIL bitcode, and
+# p10 is already split across 4 static archives + OBJECT libraries so native
+# COFF links multi-threaded in seconds instead of 10-18 min of link.exe /LTCG.
+if(MSVC AND NOT TP_LLD_LINK_EXECUTABLE)
     include(CheckIPOSupported)
     check_ipo_supported(RESULT TP_MSVC_IPO_SUPPORTED LANGUAGES CXX)
     if(TP_MSVC_IPO_SUPPORTED)
