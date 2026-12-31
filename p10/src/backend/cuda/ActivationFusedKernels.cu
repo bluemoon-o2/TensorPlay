@@ -7,6 +7,7 @@
 #include "Dispatcher.h"
 #include "CUDARuntime.h"
 #include "CUDAContext.h"
+#include "StreamingAccess.cuh"
 #include "Exception.h"
 #include "CUDAComplex.cuh"
 #include "CUDALoops.cuh"
@@ -59,6 +60,19 @@ union PackedSpan {
     T element[16 / sizeof(T)];
 };
 
+template <typename Acc>
+__device__ __forceinline__ Acc fast_sigmoid(Acc x) {
+    if constexpr (std::is_same_v<Acc, float>) {
+#if defined(USE_ROCM)
+        return 1.0f / (1.0f + __expf(-x));
+#else
+        return __fdividef(1.0f, 1.0f + __expf(-x));
+#endif
+    } else {
+        return Acc(1) / (Acc(1) + ::exp(-x));
+    }
+}
+
 template <typename T, typename Acc>
 __global__ void fused_silu_mul_span_kernel(const T* __restrict__ gate,
                                            const T* __restrict__ up,
@@ -78,10 +92,9 @@ __global__ void fused_silu_mul_span_kernel(const T* __restrict__ gate,
         for (int i = 0; i < kWidth; ++i) {
             const Acc x = static_cast<Acc>(gate_span.element[i]);
             const Acc y = static_cast<Acc>(up_span.element[i]);
-            const Acc sigmoid = Acc(1) / (Acc(1) + ::exp(-x));
-            out_span.element[i] = static_cast<T>(x * sigmoid * y);
+            out_span.element[i] = static_cast<T>(x * fast_sigmoid(x) * y);
         }
-        reinterpret_cast<uint4*>(output)[span] = out_span.raw;
+        tp_stcs(reinterpret_cast<uint4*>(output) + span, out_span.raw);
     }
 }
 
@@ -93,8 +106,7 @@ __global__ void fused_silu_mul_kernel(const T* gate, const T* up, T* output,
     if (i >= n) return;
     const Acc x = static_cast<Acc>(gate[i]);
     const Acc y = static_cast<Acc>(up[i]);
-    const Acc sigmoid = Acc(1) / (Acc(1) + ::exp(-x));
-    output[i] = static_cast<T>(x * sigmoid * y);
+    output[i] = static_cast<T>(x * fast_sigmoid(x) * y);
 }
 
 // The packed layout keeps both branches in one row, so a span is two 16-byte
@@ -122,10 +134,9 @@ __global__ void fused_silu_and_mul_span_kernel(const T* __restrict__ input,
         for (int i = 0; i < kWidth; ++i) {
             const Acc x = static_cast<Acc>(gate_span.element[i]);
             const Acc y = static_cast<Acc>(up_span.element[i]);
-            const Acc sigmoid = Acc(1) / (Acc(1) + ::exp(-x));
-            out_span.element[i] = static_cast<T>(x * sigmoid * y);
+            out_span.element[i] = static_cast<T>(x * fast_sigmoid(x) * y);
         }
-        *reinterpret_cast<uint4*>(output + flat) = out_span.raw;
+        tp_stcs(reinterpret_cast<uint4*>(output + flat), out_span.raw);
     }
 }
 
@@ -140,8 +151,7 @@ __global__ void fused_silu_and_mul_kernel(const T* input, T* output,
     const int64_t base = row * (2 * half_width);
     const Acc gate = static_cast<Acc>(input[base + col]);
     const Acc up = static_cast<Acc>(input[base + half_width + col]);
-    const Acc sigmoid = Acc(1) / (Acc(1) + ::exp(-gate));
-    output[i] = static_cast<T>(gate * sigmoid * up);
+    output[i] = static_cast<T>(gate * fast_sigmoid(gate) * up);
 }
 
 template <typename T>

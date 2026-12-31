@@ -2217,8 +2217,15 @@ def _cpu_fused_add_rms_norm(
     return _default_fused_add_rms_norm(x, residual, weight=weight, eps=eps)
 
 
+def _cuda_swiglu(x_or_gate: Tensor, up: Tensor | None = None) -> Tensor:
+    if up is None:
+        return tp.silu_and_mul(x_or_gate)
+    return tp.fused_swiglu(x_or_gate, up)
+
+
 register_mega_op("fused_add_rms_norm", "cpu", _cpu_fused_add_rms_norm, priority=10)
 register_mega_op("swiglu", "cpu", _cpu_swiglu, priority=10)
+register_mega_op("swiglu", "cuda", _cuda_swiglu, priority=10)
 register_mega_op("rope_and_cache_write", "cpu", _cpu_rope_and_cache_write, priority=10)
 register_mega_op("paged_attention", "cpu", _cpu_paged_attention, priority=10)
 register_mega_op("varlen_flash_attn", "cpu", _cpu_varlen_flash_attn, priority=10)

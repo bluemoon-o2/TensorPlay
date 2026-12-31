@@ -732,14 +732,139 @@ inline bool ln_ptr_aligned(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15) == 0;
 }
 
+// Single-pass 128-bit vectorized LayerNorm forward kernel.  The row lives in
+// registers across both the mean and centered-variance reductions: zero global
+// re-reads and zero per-element divisions (unlike online Welford).
+template <typename T, typename ACC, int VEC, int UNROLL>
+__global__ void layer_norm_reg_forward_kernel(
+    int64_t N, ACC inv_n, ACC eps,
+    const T* __restrict__ X,
+    const T* __restrict__ gamma,
+    const T* __restrict__ beta,
+    T* __restrict__ Y,
+    ACC* __restrict__ mean_out,
+    ACC* __restrict__ rstd_out) {
+    using vec_t = LNAlignedVec<T, VEC>;
+    __shared__ ACC smem0[kLNThreads / 32];
+    __shared__ ACC smem1[kLNThreads / 32];
+    const int64_t row = blockIdx.x;
+    const int64_t nvec = N / VEC;
+    const vec_t* xv = reinterpret_cast<const vec_t*>(X + row * N);
+    const vec_t* gv = gamma ? reinterpret_cast<const vec_t*>(gamma) : nullptr;
+    const vec_t* bv = beta ? reinterpret_cast<const vec_t*>(beta) : nullptr;
+    vec_t* yv = reinterpret_cast<vec_t*>(Y + row * N);
+
+    vec_t reg[UNROLL];
+    ACC sum = ACC(0);
+#pragma unroll
+    for (int u = 0; u < UNROLL; ++u) {
+        const int64_t j = static_cast<int64_t>(threadIdx.x) +
+                          static_cast<int64_t>(u) * blockDim.x;
+        if (j < nvec) {
+            const vec_t xp = xv[j];
+            reg[u] = xp;
+#pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                sum += static_cast<ACC>(xp.val[k]);
+            }
+        }
+    }
+    ln_block_reduce1(sum, smem0);
+    const ACC mean = sum * inv_n;
+
+    ACC m2 = ACC(0);
+#pragma unroll
+    for (int u = 0; u < UNROLL; ++u) {
+        const int64_t j = static_cast<int64_t>(threadIdx.x) +
+                          static_cast<int64_t>(u) * blockDim.x;
+        if (j < nvec) {
+#pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                const ACC d = static_cast<ACC>(reg[u].val[k]) - mean;
+                m2 += d * d;
+            }
+        }
+    }
+    ln_block_reduce1(m2, smem1);
+    const ACC rstd = ln_rsqrt(m2 * inv_n + eps);
+
+    if (mean_out != nullptr && threadIdx.x == 0) {
+        mean_out[row] = mean;
+        rstd_out[row] = rstd;
+    }
+
+#pragma unroll
+    for (int u = 0; u < UNROLL; ++u) {
+        const int64_t j = static_cast<int64_t>(threadIdx.x) +
+                          static_cast<int64_t>(u) * blockDim.x;
+        if (j < nvec) {
+            vec_t out;
+            if (gv && bv) {
+                const vec_t gp = gv[j];
+                const vec_t bp = bv[j];
+#pragma unroll
+                for (int k = 0; k < VEC; ++k) {
+                    out.val[k] = static_cast<T>(
+                        (static_cast<ACC>(reg[u].val[k]) - mean) * rstd *
+                            static_cast<ACC>(gp.val[k]) +
+                        static_cast<ACC>(bp.val[k]));
+                }
+            } else {
+#pragma unroll
+                for (int k = 0; k < VEC; ++k) {
+                    const ACC g = gv ? static_cast<ACC>(gv[j].val[k]) : ACC(1);
+                    const ACC b = bv ? static_cast<ACC>(bv[j].val[k]) : ACC(0);
+                    out.val[k] = static_cast<T>(
+                        (static_cast<ACC>(reg[u].val[k]) - mean) * rstd * g + b);
+                }
+            }
+            ln_stream_store(yv + j, out);
+        }
+    }
+}
+
 template <typename T, typename ACC>
 void launch_layer_norm_forward(
     int64_t M, int64_t N, double eps,
     const T* X, const T* gamma, const T* beta, T* Y,
     ACC* mean_out, ACC* rstd_out) {
-    const bool vec_ok = (N % 4 == 0) && ln_ptr_aligned(X) && ln_ptr_aligned(Y) &&
-        (!gamma || ln_ptr_aligned(gamma)) && (!beta || ln_ptr_aligned(beta));
     const auto stream = getCurrentCUDAStream().stream();
+    const bool aligned = ln_ptr_aligned(X) && ln_ptr_aligned(Y) &&
+        (!gamma || ln_ptr_aligned(gamma)) && (!beta || ln_ptr_aligned(beta));
+    if constexpr (!std::is_same<T, double>::value) {
+        constexpr int kVec16 = static_cast<int>(16 / sizeof(T));
+        if (aligned && (N % kVec16 == 0)) {
+            const unsigned threads = ln_threads_for(N);
+            const int64_t nvec = N / kVec16;
+            const int64_t slots =
+                (nvec + static_cast<int64_t>(threads) - 1) /
+                static_cast<int64_t>(threads);
+            const ACC inv_n = ACC(1) / static_cast<ACC>(N);
+            const ACC eps_acc = static_cast<ACC>(eps);
+            if (slots <= 4) {
+                const auto grid = static_cast<unsigned>(M);
+                if (slots <= 1) {
+                    layer_norm_reg_forward_kernel<T, ACC, kVec16, 1>
+                        <<<grid, threads, 0, stream>>>(
+                            N, inv_n, eps_acc, X, gamma, beta, Y, mean_out, rstd_out);
+                } else if (slots <= 2) {
+                    layer_norm_reg_forward_kernel<T, ACC, kVec16, 2>
+                        <<<grid, threads, 0, stream>>>(
+                            N, inv_n, eps_acc, X, gamma, beta, Y, mean_out, rstd_out);
+                } else {
+                    layer_norm_reg_forward_kernel<T, ACC, kVec16, 4>
+                        <<<grid, threads, 0, stream>>>(
+                            N, inv_n, eps_acc, X, gamma, beta, Y, mean_out, rstd_out);
+                }
+                return;
+            }
+            layer_norm_forward_kernel<T, ACC, kVec16>
+                <<<static_cast<unsigned>(M), threads, 0, stream>>>(
+                    N, eps_acc, X, gamma, beta, Y, mean_out, rstd_out);
+            return;
+        }
+    }
+    const bool vec_ok = (N % 4 == 0) && aligned;
     if (vec_ok) {
         layer_norm_forward_kernel<T, ACC, 4><<<static_cast<unsigned>(M), ln_threads_for(N), 0, stream>>>(
             N, static_cast<ACC>(eps), X, gamma, beta, Y, mean_out, rstd_out);

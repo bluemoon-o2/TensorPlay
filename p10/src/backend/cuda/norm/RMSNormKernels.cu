@@ -1,6 +1,7 @@
 #include "Tensor.h"
 #include "Dispatcher.h"
 #include "CUDARuntime.h"
+#include "StreamingAccess.cuh"
 #include "Exception.h"
 #include "Half.h"
 #include "BFloat16.h"
@@ -130,6 +131,22 @@ __device__ inline Acc rms_sum_block_reduce(Acc value, Acc* shared) {
     return shared[0];
 }
 
+template <typename Acc>
+__device__ inline Acc rms_sum_block_reduce_fast(Acc value, Acc* shared) {
+    const int lane = static_cast<int>(threadIdx.x) & (kRmsWarpSize - 1);
+    const int wid = static_cast<int>(threadIdx.x) >> 5;
+    value = rms_sum_warp_reduce(value);
+    if (lane == 0) shared[wid] = value;
+    __syncthreads();
+    const int nw = static_cast<int>(blockDim.x >> 5);
+    value = (lane < nw) ? shared[lane] : Acc(0);
+#pragma unroll
+    for (int offset = 4; offset > 0; offset >>= 1) {
+        value += __shfl_down_sync(0xffffffffffffffffull, value, offset, kRmsWarpSize);
+    }
+    return __shfl_sync(0xffffffffffffffffull, value, 0, kRmsWarpSize);
+}
+
 __device__ inline float rms_rsqrt(float value) {
     return rsqrtf(value);
 }
@@ -143,7 +160,86 @@ bool rms_can_vectorize(const T* pointer, int alignment) {
     return reinterpret_cast<uintptr_t>(pointer) % alignment == 0;
 }
 
-template <typename T, typename WeightT, typename Acc>
+inline unsigned rms_threads_for(int64_t normalized_size) {
+    if (normalized_size >= 2048) return 256;
+    if (normalized_size >= 512) return 128;
+    return 64;
+}
+
+// Single-pass 128-bit vectorized RMSNorm forward kernel.  The row stays in
+// registers between the sum-of-squares reduction and the normalize+store pass,
+// cutting HBM reads in half for standard LLM hidden widths (<= 8192 for 2B
+// types, <= 4096 for float).  Streaming stores avoid evicting weights from L2.
+template <typename T, typename WeightT, typename Acc, int VecSize, int UNROLL>
+__global__ void rms_reg_forward_kernel(
+        int64_t normalized_size,
+        Acc inv_n,
+        Acc eps,
+        const T* __restrict__ input,
+        const WeightT* __restrict__ weight,
+        T* __restrict__ output,
+        Acc* __restrict__ rstd) {
+    using Vec = RmsAlignedVec<T, VecSize>;
+    using WVec = RmsAlignedVec<WeightT, VecSize>;
+    __shared__ Acc shared[8];
+    const int64_t row = blockIdx.x;
+    const int64_t nvec = normalized_size / VecSize;
+    const Vec* input_vec = reinterpret_cast<const Vec*>(
+        input + row * normalized_size);
+    const WVec* weight_vec = weight == nullptr
+        ? nullptr
+        : reinterpret_cast<const WVec*>(weight);
+    Vec* output_vec = reinterpret_cast<Vec*>(
+        output + row * normalized_size);
+
+    Vec reg[UNROLL];
+    Acc sum = Acc(0);
+#pragma unroll
+    for (int u = 0; u < UNROLL; ++u) {
+        const int64_t i = static_cast<int64_t>(threadIdx.x) +
+                          static_cast<int64_t>(u) * blockDim.x;
+        if (i < nvec) {
+            const Vec values = input_vec[i];
+            reg[u] = values;
+#pragma unroll
+            for (int k = 0; k < VecSize; ++k) {
+                const Acc v = static_cast<Acc>(values.val[k]);
+                sum += v * v;
+            }
+        }
+    }
+    sum = rms_sum_block_reduce_fast(sum, shared);
+    const Acc inverse = rms_rsqrt(sum * inv_n + eps);
+    if (threadIdx.x == 0) rstd[row] = inverse;
+
+#pragma unroll
+    for (int u = 0; u < UNROLL; ++u) {
+        const int64_t i = static_cast<int64_t>(threadIdx.x) +
+                          static_cast<int64_t>(u) * blockDim.x;
+        if (i < nvec) {
+            Vec result;
+            if (weight_vec != nullptr) {
+                const WVec wvalues = weight_vec[i];
+#pragma unroll
+                for (int k = 0; k < VecSize; ++k) {
+                    result.val[k] = static_cast<T>(
+                        static_cast<Acc>(reg[u].val[k]) * inverse *
+                        static_cast<Acc>(wvalues.val[k]));
+                }
+            } else {
+#pragma unroll
+                for (int k = 0; k < VecSize; ++k) {
+                    result.val[k] = static_cast<T>(
+                        static_cast<Acc>(reg[u].val[k]) * inverse);
+                }
+            }
+            tp_stcs(reinterpret_cast<uint4*>(output_vec + i),
+                    *reinterpret_cast<const uint4*>(&result));
+        }
+    }
+}
+
+template <typename T, typename WeightT, typename Acc, int VecSize = 4>
 __global__ void rms_vectorized_forward_kernel(
         int64_t normalized_size,
         Acc eps,
@@ -151,13 +247,13 @@ __global__ void rms_vectorized_forward_kernel(
         const WeightT* __restrict__ weight,
         T* __restrict__ output,
         Acc* __restrict__ rstd) {
-    using Vec = RmsAlignedVec<T, 4>;
-    using WVec = RmsAlignedVec<WeightT, 4>;
+    using Vec = RmsAlignedVec<T, VecSize>;
+    using WVec = RmsAlignedVec<WeightT, VecSize>;
     __shared__ Acc shared[kRmsThreadsY];
     const int linear = threadIdx.x + threadIdx.y * blockDim.x;
     const int threads = blockDim.x * blockDim.y;
     const int64_t row = blockIdx.x;
-    const int64_t vectors = normalized_size / 4;
+    const int64_t vectors = normalized_size / VecSize;
     const Vec* input_vec = reinterpret_cast<const Vec*>(
         input + row * normalized_size);
     const WVec* weight_vec = weight == nullptr
@@ -169,7 +265,7 @@ __global__ void rms_vectorized_forward_kernel(
     for (int64_t i = linear; i < vectors; i += threads) {
         const Vec values = input_vec[i];
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < VecSize; ++k) {
             const Acc value = static_cast<Acc>(values.val[k]);
             sum += value * value;
         }
@@ -184,7 +280,7 @@ __global__ void rms_vectorized_forward_kernel(
         if (weight_vec != nullptr) wvalues = weight_vec[i];
         Vec result;
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < VecSize; ++k) {
             const Acc gamma = weight_vec == nullptr
                 ? Acc(1)
                 : static_cast<Acc>(wvalues.val[k]);
@@ -252,6 +348,58 @@ void launch_rms_forward_with_weight(
         T* output_ptr,
         Acc* rstd_ptr,
         cudaStream_t stream) {
+    constexpr int kVec16 = static_cast<int>(16 / sizeof(T));
+    constexpr int kWAlign16 = static_cast<int>(sizeof(WeightT) * kVec16);
+    const bool vec16_ok =
+        !std::is_same<T, double>::value &&
+        !std::is_same<WeightT, double>::value &&
+        (normalized_size % kVec16 == 0) &&
+        rms_can_vectorize(input_ptr, 16) &&
+        rms_can_vectorize(output_ptr, 16) &&
+        (weight_ptr == nullptr ||
+         rms_can_vectorize(weight_ptr, std::min(kWAlign16, 16)));
+    if constexpr (!std::is_same<T, double>::value &&
+                  !std::is_same<WeightT, double>::value) {
+        if (vec16_ok) {
+            const unsigned threads = rms_threads_for(normalized_size);
+            const int64_t nvec = normalized_size / kVec16;
+            const int64_t slots =
+                (nvec + static_cast<int64_t>(threads) - 1) /
+                static_cast<int64_t>(threads);
+            const Acc inv_n = Acc(1) / static_cast<Acc>(normalized_size);
+            const bool w_vec_ok =
+                weight_ptr == nullptr ||
+                rms_can_vectorize(weight_ptr, kWAlign16);
+            if (w_vec_ok && slots <= 4) {
+                const auto grid = static_cast<unsigned int>(rows);
+                if (slots <= 1) {
+                    rms_reg_forward_kernel<T, WeightT, Acc, kVec16, 1>
+                        <<<grid, threads, 0, stream>>>(
+                            normalized_size, inv_n, eps, input_ptr, weight_ptr,
+                            output_ptr, rstd_ptr);
+                } else if (slots <= 2) {
+                    rms_reg_forward_kernel<T, WeightT, Acc, kVec16, 2>
+                        <<<grid, threads, 0, stream>>>(
+                            normalized_size, inv_n, eps, input_ptr, weight_ptr,
+                            output_ptr, rstd_ptr);
+                } else {
+                    rms_reg_forward_kernel<T, WeightT, Acc, kVec16, 4>
+                        <<<grid, threads, 0, stream>>>(
+                            normalized_size, inv_n, eps, input_ptr, weight_ptr,
+                            output_ptr, rstd_ptr);
+                }
+                return;
+            }
+            if (w_vec_ok) {
+                const dim3 t2(kRmsThreadsX, kRmsThreadsY);
+                rms_vectorized_forward_kernel<T, WeightT, Acc, kVec16>
+                    <<<static_cast<unsigned int>(rows), t2, 0, stream>>>(
+                        normalized_size, eps, input_ptr, weight_ptr,
+                        output_ptr, rstd_ptr);
+                return;
+            }
+        }
+    }
     const dim3 threads(kRmsThreadsX, kRmsThreadsY);
     const int alignment = static_cast<int>(sizeof(T) * 4);
     const int weight_alignment = static_cast<int>(sizeof(WeightT) * 4);
@@ -264,7 +412,7 @@ void launch_rms_forward_with_weight(
         (weight_ptr == nullptr ||
          rms_can_vectorize(weight_ptr, weight_alignment));
     if (vectorized) {
-        rms_vectorized_forward_kernel<T, WeightT, Acc>
+        rms_vectorized_forward_kernel<T, WeightT, Acc, 4>
             <<<static_cast<unsigned int>(rows), threads, 0, stream>>>(
                 normalized_size, eps, input_ptr, weight_ptr,
                 output_ptr, rstd_ptr);

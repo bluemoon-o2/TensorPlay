@@ -55,7 +55,15 @@ class SwiGLUMLP(Module):
         self.down_proj = Linear(intermediate_size, hidden_size, bias=bias, **factory_kwargs)
 
     def forward(self, x: Tensor) -> Tensor:
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        gate = self.gate_proj(x)
+        up = self.up_proj(x)
+        if gate.device.type in ("cuda", "cpu", "mps", "meta") and gate.dtype in (
+            tensorplay.float32,
+            tensorplay.float16,
+            tensorplay.bfloat16,
+        ):
+            return self.down_proj(tensorplay.fused_swiglu(gate, up))
+        return self.down_proj(F.silu(gate) * up)
 
 
 class TransformerBlock(Module):

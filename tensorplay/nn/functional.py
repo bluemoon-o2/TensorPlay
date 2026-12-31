@@ -1232,14 +1232,35 @@ def cross_entropy(input, target, weight=None, size_average=None, ignore_index=-1
     if size_average is not None or reduce is not None:
         reduction = _legacy_get_string(size_average, reduce)
 
-    # Hot path for the common training-loop case ((N, C) logits, int64
-    # class targets, no class weights / label smoothing): go straight to
-    # the native ops, skipping the legacy-reduction and N-d shape handling.
+    # Hot path for the common training/eval case ((N, C) logits, int64
+    # class targets, no class weights / label smoothing):
+    # - When grad is not needed (inference / eval), use native single-pass
+    #   _fused_ce_fwd directly (non-destructive, zero [N, C] log_softmax buffer).
+    # - Otherwise go straight to native log_softmax + nll_loss.
     if (weight is None and label_smoothing == 0.0 and input.dim() == 2
             and target.dtype == tensorplay.int64):
         red = 1 if reduction == 'mean' else (
             2 if reduction == 'sum' else (0 if reduction == 'none' else -1))
         if red >= 0:
+            if (
+                input.size(0) > 0
+                and input.size(1) > 0
+                and getattr(input.device, "type", None) == "cuda"
+                and input.dtype in (
+                    tensorplay.bfloat16,
+                    tensorplay.float16,
+                    tensorplay.float32,
+                )
+                and (not tensorplay.is_grad_enabled() or not input.requires_grad)
+                and hasattr(_C, "_fused_ce_fwd")
+            ):
+                tok_loss, _, _ = _C._fused_ce_fwd(input, target, int(ignore_index))
+                if red == 0:
+                    return tok_loss.to(input.dtype)
+                if red == 2:
+                    return tok_loss.sum().to(input.dtype)
+                valid = (target != ignore_index).sum().to(tok_loss.dtype)
+                return (tok_loss.sum() / valid).to(input.dtype)
             return _C.nll_loss(
                 _C.log_softmax(input, 1, tensorplay.undefined),
                 target, None, red, ignore_index)

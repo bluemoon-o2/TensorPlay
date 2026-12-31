@@ -8,6 +8,7 @@
 #include "CUDARuntime.h"
 #include "Dispatcher.h"
 #include "Exception.h"
+#include "StreamingAccess.cuh"
 #include "Tensor.h"
 
 #include <cuda_bf16.h>
@@ -823,6 +824,77 @@ __device__ __forceinline__ float block_reduce_sum_f32(float val, float* smem) {
   return smem[0];
 }
 
+// Single-pass 128-bit vectorized online-softmax cross entropy forward kernel.
+// Reads each logits row exactly once using uint4 loads and rescales the running
+// denominator only when a 4/8-element chunk exceeds the thread's running max.
+template <typename LogitT, typename TargetT, int Vec>
+__global__ void fused_ce_fwd_vec_kernel(
+    const LogitT* __restrict__ logits,
+    const TargetT* __restrict__ target,
+    float* __restrict__ tok_loss_out,
+    float* __restrict__ max_out,
+    float* __restrict__ sum_out,
+    int64_t V,
+    int64_t ignore_index) {
+  __shared__ float smem[32];
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int64_t tgt = static_cast<int64_t>(target[row]);
+  if (tgt == ignore_index) {
+    if (threadIdx.x == 0) {
+      max_out[row] = 0.0f;
+      sum_out[row] = 1.0f;
+      tok_loss_out[row] = 0.0f;
+    }
+    return;
+  }
+
+  const int64_t base = row * V;
+  const int64_t nvec = V / Vec;
+  const uint4* row_vec = reinterpret_cast<const uint4*>(logits + base);
+
+  float local_max = -FLT_MAX;
+  float local_sum = 0.0f;
+  for (int64_t i = threadIdx.x; i < nvec; i += blockDim.x) {
+    const uint4 raw = row_vec[i];
+    const LogitT* elem = reinterpret_cast<const LogitT*>(&raw);
+    float vals[Vec];
+    float cmax = to_f32(elem[0]);
+    vals[0] = cmax;
+#pragma unroll
+    for (int k = 1; k < Vec; ++k) {
+      const float x = to_f32(elem[k]);
+      vals[k] = x;
+      cmax = x > cmax ? x : cmax;
+    }
+    if (cmax > local_max) {
+      local_sum = (local_max == -FLT_MAX)
+          ? 0.0f
+          : local_sum * __expf(local_max - cmax);
+      local_max = cmax;
+    }
+    float csum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < Vec; ++k) {
+      csum += __expf(vals[k] - local_max);
+    }
+    local_sum += csum;
+  }
+
+  const float peak = block_reduce_max_f32(local_max, smem);
+  const float scaled = (local_max > -FLT_MAX)
+      ? local_sum * __expf(local_max - peak)
+      : 0.0f;
+  const float total = block_reduce_sum_f32(scaled, smem);
+
+  if (threadIdx.x == 0) {
+    const int64_t safe_t = tgt < 0 ? 0 : (tgt >= V ? V - 1 : tgt);
+    const float t_logit = to_f32(logits[base + safe_t]);
+    max_out[row] = peak;
+    sum_out[row] = total;
+    tok_loss_out[row] = logf(total) + peak - t_logit;
+  }
+}
+
 template <typename LogitT, typename TargetT>
 __global__ void fused_ce_fwd_kernel(
     const LogitT* __restrict__ logits,
@@ -864,6 +936,55 @@ __global__ void fused_ce_fwd_kernel(
     max_out[row] = peak;
     sum_out[row] = total;
     tok_loss_out[row] = logf(total) + peak - t_logit;
+  }
+}
+
+// Vectorized 128-bit in-place cross entropy backward kernel.
+// Uses uint4 loads and streaming stores; ignored rows zero out with no expf.
+template <typename LogitT, typename TargetT, int Vec>
+__global__ void fused_ce_bwd_inplace_vec_kernel(
+    LogitT* __restrict__ logits,
+    const TargetT* __restrict__ target,
+    const float* __restrict__ max_in,
+    const float* __restrict__ sum_in,
+    const float* __restrict__ grad_in,
+    int64_t V,
+    int64_t ignore_index,
+    bool scalar_grad) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int64_t tgt = static_cast<int64_t>(target[row]);
+  const int64_t base = row * V;
+  const int64_t nvec = V / Vec;
+  uint4* row_vec = reinterpret_cast<uint4*>(logits + base);
+
+  if (tgt == ignore_index) {
+    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+    for (int64_t i = threadIdx.x; i < nvec; i += blockDim.x) {
+      tp_stcs(row_vec + i, zero);
+    }
+    return;
+  }
+
+  const float peak = max_in[row];
+  const float scale = scalar_grad ? grad_in[0] : grad_in[row];
+  const float inv_scale = scale / sum_in[row];
+
+  for (int64_t i = threadIdx.x; i < nvec; i += blockDim.x) {
+    const uint4 raw = row_vec[i];
+    const LogitT* in_elem = reinterpret_cast<const LogitT*>(&raw);
+    uint4 out_raw;
+    LogitT* out_elem = reinterpret_cast<LogitT*>(&out_raw);
+    const int64_t col0 = i * Vec;
+    const bool has_tgt = (tgt >= col0 && tgt < col0 + Vec);
+#pragma unroll
+    for (int k = 0; k < Vec; ++k) {
+      float d = __expf(to_f32(in_elem[k]) - peak) * inv_scale;
+      if (has_tgt && (col0 + k == tgt)) {
+        d -= scale;
+      }
+      out_elem[k] = from_f32<LogitT>(d);
+    }
+    tp_stcs(row_vec + i, out_raw);
   }
 }
 
@@ -1237,13 +1358,16 @@ std::tuple<Tensor, Tensor, Tensor> fused_ce_fwd_cuda(
   Tensor l_c = logits.contiguous();
   Tensor t_c = target.contiguous();
 
-  Tensor tok_loss = Tensor::zeros({R}, DType::Float32, l_c.device());
-  Tensor maxes = Tensor::zeros({R}, DType::Float32, l_c.device());
-  Tensor sums = Tensor::ones({R}, DType::Float32, l_c.device());
-
   if (R == 0 || V == 0) {
+    Tensor tok_loss = Tensor::zeros({R}, DType::Float32, l_c.device());
+    Tensor maxes = Tensor::zeros({R}, DType::Float32, l_c.device());
+    Tensor sums = Tensor::ones({R}, DType::Float32, l_c.device());
     return std::make_tuple(tok_loss, maxes, sums);
   }
+
+  Tensor tok_loss = Tensor::empty({R}, DType::Float32, l_c.device());
+  Tensor maxes = Tensor::empty({R}, DType::Float32, l_c.device());
+  Tensor sums = Tensor::empty({R}, DType::Float32, l_c.device());
 
   auto stream = getCurrentCUDAStream().stream();
   const dim3 grid(static_cast<unsigned int>(R));
@@ -1252,9 +1376,35 @@ std::tuple<Tensor, Tensor, Tensor> fused_ce_fwd_cuda(
     TP_THROW(TypeError, "_fused_ce_fwd: target must be int32 or int64");
   }
 
+  const bool ptr_aligned =
+      (reinterpret_cast<uintptr_t>(l_c.data_ptr()) & 15) == 0;
+
 #define LAUNCH_CE_FWD(LOGIT_T)                                                \
   do {                                                                        \
-    if (is_i64) {                                                             \
+    constexpr int kVec = static_cast<int>(16 / sizeof(LOGIT_T));              \
+    const bool use_vec = ptr_aligned && (sizeof(LOGIT_T) <= 4) &&             \
+                         (V % kVec == 0);                                     \
+    if (use_vec) {                                                            \
+      if (is_i64) {                                                           \
+        fused_ce_fwd_vec_kernel<LOGIT_T, int64_t, kVec>                       \
+            <<<grid, kCeThreads, 0, stream>>>(                                \
+                reinterpret_cast<const LOGIT_T*>(l_c.data_ptr()),             \
+                static_cast<const int64_t*>(t_c.data_ptr()),                  \
+                static_cast<float*>(tok_loss.data_ptr()),                     \
+                static_cast<float*>(maxes.data_ptr()),                        \
+                static_cast<float*>(sums.data_ptr()),                         \
+                V, ignore_index);                                             \
+      } else {                                                                \
+        fused_ce_fwd_vec_kernel<LOGIT_T, int32_t, kVec>                       \
+            <<<grid, kCeThreads, 0, stream>>>(                                \
+                reinterpret_cast<const LOGIT_T*>(l_c.data_ptr()),             \
+                static_cast<const int32_t*>(t_c.data_ptr()),                  \
+                static_cast<float*>(tok_loss.data_ptr()),                     \
+                static_cast<float*>(maxes.data_ptr()),                        \
+                static_cast<float*>(sums.data_ptr()),                         \
+                V, ignore_index);                                             \
+      }                                                                       \
+    } else if (is_i64) {                                                      \
       fused_ce_fwd_kernel<LOGIT_T, int64_t><<<grid, kCeThreads, 0, stream>>>( \
           reinterpret_cast<const LOGIT_T*>(l_c.data_ptr()),                   \
           static_cast<const int64_t*>(t_c.data_ptr()),                        \
@@ -1324,10 +1474,35 @@ Tensor fused_ce_bwd_inplace_cuda(
 
   auto stream = getCurrentCUDAStream().stream();
   const dim3 grid(static_cast<unsigned int>(R));
+  const bool ptr_aligned =
+      (reinterpret_cast<uintptr_t>(logits.data_ptr()) & 15) == 0;
 
 #define LAUNCH_CE_BWD(LOGIT_T)                                                        \
   do {                                                                                \
-    if (is_i64) {                                                                     \
+    constexpr int kVec = static_cast<int>(16 / sizeof(LOGIT_T));                      \
+    const bool use_vec = ptr_aligned && (sizeof(LOGIT_T) <= 4) &&                     \
+                         (V % kVec == 0);                                             \
+    if (use_vec) {                                                                    \
+      if (is_i64) {                                                                   \
+        fused_ce_bwd_inplace_vec_kernel<LOGIT_T, int64_t, kVec>                       \
+            <<<grid, kCeThreads, 0, stream>>>(                                        \
+                reinterpret_cast<LOGIT_T*>(logits.data_ptr()),                        \
+                static_cast<const int64_t*>(t_c.data_ptr()),                          \
+                static_cast<const float*>(m_c.data_ptr()),                            \
+                static_cast<const float*>(s_c.data_ptr()),                            \
+                static_cast<const float*>(g_c.data_ptr()),                            \
+                V, ignore_index, scalar_grad);                                        \
+      } else {                                                                        \
+        fused_ce_bwd_inplace_vec_kernel<LOGIT_T, int32_t, kVec>                       \
+            <<<grid, kCeThreads, 0, stream>>>(                                        \
+                reinterpret_cast<LOGIT_T*>(logits.data_ptr()),                        \
+                static_cast<const int32_t*>(t_c.data_ptr()),                          \
+                static_cast<const float*>(m_c.data_ptr()),                            \
+                static_cast<const float*>(s_c.data_ptr()),                            \
+                static_cast<const float*>(g_c.data_ptr()),                            \
+                V, ignore_index, scalar_grad);                                        \
+      }                                                                               \
+    } else if (is_i64) {                                                              \
       fused_ce_bwd_inplace_kernel<LOGIT_T, int64_t><<<grid, kCeThreads, 0, stream>>>( \
           reinterpret_cast<LOGIT_T*>(logits.data_ptr()),                              \
           static_cast<const int64_t*>(t_c.data_ptr()),                                \
