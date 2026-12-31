@@ -237,7 +237,6 @@ runs:
     - name: Run Next-Gen MPS E2E suite (optional)
       if: ${{ inputs.mode == 'mps' && inputs.mps-run-nextgen-e2e == 'true' }}
       shell: bash
-      env:
       run: |
         set -euo pipefail
         python benchmark/bench_mps_nextgen_e2e.py --suite all --dtype bf16 \
