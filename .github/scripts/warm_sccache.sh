@@ -17,6 +17,21 @@
 
 set -u
 
+if [[ "${TP_CACHE_BACKEND:-sccache}" == "ccache" ]]; then
+    if ! command -v ccache >/dev/null 2>&1; then
+        echo "ccache not on PATH (TP_CACHE_BACKEND=ccache)" >&2
+        exit 1
+    fi
+    if ! command -v ccache-storage-s3 >/dev/null 2>&1; then
+        echo "ccache-storage-s3 not on PATH (TP_CACHE_BACKEND=ccache)" >&2
+        exit 1
+    fi
+    ccache --version | head -n 1
+    ccache-storage-s3 --version
+    ccache --zero-stats
+    exit 0
+fi
+
 if ! command -v sccache >/dev/null 2>&1; then
     echo "sccache not on PATH; skipping cache server warm-up" >&2
     exit 0

@@ -534,6 +534,7 @@ jobs:
       python_version: ${{ matrix.python }}
       cuda: ${{ matrix.variant }}
       cuda_toolkit: ${{ matrix.toolkit }}
+      test_matrix: '[{"name":"cuda","test_files":""}]'
       build_version: ${{ needs.prepare.outputs.version }}
       build_number: ${{ needs.prepare.outputs.build_number }}
       upload_release: true

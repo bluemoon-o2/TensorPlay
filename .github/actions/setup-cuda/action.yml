@@ -54,6 +54,7 @@ runs:
       if: ${{ inputs.cuda != 'cpu' && steps.cuda-detect.outputs.preinstalled == '' }}
       with:
         cuda: ${{ inputs.cuda-toolkit }}
+        linux-local-args: '["--toolkit"]'
         use-github-cache: 'true'
 
     - name: Provision CUDA runtime libraries

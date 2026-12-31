@@ -716,7 +716,9 @@ set(_tp_ccache_hints
     "/tmp/tp-venv/bin"
     "/opt/homebrew/bin"
     "/usr/local/bin")
-if((USE_DCU OR APPLE) AND NOT "$ENV{TP_S3_CACHE}" STREQUAL "1" AND NOT DEFINED ENV{SCCACHE_BUCKET})
+if("$ENV{TP_CACHE_BACKEND}" STREQUAL "ccache")
+    set(_tp_ccache_default ON)
+elseif((USE_DCU OR APPLE) AND NOT "$ENV{TP_S3_CACHE}" STREQUAL "1" AND NOT DEFINED ENV{SCCACHE_BUCKET})
     find_program(_tp_ccache_probe ccache HINTS ${_tp_ccache_hints})
     if(_tp_ccache_probe)
         set(_tp_ccache_default ON)
@@ -854,6 +856,24 @@ if(TP_USE_FAST_LINKER AND NOT WIN32 AND NOT APPLE AND NOT USE_METAX AND NOT USE_
         message(STATUS "Fast linker enabled: ${_tp_selected_linker}")
     else()
         message(STATUS "Fast linker not available; using default system linker")
+    endif()
+endif()
+
+# Windows MSVC fast linker: prefer multi-threaded lld-link when installed
+# (preinstalled at C:/Program Files/LLVM/bin on GitHub-hosted windows-2022
+# runners) to avoid single-threaded link.exe bottlenecks on large _C/p10 links.
+option(TP_USE_LLD_LINK "Use lld-link on MSVC builds when available for faster linking" ON)
+if(MSVC AND TP_USE_LLD_LINK)
+    set(_tp_lld_link_hints "C:/Program Files/LLVM/bin")
+    if(DEFINED ENV{VSINSTALLDIR} AND NOT "$ENV{VSINSTALLDIR}" STREQUAL "")
+        list(APPEND _tp_lld_link_hints "$ENV{VSINSTALLDIR}/VC/Tools/Llvm/x64/bin")
+    endif()
+    find_program(TP_LLD_LINK_EXECUTABLE lld-link HINTS ${_tp_lld_link_hints})
+    if(TP_LLD_LINK_EXECUTABLE)
+        set(CMAKE_LINKER "${TP_LLD_LINK_EXECUTABLE}" CACHE FILEPATH "Linker" FORCE)
+        message(STATUS "Fast linker enabled: lld-link (${TP_LLD_LINK_EXECUTABLE})")
+    else()
+        message(STATUS "lld-link not found; using default MSVC link.exe")
     endif()
 endif()
 

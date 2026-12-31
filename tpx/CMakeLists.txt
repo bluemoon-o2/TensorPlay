@@ -45,6 +45,12 @@ if(MSVC)
         "$<TARGET_PROPERTY:p10,COMPILE_DEFINITIONS>")
     target_compile_options(p10_tpx_generated PRIVATE
         "$<TARGET_PROPERTY:p10,COMPILE_OPTIONS>")
+    option(TP_MSVC_FAST_CODEGEN_OPT
+        "Compile generated TPX wrapper shards at /O1 on MSVC to cut compile time and COFF size" ON)
+    if(TP_MSVC_FAST_CODEGEN_OPT OR TP_FAST_CODEGEN_OPT)
+        target_compile_options(p10_tpx_generated PRIVATE
+            $<$<CONFIG:Release>:/O1>)
+    endif()
     set_property(GLOBAL APPEND PROPERTY TP_P10_EXTRA_OBJECT_TARGETS p10_tpx_generated)
 else()
     # The GENERATED marker for the generated list lives in p10's scope, next to

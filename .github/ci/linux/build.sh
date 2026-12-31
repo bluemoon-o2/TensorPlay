@@ -21,6 +21,10 @@ source "$ENV_FILE"
 
 python3 "${SCRIPTPATH}/build_install_deps.py" "${REPO_ROOT}"
 
+if [[ -d "${HOME}/.local/bin" ]]; then
+  export PATH="${HOME}/.local/bin:${PATH}"
+fi
+
 # Start one cache server before Ninja launches parallel compiler
 # clients; the script retries transient startup failures instead of
 # aborting the build.

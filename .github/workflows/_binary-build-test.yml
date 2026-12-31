@@ -39,9 +39,17 @@ on:
         default: ""
         description: >-
           Optional TP_CUDA_ARCH_LIST override for this lane, e.g.
-          "8.6;12.0" for a lightweight trunk smoke build. Empty uses the
+          "8.6" for a lightweight trunk smoke build. Empty uses the
           toolkit catalog from build_env_setup.py (full release catalog,
           with the newest PTX target on nightly/dev versions).
+      cuda_fast_fatbin:
+        required: false
+        type: boolean
+        default: false
+        description: >-
+          Pass TP_CUDA_FAST_FATBIN=ON (-compress-mode=speed on CUDA 13+) for
+          non-published trunk smoke builds to speed up local fatbinary packing
+          (which sccache does not cache). Release and nightly wheels keep OFF.
       rocm:
         required: false
         type: string
@@ -370,6 +378,14 @@ on:
         description: >-
           TENSORPLAY_BUILD_NUMBER for the nightly channel. Values greater than
           1 append a .post<N> suffix, allowing a same-day republish.
+      cache_backend:
+        required: false
+        type: string
+        default: ""
+        description: >-
+          Compiler cache backend ('ccache' or 'sccache'). Empty auto-selects
+          'ccache' (with ccache-storage-s3) on CUDA lanes to cache full .cu
+          compiles in direct mode, and 'sccache' on all other lanes.
 
 jobs:
   build:
@@ -449,6 +465,31 @@ jobs:
           submodules: false
           show-progress: false
 
+      # Windows Defender real-time scanning intercepts every .obj, .pyd,
+      # compiler temporary, and sccache file on hosted Windows runners,
+      # slowing MSVC/NVCC builds dramatically. Best-effort exclude build roots.
+      - name: Exclude build directories from Windows Defender
+        if: ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' }}
+        shell: pwsh
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:RUNNER_TEMP,
+            $env:pythonLocation,
+            "C:\hostedtoolcache",
+            "C:\Program Files\NVIDIA GPU Computing Toolkit",
+            (Join-Path $env:LOCALAPPDATA "Mozilla\sccache"),
+            (Join-Path $env:LOCALAPPDATA "ccache")
+          ) | Where-Object { $_ } | Select-Object -Unique
+          foreach ($p in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+              Write-Host "Excluded from Defender: $p"
+            } catch {
+              Write-Host "Skipping Defender exclusion for $p : $($_.Exception.Message)"
+            }
+          }
+
       # Every platform builds through its .github/ci/<platform>/ scaffold:
       # the per-platform build.sh orchestrates the same three stages (env
       # setup, build-dependency install, wheel build) and hands env between
@@ -490,15 +531,15 @@ jobs:
         shell: bash
         run: bash .github/scripts/restore-vendored-deps.sh
 
-      # Compiler cache lives outside the checkout. Every lane builds through
-      # sccache: ccache only experimentally supports the nvcc driver and
-      # every .cu request misses, while sccache covers the whole pipeline
-      # (measured at a near-perfect hit rate) for C, C++, and CUDA alike.
-      # Every lane must use the shared object-store backend. A missing secret
-      # is a configuration error, not permission to compile without a cache.
+      # Compiler cache lives outside the checkout. CUDA lanes default to
+      # ccache 4.14+ with ccache-storage-s3 (direct mode caches the full
+      # .cu -> .cu.obj artifact in one S3 object, avoiding sccache's uncached
+      # nvcc --dryrun + preprocess + fatbinary overhead). Other lanes keep
+      # sccache. Set cache_backend='sccache' to force fallback on any lane.
       - name: Configure S3 compiler cache
         uses: ./.github/actions/setup-sccache
         with:
+          backend: ${{ inputs.cache_backend != '' && inputs.cache_backend || (inputs.cuda != 'cpu' && 'ccache' || 'sccache') }}
           s3-cache: ${{ inputs.s3_cache }}
           bucket: ${{ secrets.S3_CACHE_BUCKET }}
           endpoint: ${{ secrets.S3_CACHE_ENDPOINT }}
@@ -620,7 +661,7 @@ jobs:
         env:
           GPU_ARCH_TYPE: ${{ inputs.dcu != '' && 'dcu' || (inputs.rocm != '' && 'rocm' || (inputs.cuda != 'cpu' && 'cuda' || 'cpu')) }}
           SKBUILD_CMAKE_DEFINE: >-
-            ${{ inputs.dcu != '' && 'USE_CUDA=OFF;USE_DCU=ON' || (inputs.rocm != '' && 'USE_CUDA=OFF;USE_ROCM=ON' || (inputs.cuda != 'cpu' && 'USE_CUDA=ON' || 'USE_CUDA=OFF')) }};USE_MPI=OFF${{ inputs.run_test_suite && inputs.cuda != 'cpu' && ';TP_CUDA_ARCH_LIST=Auto' || '' }}
+            ${{ inputs.dcu != '' && 'USE_CUDA=OFF;USE_DCU=ON' || (inputs.rocm != '' && 'USE_CUDA=OFF;USE_ROCM=ON' || (inputs.cuda != 'cpu' && 'USE_CUDA=ON' || 'USE_CUDA=OFF')) }};USE_MPI=OFF${{ inputs.run_test_suite && inputs.cuda != 'cpu' && ';TP_CUDA_ARCH_LIST=Auto' || '' }}${{ inputs.cuda_fast_fatbin && inputs.cuda != 'cpu' && ';TP_CUDA_FAST_FATBIN=ON' || '' }}
           TP_CUDA_ARCH_LIST: ${{ inputs.cuda_arch_list }}
           TP_ROCM_ARCH: ${{ inputs.rocm_arch }}
           TP_DCU_ARCH: ${{ inputs.dcu_arch }}
@@ -669,6 +710,8 @@ jobs:
           fi
           SCCACHE_BASEDIRS="$(IFS="$sep"; echo "${basedirs[*]}")"
           export SCCACHE_BASEDIRS
+          CCACHE_BASEDIR="$SCCACHE_BASEDIRS"
+          export CCACHE_BASEDIR
           echo "SCCACHE_BASEDIRS=$SCCACHE_BASEDIRS"
           case "$RUNNER_OS" in
             Linux)
@@ -736,12 +779,32 @@ jobs:
         if: always()
         shell: bash
         run: |
-          if command -v sccache >/dev/null 2>&1; then
-            sccache --show-stats || true
-          fi
-          if [[ "$RUNNER_OS" == "Windows" ]] &&
-             [[ -f .github/ci/windows/sccache-bin/sccache.exe ]]; then
-            .github/ci/windows/sccache-bin/sccache.exe --show-stats || true
+          if [[ "${TP_CACHE_BACKEND:-sccache}" == "ccache" ]]; then
+            if [[ -d "$HOME/.local/bin" ]]; then
+              export PATH="$HOME/.local/bin:$PATH"
+            fi
+            if command -v ccache >/dev/null 2>&1; then
+              ccache --show-stats --verbose || true
+            elif [[ "$RUNNER_OS" == "Windows" ]] &&
+                 [[ -f .github/ci/windows/ccache-bin/ccache.exe ]]; then
+              .github/ci/windows/ccache-bin/ccache.exe --show-stats --verbose || true
+            fi
+            if [[ -n "${CRSH_LOGFILE:-}" && -s "$CRSH_LOGFILE" ]]; then
+              echo "--- ccache-storage-s3 log (tail -n 40) ---"
+              tail -n 40 "$CRSH_LOGFILE" || true
+            fi
+          else
+            if command -v sccache >/dev/null 2>&1; then
+              sccache --show-stats || true
+            fi
+            if [[ "$RUNNER_OS" == "Windows" ]] &&
+               [[ -f .github/ci/windows/sccache-bin/sccache.exe ]]; then
+              .github/ci/windows/sccache-bin/sccache.exe --show-stats || true
+            fi
+            if [[ -n "${SCCACHE_ERROR_LOG:-}" && -s "$SCCACHE_ERROR_LOG" ]]; then
+              echo "--- sccache error log (tail -n 40) ---"
+              tail -n 40 "$SCCACHE_ERROR_LOG" || true
+            fi
           fi
 
       - name: Save compiler cache
@@ -829,14 +892,34 @@ jobs:
           python -m venv "$RUNNER_TEMP/test-venv"
           echo "$RUNNER_TEMP/test-venv/bin" >> "$GITHUB_PATH"
 
-      # Linux CUDA binary wheels declare all required nvidia-* runtime wheels in
-      # package metadata and preload them via tensorplay/__init__.py, so a
-      # GPU-less Linux import smoke test does not need the 4.1 GB CUDA toolkit
-      # or duplicate cuDNN/NCCL installs (and skipping setup-cuda verifies the
-      # bare-host pip install experience). Windows CUDA and GPU acceptance runs
-      # still provision the full toolkit.
+      - name: Exclude test directories from Windows Defender
+        if: ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' }}
+        shell: pwsh
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:RUNNER_TEMP,
+            "C:\hostedtoolcache",
+            "C:\Program Files\NVIDIA GPU Computing Toolkit"
+          ) | Where-Object { $_ } | Select-Object -Unique
+          foreach ($p in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+              Write-Host "Excluded from Defender: $p"
+            } catch {
+              Write-Host "Skipping Defender exclusion for $p : $($_.Exception.Message)"
+            }
+          }
+
+      # Both Linux and Windows CUDA binary wheels are self-contained for import
+      # smoke tests: Linux wheels declare and preload nvidia-* runtime wheels
+      # via tensorplay/__init__.py, and Windows wheels bundle all required
+      # CUDA/cuDNN DLLs under tensorplay/lib (verified by check_wheel_dlls.py).
+      # Skipping setup-cuda on GPU-less smoke runs saves ~8-9 min on Windows
+      # and exercises the real bare-host pip install experience. GPU acceptance
+      # and benchmark lanes still provision the full toolkit.
       - name: Setup CUDA toolkit and runtime for tests
-        if: ${{ inputs.cuda != 'cpu' && (runner.os != 'Linux' || inputs.run_test_suite || inputs.run_cuda_benchmarks) }}
+        if: ${{ inputs.cuda != 'cpu' && (inputs.run_test_suite || inputs.run_cuda_benchmarks) }}
         uses: ./.github/actions/setup-cuda
         with:
           cuda: ${{ inputs.cuda }}

@@ -41,6 +41,10 @@ on:
         required: false
         type: string
         default: ""
+      cuda_fast_fatbin:
+        required: false
+        type: boolean
+        default: false
       rocm:
         required: false
         type: string
@@ -105,6 +109,10 @@ on:
         required: false
         type: string
         default: ""
+      cache_backend:
+        required: false
+        type: string
+        default: ""
       fail_fast:
         required: false
         type: boolean
@@ -131,6 +139,7 @@ jobs:
       cuda: ${{ inputs.cuda }}
       cuda_toolkit: ${{ inputs.cuda_toolkit }}
       cuda_arch_list: ${{ inputs.cuda_arch_list }}
+      cuda_fast_fatbin: ${{ inputs.cuda_fast_fatbin }}
       rocm: ${{ inputs.rocm }}
       rocm_arch: ${{ inputs.rocm_arch }}
       rocm_image: ${{ inputs.rocm_image }}
@@ -147,6 +156,7 @@ jobs:
       release_tag_name: ${{ inputs.release_tag_name }}
       max_jobs: ${{ inputs.max_jobs }}
       s3_cache: ${{ inputs.s3_cache }}
+      cache_backend: ${{ inputs.cache_backend }}
       upload_release: false
       save_cache: false
       prewarm_only: true

@@ -75,7 +75,7 @@ def main() -> None:
         if machine != "arm64":
             sys.exit(f"macOS build supports Apple Silicon (arm64) only, got {machine}")
         sccache_arch = "aarch64-apple-darwin"
-        version = "0.18.0"
+        version = "0.23.0"
         install_dir = (
             Path(args.package_dir) / ".github" / "ci" / "macos" / "sccache-bin"
         )

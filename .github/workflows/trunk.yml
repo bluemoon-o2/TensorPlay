@@ -241,7 +241,8 @@ jobs:
 
   # Fan cold-cache trunk CUDA compiles out over 6 parallel hosted shards per
   # OS to populate the shared sccache before the real wheel lanes run, using
-  # the exact same cuda_arch_list ("8.6;12.0") so every object hits cache.
+  # the exact same single-arch cuda_arch_list ("8.6") and fast-fatbin flag so
+  # every object hits cache.
   linux-cuda-prewarm:
     name: linux-cuda-prewarm
     if: >-
@@ -263,7 +264,8 @@ jobs:
       runs_on: ubuntu-24.04
       cuda: cu132
       cuda_toolkit: "13.2.2"
-      cuda_arch_list: "8.6;12.0"
+      cuda_arch_list: "8.6"
+      cuda_fast_fatbin: true
       build_version: ${{ needs.define-wheel-matrix.outputs.nightly_version }}
     secrets: inherit
 
@@ -288,7 +290,8 @@ jobs:
       runs_on: windows-2022
       cuda: cu132
       cuda_toolkit: "13.2.2"
-      cuda_arch_list: "8.6;12.0"
+      cuda_arch_list: "8.6"
+      cuda_fast_fatbin: true
       build_version: ${{ needs.define-wheel-matrix.outputs.nightly_version }}
     secrets: inherit
 
@@ -328,10 +331,13 @@ jobs:
       python_version: ${{ matrix.python }}
       cuda: ${{ matrix.variant }}
       cuda_toolkit: ${{ matrix.toolkit }}
+      test_matrix: '[{"name":"cuda","test_files":""}]'
       build_version: ${{ needs.define-wheel-matrix.outputs.nightly_version }}
-      # Keep trunk CUDA smoke builds cheap; the full PyTorch-aligned
-      # 7.5;8.0;8.6;9.0;10.0;12.0 catalog and nightly 12.0+PTX are built by
-      # the nightly and publish pipelines only.
-      cuda_arch_list: "8.6;12.0"
+      # Keep trunk CUDA smoke builds cheap (single-arch, matching PyTorch's
+      # trunk CI policy, with speed-oriented fatbin compression); the full
+      # 7.5;8.0;8.6;9.0;10.0;12.0 catalog and size-compressed wheels are built
+      # by the nightly and publish pipelines only.
+      cuda_arch_list: "8.6"
+      cuda_fast_fatbin: true
       upload_release: false
     secrets: inherit
