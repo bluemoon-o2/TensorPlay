@@ -225,6 +225,7 @@ class TestDualStandardMetallibAndPackaging:
         root_cmake = (repo / "CMakeLists.txt").read_text(encoding="utf-8")
         for token in (
             'HINTS "${_tp_codec_prefix}/lib" NO_DEFAULT_PATH',
+            "find_library(TP_ZLIB_LIBRARY NAMES libz.1.dylib z libz",
             "RENAME libjpeg.8.dylib",
             "RENAME libpng16.16.dylib",
             "RENAME libz.1.dylib",
