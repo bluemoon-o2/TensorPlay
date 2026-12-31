@@ -34,9 +34,6 @@ Usage: bench_mps_operator.py --suite short --reps 5 --json-out results.json
 """
 
 import argparse
-import os
-
-os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 import faulthandler
 import json
 import math
@@ -47,8 +44,6 @@ from pathlib import Path
 
 import numpy as np
 
-import tensorplay as tp
-import tensorplay.functional as F
 
 _ITEMSIZE = {"f32": 4, "f16": 2, "bf16": 2}
 # Device memory one chained case may hold.  The runner's allocator caps a
@@ -88,28 +83,33 @@ class _TreeBackend:
     """This tree's runtime: tensors, dispatch and synchronization."""
 
     name = "tensorplay"
-    _DTYPE = {"f32": tp.float32, "f16": tp.float16, "bf16": tp.bfloat16}
 
     def __init__(self, device="mps"):
+        import tensorplay as tp
+        import tensorplay.functional as F
+
+        self._tp = tp
+        self._F = F
+        self._DTYPE = {"f32": tp.float32, "f16": tp.float16, "bf16": tp.bfloat16}
         self.device = device
 
     def available(self):
-        return True if self.device != "mps" else tp.mps.is_available()
+        return True if self.device != "mps" else self._tp.mps.is_available()
 
     def version(self):
-        return getattr(tp, "__version__", "unknown")
+        return getattr(self._tp, "__version__", "unknown")
 
     def tensor(self, array, dtype_key=None):
         if dtype_key is None:
-            return tp.tensor(array, device=self.device)
-        return tp.tensor(array, device=self.device, dtype=self._DTYPE[dtype_key])
+            return self._tp.tensor(array, device=self.device)
+        return self._tp.tensor(array, device=self.device, dtype=self._DTYPE[dtype_key])
 
     def scalar(self, value):
-        return tp.tensor(value, dtype=tp.float32)
+        return self._tp.tensor(value, dtype=self._tp.float32)
 
     def synchronize(self):
         if self.device == "mps":
-            tp.mps.synchronize()
+            self._tp.mps.synchronize()
 
     def release_cached_memory(self):
         # This runtime hands buffers back through its own pool, and its samples
@@ -117,7 +117,7 @@ class _TreeBackend:
         return
 
     def __getattr__(self, item):
-        return getattr(F, item)
+        return getattr(self._F, item)
 
 
 class _ReferenceBackend:

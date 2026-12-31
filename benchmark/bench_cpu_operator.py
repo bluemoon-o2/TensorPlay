@@ -9,9 +9,11 @@ the job; there is no reference-framework fallback or silent skip path.
 """
 
 import argparse
+import faulthandler
 import json
 import math
 import statistics
+import sys
 import time
 from pathlib import Path
 
@@ -1009,6 +1011,9 @@ def build_cases(dtype, suite):
 
 
 def main():
+    faulthandler.enable()
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser()
     parser.add_argument("--suite", choices=("short", "long", "all"), default="short")
     parser.add_argument("--dtype", choices=("f32", "f64", "bf16"), default="f32")

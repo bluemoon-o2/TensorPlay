@@ -198,7 +198,6 @@ runs:
         MPS_REFERENCE_REQUIREMENT: ${{ inputs.mps-reference-requirement }}
         MPS_REFERENCE_SKIP_CASES: ${{ inputs.mps-reference-skip-cases }}
         PYTORCH_MPS_HIGH_WATERMARK_RATIO: "0.0"
-        KMP_DUPLICATE_LIB_OK: "TRUE"
       run: |
         set -euo pipefail
         mkdir -p benchmark-results
@@ -209,6 +208,13 @@ runs:
         python benchmark/host_probe.py --device mps \
           --json-out benchmark-results/host-probe.json \
           | tee benchmark-results/host-probe.log
+        # Run each runtime in its own process so TensorPlay's bundled
+        # libomp.dylib and the reference runtime's libomp.dylib never co-load
+        # or deadlock inside one process on macOS.
+        python benchmark/bench_mps_operator.py --side ours \
+          --suite "$suite" --dtype "$MPS_BENCH_DTYPE" --reps 3 --chain "$MPS_BENCH_CHAIN" \
+          --json-out benchmark-results/mps-operator.json \
+          | tee benchmark-results/mps-operator.log
         if [[ "$MPS_COMPARE_REFERENCE" == "true" ]]; then
           if command -v uv >/dev/null 2>&1; then
             uv pip install --python "$(command -v python)" -q "$MPS_REFERENCE_REQUIREMENT"
@@ -216,22 +222,16 @@ runs:
             python -m pip install -q "$MPS_REFERENCE_REQUIREMENT"
           fi
           set +e
-          python benchmark/bench_mps_operator.py --paired \
+          python benchmark/bench_mps_operator.py --side reference \
             --suite "$suite" --dtype "$MPS_BENCH_DTYPE" --reps 3 --chain "$MPS_BENCH_CHAIN" \
             --skip-cases "$MPS_REFERENCE_SKIP_CASES" \
-            --json-out benchmark-results/mps-operator.json \
-            --reference-json-out benchmark-results/mps-operator-reference.json \
-            | tee benchmark-results/mps-operator.log
+            --json-out benchmark-results/mps-operator-reference.json \
+            | tee benchmark-results/mps-operator-reference.log
           status=${PIPESTATUS[0]}
           set -e
           if [[ "$status" != "0" ]]; then
-            echo "::warning::the paired benchmark pass ended with status $status"
+            echo "::warning::the reference benchmark pass ended with status $status"
           fi
-        else
-          python benchmark/bench_mps_operator.py --suite "$suite" \
-            --dtype "$MPS_BENCH_DTYPE" --reps 3 --chain "$MPS_BENCH_CHAIN" \
-            --json-out benchmark-results/mps-operator.json \
-            | tee benchmark-results/mps-operator.log
         fi
 
     - name: Run Next-Gen MPS E2E suite (optional)
@@ -239,6 +239,7 @@ runs:
       shell: bash
       env:
         KMP_DUPLICATE_LIB_OK: "TRUE"
+        OMP_NUM_THREADS: "1"
       run: |
         set -euo pipefail
         python benchmark/bench_mps_nextgen_e2e.py --suite all --dtype bf16 \
