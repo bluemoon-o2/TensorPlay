@@ -210,6 +210,93 @@ class TestDualStandardMetallibAndPackaging:
             f"import on GPU-less macOS hosts: {offenders}"
         )
 
+    def test_macos_codecs_staged_bundled_and_verified(self) -> None:
+        repo = _require_repo_root()
+        install_codecs = (
+            repo / ".github" / "ci" / "macos" / "install_codecs.sh"
+        ).read_text(encoding="utf-8")
+        for token in ("libzlib", "libpng", "libjpeg-turbo", "libjpeg.8.dylib", "libpng16.16.dylib", "libz.1.dylib"):
+            assert token in install_codecs, f"Missing {token} in install_codecs.sh"
+
+        build_sh = (repo / ".github" / "ci" / "macos" / "build.sh").read_text(encoding="utf-8")
+        assert "install_codecs.sh" in build_sh
+        assert "TP_CODEC_PREFIX" in build_sh
+
+        root_cmake = (repo / "CMakeLists.txt").read_text(encoding="utf-8")
+        for token in (
+            'HINTS "${_tp_codec_prefix}/lib" NO_DEFAULT_PATH',
+            "RENAME libjpeg.8.dylib",
+            "RENAME libpng16.16.dylib",
+            "RENAME libz.1.dylib",
+        ):
+            assert token in root_cmake, f"Missing {token} in CMakeLists.txt"
+
+        assert "verify_macos_wheel.py" in build_sh
+        assert '--max-macos "${MACOSX_DEPLOYMENT_TARGET:-15.0}"' in build_sh
+
+    def test_verify_macos_wheel_flags_host_deps_and_high_minos(
+        self, tmp_path: Path
+    ) -> None:
+        import struct
+        import zipfile
+
+        repo = _require_repo_root()
+        verifier_path = repo / ".github" / "scripts" / "verify_macos_wheel.py"
+        spec = importlib.util.spec_from_file_location("verify_macos_wheel", verifier_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+
+        def make_macho(minos: tuple[int, int, int], loads: list[str], rpaths: list[str] = ()) -> bytes:
+            cmds = bytearray()
+            ncmds = 0
+            # LC_BUILD_VERSION
+            packed_minos = (minos[0] << 16) | (minos[1] << 8) | minos[2]
+            cmds += struct.pack("<IIIIII", 0x32, 24, 1, packed_minos, packed_minos, 0)
+            ncmds += 1
+            for rp in rpaths:
+                b = rp.encode("utf-8") + b"\x00"
+                pad = (4 - (len(b) % 4)) % 4
+                cmdsize = 12 + len(b) + pad
+                cmds += struct.pack("<III", 0x8000001C, cmdsize, 12) + b + b"\x00" * pad
+                ncmds += 1
+            for dep in loads:
+                b = dep.encode("utf-8") + b"\x00"
+                pad = (4 - (len(b) % 4)) % 4
+                cmdsize = 24 + len(b) + pad
+                cmds += struct.pack("<IIIIII", 0xC, cmdsize, 24, 0, 0, 0) + b + b"\x00" * pad
+                ncmds += 1
+            header = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 6, ncmds, len(cmds), 0, 0)
+            return header + bytes(cmds)
+
+        good_whl = tmp_path / "good.whl"
+        with zipfile.ZipFile(good_whl, "w") as zf:
+            zf.writestr(
+                "tensorplay/_C/__init__.cpython-312-darwin.so",
+                make_macho((15, 0, 0), ["@rpath/libjpeg.8.dylib", "/usr/lib/libSystem.B.dylib"], ["@loader_path/../lib"]),
+            )
+            zf.writestr(
+                "tensorplay/lib/libjpeg.8.dylib",
+                make_macho((11, 0, 0), ["/usr/lib/libSystem.B.dylib"], ["@loader_path/"]),
+            )
+        assert mod.verify_wheel(good_whl, max_macos="15.0") == []
+
+        bad_whl = tmp_path / "bad.whl"
+        with zipfile.ZipFile(bad_whl, "w") as zf:
+            zf.writestr(
+                "tensorplay/_C/__init__.cpython-312-darwin.so",
+                make_macho(
+                    (26, 0, 0),
+                    ["/opt/homebrew/opt/jpeg-turbo/lib/libjpeg.8.dylib", "@rpath/missing.dylib"],
+                    ["@loader_path/../lib"],
+                ),
+            )
+        errs = mod.verify_wheel(bad_whl, max_macos="15.0")
+        assert any("26.0.0 exceeds target 15.0.0" in e for e in errs)
+        assert any("/opt/homebrew/opt/jpeg-turbo/lib/libjpeg.8.dylib" in e for e in errs)
+        assert any("unresolved @rpath/missing.dylib" in e for e in errs)
+
     def test_p10_cmake_dual_standard_metallib_and_runtime_bundle(self) -> None:
         repo = _require_repo_root()
         p10_cmake = (repo / "p10" / "CMakeLists.txt").read_text(encoding="utf-8")

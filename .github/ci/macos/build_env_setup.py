@@ -11,6 +11,10 @@ Environment variables written (to --env-out):
     OMP_PREFIX - if ~/.local/llvm-openmp or /opt/llvm-openmp exists it is
                  exported so the build links the conda-forge libomp (supports
                  older macOS than the Homebrew build). See install_libomp.sh.
+    TP_CODEC_PREFIX - if ~/.local/tp-codecs (or TP_CODEC_PREFIX) exists it is
+                 exported so CMake links and bundles macOS 11+ conda-forge
+                 libjpeg-turbo, libpng, and libzlib instead of Homebrew's
+                 macOS 26 dylibs. See install_codecs.sh.
     MACOSX_DEPLOYMENT_TARGET - defaults to 15.0 unless the environment already
                  pins one, so a single macosx_15_0_arm64 wheel built on
                  macos-26 installs and runs across macOS 15, 26, and 27 on
@@ -74,6 +78,19 @@ def find_omp_prefix() -> Path | None:
     return None
 
 
+def find_codec_prefix() -> Path | None:
+    candidates: list[Path] = []
+    if env_prefix := os.environ.get("TP_CODEC_PREFIX"):
+        candidates.append(Path(env_prefix))
+    candidates.append(Path.home() / ".local" / "tp-codecs")
+    for candidate in candidates:
+        if (candidate / "include" / "jpeglib.h").is_file() and (
+            candidate / "include" / "png.h"
+        ).is_file():
+            return candidate
+    return None
+
+
 def shell_export_lines(env: dict[str, str]) -> list[str]:
     lines = []
     for k, v in env.items():
@@ -100,6 +117,8 @@ def main() -> None:
     # pool in p10/src/Parallel.cpp handles CPU parallelism without OpenMP.
     if omp_prefix := find_omp_prefix():
         env_out["OMP_PREFIX"] = str(omp_prefix)
+    if codec_prefix := find_codec_prefix():
+        env_out["TP_CODEC_PREFIX"] = str(codec_prefix)
 
     # Prefer ccache for local/snapshot builds (preserves depfiles and caches
     # ObjC++ .mm TUs); keep sccache only when an S3 cache bucket is configured.

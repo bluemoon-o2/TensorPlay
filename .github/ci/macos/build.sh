@@ -21,6 +21,14 @@ if [[ ! -d "${OMP_PREFIX}" && ! -d /opt/llvm-openmp ]]; then
 fi
 export OMP_PREFIX
 
+# Stage macOS 11+ conda-forge image codecs (libjpeg-turbo, libpng, libzlib)
+# so release wheels never link Homebrew's macOS 26 dylibs.
+TP_CODEC_PREFIX="${TP_CODEC_PREFIX:-${HOME}/.local/tp-codecs}"
+if [[ ! -f "${TP_CODEC_PREFIX}/include/jpeglib.h" || ! -f "${TP_CODEC_PREFIX}/include/png.h" ]]; then
+    TP_CODEC_PREFIX="${TP_CODEC_PREFIX}" bash "${SCRIPTPATH}/install_codecs.sh"
+fi
+export TP_CODEC_PREFIX
+
 ENV_FILE=$(mktemp)
 trap 'rm -f "$ENV_FILE"' EXIT
 
@@ -39,3 +47,11 @@ fi
 
 cd "${REPO_ROOT}"
 python3 "${SCRIPTPATH}/build_wheel.py" dist
+
+# Enforce strict deployment target compatibility: every Mach-O inside the built
+# wheel must declare minos <= MACOSX_DEPLOYMENT_TARGET (15.0) and load only
+# Apple system libraries or bundled @rpath/@loader_path dylibs.
+MACOS_WHEEL="$(ls -t "${REPO_ROOT}"/dist/*macosx*.whl | head -n 1)"
+python3 "${REPO_ROOT}/.github/scripts/verify_macos_wheel.py" \
+    "${MACOS_WHEEL}" \
+    --max-macos "${MACOSX_DEPLOYMENT_TARGET:-15.0}"
