@@ -296,7 +296,13 @@ inline void validateWireChunkLayout(
 // ---------------------------------------------------------------------------
 
 inline bool isDirectHostAccessible(const Device& dev) noexcept {
-  return dev.is_cpu() || dev.is_mps();
+  if (dev.is_cpu() || dev.is_mps()) {
+    return true;
+  }
+  if (const auto* adapter = getHeteroDeviceAdapterForDevice(dev)) {
+    return (adapter->capabilities & kHeteroDevCapUnifiedHostAccessible) != 0;
+  }
+  return false;
 }
 
 inline size_t tensorByteSize(const Tensor& t) {
@@ -415,6 +421,13 @@ inline void syncCallingThreadStream(const Tensor& t) {
     copyAllocationBytes(&dummy, Device(DeviceType::CPU), t.data_ptr(), dev, 1);
     return;
   }
+  if (const auto* adapter = getHeteroDeviceAdapterForDevice(dev);
+      adapter && adapter->sync_calling_stream) {
+    const int dev_idx = dev.index() >= 0 ? static_cast<int>(dev.index()) : 0;
+    if (adapter->sync_calling_stream(dev_idx) == 0) {
+      return;
+    }
+  }
   if (dev.is_privateuse1()) {
     if (is_privateuse1_hooks_registered()) {
       get_privateuse1_hooks().synchronize(dev.index());
@@ -456,107 +469,10 @@ inline void syncAfterDeviceCopy(const Tensor& t) {
   syncCallingThreadStream(t);
 }
 
-// ---------------------------------------------------------------------------
-// Dynamic CUDA Runtime API loader (zero compile-time cudart header dep)
-// ---------------------------------------------------------------------------
-
-struct CudaDynApi {
-  using SetDeviceFn = int (*)(int);
-  using StreamCreateWithFlagsFn = int (*)(void**, unsigned int);
-  using StreamDestroyFn = int (*)(void*);
-  using StreamSynchronizeFn = int (*)(void*);
-  using MemcpyAsyncFn = int (*)(void*, const void*, size_t, int, void*);
-  using EventCreateWithFlagsFn = int (*)(void**, unsigned int);
-  using EventDestroyFn = int (*)(void*);
-  using EventRecordFn = int (*)(void*, void*);
-  using EventSynchronizeFn = int (*)(void*);
-
-  static constexpr unsigned int kStreamNonBlocking = 0x01u;
-  static constexpr unsigned int kEventDisableTiming = 0x02u;
-  static constexpr int kMemcpyHostToDevice = 1;
-  static constexpr int kMemcpyDeviceToHost = 2;
-
-  bool available{false};
-  void* dl_handle{nullptr};
-  SetDeviceFn set_device{nullptr};
-  StreamCreateWithFlagsFn stream_create{nullptr};
-  StreamDestroyFn stream_destroy{nullptr};
-  StreamSynchronizeFn stream_sync{nullptr};
-  MemcpyAsyncFn memcpy_async{nullptr};
-  EventCreateWithFlagsFn event_create{nullptr};
-  EventDestroyFn event_destroy{nullptr};
-  EventRecordFn event_record{nullptr};
-  EventSynchronizeFn event_sync{nullptr};
-
-  static const CudaDynApi& instance() {
-    static const CudaDynApi api = []() {
-      CudaDynApi a;
-#if !defined(_WIN32) && defined(USE_CUDA)
-      auto bindAll = [&](void* h) -> bool {
-        a.set_device =
-            reinterpret_cast<SetDeviceFn>(::dlsym(h, "cudaSetDevice"));
-        a.stream_create = reinterpret_cast<StreamCreateWithFlagsFn>(
-            ::dlsym(h, "cudaStreamCreateWithFlags"));
-        a.stream_destroy = reinterpret_cast<StreamDestroyFn>(
-            ::dlsym(h, "cudaStreamDestroy"));
-        a.stream_sync = reinterpret_cast<StreamSynchronizeFn>(
-            ::dlsym(h, "cudaStreamSynchronize"));
-        a.memcpy_async =
-            reinterpret_cast<MemcpyAsyncFn>(::dlsym(h, "cudaMemcpyAsync"));
-        a.event_create = reinterpret_cast<EventCreateWithFlagsFn>(
-            ::dlsym(h, "cudaEventCreateWithFlags"));
-        a.event_destroy = reinterpret_cast<EventDestroyFn>(
-            ::dlsym(h, "cudaEventDestroy"));
-        a.event_record =
-            reinterpret_cast<EventRecordFn>(::dlsym(h, "cudaEventRecord"));
-        a.event_sync = reinterpret_cast<EventSynchronizeFn>(
-            ::dlsym(h, "cudaEventSynchronize"));
-        return a.set_device && a.stream_create && a.stream_destroy &&
-            a.stream_sync && a.memcpy_async && a.event_create &&
-            a.event_destroy && a.event_record && a.event_sync;
-      };
-
-      if (bindAll(RTLD_DEFAULT)) {
-        a.available = true;
-        return a;
-      }
-      // Python loads extension modules with RTLD_LOCAL, so libcudart linked
-      // into libp10.so may not appear in RTLD_DEFAULT. Prefer an already-loaded
-      // libcudart via RTLD_NOLOAD before falling back to RTLD_LOCAL.
-      static constexpr const char* kCudaRtCandidates[] = {
-          "libcudart.so.13",
-          "libcudart.so.12",
-          "libcudart.so.11.0",
-          "libcudart.so",
-      };
-      for (const char* lib : kCudaRtCandidates) {
-        void* h = ::dlopen(lib, RTLD_LAZY | RTLD_NOLOAD);
-        if (h && bindAll(h)) {
-          a.dl_handle = h;
-          a.available = true;
-          return a;
-        }
-        if (h) {
-          ::dlclose(h);
-        }
-      }
-      for (const char* lib : kCudaRtCandidates) {
-        void* h = ::dlopen(lib, RTLD_LAZY | RTLD_LOCAL);
-        if (h && bindAll(h)) {
-          a.dl_handle = h;
-          a.available = true;
-          return a;
-        }
-        if (h) {
-          ::dlclose(h);
-        }
-      }
-#endif
-      return a;
-    }();
-    return api;
-  }
-};
+// Multi-vendor async DMA runtime dispatch is now provided by
+// `HeteroDeviceAdapterV1` (`HeteroDeviceAdapter.{h,cpp}`), covering CUDA,
+// Apple Silicon MPS, Ascend NPU, Moore Threads MUSA, ROCm/DCU, and any
+// external plugin registered via `tp_register_hetero_device_adapter_v1`.
 
 // ---------------------------------------------------------------------------
 // Zero-link-dependency runtime dlopen IB/RoCEv2/UCX probe & MR hook
@@ -1780,7 +1696,7 @@ struct ProcessGroupHetero::RdmaMrContext {
 };
 
 // ---------------------------------------------------------------------------
-// StagingLane: Per-worker persistent pinned buffer ring + async CUDA streams
+// StagingLane: Per-worker persistent pinned buffer ring + multi-vendor async DMA
 // ---------------------------------------------------------------------------
 
 struct ProcessGroupHetero::StagingLane {
@@ -1796,7 +1712,8 @@ struct ProcessGroupHetero::StagingLane {
   std::vector<uint8_t> gather_buf;
   std::vector<float> accum_f32;
 
-  int cuda_device{-1};
+  const HeteroDeviceAdapterV1* active_adapter{nullptr};
+  int active_dev_idx{-1};
   void* d2h_stream{nullptr};
   void* h2d_stream{nullptr};
   std::array<void*, kStagingRingSlots> d2h_events{};
@@ -1810,31 +1727,40 @@ struct ProcessGroupHetero::StagingLane {
   std::atomic<uint64_t>* stat_h2d{nullptr};
   std::atomic<uint64_t>* stat_pinned_hits{nullptr};
 
-  void ensureCudaStreams(int dev_idx) {
-    const auto& api = CudaDynApi::instance();
-    if (!api.available) {
+  static bool adapterSupportsAsyncDma(const HeteroDeviceAdapterV1* a) noexcept {
+    return a && (a->capabilities & kHeteroDevCapAsyncDma) != 0 &&
+        a->create_stream && a->destroy_stream && a->sync_stream &&
+        a->create_event && a->destroy_event && a->record_event &&
+        a->sync_event && a->memcpy_d2h_async && a->memcpy_h2d_async;
+  }
+
+  void ensureAdapterStreams(const HeteroDeviceAdapterV1* adapter, int dev_idx) {
+    if (!adapterSupportsAsyncDma(adapter)) {
       return;
     }
-    if (cuda_device == dev_idx && d2h_stream && h2d_stream) {
-      api.set_device(dev_idx);
+    if (active_adapter == adapter && active_dev_idx == dev_idx && d2h_stream &&
+        h2d_stream) {
+      if (adapter->set_device) {
+        (void)adapter->set_device(dev_idx);
+      }
       return;
     }
-    destroyCudaResources();
-    if (api.set_device(dev_idx) != 0) {
+    destroyAdapterResources();
+    if (adapter->set_device && adapter->set_device(dev_idx) != 0) {
       return;
     }
     void* s_d2h = nullptr;
     void* s_h2d = nullptr;
-    if (api.stream_create(&s_d2h, CudaDynApi::kStreamNonBlocking) != 0 ||
-        api.stream_create(&s_h2d, CudaDynApi::kStreamNonBlocking) != 0) {
-      if (s_d2h) api.stream_destroy(s_d2h);
-      if (s_h2d) api.stream_destroy(s_h2d);
+    if (adapter->create_stream(dev_idx, &s_d2h) != 0 ||
+        adapter->create_stream(dev_idx, &s_h2d) != 0) {
+      if (s_d2h) adapter->destroy_stream(dev_idx, s_d2h);
+      if (s_h2d) adapter->destroy_stream(dev_idx, s_h2d);
       return;
     }
     bool ev_ok = true;
     for (size_t i = 0; i < kStagingRingSlots; ++i) {
-      if (api.event_create(&d2h_events[i], CudaDynApi::kEventDisableTiming) != 0 ||
-          api.event_create(&h2d_events[i], CudaDynApi::kEventDisableTiming) != 0) {
+      if (adapter->create_event(dev_idx, &d2h_events[i]) != 0 ||
+          adapter->create_event(dev_idx, &h2d_events[i]) != 0) {
         ev_ok = false;
         break;
       }
@@ -1842,36 +1768,46 @@ struct ProcessGroupHetero::StagingLane {
       h2d_pending[i] = false;
     }
     if (!ev_ok) {
-      api.stream_destroy(s_d2h);
-      api.stream_destroy(s_h2d);
+      adapter->destroy_stream(dev_idx, s_d2h);
+      adapter->destroy_stream(dev_idx, s_h2d);
       for (size_t i = 0; i < kStagingRingSlots; ++i) {
-        if (d2h_events[i]) api.event_destroy(d2h_events[i]);
-        if (h2d_events[i]) api.event_destroy(h2d_events[i]);
+        if (d2h_events[i]) adapter->destroy_event(dev_idx, d2h_events[i]);
+        if (h2d_events[i]) adapter->destroy_event(dev_idx, h2d_events[i]);
         d2h_events[i] = nullptr;
         h2d_events[i] = nullptr;
       }
       return;
     }
-    cuda_device = dev_idx;
+    active_adapter = adapter;
+    active_dev_idx = dev_idx;
     d2h_stream = s_d2h;
     h2d_stream = s_h2d;
   }
 
-  void destroyCudaResources() {
-    const auto& api = CudaDynApi::instance();
-    if (api.available && cuda_device >= 0) {
-      api.set_device(cuda_device);
+  void destroyAdapterResources() {
+    if (active_adapter && active_dev_idx >= 0) {
+      if (active_adapter->set_device) {
+        (void)active_adapter->set_device(active_dev_idx);
+      }
       if (d2h_stream) {
-        api.stream_sync(d2h_stream);
-        api.stream_destroy(d2h_stream);
+        if (active_adapter->sync_stream) {
+          (void)active_adapter->sync_stream(active_dev_idx, d2h_stream);
+        }
+        (void)active_adapter->destroy_stream(active_dev_idx, d2h_stream);
       }
       if (h2d_stream) {
-        api.stream_sync(h2d_stream);
-        api.stream_destroy(h2d_stream);
+        if (active_adapter->sync_stream) {
+          (void)active_adapter->sync_stream(active_dev_idx, h2d_stream);
+        }
+        (void)active_adapter->destroy_stream(active_dev_idx, h2d_stream);
       }
       for (size_t i = 0; i < kStagingRingSlots; ++i) {
-        if (d2h_events[i]) api.event_destroy(d2h_events[i]);
-        if (h2d_events[i]) api.event_destroy(h2d_events[i]);
+        if (d2h_events[i]) {
+          (void)active_adapter->destroy_event(active_dev_idx, d2h_events[i]);
+        }
+        if (h2d_events[i]) {
+          (void)active_adapter->destroy_event(active_dev_idx, h2d_events[i]);
+        }
         d2h_events[i] = nullptr;
         h2d_events[i] = nullptr;
         d2h_pending[i] = false;
@@ -1880,13 +1816,16 @@ struct ProcessGroupHetero::StagingLane {
     }
     d2h_stream = nullptr;
     h2d_stream = nullptr;
-    cuda_device = -1;
+    active_adapter = nullptr;
+    active_dev_idx = -1;
   }
 
   Slot& ensureSlot(size_t idx, size_t needed, const Device& dev) {
     Slot& s = slots[idx];
-    const bool want_pinned =
-        use_pinned && (dev.is_cuda() || dev.is_privateuse1());
+    const auto* adapter = getHeteroDeviceAdapterForDevice(dev);
+    const bool want_pinned = use_pinned &&
+        (dev.is_cuda() || dev.is_privateuse1() ||
+         (adapter && (adapter->capabilities & kHeteroDevCapPinnedHostAlloc) != 0));
     if (s.capacity >= needed && s.data.get() != nullptr &&
         (!want_pinned || s.is_pinned)) {
       return s;
@@ -1920,6 +1859,13 @@ struct ProcessGroupHetero::StagingLane {
           s.is_pinned = (s.data.get() != nullptr);
         }
       }
+      if (!s.is_pinned && adapter && adapter->alloc_pinned &&
+          adapter->free_pinned) {
+        if (void* p = adapter->alloc_pinned(alloc_sz)) {
+          s.data = DataPtr(p, adapter->free_pinned, Device(DeviceType::CPU));
+          s.is_pinned = true;
+        }
+      }
     }
     if (!s.data.get()) {
       s.data = allocateAlignedHost(alloc_sz);
@@ -1948,25 +1894,23 @@ struct ProcessGroupHetero::StagingLane {
     if (stat_d2h) {
       stat_d2h->fetch_add(nbytes, std::memory_order_relaxed);
     }
-    const auto& api = CudaDynApi::instance();
-    if (dev.is_cuda() && api.available) {
+    const auto* adapter = getHeteroDeviceAdapterForDevice(dev);
+    if (adapterSupportsAsyncDma(adapter)) {
       const int dev_idx = dev.index() >= 0 ? static_cast<int>(dev.index()) : 0;
-      ensureCudaStreams(dev_idx);
-      if (d2h_stream && d2h_events[slot_idx]) {
-        const int rc = api.memcpy_async(
-            s.data.get(),
-            dev_src,
-            nbytes,
-            CudaDynApi::kMemcpyDeviceToHost,
-            d2h_stream);
+      ensureAdapterStreams(adapter, dev_idx);
+      if (active_adapter == adapter && d2h_stream && d2h_events[slot_idx]) {
+        const int rc = adapter->memcpy_d2h_async(
+            s.data.get(), dev_src, nbytes, d2h_stream);
         if (rc != 0) {
           TP_THROW(
               RuntimeError,
-              "ProcessGroupHetero: cudaMemcpyAsync D2H failed (code=",
+              "ProcessGroupHetero: async D2H failed on adapter '",
+              adapter->device_family,
+              "' (code=",
               rc,
               ")");
         }
-        api.event_record(d2h_events[slot_idx], d2h_stream);
+        adapter->record_event(dev_idx, d2h_events[slot_idx], d2h_stream);
         d2h_pending[slot_idx] = true;
         return;
       }
@@ -1979,17 +1923,19 @@ struct ProcessGroupHetero::StagingLane {
     if (!d2h_pending[slot_idx]) {
       return;
     }
-    const auto& api = CudaDynApi::instance();
-    if (api.available && d2h_events[slot_idx]) {
-      if (cuda_device >= 0) {
-        api.set_device(cuda_device);
+    if (active_adapter && d2h_events[slot_idx]) {
+      if (active_adapter->set_device && active_dev_idx >= 0) {
+        (void)active_adapter->set_device(active_dev_idx);
       }
-      const int rc = api.event_sync(d2h_events[slot_idx]);
+      const int rc =
+          active_adapter->sync_event(active_dev_idx, d2h_events[slot_idx]);
       d2h_pending[slot_idx] = false;
       if (rc != 0) {
         TP_THROW(
             RuntimeError,
-            "ProcessGroupHetero: cudaEventSynchronize D2H failed (code=",
+            "ProcessGroupHetero: async D2H event sync failed on '",
+            active_adapter->device_family,
+            "' (code=",
             rc,
             ")");
       }
@@ -2013,25 +1959,23 @@ struct ProcessGroupHetero::StagingLane {
     if (stat_h2d) {
       stat_h2d->fetch_add(nbytes, std::memory_order_relaxed);
     }
-    const auto& api = CudaDynApi::instance();
-    if (dev.is_cuda() && api.available) {
+    const auto* adapter = getHeteroDeviceAdapterForDevice(dev);
+    if (adapterSupportsAsyncDma(adapter)) {
       const int dev_idx = dev.index() >= 0 ? static_cast<int>(dev.index()) : 0;
-      ensureCudaStreams(dev_idx);
-      if (h2d_stream && h2d_events[slot_idx]) {
-        const int rc = api.memcpy_async(
-            dev_dst,
-            s.data.get(),
-            nbytes,
-            CudaDynApi::kMemcpyHostToDevice,
-            h2d_stream);
+      ensureAdapterStreams(adapter, dev_idx);
+      if (active_adapter == adapter && h2d_stream && h2d_events[slot_idx]) {
+        const int rc = adapter->memcpy_h2d_async(
+            dev_dst, s.data.get(), nbytes, h2d_stream);
         if (rc != 0) {
           TP_THROW(
               RuntimeError,
-              "ProcessGroupHetero: cudaMemcpyAsync H2D failed (code=",
+              "ProcessGroupHetero: async H2D failed on adapter '",
+              adapter->device_family,
+              "' (code=",
               rc,
               ")");
         }
-        api.event_record(h2d_events[slot_idx], h2d_stream);
+        adapter->record_event(dev_idx, h2d_events[slot_idx], h2d_stream);
         h2d_pending[slot_idx] = true;
         return;
       }
@@ -2044,17 +1988,19 @@ struct ProcessGroupHetero::StagingLane {
     if (!h2d_pending[slot_idx]) {
       return;
     }
-    const auto& api = CudaDynApi::instance();
-    if (api.available && h2d_events[slot_idx]) {
-      if (cuda_device >= 0) {
-        api.set_device(cuda_device);
+    if (active_adapter && h2d_events[slot_idx]) {
+      if (active_adapter->set_device && active_dev_idx >= 0) {
+        (void)active_adapter->set_device(active_dev_idx);
       }
-      const int rc = api.event_sync(h2d_events[slot_idx]);
+      const int rc =
+          active_adapter->sync_event(active_dev_idx, h2d_events[slot_idx]);
       h2d_pending[slot_idx] = false;
       if (rc != 0) {
         TP_THROW(
             RuntimeError,
-            "ProcessGroupHetero: cudaEventSynchronize H2D failed (code=",
+            "ProcessGroupHetero: async H2D event sync failed on '",
+            active_adapter->device_family,
+            "' (code=",
             rc,
             ")");
       }
@@ -2067,16 +2013,17 @@ struct ProcessGroupHetero::StagingLane {
     for (size_t i = 0; i < kStagingRingSlots; ++i) {
       waitH2D(i);
     }
-    const auto& api = CudaDynApi::instance();
-    if (api.available && h2d_stream) {
-      if (cuda_device >= 0) {
-        api.set_device(cuda_device);
+    if (active_adapter && h2d_stream) {
+      if (active_adapter->set_device && active_dev_idx >= 0) {
+        (void)active_adapter->set_device(active_dev_idx);
       }
-      const int rc = api.stream_sync(h2d_stream);
+      const int rc = active_adapter->sync_stream(active_dev_idx, h2d_stream);
       if (rc != 0) {
         TP_THROW(
             RuntimeError,
-            "ProcessGroupHetero: cudaStreamSynchronize H2D failed (code=",
+            "ProcessGroupHetero: async H2D stream sync failed on '",
+            active_adapter->device_family,
+            "' (code=",
             rc,
             ")");
       }
@@ -2084,14 +2031,15 @@ struct ProcessGroupHetero::StagingLane {
   }
 
   void drainAllNoThrow() noexcept {
-    const auto& api = CudaDynApi::instance();
-    if (api.available && cuda_device >= 0) {
-      (void)api.set_device(cuda_device);
-      if (d2h_stream) {
-        (void)api.stream_sync(d2h_stream);
+    if (active_adapter && active_dev_idx >= 0) {
+      if (active_adapter->set_device) {
+        (void)active_adapter->set_device(active_dev_idx);
       }
-      if (h2d_stream) {
-        (void)api.stream_sync(h2d_stream);
+      if (d2h_stream && active_adapter->sync_stream) {
+        (void)active_adapter->sync_stream(active_dev_idx, d2h_stream);
+      }
+      if (h2d_stream && active_adapter->sync_stream) {
+        (void)active_adapter->sync_stream(active_dev_idx, h2d_stream);
       }
     }
     for (size_t i = 0; i < kStagingRingSlots; ++i) {
@@ -2115,7 +2063,7 @@ struct ProcessGroupHetero::StagingLane {
   };
 
   void reset() {
-    destroyCudaResources();
+    destroyAdapterResources();
     for (auto& s : slots) {
       if (s.rdma_mr && rdma_mr) {
         rdma_mr->deregisterMr(s.rdma_mr);
@@ -2251,6 +2199,7 @@ ProcessGroupHetero::ProcessGroupHetero(
         size_);
   }
 
+  ensureBuiltinHeteroDeviceAdapters();
   local_device_ = detectDefaultLocalDevice(options_.local_device);
 
   // Environment overrides for chunk size, wire codec, allreduce compression,
@@ -2342,6 +2291,24 @@ ProcessGroupHetero::ProcessGroupHetero(
       "ProcessGroupHetero requires ProcessGroupTB or ProcessGroupGloo");
 #endif
 
+  // Discover cross-vendor hierarchical topology & optionally construct
+  // intra-vendor + cross-vendor C2C leader sub-communicators.
+  discoverHierarchicalTopology();
+
+  // Negotiate optional real Linux IB/RoCEv2 GPUDirect RDMA or UCX data plane
+  // (zero-hang across mixed Linux/macOS clusters; falls back cleanly to TB/TCP).
+  {
+    auto rdma_store = std::make_shared<PrefixStore>(
+        "hetero_rdma_dp/" + options_.group_name, store_);
+    rdma_transport_ = std::make_unique<HeteroRdmaTransport>(
+        std::move(rdma_store),
+        rank_,
+        size_,
+        options_.group_name,
+        options_.rdma_provider,
+        options_.timeout);
+  }
+
   // Publish initial liveness heartbeat before the link probe so every rank's
   // heartbeat record is visible in the store as soon as construction returns.
   publishHeartbeat(true);
@@ -2404,8 +2371,8 @@ void ProcessGroupHetero::destroy() {
     p2p_recv_worker_.join();
   }
 
-  // Release CUDA streams and deregister RDMA MRs BEFORE releasing pinned memory
-  // and BEFORE destroying the RDMA protection domain.
+  // Release DMA streams and deregister RDMA MRs BEFORE releasing pinned memory
+  // and BEFORE destroying the RDMA protection domain / transport.
   if (coll_lane_) {
     coll_lane_->reset();
   }
@@ -2415,14 +2382,28 @@ void ProcessGroupHetero::destroy() {
   if (p2p_recv_lane_) {
     p2p_recv_lane_->reset();
   }
+  if (rdma_transport_) {
+    rdma_transport_->shutdown();
+    rdma_transport_.reset();
+  }
   rdma_mr_.reset();
 
 #ifdef TP_USE_TB
+  if (c2c_tb_) {
+    c2c_tb_->destroy();
+    c2c_tb_.reset();
+  }
+  if (intra_tb_) {
+    intra_tb_->destroy();
+    intra_tb_.reset();
+  }
   if (tb_) {
     tb_->destroy();
     tb_.reset();
   }
 #elif defined(USE_P10D_GLOO)
+  c2c_gloo_.reset();
+  intra_gloo_.reset();
   gloo_.reset();
 #endif
 }
@@ -2433,14 +2414,29 @@ void ProcessGroupHetero::setTimeout(std::chrono::milliseconds timeout) {
   if (tb_) {
     tb_->setTimeout(timeout);
   }
+  if (intra_tb_) {
+    intra_tb_->setTimeout(timeout);
+  }
+  if (c2c_tb_) {
+    c2c_tb_->setTimeout(timeout);
+  }
 #elif defined(USE_P10D_GLOO)
   if (gloo_) {
     gloo_->setTimeout(timeout);
+  }
+  if (intra_gloo_) {
+    intra_gloo_->setTimeout(timeout);
+  }
+  if (c2c_gloo_) {
+    c2c_gloo_->setTimeout(timeout);
   }
 #endif
 }
 
 std::string ProcessGroupHetero::activeTransport() const {
+  if (rdma_transport_ && rdma_transport_->isActive()) {
+    return rdma_transport_->providerName();
+  }
 #ifdef TP_USE_TB
   if (tb_) {
     return tb_->activeTransport();
@@ -2492,11 +2488,190 @@ HeteroNativeStats ProcessGroupHetero::getStats() const {
   st.kv_transfers = stat_kv_transfers_.load(std::memory_order_relaxed);
   st.rdma_ucx_available = rdma_caps_.available;
   st.rdma_devices = rdma_caps_.devices;
+  st.hierarchical_active = topo_.hierarchical_active;
+  st.num_vendor_domains = topo_.num_domains;
+  st.domain_device = topo_.domain_device;
+  st.domain_size = static_cast<int>(topo_.domain_ranks.size());
+  st.is_domain_leader = topo_.is_domain_leader;
+  st.intra_collectives = stat_intra_collectives_.load(std::memory_order_relaxed);
+  st.c2c_collectives = stat_c2c_collectives_.load(std::memory_order_relaxed);
+  if (rdma_transport_) {
+    const auto r = rdma_transport_->stats();
+    st.rdma_data_plane_provider = r.provider;
+    st.gpudirect_rdma_active = r.gpudirect_rdma_enabled && r.active;
+    st.onesided_kv_puts = r.onesided_puts;
+    st.bytes_onesided_kv = r.bytes_onesided_put;
+    st.bytes_gpudirect_rdma = r.bytes_gpudirect_rdma;
+  }
   return st;
+}
+
+HeteroTopologyInfo ProcessGroupHetero::topology() const {
+  return topo_;
 }
 
 RdmaUcxCapabilities ProcessGroupHetero::probeRdmaUcxCapabilities() {
   return ::tensorplay::distributed::probeRdmaUcxCapabilities();
+}
+
+std::vector<HeteroDeviceAdapterInfo> ProcessGroupHetero::listDeviceAdapters() {
+  return ::tensorplay::distributed::listHeteroDeviceAdapters();
+}
+
+// ---------------------------------------------------------------------------
+// Hierarchical Cross-Vendor Topology Discovery & Sub-Communicators
+// ---------------------------------------------------------------------------
+
+void ProcessGroupHetero::discoverHierarchicalTopology() {
+  topo_ = HeteroTopologyInfo{};
+  topo_.rank = rank_;
+  topo_.world_size = size_;
+  topo_.local_device = local_device_;
+  topo_.domain_device = local_device_;
+  topo_.preferred_intra_backend = preferredNativeCclBackend(local_device_);
+
+  if (size_ <= 1) {
+    topo_.rank_devices[0] = local_device_;
+    topo_.domain_id = 0;
+    topo_.num_domains = 1;
+    topo_.domain_ranks = {0};
+    topo_.domain_local_rank = 0;
+    topo_.domain_leader = 0;
+    topo_.is_domain_leader = true;
+    topo_.leader_ranks = {0};
+    topo_.hierarchical_active = false;
+    return;
+  }
+
+  const std::string pfx = "hetero_topo/" + options_.group_name + "/dev/";
+  store_->set(
+      pfx + std::to_string(rank_),
+      std::vector<uint8_t>(local_device_.begin(), local_device_.end()));
+  std::unordered_map<std::string, std::vector<int>> by_dev;
+  for (int r = 0; r < size_; ++r) {
+    std::string dev;
+    if (r == rank_) {
+      dev = local_device_;
+    } else {
+      const std::string key = pfx + std::to_string(r);
+      (void)store_->wait({key}, options_.timeout);
+      const auto raw = store_->get(key);
+      dev = toLowerCopy(std::string(raw.begin(), raw.end()));
+    }
+    topo_.rank_devices[r] = dev;
+    by_dev[dev].push_back(r);
+  }
+
+  // Deterministic ordering of vendor domains by lowest rank in each domain.
+  struct DomainGroup {
+    std::string dev;
+    std::vector<int> ranks;
+  };
+  std::vector<DomainGroup> domains;
+  domains.reserve(by_dev.size());
+  for (auto& kv : by_dev) {
+    std::sort(kv.second.begin(), kv.second.end());
+    domains.push_back(DomainGroup{kv.first, std::move(kv.second)});
+  }
+  std::sort(
+      domains.begin(),
+      domains.end(),
+      [](const DomainGroup& a, const DomainGroup& b) {
+        return a.ranks.front() < b.ranks.front();
+      });
+
+  topo_.num_domains = static_cast<int>(domains.size());
+  topo_.leader_ranks.clear();
+  for (int d = 0; d < topo_.num_domains; ++d) {
+    topo_.leader_ranks.push_back(domains[static_cast<size_t>(d)].ranks.front());
+    const auto& rlist = domains[static_cast<size_t>(d)].ranks;
+    auto it = std::find(rlist.begin(), rlist.end(), rank_);
+    if (it != rlist.end()) {
+      topo_.domain_id = d;
+      topo_.domain_device = domains[static_cast<size_t>(d)].dev;
+      topo_.domain_ranks = rlist;
+      topo_.domain_local_rank = static_cast<int>(std::distance(rlist.begin(), it));
+      topo_.domain_leader = rlist.front();
+      topo_.is_domain_leader = (rank_ == topo_.domain_leader);
+      topo_.preferred_intra_backend =
+          preferredNativeCclBackend(topo_.domain_device);
+    }
+  }
+
+  bool enable_hier = options_.enable_hierarchical;
+  if (const char* env = std::getenv("TP_HETERO_HIERARCHICAL"); env && env[0]) {
+    const std::string v = toLowerCopy(env);
+    enable_hier = !(v == "0" || v == "false" || v == "off" || v == "no");
+  }
+
+  // Build dedicated intra-domain & cross-vendor leader sub-communicators when
+  // there are multiple vendor domains AND at least one domain has >1 rank.
+  if (enable_hier && topo_.num_domains > 1 && size_ > topo_.num_domains) {
+#ifdef TP_USE_TB
+    auto makeSubTb = [&](const std::string& sub_pfx,
+                         int sub_rank,
+                         int sub_size) {
+      auto sub_store = std::make_shared<PrefixStore>(sub_pfx, store_);
+      TBOptions sub_opts;
+      sub_opts.timeout = options_.timeout;
+      sub_opts.group_name = sub_pfx;
+      if (!options_.interface_addr.empty()) {
+        sub_opts.interface_addr = options_.interface_addr;
+      } else if (const char* env = std::getenv("TP_TB_ADDR"); env && env[0]) {
+        sub_opts.interface_addr = env;
+      }
+      std::string tr = toLowerCopy(options_.transport);
+      if (const char* env = std::getenv("TP_TB_TRANSPORT"); env && env[0]) {
+        tr = toLowerCopy(env);
+      }
+      sub_opts.transport =
+          (tr == "rdma" || tr == "tcp" || tr == "auto") ? tr : "auto";
+      return std::make_unique<ProcessGroupTB>(
+          std::move(sub_store), sub_rank, sub_size, std::move(sub_opts));
+    };
+
+    if (topo_.domain_ranks.size() > 1) {
+      intra_tb_ = makeSubTb(
+          "hetero_intra/" + options_.group_name + "/d" +
+              std::to_string(topo_.domain_id),
+          topo_.domain_local_rank,
+          static_cast<int>(topo_.domain_ranks.size()));
+    }
+    if (topo_.is_domain_leader) {
+      c2c_tb_ = makeSubTb(
+          "hetero_c2c/" + options_.group_name,
+          topo_.domain_id,
+          topo_.num_domains);
+    }
+    topo_.hierarchical_active = true;
+#elif defined(USE_P10D_GLOO)
+    auto makeSubGloo = [&](const std::string& sub_pfx,
+                           int sub_rank,
+                           int sub_size) {
+      auto sub_store = std::make_shared<PrefixStore>(sub_pfx, store_);
+      GlooOptions sub_opts;
+      sub_opts.timeout = options_.timeout;
+      sub_opts.group_name = sub_pfx;
+      sub_opts.devices.push_back(ProcessGroupGloo::createDefaultDevice(false));
+      return std::make_unique<ProcessGroupGloo>(
+          std::move(sub_store), sub_rank, sub_size, std::move(sub_opts));
+    };
+    if (topo_.domain_ranks.size() > 1) {
+      intra_gloo_ = makeSubGloo(
+          "hetero_intra/" + options_.group_name + "/d" +
+              std::to_string(topo_.domain_id),
+          topo_.domain_local_rank,
+          static_cast<int>(topo_.domain_ranks.size()));
+    }
+    if (topo_.is_domain_leader) {
+      c2c_gloo_ = makeSubGloo(
+          "hetero_c2c/" + options_.group_name,
+          topo_.domain_id,
+          topo_.num_domains);
+    }
+    topo_.hierarchical_active = true;
+#endif
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2846,6 +3021,15 @@ void ProcessGroupHetero::wireSendSync(
     const Tensor& host_tensor,
     int dst,
     int tag) {
+  if (rdma_transport_ && rdma_transport_->isActive()) {
+    if (rdma_transport_->sendBytes(
+            dst,
+            static_cast<uint64_t>(static_cast<uint32_t>(tag)),
+            host_tensor.data_ptr(),
+            tensorByteSize(host_tensor))) {
+      return;
+    }
+  }
 #ifdef TP_USE_TB
   tb_->sendSync(host_tensor, dst, tag);
 #elif defined(USE_P10D_GLOO)
@@ -2854,6 +3038,15 @@ void ProcessGroupHetero::wireSendSync(
 }
 
 int ProcessGroupHetero::wireRecvSync(Tensor& host_tensor, int src, int tag) {
+  if (rdma_transport_ && rdma_transport_->isActive()) {
+    if (rdma_transport_->recvBytes(
+            src,
+            static_cast<uint64_t>(static_cast<uint32_t>(tag)),
+            host_tensor.data_ptr(),
+            tensorByteSize(host_tensor))) {
+      return src;
+    }
+  }
 #ifdef TP_USE_TB
   return tb_->recvSync(host_tensor, src, tag);
 #elif defined(USE_P10D_GLOO)
@@ -2885,6 +3078,70 @@ void ProcessGroupHetero::wireAllReduceSync(
     Tensor& host_tensor,
     const ReduceOp& op,
     std::chrono::milliseconds timeout) {
+  // Automatic two-level hierarchical reduction when multiple vendor domains
+  // exist and at least one domain contains >1 rank:
+  //   1) Intra-domain reduce -> domain leader (keeps intra-vendor traffic local)
+  //   2) Inter-domain C2C allreduce across domain leaders ONLY
+  //   3) Intra-domain broadcast <- domain leader
+  // For AVG, reduce with SUM across both levels and divide once by `size_` so
+  // domains with unequal rank counts (e.g. 4xCUDA + 2xMPS) stay mathematically exact.
+  const bool hier_eligible = topo_.hierarchical_active &&
+      (op.op() == ReduceOp::SUM || op.op() == ReduceOp::AVG ||
+       op.op() == ReduceOp::PRODUCT || op.op() == ReduceOp::MIN ||
+       op.op() == ReduceOp::MAX);
+  if (hier_eligible) {
+    const bool is_avg = (op.op() == ReduceOp::AVG);
+    const ReduceOp wire_op = is_avg ? ReduceOp(ReduceOp::SUM) : op;
+    std::vector<Tensor> v{host_tensor};
+#ifdef TP_USE_TB
+    if (intra_tb_) {
+      intra_tb_->reduce(v, 0, 0, wire_op, timeout)->wait();
+      stat_intra_collectives_.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (topo_.is_domain_leader && c2c_tb_) {
+      c2c_tb_->allreduce(v, wire_op, timeout)->wait();
+      stat_c2c_collectives_.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (intra_tb_) {
+      intra_tb_->broadcast(v, 0, 0, timeout)->wait();
+      stat_intra_collectives_.fetch_add(1, std::memory_order_relaxed);
+    }
+#elif defined(USE_P10D_GLOO)
+    if (intra_gloo_) {
+      intra_gloo_->reduce(v, 0, 0, wire_op, timeout)->wait();
+      stat_intra_collectives_.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (topo_.is_domain_leader && c2c_gloo_) {
+      c2c_gloo_->allreduce(v, wire_op, timeout)->wait();
+      stat_c2c_collectives_.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (intra_gloo_) {
+      intra_gloo_->broadcast(v, 0, 0, timeout)->wait();
+      stat_intra_collectives_.fetch_add(1, std::memory_order_relaxed);
+    }
+#endif
+    if (is_avg && size_ > 1) {
+      const DType dt = host_tensor.dtype();
+      const size_t n = static_cast<size_t>(host_tensor.numel());
+      const double inv = 1.0 / static_cast<double>(size_);
+      if (dt == DType::Float32) {
+        auto* p = static_cast<float*>(host_tensor.data_ptr());
+        const float inv_f = static_cast<float>(inv);
+        for (size_t i = 0; i < n; ++i) p[i] *= inv_f;
+      } else if (dt == DType::Float64) {
+        auto* p = static_cast<double*>(host_tensor.data_ptr());
+        for (size_t i = 0; i < n; ++i) p[i] *= inv;
+      } else if (dt == DType::Float16 || dt == DType::BFloat16) {
+        std::vector<float> tmp(n);
+        loadBlockToF32(host_tensor.data_ptr(), dt, 0, n, tmp.data());
+        const float inv_f = static_cast<float>(inv);
+        for (size_t i = 0; i < n; ++i) tmp[i] *= inv_f;
+        storeBlockFromF32(tmp.data(), n, dt, host_tensor.data_ptr(), 0);
+      }
+    }
+    return;
+  }
+
   std::vector<Tensor> v{host_tensor};
 #ifdef TP_USE_TB
   tb_->allreduce(v, op, timeout)->wait();
@@ -3752,6 +4009,707 @@ std::shared_ptr<WorkHetero> ProcessGroupHetero::kvRecv(
           syncAfterDeviceCopy(v_orig);
         }
         return actual;
+      });
+}
+
+// ---------------------------------------------------------------------------
+// One-Sided RDMA/UCX KV Buffer Registration & Batched KV Put/Recv
+// ---------------------------------------------------------------------------
+
+uint64_t ProcessGroupHetero::kvRegisterBuffer(
+    const Tensor& tensor,
+    RemoteBufferDescriptor* out_desc) {
+  if (!tensor.defined() || !tensor.is_contiguous()) {
+    TP_THROW(
+        ValueError,
+        "ProcessGroupHetero::kvRegisterBuffer: tensor must be defined and contiguous");
+  }
+  if (!rdma_transport_) {
+    return 0;
+  }
+  return rdma_transport_->registerBuffer(
+      tensor.data_ptr(), tensorByteSize(tensor), tensor.device(), out_desc);
+}
+
+void ProcessGroupHetero::kvDeregisterBuffer(uint64_t handle) {
+  if (rdma_transport_ && handle != 0) {
+    rdma_transport_->deregisterBuffer(handle);
+  }
+}
+
+void ProcessGroupHetero::runKvPutBatchList(
+    const std::vector<Tensor>& src_tensors,
+    int dst,
+    int tag,
+    HeteroWireCodec codec,
+    StagingLane& lane) {
+  const uint32_t count = static_cast<uint32_t>(src_tensors.size());
+  if (count == 0) {
+    return;
+  }
+
+  // Fast path: when Linux IB/RoCEv2 RC QP or UCX data plane is active, run
+  // true one-sided chained RDMA_WRITE / ucp_put_nbx into remote registered KV
+  // buffers (using GPUDirect RDMA whenever device MR registration succeeds).
+  if (rdma_transport_ && rdma_transport_->isActive()) {
+    std::vector<uint64_t> local_handles;
+    local_handles.reserve(count);
+    std::vector<HeteroRdmaTransport::PutSegment> segs;
+    segs.reserve(count);
+    bool all_direct_ok = true;
+
+    const int ctrl_tag =
+        static_cast<int>(kTagKvMetaBase | (static_cast<uint32_t>(tag) & 0x0FFFEFFFu));
+    for (uint32_t i = 0; i < count; ++i) {
+      const Tensor& t = src_tensors[i];
+      const size_t nbytes = tensorByteSize(t);
+      RemoteBufferDescriptor ldesc{};
+      const uint64_t lh =
+          rdma_transport_->registerBuffer(t.data_ptr(), nbytes, t.device(), &ldesc);
+      local_handles.push_back(lh);
+
+      // Receive peer's remote descriptor [addr(8), length(8), rkey(4), flags(4), ucx_len(4)].
+      uint8_t desc_hdr[28] = {};
+      Tensor dh = wrapHostBytes(desc_hdr, sizeof(desc_hdr));
+      wireRecvSync(dh, dst, ctrl_tag + static_cast<int>(i));
+      RemoteBufferDescriptor rdesc{};
+      std::memcpy(&rdesc.addr, desc_hdr + 0, 8);
+      std::memcpy(&rdesc.length, desc_hdr + 8, 8);
+      std::memcpy(&rdesc.rkey, desc_hdr + 16, 4);
+      std::memcpy(&rdesc.flags, desc_hdr + 20, 4);
+      uint32_t ucx_len = 0;
+      std::memcpy(&ucx_len, desc_hdr + 24, 4);
+      if (ucx_len > 0 && ucx_len <= 4096) {
+        rdesc.ucx_rkey_bytes.resize(ucx_len);
+        Tensor ub = wrapHostBytes(rdesc.ucx_rkey_bytes.data(), ucx_len);
+        wireRecvSync(ub, dst, ctrl_tag + 4096 + static_cast<int>(i));
+      }
+
+      const bool local_mr_ok =
+          (ldesc.rkey != 0 || !ldesc.ucx_rkey_bytes.empty()) ||
+          isDirectHostAccessible(t.device());
+      const bool remote_mr_ok =
+          (rdesc.rkey != 0 || !rdesc.ucx_rkey_bytes.empty()) &&
+          rdesc.length >= nbytes;
+      if (lh == 0 || !local_mr_ok || !remote_mr_ok) {
+        all_direct_ok = false;
+      } else {
+        HeteroRdmaTransport::PutSegment seg;
+        seg.local_handle = lh;
+        seg.local_offset = 0;
+        seg.remote_desc = std::move(rdesc);
+        seg.remote_offset = 0;
+        seg.length = nbytes;
+        segs.push_back(std::move(seg));
+      }
+    }
+
+    uint8_t mode_flag = all_direct_ok ? 1u : 0u;
+    Tensor mf = wrapHostBytes(&mode_flag, 1);
+    wireSendSync(mf, dst, ctrl_tag + 8192);
+
+    bool put_ok = false;
+    if (all_direct_ok) {
+      const uint32_t imm =
+          0x4B560000u | (static_cast<uint32_t>(tag) & 0xFFFFu);
+      put_ok = rdma_transport_->putBatch(dst, segs, imm);
+    }
+    for (uint64_t lh : local_handles) {
+      if (lh != 0) rdma_transport_->deregisterBuffer(lh);
+    }
+    if (put_ok) {
+      stat_kv_transfers_.fetch_add(count, std::memory_order_relaxed);
+      return;
+    }
+  }
+
+  // Portable pipelined + adaptive-compressed streaming fallback (TCP/WAN/TB5/Mac).
+  for (uint32_t i = 0; i < count; ++i) {
+    runP2PSendSingle(
+        src_tensors[i], dst, tag + static_cast<int>(i), codec, lane);
+  }
+  stat_kv_transfers_.fetch_add(count, std::memory_order_relaxed);
+}
+
+int ProcessGroupHetero::runKvRecvBatchList(
+    std::vector<Tensor>& dst_tensors,
+    int src,
+    int tag,
+    StagingLane& lane) {
+  const uint32_t count = static_cast<uint32_t>(dst_tensors.size());
+  if (count == 0) {
+    return src;
+  }
+
+  if (rdma_transport_ && rdma_transport_->isActive()) {
+    std::vector<uint64_t> local_handles;
+    local_handles.reserve(count);
+    const int ctrl_tag =
+        static_cast<int>(kTagKvMetaBase | (static_cast<uint32_t>(tag) & 0x0FFFEFFFu));
+    for (uint32_t i = 0; i < count; ++i) {
+      Tensor& t = dst_tensors[i];
+      RemoteBufferDescriptor rdesc{};
+      const uint64_t lh = rdma_transport_->registerBuffer(
+          t.data_ptr(), tensorByteSize(t), t.device(), &rdesc);
+      local_handles.push_back(lh);
+
+      uint8_t desc_hdr[28] = {};
+      std::memcpy(desc_hdr + 0, &rdesc.addr, 8);
+      std::memcpy(desc_hdr + 8, &rdesc.length, 8);
+      std::memcpy(desc_hdr + 16, &rdesc.rkey, 4);
+      std::memcpy(desc_hdr + 20, &rdesc.flags, 4);
+      const uint32_t ucx_len =
+          static_cast<uint32_t>(rdesc.ucx_rkey_bytes.size());
+      std::memcpy(desc_hdr + 24, &ucx_len, 4);
+      Tensor dh = wrapHostBytes(desc_hdr, sizeof(desc_hdr));
+      wireSendSync(dh, src, ctrl_tag + static_cast<int>(i));
+      if (ucx_len > 0) {
+        Tensor ub = wrapHostBytes(
+            const_cast<uint8_t*>(rdesc.ucx_rkey_bytes.data()), ucx_len);
+        wireSendSync(ub, src, ctrl_tag + 4096 + static_cast<int>(i));
+      }
+    }
+
+    uint8_t mode_flag = 0;
+    Tensor mf = wrapHostBytes(&mode_flag, 1);
+    wireRecvSync(mf, src, ctrl_tag + 8192);
+    bool got_ok = false;
+    if (mode_flag == 1u) {
+      const uint32_t imm =
+          0x4B560000u | (static_cast<uint32_t>(tag) & 0xFFFFu);
+      got_ok = rdma_transport_->waitPutImm(src, imm);
+    }
+    for (uint64_t lh : local_handles) {
+      if (lh != 0) rdma_transport_->deregisterBuffer(lh);
+    }
+    if (got_ok) {
+      stat_kv_transfers_.fetch_add(count, std::memory_order_relaxed);
+      return src;
+    }
+  }
+
+  int actual = src;
+  for (uint32_t i = 0; i < count; ++i) {
+    actual = runP2PRecvSingle(
+        dst_tensors[i], src, tag + static_cast<int>(i), false, lane);
+  }
+  stat_kv_transfers_.fetch_add(count, std::memory_order_relaxed);
+  return actual;
+}
+
+std::shared_ptr<WorkHetero> ProcessGroupHetero::kvPutBatch(
+    std::vector<Tensor>& src_tensors,
+    int dst,
+    int tag,
+    HeteroWireCodec codec) {
+  if (dst < 0 || dst >= size_) {
+    TP_THROW(ValueError, "ProcessGroupHetero::kvPutBatch: dst rank out of range");
+  }
+  std::vector<Tensor> cont;
+  std::vector<MpsStreamFence> fences;
+  cont.reserve(src_tensors.size());
+  fences.reserve(src_tensors.size());
+  for (auto& t : src_tensors) {
+    if (!t.defined()) {
+      TP_THROW(ValueError, "ProcessGroupHetero::kvPutBatch: undefined tensor");
+    }
+    Tensor c = t.is_contiguous() ? t : t.contiguous();
+    fences.push_back(captureMpsFence(c));
+    syncCallingThreadStream(c);
+    cont.push_back(std::move(c));
+  }
+  return enqueueP2PSend(
+      "hetero:kv_put_batch",
+      cont,
+      [this, cont = std::move(cont), fences = std::move(fences), dst, tag, codec]() mutable -> int {
+        for (const auto& f : fences) waitMpsFence(f);
+        runKvPutBatchList(cont, dst, tag, codec, *p2p_send_lane_);
+        return -1;
+      });
+}
+
+std::shared_ptr<WorkHetero> ProcessGroupHetero::kvRecvBatch(
+    std::vector<Tensor>& dst_tensors,
+    int src,
+    int tag) {
+  if (src < 0 || src >= size_) {
+    TP_THROW(ValueError, "ProcessGroupHetero::kvRecvBatch: src rank out of range");
+  }
+  std::vector<Tensor> origs = dst_tensors;
+  std::vector<Tensor> cont;
+  std::vector<bool> was_nc;
+  std::vector<MpsStreamFence> fences;
+  cont.reserve(dst_tensors.size());
+  was_nc.reserve(dst_tensors.size());
+  fences.reserve(dst_tensors.size());
+  for (auto& t : dst_tensors) {
+    if (!t.defined()) {
+      TP_THROW(ValueError, "ProcessGroupHetero::kvRecvBatch: undefined tensor");
+    }
+    const bool nc = !t.is_contiguous();
+    Tensor c = nc ? Tensor(t.sizes().vec(), t.dtype(), t.device()) : t;
+    fences.push_back(captureMpsFence(c));
+    syncCallingThreadStream(c);
+    was_nc.push_back(nc);
+    cont.push_back(std::move(c));
+  }
+  return enqueueP2PRecv(
+      "hetero:kv_recv_batch",
+      origs,
+      [this, origs = std::move(origs), cont = std::move(cont), was_nc = std::move(was_nc), fences = std::move(fences), src, tag]() mutable -> int {
+        for (const auto& f : fences) waitMpsFence(f);
+        const int actual = runKvRecvBatchList(cont, src, tag, *p2p_recv_lane_);
+        for (size_t i = 0; i < cont.size(); ++i) {
+          if (was_nc[i]) {
+            origs[i].copy_(cont[i]);
+            syncAfterDeviceCopy(origs[i]);
+          }
+        }
+        return actual;
+      });
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Vendor Leader-Only C2C Sub-Communicator Operations
+// ---------------------------------------------------------------------------
+
+void ProcessGroupHetero::runC2CAllReduceSingle(
+    Tensor& tensor,
+    const ReduceOp& op,
+    std::chrono::milliseconds timeout,
+    StagingLane& lane) {
+  if (!topo_.is_domain_leader || topo_.num_domains <= 1) {
+    return;
+  }
+  const size_t numel = static_cast<size_t>(tensor.numel());
+  const DType dtype = tensor.dtype();
+  const size_t elem_sz = elementSize(dtype);
+  if (numel == 0 || elem_sz == 0) return;
+
+  const Device dev = tensor.device();
+  const bool direct = isDirectHostAccessible(dev);
+  const size_t chunk_elems = computeChunkElems(
+      chunk_bytes_.load(std::memory_order_relaxed), dtype);
+  const size_t num_chunks = (numel + chunk_elems - 1) / chunk_elems;
+  auto* base_ptr = static_cast<uint8_t*>(tensor.data_ptr());
+
+  auto c2cWireAllReduce = [&](Tensor& view) {
+    std::vector<Tensor> v{view};
+#ifdef TP_USE_TB
+    if (c2c_tb_) {
+      c2c_tb_->allreduce(v, op, timeout)->wait();
+    } else if (tb_) {
+      tb_->allreduce(v, op, timeout)->wait();
+    }
+#elif defined(USE_P10D_GLOO)
+    if (c2c_gloo_) {
+      c2c_gloo_->allreduce(v, op, timeout)->wait();
+    } else if (gloo_) {
+      gloo_->allreduce(v, op, timeout)->wait();
+    }
+#endif
+    stat_c2c_collectives_.fetch_add(1, std::memory_order_relaxed);
+  };
+
+  if (direct) {
+    for (size_t k = 0; k < num_chunks; ++k) {
+      const size_t off = k * chunk_elems;
+      const size_t cur = std::min(chunk_elems, numel - off);
+      Tensor view =
+          wrapHostBuffer(base_ptr + off * elem_sz, static_cast<int64_t>(cur), dtype);
+      c2cWireAllReduce(view);
+      stat_bytes_wire_raw_.fetch_add(cur * elem_sz, std::memory_order_relaxed);
+      stat_bytes_wire_compressed_.fetch_add(
+          cur * elem_sz, std::memory_order_relaxed);
+      stat_pipeline_chunks_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return;
+  }
+
+  StagingLane::DmaDrainGuard guard(lane);
+  lane.launchD2H(0, base_ptr, dev, std::min(chunk_elems, numel) * elem_sz);
+  for (size_t k = 0; k < num_chunks; ++k) {
+    const size_t slot = k % kStagingRingSlots;
+    const size_t off = k * chunk_elems;
+    const size_t cur = std::min(chunk_elems, numel - off);
+    const size_t cur_bytes = cur * elem_sz;
+    if (k + 1 < num_chunks) {
+      const size_t nslot = (k + 1) % kStagingRingSlots;
+      const size_t noff = (k + 1) * chunk_elems;
+      const size_t ncur = std::min(chunk_elems, numel - noff);
+      lane.launchD2H(nslot, base_ptr + noff * elem_sz, dev, ncur * elem_sz);
+    }
+    lane.waitD2H(slot);
+    Tensor view =
+        wrapHostBuffer(lane.slots[slot].data.get(), static_cast<int64_t>(cur), dtype);
+    c2cWireAllReduce(view);
+    lane.launchH2D(slot, base_ptr + off * elem_sz, dev, cur_bytes);
+    stat_bytes_wire_raw_.fetch_add(cur_bytes, std::memory_order_relaxed);
+    stat_bytes_wire_compressed_.fetch_add(cur_bytes, std::memory_order_relaxed);
+    stat_pipeline_chunks_.fetch_add(1, std::memory_order_relaxed);
+  }
+  lane.syncAllH2D();
+  guard.dismiss();
+}
+
+void ProcessGroupHetero::runC2CBroadcastSingle(
+    Tensor& tensor,
+    int root_domain_idx,
+    std::chrono::milliseconds timeout,
+    StagingLane& lane) {
+  if (!topo_.is_domain_leader || topo_.num_domains <= 1) {
+    return;
+  }
+  const size_t numel = static_cast<size_t>(tensor.numel());
+  const DType dtype = tensor.dtype();
+  const size_t elem_sz = elementSize(dtype);
+  if (numel == 0 || elem_sz == 0) return;
+
+  const Device dev = tensor.device();
+  const bool direct = isDirectHostAccessible(dev);
+  const bool is_root = (topo_.domain_id == root_domain_idx);
+  const size_t chunk_elems = computeChunkElems(
+      chunk_bytes_.load(std::memory_order_relaxed), dtype);
+  const size_t num_chunks = (numel + chunk_elems - 1) / chunk_elems;
+  auto* base_ptr = static_cast<uint8_t*>(tensor.data_ptr());
+
+  auto c2cWireBcast = [&](Tensor& view) {
+    std::vector<Tensor> v{view};
+#ifdef TP_USE_TB
+    if (c2c_tb_) {
+      c2c_tb_->broadcast(v, root_domain_idx, 0, timeout)->wait();
+    } else if (tb_) {
+      tb_->broadcast(v, topo_.leader_ranks[static_cast<size_t>(root_domain_idx)], 0, timeout)->wait();
+    }
+#elif defined(USE_P10D_GLOO)
+    if (c2c_gloo_) {
+      c2c_gloo_->broadcast(v, root_domain_idx, 0, timeout)->wait();
+    } else if (gloo_) {
+      gloo_->broadcast(v, topo_.leader_ranks[static_cast<size_t>(root_domain_idx)], 0, timeout)->wait();
+    }
+#endif
+    stat_c2c_collectives_.fetch_add(1, std::memory_order_relaxed);
+  };
+
+  if (direct) {
+    for (size_t k = 0; k < num_chunks; ++k) {
+      const size_t off = k * chunk_elems;
+      const size_t cur = std::min(chunk_elems, numel - off);
+      Tensor view =
+          wrapHostBuffer(base_ptr + off * elem_sz, static_cast<int64_t>(cur), dtype);
+      c2cWireBcast(view);
+      stat_pipeline_chunks_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return;
+  }
+
+  StagingLane::DmaDrainGuard guard(lane);
+  if (is_root) {
+    lane.launchD2H(0, base_ptr, dev, std::min(chunk_elems, numel) * elem_sz);
+  }
+  for (size_t k = 0; k < num_chunks; ++k) {
+    const size_t slot = k % kStagingRingSlots;
+    const size_t off = k * chunk_elems;
+    const size_t cur = std::min(chunk_elems, numel - off);
+    const size_t cur_bytes = cur * elem_sz;
+    if (is_root) {
+      if (k + 1 < num_chunks) {
+        const size_t nslot = (k + 1) % kStagingRingSlots;
+        const size_t noff = (k + 1) * chunk_elems;
+        const size_t ncur = std::min(chunk_elems, numel - noff);
+        lane.launchD2H(nslot, base_ptr + noff * elem_sz, dev, ncur * elem_sz);
+      }
+      lane.waitD2H(slot);
+      Tensor view = wrapHostBuffer(
+          lane.slots[slot].data.get(), static_cast<int64_t>(cur), dtype);
+      c2cWireBcast(view);
+    } else {
+      lane.waitH2D(slot);
+      auto& s = lane.ensureSlot(slot, cur_bytes, dev);
+      Tensor view = wrapHostBuffer(s.data.get(), static_cast<int64_t>(cur), dtype);
+      c2cWireBcast(view);
+      lane.launchH2D(slot, base_ptr + off * elem_sz, dev, cur_bytes);
+    }
+    stat_pipeline_chunks_.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (!is_root) {
+    lane.syncAllH2D();
+  }
+  guard.dismiss();
+}
+
+void ProcessGroupHetero::runC2CReduceSingle(
+    Tensor& tensor,
+    int root_domain_idx,
+    const ReduceOp& op,
+    std::chrono::milliseconds timeout,
+    StagingLane& lane) {
+  if (!topo_.is_domain_leader || topo_.num_domains <= 1) {
+    return;
+  }
+  const size_t nbytes = tensorByteSize(tensor);
+  if (nbytes == 0) return;
+  const Device dev = tensor.device();
+  const bool direct = isDirectHostAccessible(dev);
+  Tensor host_buf;
+  if (direct) {
+    host_buf = wrapHostBuffer(
+        tensor.data_ptr(), tensor.numel(), tensor.dtype());
+  } else {
+    auto& s = lane.ensureSlot(0, nbytes, dev);
+    lane.launchD2H(0, tensor.data_ptr(), dev, nbytes);
+    lane.waitD2H(0);
+    host_buf = wrapHostBuffer(s.data.get(), tensor.numel(), tensor.dtype());
+  }
+  std::vector<Tensor> v{host_buf};
+#ifdef TP_USE_TB
+  if (c2c_tb_) {
+    c2c_tb_->reduce(v, root_domain_idx, 0, op, timeout)->wait();
+  } else if (tb_) {
+    tb_->reduce(v, topo_.leader_ranks[static_cast<size_t>(root_domain_idx)], 0, op, timeout)->wait();
+  }
+#elif defined(USE_P10D_GLOO)
+  if (c2c_gloo_) {
+    c2c_gloo_->reduce(v, root_domain_idx, 0, op, timeout)->wait();
+  } else if (gloo_) {
+    gloo_->reduce(v, topo_.leader_ranks[static_cast<size_t>(root_domain_idx)], 0, op, timeout)->wait();
+  }
+#endif
+  stat_c2c_collectives_.fetch_add(1, std::memory_order_relaxed);
+  if (!direct && topo_.domain_id == root_domain_idx) {
+    lane.launchH2D(0, tensor.data_ptr(), dev, nbytes);
+    lane.syncAllH2D();
+  }
+}
+
+void ProcessGroupHetero::runC2CAllGatherSingle(
+    Tensor& output,
+    const Tensor& input,
+    std::chrono::milliseconds timeout,
+    StagingLane& lane) {
+  if (!topo_.is_domain_leader || topo_.num_domains <= 1) {
+    return;
+  }
+  const size_t in_bytes = tensorByteSize(input);
+  const size_t out_bytes = tensorByteSize(output);
+  if (in_bytes == 0 || out_bytes == 0) return;
+
+  const Device in_dev = input.device();
+  const Device out_dev = output.device();
+  Tensor host_in;
+  if (isDirectHostAccessible(in_dev)) {
+    host_in = wrapHostBuffer(input.data_ptr(), input.numel(), input.dtype());
+  } else {
+    auto& s = lane.ensureSlot(0, in_bytes, in_dev);
+    lane.launchD2H(0, input.data_ptr(), in_dev, in_bytes);
+    lane.waitD2H(0);
+    host_in = wrapHostBuffer(s.data.get(), input.numel(), input.dtype());
+  }
+  Tensor host_out;
+  if (isDirectHostAccessible(out_dev)) {
+    host_out = wrapHostBuffer(output.data_ptr(), output.numel(), output.dtype());
+  } else {
+    auto& s = lane.ensureSlot(1, out_bytes, out_dev);
+    host_out = wrapHostBuffer(s.data.get(), output.numel(), output.dtype());
+  }
+#ifdef TP_USE_TB
+  if (c2c_tb_) {
+    c2c_tb_->all_gather_single(host_out, host_in, timeout)->wait();
+  } else if (tb_) {
+    tb_->all_gather_single(host_out, host_in, timeout)->wait();
+  }
+#elif defined(USE_P10D_GLOO)
+  if (c2c_gloo_) {
+    c2c_gloo_->all_gather_single(host_out, host_in, timeout)->wait();
+  } else if (gloo_) {
+    gloo_->all_gather_single(host_out, host_in, timeout)->wait();
+  }
+#endif
+  stat_c2c_collectives_.fetch_add(1, std::memory_order_relaxed);
+  if (!isDirectHostAccessible(out_dev)) {
+    lane.launchH2D(1, output.data_ptr(), out_dev, out_bytes);
+    lane.syncAllH2D();
+  }
+}
+
+std::shared_ptr<WorkHetero> ProcessGroupHetero::c2cAllReduce(
+    std::vector<Tensor>& tensors,
+    ReduceOp op,
+    std::chrono::milliseconds timeout) {
+  if (!topo_.is_domain_leader) {
+    TP_THROW(
+        RuntimeError,
+        "ProcessGroupHetero::c2cAllReduce called on non-leader rank ",
+        rank_);
+  }
+  const auto eff_timeout = (timeout == kUnsetTimeout) ? options_.timeout : timeout;
+  std::vector<Tensor> origs = tensors;
+  std::vector<Tensor> cont;
+  std::vector<bool> was_nc;
+  std::vector<MpsStreamFence> fences;
+  for (auto& t : tensors) {
+    const bool nc = !t.is_contiguous();
+    Tensor c = nc ? t.contiguous() : t;
+    fences.push_back(captureMpsFence(c));
+    syncCallingThreadStream(c);
+    was_nc.push_back(nc);
+    cont.push_back(std::move(c));
+  }
+  return enqueueColl(
+      "hetero:c2c_allreduce",
+      origs,
+      [this, origs = std::move(origs), cont = std::move(cont), was_nc = std::move(was_nc), fences = std::move(fences), op, eff_timeout]() mutable -> int {
+        for (size_t i = 0; i < cont.size(); ++i) {
+          waitMpsFence(fences[i]);
+          runC2CAllReduceSingle(cont[i], op, eff_timeout, *coll_lane_);
+          if (was_nc[i]) {
+            origs[i].copy_(cont[i]);
+            syncAfterDeviceCopy(origs[i]);
+          }
+        }
+        return -1;
+      });
+}
+
+std::shared_ptr<WorkHetero> ProcessGroupHetero::c2cBroadcast(
+    std::vector<Tensor>& tensors,
+    int root_domain_idx,
+    std::chrono::milliseconds timeout) {
+  if (!topo_.is_domain_leader) {
+    TP_THROW(
+        RuntimeError,
+        "ProcessGroupHetero::c2cBroadcast called on non-leader rank ",
+        rank_);
+  }
+  const auto eff_timeout = (timeout == kUnsetTimeout) ? options_.timeout : timeout;
+  std::vector<Tensor> origs = tensors;
+  std::vector<Tensor> cont;
+  std::vector<bool> was_nc;
+  std::vector<MpsStreamFence> fences;
+  for (auto& t : tensors) {
+    const bool nc = !t.is_contiguous();
+    Tensor c = nc ? t.contiguous() : t;
+    fences.push_back(captureMpsFence(c));
+    syncCallingThreadStream(c);
+    was_nc.push_back(nc);
+    cont.push_back(std::move(c));
+  }
+  return enqueueColl(
+      "hetero:c2c_broadcast",
+      origs,
+      [this, origs = std::move(origs), cont = std::move(cont), was_nc = std::move(was_nc), fences = std::move(fences), root_domain_idx, eff_timeout]() mutable -> int {
+        for (size_t i = 0; i < cont.size(); ++i) {
+          waitMpsFence(fences[i]);
+          runC2CBroadcastSingle(cont[i], root_domain_idx, eff_timeout, *coll_lane_);
+          if (was_nc[i]) {
+            origs[i].copy_(cont[i]);
+            syncAfterDeviceCopy(origs[i]);
+          }
+        }
+        return -1;
+      });
+}
+
+std::shared_ptr<WorkHetero> ProcessGroupHetero::c2cReduce(
+    std::vector<Tensor>& tensors,
+    int root_domain_idx,
+    ReduceOp op,
+    std::chrono::milliseconds timeout) {
+  if (!topo_.is_domain_leader) {
+    TP_THROW(
+        RuntimeError,
+        "ProcessGroupHetero::c2cReduce called on non-leader rank ",
+        rank_);
+  }
+  const auto eff_timeout = (timeout == kUnsetTimeout) ? options_.timeout : timeout;
+  std::vector<Tensor> origs = tensors;
+  std::vector<Tensor> cont;
+  std::vector<bool> was_nc;
+  std::vector<MpsStreamFence> fences;
+  for (auto& t : tensors) {
+    const bool nc = !t.is_contiguous();
+    Tensor c = nc ? t.contiguous() : t;
+    fences.push_back(captureMpsFence(c));
+    syncCallingThreadStream(c);
+    was_nc.push_back(nc);
+    cont.push_back(std::move(c));
+  }
+  return enqueueColl(
+      "hetero:c2c_reduce",
+      origs,
+      [this, origs = std::move(origs), cont = std::move(cont), was_nc = std::move(was_nc), fences = std::move(fences), root_domain_idx, op, eff_timeout]() mutable -> int {
+        for (size_t i = 0; i < cont.size(); ++i) {
+          waitMpsFence(fences[i]);
+          runC2CReduceSingle(
+              cont[i], root_domain_idx, op, eff_timeout, *coll_lane_);
+          if (was_nc[i]) {
+            origs[i].copy_(cont[i]);
+            syncAfterDeviceCopy(origs[i]);
+          }
+        }
+        return -1;
+      });
+}
+
+std::shared_ptr<WorkHetero> ProcessGroupHetero::c2cAllGatherSingle(
+    Tensor& output,
+    Tensor& input,
+    std::chrono::milliseconds timeout) {
+  if (!topo_.is_domain_leader) {
+    TP_THROW(
+        RuntimeError,
+        "ProcessGroupHetero::c2cAllGatherSingle called on non-leader rank ",
+        rank_);
+  }
+  const auto eff_timeout = (timeout == kUnsetTimeout) ? options_.timeout : timeout;
+  Tensor in_c = input.is_contiguous() ? input : input.contiguous();
+  const bool out_nc = !output.is_contiguous();
+  Tensor out_c = out_nc ? Tensor(output.sizes().vec(), output.dtype(), output.device()) : output;
+  const MpsStreamFence sf_in = captureMpsFence(in_c);
+  const MpsStreamFence sf_out = captureMpsFence(out_c);
+  syncCallingThreadStream(in_c);
+  syncCallingThreadStream(out_c);
+  return enqueueColl(
+      "hetero:c2c_all_gather_single",
+      {output},
+      [this, orig = output, out_c, in_c, out_nc, sf_in, sf_out, eff_timeout]() mutable -> int {
+        waitMpsFence(sf_in);
+        waitMpsFence(sf_out);
+        runC2CAllGatherSingle(out_c, in_c, eff_timeout, *coll_lane_);
+        if (out_nc) {
+          orig.copy_(out_c);
+          syncAfterDeviceCopy(orig);
+        }
+        return -1;
+      });
+}
+
+std::shared_ptr<WorkHetero> ProcessGroupHetero::c2cBarrier(
+    std::chrono::milliseconds timeout) {
+  if (!topo_.is_domain_leader) {
+    auto w = std::make_shared<WorkHetero>("hetero:c2c_barrier");
+    w->finish();
+    return w;
+  }
+  const auto eff_timeout = (timeout == kUnsetTimeout) ? options_.timeout : timeout;
+  return enqueueColl(
+      "hetero:c2c_barrier",
+      {},
+      [this, eff_timeout]() -> int {
+#ifdef TP_USE_TB
+        if (c2c_tb_) {
+          c2c_tb_->barrier(eff_timeout)->wait();
+        } else if (tb_) {
+          tb_->barrier(eff_timeout)->wait();
+        }
+#elif defined(USE_P10D_GLOO)
+        if (c2c_gloo_) {
+          c2c_gloo_->barrier(eff_timeout)->wait();
+        } else if (gloo_) {
+          gloo_->barrier(eff_timeout)->wait();
+        }
+#endif
+        return -1;
       });
 }
 

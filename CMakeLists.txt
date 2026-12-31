@@ -1990,6 +1990,8 @@ set(TP_DISTRIBUTED_SOURCES
     src/distributed/store/PrefixStore.cpp
     src/distributed/store/Store.cpp
     src/distributed/store/TCPStore.cpp
+    src/distributed/hetero/HeteroDeviceAdapter.cpp
+    src/distributed/hetero/HeteroRdmaTransport.cpp
     src/distributed/hetero/ProcessGroupHetero.cpp
 )
 set(TP_DISTRIBUTED_LINK p10 pybind11::pybind11)

@@ -70,6 +70,14 @@ def probe_rdma_ucx_capabilities() -> dict[str, Any]:
     }
 
 
+def list_hetero_device_adapters() -> list[dict[str, Any]]:
+    """Return all registered Layer-0 multi-vendor async DMA device adapters."""
+    fn = getattr(_C, "list_hetero_device_adapters", None)
+    if callable(fn):
+        return [dict(item) for item in fn()]
+    return []
+
+
 class HeteroTransport(Protocol):
     """Protocol for pluggable heterogeneous collective transports."""
 
@@ -230,6 +238,42 @@ class HeteroTransportStats:
                     "kv_transfers": int(native.kv_transfers),
                     "rdma_ucx_available": bool(native.rdma_ucx_available),
                     "rdma_devices": list(native.rdma_devices),
+                    "hierarchical_active": bool(
+                        getattr(native, "hierarchical_active", False)
+                    ),
+                    "num_vendor_domains": int(
+                        getattr(native, "num_vendor_domains", 1)
+                    ),
+                    "domain_device": str(
+                        getattr(native, "domain_device", self.local_device)
+                    ),
+                    "domain_size": int(
+                        getattr(native, "domain_size", self.world_size)
+                    ),
+                    "is_domain_leader": bool(
+                        getattr(native, "is_domain_leader", True)
+                    ),
+                    "rdma_data_plane_provider": str(
+                        getattr(native, "rdma_data_plane_provider", "none")
+                    ),
+                    "gpudirect_rdma_active": bool(
+                        getattr(native, "gpudirect_rdma_active", False)
+                    ),
+                    "intra_collectives": int(
+                        getattr(native, "intra_collectives", 0)
+                    ),
+                    "c2c_collectives": int(
+                        getattr(native, "c2c_collectives", 0)
+                    ),
+                    "onesided_kv_puts": int(
+                        getattr(native, "onesided_kv_puts", 0)
+                    ),
+                    "bytes_onesided_kv": int(
+                        getattr(native, "bytes_onesided_kv", 0)
+                    ),
+                    "bytes_gpudirect_rdma": int(
+                        getattr(native, "bytes_gpudirect_rdma", 0)
+                    ),
                 }
             )
         return out
@@ -345,6 +389,16 @@ class NativeHeteroTransport:
             opts.compress_allreduce = True
         if os.environ.get("TP_HETERO_PINNED", "1") == "0":
             opts.use_pinned_staging = False
+        if os.environ.get("TP_HETERO_HIERARCHICAL", "1").strip().lower() in (
+            "0",
+            "false",
+            "off",
+            "no",
+        ):
+            opts.enable_hierarchical = False
+        rdma_prov_env = os.environ.get("TP_HETERO_RDMA_PROVIDER", "").strip().lower()
+        if rdma_prov_env:
+            opts.rdma_provider = rdma_prov_env
 
         prefixed = PrefixStore(f"tp_hetero_native/{pg.group_name}", store)
         self._native = _C.ProcessGroupHetero(
@@ -476,6 +530,13 @@ class HeterogeneousProcessGroup:
         self._transport = _select_transport(pg, store, rank, world_size)
         self._rank = rank
         self._world_size = world_size
+        self._pg = pg
+        self._intra_pg: Optional[_dc.ProcessGroup] = None
+        self._intra_backend: str = ""
+        self._intra_local_ranks: list[int] = [rank]
+        self._topo: dict[str, Any] = self._init_topology_and_native_intra(
+            pg, store, rank, world_size, local_device, rank_devices
+        )
         active_fn = getattr(self._transport, "active_transport", None)
         wire_transport = (
             str(active_fn())
@@ -491,10 +552,103 @@ class HeterogeneousProcessGroup:
             rank_devices=rank_devices,
         )
 
+    def _init_topology_and_native_intra(
+        self,
+        pg: _dc.ProcessGroup,
+        store: Any,
+        rank: int,
+        world_size: int,
+        local_device: str,
+        rank_devices: dict[int, str],
+    ) -> dict[str, Any]:
+        topo_fn = getattr(self._transport, "topology", None)
+        if callable(topo_fn):
+            topo = dict(topo_fn())
+        else:
+            topo = {
+                "rank": rank,
+                "world_size": world_size,
+                "local_device": local_device,
+                "rank_devices": dict(rank_devices),
+                "domain_id": 0,
+                "num_domains": 1,
+                "domain_device": local_device,
+                "domain_ranks": list(range(world_size)),
+                "domain_local_rank": rank,
+                "domain_leader": 0,
+                "is_domain_leader": rank == 0,
+                "leader_ranks": [0],
+                "preferred_intra_backend": "tb",
+                "hierarchical_active": False,
+            }
+
+        domain_ranks = [int(r) for r in topo.get("domain_ranks", [rank])]
+        self._intra_local_ranks = domain_ranks
+        preferred = str(topo.get("preferred_intra_backend", "tb")).lower()
+        hier_env = os.environ.get("TP_HETERO_HIERARCHICAL", "1").strip().lower()
+        hier_enabled = hier_env not in ("0", "false", "off", "no")
+
+        # Attach native intra-vendor xCCL subgroup (NCCL / HCCL / MCCL / CNCL / ECCL)
+        # when multiple ranks belong to the same discrete vendor domain AND no two
+        # domain ranks collide on the same physical GPU on the same host.
+        if (
+            hier_enabled
+            and len(domain_ranks) > 1
+            and preferred in ("nccl", "hccl", "mccl", "cncl", "eccl")
+            and _dc.is_backend_available(preferred)
+        ):
+            import socket
+
+            host_key = socket.gethostname()
+            dev_idx = 0
+            if preferred == "nccl" and hasattr(tp, "cuda") and tp.cuda.is_available():
+                dev_idx = int(tp.cuda.current_device())
+            id_pfx = f"tp_hetero_intra_dev/{pg.group_name}/d{topo['domain_id']}/"
+            store.set(f"{id_pfx}{rank}", f"{host_key}:{dev_idx}")
+            seen_slots: set[str] = set()
+            collision = False
+            for r in domain_ranks:
+                raw = store.get(f"{id_pfx}{r}", timeout=pg._timeout_s)
+                slot = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                if slot in seen_slots:
+                    collision = True
+                seen_slots.add(slot)
+
+            if not collision:
+                try:
+                    global_ranks = [pg.ranks[r] for r in domain_ranks]
+                    sub_pg = _dc.ProcessGroup(
+                        global_ranks,
+                        group_name=f"tp_hetero_intra/{pg.group_name}/d{topo['domain_id']}/{preferred}",
+                        backend=preferred,
+                    )
+                    sub_pg._timeout_s = pg._timeout_s
+                    _dc._ensure_comm(sub_pg, sub_pg._timeout_s)
+                    self._intra_pg = sub_pg
+                    self._intra_backend = preferred
+                    topo["intra_native_backend"] = preferred
+                    if int(topo.get("num_domains", 1)) > 1:
+                        topo["hierarchical_active"] = True
+                except Exception:
+                    self._intra_pg = None
+                    self._intra_backend = ""
+        topo.setdefault(
+            "intra_native_backend",
+            "tb" if topo.get("hierarchical_active") else "",
+        )
+        return topo
+
+    def topology(self) -> dict[str, Any]:
+        return dict(self._topo)
+
     def stats_dict(self) -> dict[str, Any]:
         native_fn = getattr(self._transport, "stats", None)
         native_stats = native_fn() if callable(native_fn) else None
-        return self.stats.as_dict(native=native_stats)
+        out = self.stats.as_dict(native=native_stats)
+        out["intra_native_backend"] = self._intra_backend or out.get(
+            "intra_native_backend", ""
+        )
+        return out
 
     def set_timeout(self, timeout_ms: int) -> None:
         setter = getattr(self._transport, "set_timeout", None)
@@ -540,6 +694,67 @@ class HeterogeneousProcessGroup:
             )
         return fn(k_cache, v_cache, int(src), int(tag))
 
+    def kv_register_buffer(self, tensor: tp.Tensor) -> dict[str, Any]:
+        fn = getattr(self._transport, "kv_register_buffer", None)
+        if not callable(fn):
+            return {
+                "handle": 0,
+                "addr": 0,
+                "length": 0,
+                "rkey": 0,
+                "gpudirect": False,
+                "has_ucx_rkey": False,
+            }
+        return dict(fn(tensor))
+
+    def kv_deregister_buffer(self, handle: int) -> None:
+        fn = getattr(self._transport, "kv_deregister_buffer", None)
+        if callable(fn):
+            fn(int(handle))
+
+    def kv_put_batch(
+        self,
+        src_tensors: List[tp.Tensor],
+        dst: int,
+        tag: int = 0,
+        codec: Any = "auto",
+    ):
+        fn = getattr(self._transport, "kv_put_batch", None)
+        if not callable(fn):
+            raise RuntimeError(
+                f"Hetero transport '{self.stats.transport}' does not support native kv_put_batch"
+            )
+        return fn(list(src_tensors), int(dst), int(tag), codec)
+
+    def kv_recv_batch(
+        self,
+        dst_tensors: List[tp.Tensor],
+        src: int,
+        tag: int = 0,
+    ):
+        fn = getattr(self._transport, "kv_recv_batch", None)
+        if not callable(fn):
+            raise RuntimeError(
+                f"Hetero transport '{self.stats.transport}' does not support native kv_recv_batch"
+            )
+        return fn(list(dst_tensors), int(src), int(tag))
+
+    def _completed_work(self) -> Any:
+        class _DoneWork:
+            def wait(self, timeout_ms: int = -1) -> bool:
+                return True
+
+            def is_completed(self) -> bool:
+                return True
+
+        return _DoneWork()
+
+    def _intra_device_matches(self, tensors: List[tp.Tensor]) -> bool:
+        if self._intra_pg is None or not tensors:
+            return False
+        dom_dev = str(self._topo.get("domain_device", ""))
+        return all(str(t.device.type).lower() == dom_dev for t in tensors)
+
     def check_health(self, timeout_ms: int = 5000) -> bool:
         fn = getattr(self._transport, "check_health", None)
         if callable(fn):
@@ -557,6 +772,32 @@ class HeterogeneousProcessGroup:
         }
 
     def allreduce(self, tensors: List[tp.Tensor], op: int, timeout_ms: int = -1):
+        # Two-level native vendor xCCL + C2C hierarchical path when an intra-vendor
+        # xCCL communicator (NCCL/HCCL/MCCL/CNCL/ECCL) is active for this domain.
+        if self._intra_device_matches(tensors) and op in (
+            _dc.ReduceOp.SUM,
+            _dc.ReduceOp.AVG,
+            _dc.ReduceOp.PRODUCT,
+            _dc.ReduceOp.MIN,
+            _dc.ReduceOp.MAX,
+        ):
+            num_domains = int(self._topo.get("num_domains", 1))
+            if num_domains == 1:
+                for t in tensors:
+                    _dc.all_reduce(t, op=op, group=self._intra_pg)
+                return self._completed_work()
+            leader_global = self._pg.ranks[int(self._topo["domain_leader"])]
+            is_avg = op == _dc.ReduceOp.AVG
+            wire_op = _dc.ReduceOp.SUM if is_avg else op
+            for t in tensors:
+                _dc.reduce(t, dst=leader_global, op=wire_op, group=self._intra_pg)
+            if bool(self._topo.get("is_domain_leader", False)):
+                self._transport.c2c_allreduce(tensors, wire_op, timeout_ms).wait()
+            for t in tensors:
+                _dc.broadcast(t, src=leader_global, group=self._intra_pg)
+                if is_avg and self._world_size > 1:
+                    t.mul_(1.0 / float(self._world_size))
+            return self._completed_work()
         return self._transport.allreduce(tensors, op, timeout_ms)
 
     def allreduce_coalesced(
@@ -571,6 +812,35 @@ class HeterogeneousProcessGroup:
         root_tensor: int = 0,
         timeout_ms: int = -1,
     ):
+        if self._intra_device_matches(tensors) and root_tensor == 0:
+            num_domains = int(self._topo.get("num_domains", 1))
+            if num_domains == 1:
+                root_global = self._pg.ranks[root]
+                for t in tensors:
+                    _dc.broadcast(t, src=root_global, group=self._intra_pg)
+                return self._completed_work()
+            rank_devices = self._topo.get("rank_devices", {})
+            root_dev = str(rank_devices.get(root, ""))
+            domain_dev = str(self._topo.get("domain_device", ""))
+            leader_ranks = [int(r) for r in self._topo.get("leader_ranks", [0])]
+            root_domain_idx = 0
+            for idx, lr in enumerate(leader_ranks):
+                if str(rank_devices.get(lr, "")) == root_dev:
+                    root_domain_idx = idx
+                    break
+            if root_dev == domain_dev:
+                root_global = self._pg.ranks[root]
+                for t in tensors:
+                    _dc.broadcast(t, src=root_global, group=self._intra_pg)
+            if bool(self._topo.get("is_domain_leader", False)):
+                self._transport.c2c_broadcast(
+                    tensors, root_domain_idx, timeout_ms
+                ).wait()
+            if root_dev != domain_dev:
+                leader_global = self._pg.ranks[int(self._topo["domain_leader"])]
+                for t in tensors:
+                    _dc.broadcast(t, src=leader_global, group=self._intra_pg)
+            return self._completed_work()
         return self._transport.broadcast(tensors, root, root_tensor, timeout_ms)
 
     def reduce(
@@ -734,6 +1004,14 @@ class HeterogeneousProcessGroup:
         return self._transport.monitored_barrier(timeout_ms, wait_all_ranks)
 
     def destroy(self) -> None:
+        if self._intra_pg is not None:
+            try:
+                if self._intra_pg.comm is not None:
+                    self._intra_pg.comm.shutdown()
+                    self._intra_pg.comm = None
+            except Exception:
+                pass
+            self._intra_pg = None
         destroy = getattr(self._transport, "destroy", None)
         if callable(destroy):
             destroy()
@@ -829,6 +1107,74 @@ def check_hetero_health(
             "check_hetero_health requires an active 'hetero' process group"
         )
     return impl.peer_liveness(timeout_ms=int(timeout_ms))
+
+
+def get_hetero_topology(group=None) -> Optional[dict[str, Any]]:
+    """Return hierarchical cross-vendor domain topology for a ``"hetero"`` group."""
+    impl = _resolve_hetero_impl(group)
+    if impl is None:
+        return None
+    fn = getattr(impl, "topology", None)
+    return fn() if callable(fn) else None
+
+
+def kv_register_buffer(tensor: tp.Tensor, group=None) -> dict[str, Any]:
+    """Register a contiguous KV/tensor buffer for GPUDirect RDMA / UCX one-sided PUT."""
+    impl = _resolve_hetero_impl(group)
+    if impl is None:
+        raise RuntimeError(
+            "kv_register_buffer requires an active 'hetero' process group"
+        )
+    return impl.kv_register_buffer(tensor)
+
+
+def kv_deregister_buffer(handle: int, group=None) -> None:
+    """Release a registered KV buffer handle."""
+    impl = _resolve_hetero_impl(group)
+    if impl is None:
+        return
+    impl.kv_deregister_buffer(int(handle))
+
+
+def kv_put_batch(
+    src_tensors: List[tp.Tensor],
+    dst: int,
+    tag: int = 0,
+    codec: Any = "auto",
+    group=None,
+    async_op: bool = False,
+):
+    """One-sided RDMA/UCX batched KV transfer with automatic pipelined fallback."""
+    pg = _dc._resolve_group(group)
+    impl = _resolve_hetero_impl(pg)
+    if impl is None:
+        raise RuntimeError("kv_put_batch requires an active 'hetero' process group")
+    _, group_dst = _dc._canonicalize_group_rank(pg, dst, None)
+    work = impl.kv_put_batch(src_tensors, group_dst, tag=int(tag), codec=codec)
+    if async_op:
+        return pg._retain_p2p_work(_dc._BackendWork(work))
+    work.wait()
+    return None
+
+
+def kv_recv_batch(
+    dst_tensors: List[tp.Tensor],
+    src: int,
+    tag: int = 0,
+    group=None,
+    async_op: bool = False,
+):
+    """Receive one-sided RDMA/UCX batched KV transfer (paired with ``kv_put_batch``)."""
+    pg = _dc._resolve_group(group)
+    impl = _resolve_hetero_impl(pg)
+    if impl is None:
+        raise RuntimeError("kv_recv_batch requires an active 'hetero' process group")
+    _, group_src = _dc._canonicalize_group_rank(pg, src, None)
+    work = impl.kv_recv_batch(dst_tensors, group_src, tag=int(tag))
+    if async_op:
+        return pg._retain_p2p_work(_dc._BackendWork(work))
+    work.wait()
+    return None
 
 
 def register_hetero_backend() -> None:

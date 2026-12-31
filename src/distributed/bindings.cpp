@@ -49,12 +49,15 @@ using tensorplay::distributed::TBTransportStats;
 using tensorplay::distributed::WorkTB;
 #endif
 #ifdef TP_USE_HETERO
+using tensorplay::distributed::HeteroDeviceAdapterInfo;
 using tensorplay::distributed::HeteroNativeStats;
 using tensorplay::distributed::HeteroOptions;
+using tensorplay::distributed::HeteroTopologyInfo;
 using tensorplay::distributed::HeteroWireCodec;
 using tensorplay::distributed::PeerHealthInfo;
 using tensorplay::distributed::ProcessGroupHetero;
 using tensorplay::distributed::RdmaUcxCapabilities;
+using tensorplay::distributed::RemoteBufferDescriptor;
 using tensorplay::distributed::WorkHetero;
 #endif
 using tensorplay::distributed::HashStore;
@@ -1708,7 +1711,9 @@ void bindHetero(py::module_& dist) {
       .def_readwrite("compress_allreduce", &HeteroOptions::compress_allreduce)
       .def_readwrite("use_pinned_staging", &HeteroOptions::use_pinned_staging)
       .def_readwrite("local_device", &HeteroOptions::local_device)
-      .def_readwrite("enable_rdma_probe", &HeteroOptions::enable_rdma_probe);
+      .def_readwrite("enable_rdma_probe", &HeteroOptions::enable_rdma_probe)
+      .def_readwrite("enable_hierarchical", &HeteroOptions::enable_hierarchical)
+      .def_readwrite("rdma_provider", &HeteroOptions::rdma_provider);
 
   py::class_<HeteroNativeStats>(dist, "HeteroNativeStats")
       .def_readonly("active_transport", &HeteroNativeStats::active_transport)
@@ -1727,7 +1732,71 @@ void bindHetero(py::module_& dist) {
       .def_readonly("kv_transfers", &HeteroNativeStats::kv_transfers)
       .def_readonly(
           "rdma_ucx_available", &HeteroNativeStats::rdma_ucx_available)
-      .def_readonly("rdma_devices", &HeteroNativeStats::rdma_devices);
+      .def_readonly("rdma_devices", &HeteroNativeStats::rdma_devices)
+      .def_readonly(
+          "hierarchical_active", &HeteroNativeStats::hierarchical_active)
+      .def_readonly(
+          "num_vendor_domains", &HeteroNativeStats::num_vendor_domains)
+      .def_readonly("domain_device", &HeteroNativeStats::domain_device)
+      .def_readonly("domain_size", &HeteroNativeStats::domain_size)
+      .def_readonly("is_domain_leader", &HeteroNativeStats::is_domain_leader)
+      .def_readonly(
+          "rdma_data_plane_provider",
+          &HeteroNativeStats::rdma_data_plane_provider)
+      .def_readonly(
+          "gpudirect_rdma_active", &HeteroNativeStats::gpudirect_rdma_active)
+      .def_readonly("intra_collectives", &HeteroNativeStats::intra_collectives)
+      .def_readonly("c2c_collectives", &HeteroNativeStats::c2c_collectives)
+      .def_readonly("onesided_kv_puts", &HeteroNativeStats::onesided_kv_puts)
+      .def_readonly("bytes_onesided_kv", &HeteroNativeStats::bytes_onesided_kv)
+      .def_readonly(
+          "bytes_gpudirect_rdma", &HeteroNativeStats::bytes_gpudirect_rdma);
+
+  auto adaptersToList = [](const std::vector<HeteroDeviceAdapterInfo>& list) {
+    py::list out;
+    for (const auto& a : list) {
+      py::dict d;
+      d["device_family"] = a.device_family;
+      d["native_ccl_backend"] = a.native_ccl_backend;
+      d["capabilities"] = a.capabilities;
+      d["async_dma"] = a.async_dma;
+      d["unified_memory"] = a.unified_memory;
+      d["pinned_host_alloc"] = a.pinned_host_alloc;
+      d["gpudirect_rdma"] = a.gpudirect_rdma;
+      d["dmabuf_export"] = a.dmabuf_export;
+      d["device_put_signal"] = a.device_put_signal;
+      out.append(std::move(d));
+    }
+    return out;
+  };
+
+  auto topoToDict = [](const HeteroTopologyInfo& t) {
+    py::dict d;
+    d["rank"] = t.rank;
+    d["world_size"] = t.world_size;
+    d["local_device"] = t.local_device;
+    d["rank_devices"] = t.rank_devices;
+    d["domain_id"] = t.domain_id;
+    d["num_domains"] = t.num_domains;
+    d["domain_device"] = t.domain_device;
+    d["domain_ranks"] = t.domain_ranks;
+    d["domain_local_rank"] = t.domain_local_rank;
+    d["domain_leader"] = t.domain_leader;
+    d["is_domain_leader"] = t.is_domain_leader;
+    d["leader_ranks"] = t.leader_ranks;
+    d["preferred_intra_backend"] = t.preferred_intra_backend;
+    d["hierarchical_active"] = t.hierarchical_active;
+    return d;
+  };
+
+  dist.def("list_hetero_device_adapters", [adaptersToList]() {
+    std::vector<HeteroDeviceAdapterInfo> list;
+    {
+      py::gil_scoped_release release;
+      list = ProcessGroupHetero::listDeviceAdapters();
+    }
+    return adaptersToList(list);
+  });
 
   auto capsToDict = [](const RdmaUcxCapabilities& c) {
     py::dict d;
@@ -1795,6 +1864,152 @@ void bindHetero(py::module_& dist) {
                 }
                 return capsToDict(caps);
               })
+          .def_static(
+              "list_device_adapters",
+              [adaptersToList]() {
+                std::vector<HeteroDeviceAdapterInfo> list;
+                {
+                  py::gil_scoped_release release;
+                  list = ProcessGroupHetero::listDeviceAdapters();
+                }
+                return adaptersToList(list);
+              })
+          .def(
+              "topology",
+              [topoToDict](const ProcessGroupHetero& pg) {
+                return topoToDict(pg.topology());
+              })
+          .def(
+              "kv_register_buffer",
+              [](ProcessGroupHetero& pg, const tensorplay::Tensor& tensor) {
+                RemoteBufferDescriptor desc{};
+                uint64_t handle = 0;
+                {
+                  py::gil_scoped_release release;
+                  handle = pg.kvRegisterBuffer(tensor, &desc);
+                }
+                py::dict out;
+                out["handle"] = handle;
+                out["addr"] = desc.addr;
+                out["length"] = desc.length;
+                out["rkey"] = desc.rkey;
+                out["gpudirect"] = (desc.flags & 1u) != 0;
+                out["has_ucx_rkey"] = (desc.flags & 2u) != 0;
+                return out;
+              },
+              py::arg("tensor"))
+          .def(
+              "kv_deregister_buffer",
+              [](ProcessGroupHetero& pg, uint64_t handle) {
+                py::gil_scoped_release release;
+                pg.kvDeregisterBuffer(handle);
+              },
+              py::arg("handle"))
+          .def(
+              "kv_put_batch",
+              [toCodec](
+                  ProcessGroupHetero& pg,
+                  std::vector<tensorplay::Tensor> src_tensors,
+                  int dst,
+                  int tag,
+                  const py::object& codec) {
+                HeteroWireCodec c = toCodec(codec);
+                py::gil_scoped_release release;
+                return pg.kvPutBatch(src_tensors, dst, tag, c);
+              },
+              py::arg("src_tensors"),
+              py::arg("dst"),
+              py::arg("tag") = 0,
+              py::arg("codec") = "auto")
+          .def(
+              "kv_recv_batch",
+              [](ProcessGroupHetero& pg,
+                 std::vector<tensorplay::Tensor> dst_tensors,
+                 int src,
+                 int tag) {
+                py::gil_scoped_release release;
+                return pg.kvRecvBatch(dst_tensors, src, tag);
+              },
+              py::arg("dst_tensors"),
+              py::arg("src"),
+              py::arg("tag") = 0)
+          .def(
+              "c2c_allreduce",
+              [](ProcessGroupHetero& pg,
+                 std::vector<tensorplay::Tensor> tensors,
+                 int op,
+                 int64_t timeout_ms) {
+                const auto to = timeout_ms > 0
+                    ? std::chrono::milliseconds(timeout_ms)
+                    : tensorplay::distributed::kUnsetTimeout;
+                py::gil_scoped_release release;
+                return pg.c2cAllReduce(
+                    tensors, static_cast<ReduceOp::RedOpType>(op), to);
+              },
+              py::arg("tensors"),
+              py::arg("op") = 0,
+              py::arg("timeout_ms") = -1)
+          .def(
+              "c2c_broadcast",
+              [](ProcessGroupHetero& pg,
+                 std::vector<tensorplay::Tensor> tensors,
+                 int root_domain_idx,
+                 int64_t timeout_ms) {
+                const auto to = timeout_ms > 0
+                    ? std::chrono::milliseconds(timeout_ms)
+                    : tensorplay::distributed::kUnsetTimeout;
+                py::gil_scoped_release release;
+                return pg.c2cBroadcast(tensors, root_domain_idx, to);
+              },
+              py::arg("tensors"),
+              py::arg("root_domain_idx") = 0,
+              py::arg("timeout_ms") = -1)
+          .def(
+              "c2c_reduce",
+              [](ProcessGroupHetero& pg,
+                 std::vector<tensorplay::Tensor> tensors,
+                 int root_domain_idx,
+                 int op,
+                 int64_t timeout_ms) {
+                const auto to = timeout_ms > 0
+                    ? std::chrono::milliseconds(timeout_ms)
+                    : tensorplay::distributed::kUnsetTimeout;
+                py::gil_scoped_release release;
+                return pg.c2cReduce(
+                    tensors,
+                    root_domain_idx,
+                    static_cast<ReduceOp::RedOpType>(op),
+                    to);
+              },
+              py::arg("tensors"),
+              py::arg("root_domain_idx") = 0,
+              py::arg("op") = 0,
+              py::arg("timeout_ms") = -1)
+          .def(
+              "c2c_all_gather_single",
+              [](ProcessGroupHetero& pg,
+                 tensorplay::Tensor output,
+                 tensorplay::Tensor input,
+                 int64_t timeout_ms) {
+                const auto to = timeout_ms > 0
+                    ? std::chrono::milliseconds(timeout_ms)
+                    : tensorplay::distributed::kUnsetTimeout;
+                py::gil_scoped_release release;
+                return pg.c2cAllGatherSingle(output, input, to);
+              },
+              py::arg("output"),
+              py::arg("input"),
+              py::arg("timeout_ms") = -1)
+          .def(
+              "c2c_barrier",
+              [](ProcessGroupHetero& pg, int64_t timeout_ms) {
+                const auto to = timeout_ms > 0
+                    ? std::chrono::milliseconds(timeout_ms)
+                    : tensorplay::distributed::kUnsetTimeout;
+                py::gil_scoped_release release;
+                return pg.c2cBarrier(to);
+              },
+              py::arg("timeout_ms") = -1)
           .def("rank", &ProcessGroupHetero::getRank)
           .def("size", &ProcessGroupHetero::getSize)
           .def(

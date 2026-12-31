@@ -35,6 +35,8 @@
 #include <Tensor.h>
 
 #include "../Types.h"
+#include "HeteroDeviceAdapter.h"
+#include "HeteroRdmaTransport.h"
 #include "store/Store.h"
 
 namespace tensorplay {
@@ -78,6 +80,27 @@ struct HeteroOptions {
   std::string local_device;
   // Enable zero-link-dep runtime dlopen probe for IB/RoCEv2/UCX RDMA.
   bool enable_rdma_probe{true};
+  // Enable automatic two-level hierarchical intra-vendor + C2C collectives.
+  bool enable_hierarchical{true};
+  // RDMA/UCX data-plane provider ("auto", "ibverbs", "ucx", "off").
+  std::string rdma_provider{"auto"};
+};
+
+struct HeteroTopologyInfo {
+  int rank{0};
+  int world_size{1};
+  std::string local_device;
+  std::unordered_map<int, std::string> rank_devices;
+  int domain_id{0};
+  int num_domains{1};
+  std::string domain_device;
+  std::vector<int> domain_ranks;
+  int domain_local_rank{0};
+  int domain_leader{0};
+  bool is_domain_leader{true};
+  std::vector<int> leader_ranks;
+  std::string preferred_intra_backend;
+  bool hierarchical_active{false};
 };
 
 struct RdmaUcxCapabilities {
@@ -111,6 +134,19 @@ struct HeteroNativeStats {
   uint64_t kv_transfers{0};
   bool rdma_ucx_available{false};
   std::vector<std::string> rdma_devices;
+  // Hierarchical & RDMA/UCX data-plane telemetry.
+  bool hierarchical_active{false};
+  int num_vendor_domains{1};
+  std::string domain_device;
+  int domain_size{1};
+  bool is_domain_leader{true};
+  std::string rdma_data_plane_provider{"none"};
+  bool gpudirect_rdma_active{false};
+  uint64_t intra_collectives{0};
+  uint64_t c2c_collectives{0};
+  uint64_t onesided_kv_puts{0};
+  uint64_t bytes_onesided_kv{0};
+  uint64_t bytes_gpudirect_rdma{0};
 };
 
 // Runtime zero-link-dependency probe for Linux IB/RoCEv2 (`libibverbs.so.1`),
@@ -195,13 +231,19 @@ class ProcessGroupHetero {
   }
 
   HeteroNativeStats getStats() const;
+  HeteroTopologyInfo topology() const;
   static RdmaUcxCapabilities probeRdmaUcxCapabilities();
+  static std::vector<HeteroDeviceAdapterInfo> listDeviceAdapters();
 
   // ---- Native Elastic Liveness ----
   bool checkHealth(int64_t timeout_ms = 5000);
   std::unordered_map<int, PeerHealthInfo> peerLiveness(int64_t timeout_ms = 5000);
 
-  // ---- Native Disaggregated KV-Cache Transfer ----
+  // ---- Native Disaggregated KV-Cache Transfer (2-sided & 1-sided RDMA/UCX) ----
+  uint64_t kvRegisterBuffer(
+      const Tensor& tensor,
+      RemoteBufferDescriptor* out_desc = nullptr);
+  void kvDeregisterBuffer(uint64_t handle);
   std::shared_ptr<WorkHetero> kvSend(
       Tensor& k_cache,
       Tensor& v_cache,
@@ -213,6 +255,38 @@ class ProcessGroupHetero {
       Tensor& v_cache,
       int src,
       int tag = 0);
+  std::shared_ptr<WorkHetero> kvPutBatch(
+      std::vector<Tensor>& src_tensors,
+      int dst,
+      int tag = 0,
+      HeteroWireCodec codec = HeteroWireCodec::AUTO);
+  std::shared_ptr<WorkHetero> kvRecvBatch(
+      std::vector<Tensor>& dst_tensors,
+      int src,
+      int tag = 0);
+
+  // ---- Cross-Vendor Leader-Only C2C Sub-Communicator ----
+  // Invoked by hierarchical two-level execution (intra-vendor native xCCL
+  // subgroup + inter-vendor C2C leader bridge). Only domain leaders participate.
+  std::shared_ptr<WorkHetero> c2cAllReduce(
+      std::vector<Tensor>& tensors,
+      ReduceOp op = ReduceOp(ReduceOp::SUM),
+      std::chrono::milliseconds timeout = kUnsetTimeout);
+  std::shared_ptr<WorkHetero> c2cBroadcast(
+      std::vector<Tensor>& tensors,
+      int root_domain_idx,
+      std::chrono::milliseconds timeout = kUnsetTimeout);
+  std::shared_ptr<WorkHetero> c2cReduce(
+      std::vector<Tensor>& tensors,
+      int root_domain_idx,
+      ReduceOp op = ReduceOp(ReduceOp::SUM),
+      std::chrono::milliseconds timeout = kUnsetTimeout);
+  std::shared_ptr<WorkHetero> c2cAllGatherSingle(
+      Tensor& output,
+      Tensor& input,
+      std::chrono::milliseconds timeout = kUnsetTimeout);
+  std::shared_ptr<WorkHetero> c2cBarrier(
+      std::chrono::milliseconds timeout = kUnsetTimeout);
 
   void destroy();
 
@@ -470,6 +544,7 @@ class ProcessGroupHetero {
     std::function<int()> fn;
   };
 
+  void discoverHierarchicalTopology();
   void probeLinkAndSelectCodec();
   void publishHeartbeat(bool alive);
   void collWorkerLoop();
@@ -575,11 +650,45 @@ class ProcessGroupHetero {
       int tag,
       StagingLane& lane);
 
+  void runC2CAllReduceSingle(
+      Tensor& tensor,
+      const ReduceOp& op,
+      std::chrono::milliseconds timeout,
+      StagingLane& lane);
+  void runC2CBroadcastSingle(
+      Tensor& tensor,
+      int root_domain_idx,
+      std::chrono::milliseconds timeout,
+      StagingLane& lane);
+  void runC2CReduceSingle(
+      Tensor& tensor,
+      int root_domain_idx,
+      const ReduceOp& op,
+      std::chrono::milliseconds timeout,
+      StagingLane& lane);
+  void runC2CAllGatherSingle(
+      Tensor& output,
+      const Tensor& input,
+      std::chrono::milliseconds timeout,
+      StagingLane& lane);
+  void runKvPutBatchList(
+      const std::vector<Tensor>& src_tensors,
+      int dst,
+      int tag,
+      HeteroWireCodec codec,
+      StagingLane& lane);
+  int runKvRecvBatchList(
+      std::vector<Tensor>& dst_tensors,
+      int src,
+      int tag,
+      StagingLane& lane);
+
   std::shared_ptr<Store> store_;
   int rank_{0};
   int size_{1};
   HeteroOptions options_;
   std::string local_device_;
+  HeteroTopologyInfo topo_;
 
   std::atomic<uint64_t> seq_{0};
   std::atomic<bool> destroyed_{false};
@@ -588,12 +697,19 @@ class ProcessGroupHetero {
   std::atomic<bool> compress_allreduce_{false};
   bool use_pinned_staging_{true};
 
-  // Wire transport backend.
+  // Wire transport backend (world + optional hierarchical intra/C2C subgroups).
 #ifdef TP_USE_TB
   std::unique_ptr<ProcessGroupTB> tb_;
+  std::unique_ptr<ProcessGroupTB> intra_tb_;
+  std::unique_ptr<ProcessGroupTB> c2c_tb_;
 #elif defined(USE_P10D_GLOO)
   std::unique_ptr<ProcessGroupGloo> gloo_;
+  std::unique_ptr<ProcessGroupGloo> intra_gloo_;
+  std::unique_ptr<ProcessGroupGloo> c2c_gloo_;
 #endif
+
+  // Real Linux IB/RoCEv2 GPUDirect RDMA & UCX one-sided data plane.
+  std::unique_ptr<HeteroRdmaTransport> rdma_transport_;
 
   // Optional Linux IB/RoCEv2/UCX capability probe & MR registration hook.
   RdmaUcxCapabilities rdma_caps_;
@@ -640,6 +756,8 @@ class ProcessGroupHetero {
   std::atomic<uint64_t> stat_bytes_wire_raw_{0};
   std::atomic<uint64_t> stat_bytes_wire_compressed_{0};
   std::atomic<uint64_t> stat_kv_transfers_{0};
+  std::atomic<uint64_t> stat_intra_collectives_{0};
+  std::atomic<uint64_t> stat_c2c_collectives_{0};
 };
 
 } // namespace distributed
