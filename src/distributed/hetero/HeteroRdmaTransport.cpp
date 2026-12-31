@@ -51,6 +51,7 @@ void storeSetStr(
   store->set(key, bytes);
 }
 
+#if defined(__linux__) || TP_HAS_LINUX_IBVERBS_HEADER
 std::string storeGetStr(
     const std::shared_ptr<Store>& store,
     const std::string& key,
@@ -59,6 +60,7 @@ std::string storeGetStr(
   const auto bytes = store->get(key);
   return std::string(bytes.begin(), bytes.end());
 }
+#endif
 
 #if defined(__linux__) || TP_HAS_LINUX_IBVERBS_HEADER
 std::string hexEncode(const void* data, size_t len) {
@@ -870,44 +872,21 @@ struct HeteroRdmaTransport::Impl {
   }
 };
 
-HeteroRdmaTransport::HeteroRdmaTransport(
-    std::shared_ptr<Store> store,
-    int rank,
-    int size,
-    const std::string& group_name,
-    const std::string& requested_provider,
-    std::chrono::milliseconds timeout)
-    : impl_(std::make_unique<Impl>()) {
-  impl_->store = std::move(store);
-  impl_->rank = rank;
-  impl_->size = size;
-  impl_->group_name = group_name;
-  impl_->timeout = timeout;
-
-  if (!impl_->store || size <= 1) {
-    return;
-  }
-
-  // Only attempt UCX / Linux IB RC data plane when explicitly requested OR
-  // when all ranks agree via Store that a common high-speed RDMA/UCX provider
-  // is actually available on every host (never breaks Linux <-> macOS!).
+uint32_t HeteroRdmaTransport::probeLocalMask(
+    const std::string& requested_provider) {
   std::string req = toLower(requested_provider);
   if (const char* env = std::getenv("TP_HETERO_RDMA_PROVIDER"); env && env[0]) {
     req = toLower(env);
   }
   if (req == "off" || req == "none" || req == "disabled") {
-    return;
+    return 0;
   }
-
-  // Exchange local RDMA/UCX availability bitmask across all ranks before
-  // touching any driver state so heterogeneous OS clusters (Linux + macOS)
-  // never hang waiting for a missing peer QP.
   uint32_t local_mask = 0;
 #if defined(__linux__)
   if (req == "auto" || req == "ucx") {
     UcxDynApi probe_ucx;
     if (probe_ucx.load()) {
-      local_mask |= 1u << 0; // UCX available
+      local_mask |= 1u << 0;
     }
   }
 #endif
@@ -933,21 +912,64 @@ HeteroRdmaTransport::HeteroRdmaTransport(
       }
       if (devs) probe_ib.free_device_list(devs);
       if (active_port) {
-        local_mask |= 1u << 1; // Active Linux IB/RoCEv2 port available
+        local_mask |= 1u << 1;
       }
     }
   }
 #endif
+  return local_mask;
+}
 
-  const std::string cap_pfx = "hetero_rdma/cap/" + group_name + "/";
-  storeSetStr(
-      impl_->store, cap_pfx + std::to_string(rank), std::to_string(local_mask));
-  uint32_t common_mask = local_mask;
-  for (int r = 0; r < size; ++r) {
-    if (r == rank) continue;
-    const std::string s =
-        storeGetStr(impl_->store, cap_pfx + std::to_string(r), timeout);
-    common_mask &= static_cast<uint32_t>(std::strtoul(s.c_str(), nullptr, 10));
+HeteroRdmaTransport::HeteroRdmaTransport(
+    std::shared_ptr<Store> store,
+    int rank,
+    int size,
+    const std::string& group_name,
+    const std::string& requested_provider,
+    std::chrono::milliseconds timeout,
+    int64_t prenegotiated_common_mask)
+    : impl_(std::make_unique<Impl>()) {
+  impl_->store = std::move(store);
+  impl_->rank = rank;
+  impl_->size = size;
+  impl_->group_name = group_name;
+  impl_->timeout = timeout;
+
+  if (!impl_->store || size <= 1) {
+    return;
+  }
+
+  std::string req = toLower(requested_provider);
+  if (const char* env = std::getenv("TP_HETERO_RDMA_PROVIDER"); env && env[0]) {
+    req = toLower(env);
+  }
+  if (req == "off" || req == "none" || req == "disabled") {
+    return;
+  }
+
+  uint32_t common_mask = 0;
+  if (prenegotiated_common_mask >= 0) {
+    common_mask = static_cast<uint32_t>(prenegotiated_common_mask);
+  } else {
+    const uint32_t local_mask = probeLocalMask(req);
+    const std::string cap_pfx = "hetero_rdma/cap/" + group_name + "/";
+    storeSetStr(
+        impl_->store, cap_pfx + std::to_string(rank), std::to_string(local_mask));
+    std::vector<std::string> keys;
+    keys.reserve(static_cast<size_t>(size));
+    for (int r = 0; r < size; ++r) {
+      if (r != rank) keys.push_back(cap_pfx + std::to_string(r));
+    }
+    if (!keys.empty()) {
+      (void)impl_->store->wait(keys, timeout);
+    }
+    common_mask = local_mask;
+    for (int r = 0; r < size; ++r) {
+      if (r == rank) continue;
+      const auto raw = impl_->store->get(cap_pfx + std::to_string(r));
+      const std::string s(raw.begin(), raw.end());
+      common_mask &= static_cast<uint32_t>(std::strtoul(s.c_str(), nullptr, 10));
+    }
   }
 
   // Prefer IB/RoCEv2 RC QP when active HCA exists (deterministic GPUDirect RDMA

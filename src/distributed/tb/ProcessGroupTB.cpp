@@ -3007,36 +3007,60 @@ void ProcessGroupTB::establishMesh() {
   }
   const uint16_t listen_port = ntohs(bound.sin_port);
 
+  std::string local_hostname;
+#if !defined(_WIN32)
+  {
+    char hbuf[256] = {};
+    if (::gethostname(hbuf, sizeof(hbuf) - 1) == 0 && hbuf[0]) {
+      local_hostname = hbuf;
+    }
+  }
+#endif
+
   const std::string ep_prefix = "tb_mesh/" + options_.group_name + "/ep/";
-  const std::string ep_val = adv_host + ":" + std::to_string(listen_port);
+  const std::string ep_val =
+      adv_host + ":" + std::to_string(listen_port) + "|" + local_hostname;
   store_->set(
       ep_prefix + std::to_string(rank_),
       std::vector<uint8_t>(ep_val.begin(), ep_val.end()));
 
-  std::vector<std::string> all_keys;
-  all_keys.reserve(static_cast<size_t>(size_));
-  for (int r = 0; r < size_; ++r) {
-    all_keys.push_back(ep_prefix + std::to_string(r));
+  // Only wait on peers we will actively connect to (`peer > rank_`); lower
+  // ranks connect inbound to us, avoiding unnecessary Store waits/gets.
+  std::vector<std::string> peer_keys;
+  for (int r = rank_ + 1; r < size_; ++r) {
+    peer_keys.push_back(ep_prefix + std::to_string(r));
   }
-  if (!store_->wait(all_keys, options_.timeout)) {
+  if (!peer_keys.empty() && !store_->wait(peer_keys, options_.timeout)) {
     ::close(listen_fd);
     TP_THROW(
         RuntimeError,
         "ProcessGroupTB: timed out waiting for peer endpoints in store");
   }
 
-  std::vector<std::pair<std::string, uint16_t>> endpoints(static_cast<size_t>(size_));
-  for (int r = 0; r < size_; ++r) {
-    auto raw = store_->get(all_keys[static_cast<size_t>(r)]);
+  struct PeerEndpoint {
+    std::string host;
+    uint16_t port{0};
+    std::string hostname;
+  };
+  std::vector<PeerEndpoint> endpoints(static_cast<size_t>(size_));
+  for (int r = rank_ + 1; r < size_; ++r) {
+    auto raw = store_->get(ep_prefix + std::to_string(r));
     std::string ep(raw.begin(), raw.end());
+    std::string peer_hname;
+    const auto bar = ep.find('|');
+    if (bar != std::string::npos) {
+      peer_hname = ep.substr(bar + 1);
+      ep = ep.substr(0, bar);
+    }
     const auto colon = ep.rfind(':');
     if (colon == std::string::npos) {
       ::close(listen_fd);
       TP_THROW(RuntimeError, "ProcessGroupTB: malformed peer endpoint ", ep);
     }
-    endpoints[static_cast<size_t>(r)] = {
+    endpoints[static_cast<size_t>(r)] = PeerEndpoint{
         ep.substr(0, colon),
-        static_cast<uint16_t>(std::stoi(ep.substr(colon + 1)))};
+        static_cast<uint16_t>(std::stoi(ep.substr(colon + 1))),
+        std::move(peer_hname)};
   }
 
   const int expected_incoming = rank_ * 2;
@@ -3100,7 +3124,15 @@ void ProcessGroupTB::establishMesh() {
   try {
     const auto deadline = std::chrono::steady_clock::now() + options_.timeout;
     for (int peer = rank_ + 1; peer < size_; ++peer) {
-      const auto& [host, port] = endpoints[static_cast<size_t>(peer)];
+      const auto& ep = endpoints[static_cast<size_t>(peer)];
+      // Same-host peers always dial 127.0.0.1 directly instead of bouncing
+      // through an advertised public/NAT/SSH-tunnel IP that may be unroutable
+      // from inside the local container.
+      const std::string connect_host =
+          (!local_hostname.empty() && ep.hostname == local_hostname)
+          ? std::string("127.0.0.1")
+          : ep.host;
+      const uint16_t port = ep.port;
       for (uint32_t ch : {kChannelColl, kChannelP2P}) {
         int fd = -1;
         while (true) {
@@ -3109,7 +3141,7 @@ void ProcessGroupTB::establishMesh() {
           hints.ai_socktype = SOCK_STREAM;
           struct addrinfo* res = nullptr;
           const std::string port_str = std::to_string(port);
-          if (::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res) == 0 && res) {
+          if (::getaddrinfo(connect_host.c_str(), port_str.c_str(), &hints, &res) == 0 && res) {
             fd = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
             if (fd >= 0) {
               if (::connect(fd, res->ai_addr, res->ai_addrlen) == 0) {
@@ -3129,7 +3161,7 @@ void ProcessGroupTB::establishMesh() {
                 " timed out connecting to rank ",
                 peer,
                 " at ",
-                host,
+                connect_host,
                 ":",
                 port);
           }

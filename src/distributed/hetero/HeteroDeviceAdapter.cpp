@@ -119,7 +119,15 @@ struct CudaAdapterState {
         s.memcpy_async = reinterpret_cast<MemcpyAsyncFn>(sym("MemcpyAsync"));
         s.host_alloc =
             reinterpret_cast<HostAllocFn>(::dlsym(h, host_alloc_sym));
+        if (!s.host_alloc && std::strcmp(pfx, "hc") == 0) {
+          s.host_alloc =
+              reinterpret_cast<HostAllocFn>(::dlsym(h, "hcHostAlloc_v0"));
+        }
         s.free_host = reinterpret_cast<FreeHostFn>(::dlsym(h, host_free_sym));
+        if (!s.free_host && std::strcmp(pfx, "hc") == 0) {
+          s.free_host =
+              reinterpret_cast<FreeHostFn>(::dlsym(h, "hcFreeHost_v0"));
+        }
         return s.set_device && s.stream_create && s.stream_destroy &&
             s.stream_sync && s.event_create && s.event_destroy &&
             s.event_record && s.event_sync && s.memcpy_async;

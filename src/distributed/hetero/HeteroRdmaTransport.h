@@ -66,13 +66,17 @@ struct RdmaDataPlaneStats {
 
 class HeteroRdmaTransport {
  public:
+  // Probe local host RDMA/UCX capability bitmask (bit 0 = UCX, bit 1 = active IB).
+  static uint32_t probeLocalMask(const std::string& requested_provider = "auto");
+
   HeteroRdmaTransport(
       std::shared_ptr<Store> store,
       int rank,
       int size,
       const std::string& group_name,
       const std::string& requested_provider = "auto",
-      std::chrono::milliseconds timeout = std::chrono::seconds(30));
+      std::chrono::milliseconds timeout = std::chrono::seconds(30),
+      int64_t prenegotiated_common_mask = -1);
   ~HeteroRdmaTransport();
 
   HeteroRdmaTransport(const HeteroRdmaTransport&) = delete;

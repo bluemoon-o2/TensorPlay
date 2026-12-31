@@ -466,11 +466,48 @@ def _negotiate_common_transports(
     return [name for name in local_names if name in common]
 
 
+def _exchange_boot_metadata(
+    store: Any,
+    group_name: str,
+    rank: int,
+    world_size: int,
+    local_device: str,
+    local_transports: Sequence[str],
+    timeout_s: float,
+) -> tuple[dict[int, str], list[str]]:
+    """Single-roundtrip Store handshake exchanging devices and transports together."""
+    prefix = f"tp_hetero_meta/{group_name}/boot/"
+    payload = f"{local_device}|{','.join(local_transports)}"
+    store.set(f"{prefix}{rank}", payload)
+    peer_keys = [f"{prefix}{r}" for r in range(world_size) if r != rank]
+    if peer_keys and hasattr(store, "wait"):
+        try:
+            store.wait(peer_keys, timeout=timeout_s)
+        except TypeError:
+            store.wait(peer_keys)
+
+    devices: dict[int, str] = {rank: local_device}
+    common = set(local_transports)
+    for r in range(world_size):
+        if r == rank:
+            continue
+        raw = store.get(f"{prefix}{r}", timeout=timeout_s)
+        decoded = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+        dev_str, _, tr_str = decoded.partition("|")
+        devices[r] = dev_str.strip().lower() or "cpu"
+        peer_set = {
+            tok.strip().lower() for tok in tr_str.split(",") if tok.strip()
+        }
+        common &= peer_set
+    return devices, [name for name in local_transports if name in common]
+
+
 def _select_transport(
     pg: _dc.ProcessGroup,
     store: Any,
     rank: int,
     world_size: int,
+    prenegotiated_common: Optional[Sequence[str]] = None,
 ) -> Any:
     requested = os.environ.get("TP_HETERO_TRANSPORT", "").strip().lower()
     with _TRANSPORT_LOCK:
@@ -487,13 +524,17 @@ def _select_transport(
                 _TRANSPORTS.items(), key=lambda kv: (-kv[1][0], kv[0])
             )
             local_names = [name for name, _ in ordered]
-            common_names = _negotiate_common_transports(
-                store,
-                pg.group_name,
-                rank,
-                world_size,
-                local_names,
-                timeout_s=pg._timeout_s,
+            common_names = (
+                list(prenegotiated_common)
+                if prenegotiated_common is not None
+                else _negotiate_common_transports(
+                    store,
+                    pg.group_name,
+                    rank,
+                    world_size,
+                    local_names,
+                    timeout_s=pg._timeout_s,
+                )
             )
             if not common_names:
                 raise RuntimeError(
@@ -527,15 +568,29 @@ class HeterogeneousProcessGroup:
         rank = pg.group_rank(_dc._global_rank())
         world_size = pg.size()
         local_device = _detect_local_device_tag()
-        rank_devices = _exchange_rank_devices(
+        with _TRANSPORT_LOCK:
+            local_names = [
+                name
+                for name, _ in sorted(
+                    _TRANSPORTS.items(), key=lambda kv: (-kv[1][0], kv[0])
+                )
+            ]
+        rank_devices, common_transports = _exchange_boot_metadata(
             store,
             pg.group_name,
             rank,
             world_size,
             local_device,
+            local_names,
             timeout_s=pg._timeout_s,
         )
-        self._transport = _select_transport(pg, store, rank, world_size)
+        self._transport = _select_transport(
+            pg,
+            store,
+            rank,
+            world_size,
+            prenegotiated_common=common_transports,
+        )
         self._rank = rank
         self._world_size = world_size
         self._pg = pg
@@ -821,35 +876,49 @@ class HeterogeneousProcessGroup:
         root_tensor: int = 0,
         timeout_ms: int = -1,
     ):
-        if self._intra_device_matches(tensors) and root_tensor == 0:
-            num_domains = int(self._topo.get("num_domains", 1))
-            if num_domains == 1:
-                root_global = self._pg.ranks[root]
-                for t in tensors:
-                    _dc.broadcast(t, src=root_global, group=self._intra_pg)
-                return self._completed_work()
-            rank_devices = self._topo.get("rank_devices", {})
-            root_dev = str(rank_devices.get(root, ""))
-            domain_dev = str(self._topo.get("domain_device", ""))
-            leader_ranks = [int(r) for r in self._topo.get("leader_ranks", [0])]
-            root_domain_idx = 0
-            for idx, lr in enumerate(leader_ranks):
-                if str(rank_devices.get(lr, "")) == root_dev:
-                    root_domain_idx = idx
-                    break
-            if root_dev == domain_dev:
-                root_global = self._pg.ranks[root]
-                for t in tensors:
-                    _dc.broadcast(t, src=root_global, group=self._intra_pg)
-            if bool(self._topo.get("is_domain_leader", False)):
-                self._transport.c2c_broadcast(
-                    tensors, root_domain_idx, timeout_ms
-                ).wait()
-            if root_dev != domain_dev:
-                leader_global = self._pg.ranks[int(self._topo["domain_leader"])]
-                for t in tensors:
-                    _dc.broadcast(t, src=leader_global, group=self._intra_pg)
+        num_domains = int(self._topo.get("num_domains", 1))
+        if root_tensor == 0 and num_domains == 1 and self._intra_device_matches(tensors):
+            root_global = self._pg.ranks[root]
+            for t in tensors:
+                _dc.broadcast(t, src=root_global, group=self._intra_pg)
             return self._completed_work()
+
+        # Two-level hierarchical broadcast: all domain leaders exchange across
+        # vendors over `c2c_broadcast`, while multi-rank accelerator domains use
+        # their native intra-vendor xCCL communicator (NCCL/HCCL/MCCL/...).
+        if root_tensor == 0 and num_domains > 1 and bool(self._topo.get("hierarchical_active", False)):
+            rank_devices = self._topo.get("rank_devices", {})
+            by_dev: dict[str, list[int]] = {}
+            for r_k, d_v in rank_devices.items():
+                by_dev.setdefault(str(d_v).lower(), []).append(int(r_k))
+            multi_all_native_capable = all(
+                d_k in ("cuda", "metax", "rocm", "dcu", "npu", "mlu", "musa")
+                for d_k, r_list in by_dev.items()
+                if len(r_list) > 1
+            )
+            local_ready = (len(self._intra_local_ranks) == 1) or self._intra_device_matches(tensors)
+            if multi_all_native_capable and local_ready:
+                root_dev = str(rank_devices.get(root, ""))
+                domain_dev = str(self._topo.get("domain_device", ""))
+                leader_ranks = [int(r) for r in self._topo.get("leader_ranks", [0])]
+                root_domain_idx = 0
+                for idx, lr in enumerate(leader_ranks):
+                    if str(rank_devices.get(lr, "")) == root_dev:
+                        root_domain_idx = idx
+                        break
+                if len(self._intra_local_ranks) > 1 and root_dev == domain_dev:
+                    root_global = self._pg.ranks[root]
+                    for t in tensors:
+                        _dc.broadcast(t, src=root_global, group=self._intra_pg)
+                if bool(self._topo.get("is_domain_leader", False)):
+                    self._transport.c2c_broadcast(
+                        tensors, root_domain_idx, timeout_ms
+                    ).wait()
+                if len(self._intra_local_ranks) > 1 and root_dev != domain_dev:
+                    leader_global = self._pg.ranks[int(self._topo["domain_leader"])]
+                    for t in tensors:
+                        _dc.broadcast(t, src=leader_global, group=self._intra_pg)
+                return self._completed_work()
         return self._transport.broadcast(tensors, root, root_tensor, timeout_ms)
 
     def reduce(
