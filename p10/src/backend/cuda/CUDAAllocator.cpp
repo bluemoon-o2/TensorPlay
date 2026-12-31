@@ -7,6 +7,7 @@
 #include "MemoryHistory.h"
 #include "MemorySnapshot.h"
 #include "Profiler.h"
+#include "VMMArena.h"
 #include "backend/cuda/CUDAIPC.h"
 #include "backend/cuda/DriverApi.h"
 
@@ -32,10 +33,10 @@
 #include <utility>
 #include <vector>
 
-#if defined(USE_DCU)
+#if defined(USE_DCU) || defined(USE_ROCM)
 #define TP_CUDA_ALLOC_VMM_HIP 1
 #define TP_CUDA_ALLOC_HAS_VMM 1
-#elif !defined(USE_ROCM) && !defined(USE_COREX)
+#elif !defined(USE_COREX)
 #define TP_CUDA_ALLOC_HAS_VMM 1
 #endif
 
@@ -57,7 +58,10 @@ constexpr size_t kLargeSlabBytes = 20 * 1024 * 1024;
 constexpr size_t kMinMaxSplitSize = 20 * 1024 * 1024;
 constexpr size_t kEventPoolMaxPerDevice = 512;
 constexpr size_t kSmallExpandableChunk = 2 * 1024 * 1024;
-constexpr size_t kLargeExpandableChunk = 20 * 1024 * 1024;
+// Match VMMArena 2 MiB hardware VMM granularity so every physical chunk handle
+// is interchangeable between CUDAAllocator expandable segments and VMMArena
+// and fragmented holes down to 2 MiB can be virtually defragmented.
+constexpr size_t kLargeExpandableChunk = 2 * 1024 * 1024;
 
 std::atomic<bool> g_cuda_allocator_initialized{false};
 
@@ -200,6 +204,26 @@ public:
                     TP_THROW(ValueError,
                              "Invalid expandable_segments value (expected True/False): '" +
                                  val + "'");
+                }
+            } else if (key == "vmm_pool_mb") {
+                long long mb = 0;
+                try {
+                    mb = std::stoll(val);
+                } catch (...) {
+                    TP_THROW(ValueError,
+                             "Invalid vmm_pool_mb value: '" + val + "'");
+                }
+                if (mb < 0) {
+                    TP_THROW(ValueError, "vmm_pool_mb must be non-negative");
+                }
+                int dev_count = 0;
+                if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+                    dev_count = 1;
+                }
+                const uint64_t limit_bytes =
+                    static_cast<uint64_t>(mb) * 1024ULL * 1024ULL;
+                for (int d = 0; d < dev_count; ++d) {
+                    vmm_set_physical_pool_limit(d, limit_bytes);
                 }
             } else {
                 TP_THROW(ValueError,
@@ -436,12 +460,29 @@ public:
         created.reserve(end - begin);
         for (size_t i = begin; i < end; ++i) {
             if (handles_[i].has_value()) continue;
+            uint64_t pooled_u64 = 0;
+            if (vmm_pool_acquire_chunk(device_, chunk_size_,
+                                       VMMChunkDonor::Allocator, &pooled_u64)) {
+                handles_[i] = reinterpret_cast<hipMemGenericAllocationHandle_t>(
+                    static_cast<uintptr_t>(pooled_u64));
+                created.push_back(i);
+                continue;
+            }
             hipMemGenericAllocationHandle_t handle{};
             hipError_t status = ::hipMemCreate(&handle, chunk_size_, &prop, 0ULL);
+            if (status == hipErrorMemoryAllocation) {
+                (void)vmm_trim_physical_pool(device_, 0);
+                status = ::hipMemCreate(&handle, chunk_size_, &prop, 0ULL);
+            }
             if (status != hipSuccess) {
                 for (size_t idx : created) {
                     if (handles_[idx].has_value()) {
-                        (void)::hipMemRelease(*handles_[idx]);
+                        const uint64_t h_u64 = static_cast<uint64_t>(
+                            reinterpret_cast<uintptr_t>(*handles_[idx]));
+                        if (!vmm_pool_recycle_chunk(device_, chunk_size_, h_u64,
+                                                    VMMChunkDonor::Allocator, false)) {
+                            (void)::hipMemRelease(*handles_[idx]);
+                        }
                         handles_[idx] = std::nullopt;
                     }
                 }
@@ -492,7 +533,8 @@ public:
     }
 
     MappedRange unmapInterior(uintptr_t addr, size_t size,
-                              bool already_synced = false) {
+                              bool already_synced = false,
+                              bool recycle_to_pool = false) {
         const auto& api = VmmDriverApi::get();
         if (size < chunk_size_ || addr < base_addr()) return MappedRange{addr, 0};
         const size_t begin =
@@ -513,7 +555,13 @@ public:
             api.checkDriver(
                 ::hipMemUnmap(offsetPtr(i * chunk_size_), chunk_size_),
                 "hipMemUnmap");
-            api.checkDriver(::hipMemRelease(*handles_[i]), "hipMemRelease");
+            const uint64_t h_u64 = static_cast<uint64_t>(
+                reinterpret_cast<uintptr_t>(*handles_[i]));
+            if (!vmm_pool_recycle_chunk(device_, chunk_size_, h_u64,
+                                        VMMChunkDonor::Allocator,
+                                        recycle_to_pool)) {
+                api.checkDriver(::hipMemRelease(*handles_[i]), "hipMemRelease");
+            }
             handles_[i] = std::nullopt;
             ++unmapped_chunks;
         }
@@ -609,15 +657,32 @@ private:
         prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
         prop.location.id = device_;
 
+        std::vector<size_t> created;
+        created.reserve(end - begin);
         for (size_t i = begin; i < end; ++i) {
             if (handles_[i].has_value()) continue;
+            uint64_t pooled_u64 = 0;
+            if (vmm_pool_acquire_chunk(device_, chunk_size_,
+                                       VMMChunkDonor::Allocator, &pooled_u64)) {
+                handles_[i] = static_cast<CUmemGenericAllocationHandle>(pooled_u64);
+                created.push_back(i);
+                continue;
+            }
             CUmemGenericAllocationHandle handle = 0;
             CUresult status = api.cuMemCreate_(&handle, chunk_size_, &prop, 0ULL);
+            if (status == CUDA_ERROR_OUT_OF_MEMORY) {
+                (void)vmm_trim_physical_pool(device_, 0);
+                status = api.cuMemCreate_(&handle, chunk_size_, &prop, 0ULL);
+            }
             if (status != CUDA_SUCCESS) {
-                for (size_t j = begin; j < i; ++j) {
-                    if (handles_[j].has_value()) {
-                        (void)api.cuMemRelease_(*handles_[j]);
-                        handles_[j] = std::nullopt;
+                for (size_t idx : created) {
+                    if (handles_[idx].has_value()) {
+                        const uint64_t h_u64 = static_cast<uint64_t>(*handles_[idx]);
+                        if (!vmm_pool_recycle_chunk(device_, chunk_size_, h_u64,
+                                                    VMMChunkDonor::Allocator, false)) {
+                            (void)api.cuMemRelease_(*handles_[idx]);
+                        }
+                        handles_[idx] = std::nullopt;
                     }
                 }
                 if (status == CUDA_ERROR_OUT_OF_MEMORY) {
@@ -626,29 +691,34 @@ private:
                 api.checkDriver(status, "cuMemCreate");
             }
             handles_[i] = handle;
+            created.push_back(i);
         }
 
-        for (size_t i = begin; i < end; ++i) {
+        for (size_t idx : created) {
             api.checkDriver(
-                api.cuMemMap_(base_ptr_ + i * chunk_size_, chunk_size_, 0, *handles_[i], 0ULL),
+                api.cuMemMap_(base_ptr_ + idx * chunk_size_, chunk_size_, 0,
+                              *handles_[idx], 0ULL),
                 "cuMemMap");
         }
-        CUmemAccessDesc access{};
-        access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        access.location.id = device_;
-        access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        api.checkDriver(
-            api.cuMemSetAccess_(
-                base_ptr_ + begin * chunk_size_, (end - begin) * chunk_size_, &access, 1),
-            "cuMemSetAccess");
+        if (!created.empty()) {
+            CUmemAccessDesc access{};
+            access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+            access.location.id = device_;
+            access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+            api.checkDriver(
+                api.cuMemSetAccess_(
+                    base_ptr_ + begin * chunk_size_, (end - begin) * chunk_size_, &access, 1),
+                "cuMemSetAccess");
+        }
 
-        const size_t mapped = (end - begin) * chunk_size_;
-        mapped_size_ += mapped;
-        return MappedRange{base_addr() + begin * chunk_size_, mapped};
+        const size_t newly_mapped = created.size() * chunk_size_;
+        mapped_size_ += newly_mapped;
+        return MappedRange{base_addr() + begin * chunk_size_, (end - begin) * chunk_size_};
     }
 
     MappedRange unmapInterior(uintptr_t addr, size_t size,
-                              bool already_synced = false) {
+                              bool already_synced = false,
+                              bool recycle_to_pool = false) {
         const auto& api = VmmDriverApi::get();
         if (size < chunk_size_ || addr < base_addr()) return MappedRange{addr, 0};
         const size_t begin =
@@ -669,7 +739,12 @@ private:
             api.checkDriver(
                 api.cuMemUnmap_(base_ptr_ + i * chunk_size_, chunk_size_),
                 "cuMemUnmap");
-            api.checkDriver(api.cuMemRelease_(*handles_[i]), "cuMemRelease");
+            const uint64_t h_u64 = static_cast<uint64_t>(*handles_[i]);
+            if (!vmm_pool_recycle_chunk(device_, chunk_size_, h_u64,
+                                        VMMChunkDonor::Allocator,
+                                        recycle_to_pool)) {
+                api.checkDriver(api.cuMemRelease_(*handles_[i]), "cuMemRelease");
+            }
             handles_[i] = std::nullopt;
             ++unmapped_chunks;
         }
@@ -697,7 +772,7 @@ private:
     cudaStream_t stream() const noexcept { return nullptr; }
     size_t alignedMapSize(uintptr_t, size_t) const noexcept { return 0; }
     MappedRange map(uintptr_t addr, size_t) { return MappedRange{addr, 0}; }
-    MappedRange unmapInterior(uintptr_t addr, size_t, bool = false) { return MappedRange{addr, 0}; }
+    MappedRange unmapInterior(uintptr_t addr, size_t, bool = false, bool = false) { return MappedRange{addr, 0}; }
 #endif
 };
 
@@ -1085,13 +1160,16 @@ public:
                     exp_capped, exp_cap_bytes)) {
                 return block;
             }
-            // Retry once after draining pending events and unmapping/flushing
-            // unused cached pages.
+            // Tier 1: Fast zero-copy virtual defragmentation — unmap complete
+            // free 2 MiB chunks from fragmented holes straight into the unified
+            // VMMPhysicalChunkPool and re-stitch them into a contiguous VA
+            // range without cuMemRelease/cuMemCreate driver syscalls.
             {
                 std::lock_guard<std::mutex> lock(dev.mutex);
                 dev.stats.num_alloc_retries++;
             }
-            drainAndFlushForOOM(dev, device);
+            drainPendingSyncUnlocked(dev, device);
+            emptyCacheDevice(device, /*recycle_expandable=*/true);
             {
                 std::lock_guard<std::mutex> lock(dev.mutex);
                 if (auto block = takeCachedLocked(dev, rounded, allocation_stream)) {
@@ -1103,6 +1181,23 @@ public:
             if (auto block = tryAllocateExpandable(
                     dev, device, allocation_stream, small_req, rounded, nbytes,
                     exp_capped, exp_cap_bytes)) {
+                // Release any leftover defragmented chunks beyond the configured
+                // physical pool budget so limit_bytes == 0 retains zero idle VRAM.
+                (void)vmm_trim_physical_pool(
+                    device, vmm_get_physical_pool_limit(device));
+                return block;
+            }
+            // Tier 2: Hard OOM fallback — release pooled VMM chunks back to the
+            // GPU driver and flush every remaining cached segment.
+            drainAndFlushForOOM(dev, device);
+            exp_capped = false;
+            if (auto block = tryAllocateExpandable(
+                    dev, device, allocation_stream, small_req, rounded, nbytes,
+                    exp_capped, exp_cap_bytes)) {
+                // Release any leftover defragmented chunks beyond the configured
+                // physical pool budget so limit_bytes == 0 retains zero idle VRAM.
+                (void)vmm_trim_physical_pool(
+                    device, vmm_get_physical_pool_limit(device));
                 return block;
             }
             if (reclaimUseOnOomPools(dev, device)) {
@@ -2084,6 +2179,10 @@ private:
             for (int i = 0; i < count; ++i) {
                 devices_.push_back(std::make_unique<DeviceAllocator>(i));
             }
+            vmm_register_allocator_reclaim_hook([](int d) {
+                AllocatorState::instance().emptyCacheDevice(
+                    d, /*recycle_expandable=*/false);
+            });
         });
     }
 
@@ -2697,7 +2796,7 @@ private:
         collectIpcExports();
 #endif
         drainPendingSyncUnlocked(dev, device);
-        emptyCacheDevice(device);
+        emptyCacheDevice(device, /*recycle_expandable=*/false);
     }
 
     std::unordered_map<std::string, uint64_t> collectStatsLocked(DeviceAllocator& dev) {
@@ -2887,7 +2986,7 @@ private:
         return out;
     }
 
-    void emptyCacheDevice(int device) {
+    void emptyCacheDevice(int device, bool recycle_expandable = false) {
         device = normalizeDevice(device);
         if (global_active_captures_.load(std::memory_order_acquire) > 0) return;
 
@@ -2954,7 +3053,8 @@ private:
                         const size_t blk_size = block->size;
                         const auto unmapped =
                             segment->expandable->unmapInterior(
-                                blk_start, blk_size, /*already_synced=*/true);
+                                blk_start, blk_size, /*already_synced=*/true,
+                                /*recycle_to_pool=*/recycle_expandable);
                         if (unmapped.size == 0) continue;
 
                         eraseCachedLocked(dev, block);
@@ -3037,6 +3137,9 @@ private:
 
         // Step 3: Release segments to CUDA outside the device lock.
         freeSegmentsUnlocked(segments_to_free);
+        if (!recycle_expandable) {
+            (void)vmm_trim_physical_pool(device, 0);
+        }
     }
 
     mutable std::once_flag init_flag_;

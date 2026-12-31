@@ -879,11 +879,12 @@ void init_device(py::module_& m) {
              "name"_a, "offset"_a = 0, "bytes"_a = 0,
              py::call_guard<py::gil_scoped_release>())
         .def("unmap_region", &tensorplay::cuda::VMMArena::unmap_region,
-             "name"_a, "offset"_a = 0, "bytes"_a = 0,
+             "name"_a, "offset"_a = 0, "bytes"_a = 0, "recycle"_a = false,
              py::call_guard<py::gil_scoped_release>())
         .def("is_mapped", &tensorplay::cuda::VMMArena::is_mapped,
              "name"_a, "offset"_a = 0, "bytes"_a = 0)
         .def("unmap_all", &tensorplay::cuda::VMMArena::unmap_all,
+             "recycle"_a = false,
              py::call_guard<py::gil_scoped_release>())
         .def("storage", &tensorplay::cuda::VMMArena::storage,
              "name"_a, "offset"_a, "nbytes"_a)
@@ -900,6 +901,36 @@ void init_device(py::module_& m) {
             self.copy_to_host(name, offset, out.data(), nbytes);
             return py::bytes(out);
         }, "name"_a, "offset"_a, "nbytes"_a);
+
+    py::class_<tensorplay::cuda::VMMPoolStats>(cuda, "_VMMPoolStats")
+        .def_readonly("device", &tensorplay::cuda::VMMPoolStats::device)
+        .def_readonly("cached_chunks", &tensorplay::cuda::VMMPoolStats::cached_chunks)
+        .def_readonly("cached_bytes", &tensorplay::cuda::VMMPoolStats::cached_bytes)
+        .def_readonly("limit_bytes", &tensorplay::cuda::VMMPoolStats::limit_bytes)
+        .def_readonly("pool_hits", &tensorplay::cuda::VMMPoolStats::pool_hits)
+        .def_readonly("pool_misses", &tensorplay::cuda::VMMPoolStats::pool_misses)
+        .def_readonly("chunks_recycled", &tensorplay::cuda::VMMPoolStats::chunks_recycled)
+        .def_readonly("chunks_released", &tensorplay::cuda::VMMPoolStats::chunks_released)
+        .def_readonly("cross_pool_stitches", &tensorplay::cuda::VMMPoolStats::cross_pool_stitches)
+        .def_readonly("oom_reclaims", &tensorplay::cuda::VMMPoolStats::oom_reclaims);
+
+    cuda.def("vmm_set_physical_pool_limit",
+             &tensorplay::cuda::vmm_set_physical_pool_limit,
+             "device"_a, "limit_bytes"_a,
+             py::call_guard<py::gil_scoped_release>());
+    cuda.def("vmm_get_physical_pool_limit",
+             &tensorplay::cuda::vmm_get_physical_pool_limit,
+             "device"_a);
+    cuda.def("vmm_trim_physical_pool",
+             &tensorplay::cuda::vmm_trim_physical_pool,
+             "device"_a, "target_bytes"_a = 0,
+             py::call_guard<py::gil_scoped_release>());
+    cuda.def("vmm_physical_pool_stats",
+             &tensorplay::cuda::vmm_physical_pool_stats,
+             "device"_a);
+    cuda.def("vmm_reset_physical_pool_stats",
+             &tensorplay::cuda::vmm_reset_physical_pool_stats,
+             "device"_a);
 #endif
 
     cuda.def("manual_seed", [](uint64_t seed) {

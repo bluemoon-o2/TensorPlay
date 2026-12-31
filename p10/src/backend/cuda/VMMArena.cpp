@@ -1,7 +1,10 @@
 #include "VMMArena.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -15,10 +18,10 @@
 #include "Storage.h"
 #include "backend/cuda/DriverApi.h"
 
-#if defined(USE_DCU)
+#if defined(USE_DCU) || defined(USE_ROCM)
 #define TP_VMM_ARENA_DRIVER 1
 #define TP_VMM_ARENA_HIP 1
-#elif !defined(USE_ROCM) && !defined(USE_COREX)
+#elif !defined(USE_COREX)
 #define TP_VMM_ARENA_DRIVER 1
 #endif
 
@@ -273,6 +276,224 @@ const VmmDriver& vmmDriver() {
     return instance;
 }
 
+uint64_t handleToU64(VmmDriver::VmmHandle h) noexcept {
+#if defined(TP_VMM_ARENA_HIP)
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h));
+#else
+    return static_cast<uint64_t>(h);
+#endif
+}
+
+VmmDriver::VmmHandle u64ToHandle(uint64_t v) noexcept {
+#if defined(TP_VMM_ARENA_HIP)
+    return reinterpret_cast<VmmDriver::VmmHandle>(static_cast<uintptr_t>(v));
+#else
+    return static_cast<VmmDriver::VmmHandle>(v);
+#endif
+}
+
+// Per-device unified physical chunk pool shared by VMMArena (KV/weights) and
+// CUDAAllocator expandable segments.  Recycled physical VMM handles can be
+// stitched into ANY contiguous virtual range via cuMemMap/hipMemMap without
+// paying cuMemCreate/cuMemRelease driver overhead or copying a single byte.
+class VMMPhysicalChunkPool {
+public:
+    static VMMPhysicalChunkPool& instance() {
+        // Intentionally leaked so driver teardown during process exit never
+        // races with static destructor order.
+        static auto* pool = new VMMPhysicalChunkPool();
+        return *pool;
+    }
+
+    void setReclaimHook(void (*hook)(int)) noexcept {
+        reclaim_hook_.store(hook, std::memory_order_release);
+    }
+
+    void invokeReclaimHook(int device) {
+        if (auto hook = reclaim_hook_.load(std::memory_order_acquire)) {
+            hook(device);
+        }
+    }
+
+    void setLimit(int device, uint64_t limit_bytes) {
+        std::vector<uint64_t> to_release;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto& d = deviceLocked(device);
+            d.limit_bytes = limit_bytes;
+            evictToTargetLocked(d, limit_bytes, to_release);
+        }
+        releaseHandles(device, to_release);
+    }
+
+    uint64_t getLimit(int device) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return deviceLocked(device).limit_bytes;
+    }
+
+    uint64_t trim(int device, uint64_t target_bytes) {
+        std::vector<uint64_t> to_release;
+        uint64_t freed_bytes = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = devices_.find(device);
+            if (it == devices_.end()) return 0;
+            const uint64_t before = it->second.cached_bytes;
+            evictToTargetLocked(it->second, target_bytes, to_release);
+            freed_bytes = before - it->second.cached_bytes;
+        }
+        releaseHandles(device, to_release);
+        return freed_bytes;
+    }
+
+    bool acquire(int device, uint64_t chunk_size, VMMChunkDonor requester,
+                 uint64_t* out_handle) {
+        if (!out_handle || chunk_size == 0) return false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& d = deviceLocked(device);
+        auto it = d.buckets.find(chunk_size);
+        if (it == d.buckets.end() || it->second.empty()) {
+            d.pool_misses++;
+            return false;
+        }
+        const PooledChunk entry = it->second.back();
+        it->second.pop_back();
+        d.cached_chunks--;
+        d.cached_bytes -= std::min(d.cached_bytes, chunk_size);
+        d.pool_hits++;
+        if (entry.donor != requester) {
+            d.cross_pool_stitches++;
+        }
+        *out_handle = entry.handle;
+        return true;
+    }
+
+    bool recycle(int device, uint64_t chunk_size, uint64_t handle,
+                 VMMChunkDonor donor, bool force_recycle) {
+        if (chunk_size == 0) return false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& d = deviceLocked(device);
+        if (!force_recycle &&
+            (d.limit_bytes == 0 || d.cached_bytes + chunk_size > d.limit_bytes)) {
+            return false;
+        }
+        d.buckets[chunk_size].push_back(PooledChunk{handle, donor});
+        d.cached_chunks++;
+        d.cached_bytes += chunk_size;
+        d.chunks_recycled++;
+        return true;
+    }
+
+    void recordOomReclaim(int device) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        deviceLocked(device).oom_reclaims++;
+    }
+
+    VMMPoolStats stats(int device) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto& d = deviceLocked(device);
+        VMMPoolStats out;
+        out.device = device;
+        out.cached_chunks = d.cached_chunks;
+        out.cached_bytes = d.cached_bytes;
+        out.limit_bytes = d.limit_bytes;
+        out.pool_hits = d.pool_hits;
+        out.pool_misses = d.pool_misses;
+        out.chunks_recycled = d.chunks_recycled;
+        out.chunks_released = d.chunks_released;
+        out.cross_pool_stitches = d.cross_pool_stitches;
+        out.oom_reclaims = d.oom_reclaims;
+        return out;
+    }
+
+    void resetStats(int device) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& d = deviceLocked(device);
+        d.pool_hits = 0;
+        d.pool_misses = 0;
+        d.chunks_recycled = 0;
+        d.chunks_released = 0;
+        d.cross_pool_stitches = 0;
+        d.oom_reclaims = 0;
+    }
+
+private:
+    struct PooledChunk {
+        uint64_t handle = 0;
+        VMMChunkDonor donor = VMMChunkDonor::Arena;
+    };
+
+    struct DevicePool {
+        uint64_t limit_bytes = 0;
+        uint64_t cached_chunks = 0;
+        uint64_t cached_bytes = 0;
+        uint64_t pool_hits = 0;
+        uint64_t pool_misses = 0;
+        uint64_t chunks_recycled = 0;
+        uint64_t chunks_released = 0;
+        uint64_t cross_pool_stitches = 0;
+        uint64_t oom_reclaims = 0;
+        std::map<uint64_t, std::deque<PooledChunk>> buckets;
+    };
+
+    VMMPhysicalChunkPool() {
+        if (const char* env = std::getenv("TP_VMM_POOL_MB"); env && env[0]) {
+            const long long mb = std::strtoll(env, nullptr, 10);
+            if (mb > 0) {
+                default_limit_bytes_ =
+                    static_cast<uint64_t>(mb) * 1024ULL * 1024ULL;
+            }
+        }
+    }
+
+    DevicePool& deviceLocked(int device) {
+        auto [it, inserted] = devices_.try_emplace(device);
+        if (inserted) {
+            it->second.limit_bytes = default_limit_bytes_;
+        }
+        return it->second;
+    }
+
+    static void evictToTargetLocked(DevicePool& d, uint64_t target_bytes,
+                                    std::vector<uint64_t>& out) {
+        while (d.cached_bytes > target_bytes) {
+            bool popped = false;
+            for (auto it = d.buckets.begin(); it != d.buckets.end(); ++it) {
+                if (it->second.empty()) continue;
+                const uint64_t csz = it->first;
+                out.push_back(it->second.front().handle);
+                it->second.pop_front();
+                d.cached_chunks--;
+                d.cached_bytes -= std::min(d.cached_bytes, csz);
+                d.chunks_released++;
+                popped = true;
+                break;
+            }
+            if (!popped) break;
+        }
+    }
+
+    static void releaseHandles(int device, const std::vector<uint64_t>& handles) {
+        if (handles.empty()) return;
+        const auto& api = vmmDriver();
+        if (!api.loaded_) return;
+        int prev = -1;
+        if (cudaGetDevice(&prev) != cudaSuccess) prev = -1;
+        (void)cudaSetDevice(device);
+        for (uint64_t h : handles) {
+            (void)api.release(u64ToHandle(h));
+        }
+        if (prev >= 0 && prev != device) {
+            (void)cudaSetDevice(prev);
+        }
+    }
+
+    std::mutex mutex_;
+    std::unordered_map<int, DevicePool> devices_;
+    uint64_t default_limit_bytes_ = 0;
+    std::atomic<void (*)(int)> reclaim_hook_{nullptr};
+};
+
 struct CudaDeviceGuard {
     int previous = -1;
     bool restore = false;
@@ -517,16 +738,39 @@ VMMRegionInfo VMMArena::map_region(const std::string& name, uint64_t offset,
     CudaDeviceGuard guard(impl_->device, "map_region");
     std::vector<size_t> created;
     created.reserve(end - begin);
+    auto rollbackCreated = [&]() {
+        for (size_t index : created) {
+            if (!entry.chunks[index].handle.has_value()) continue;
+            const uint64_t h_u64 = handleToU64(*entry.chunks[index].handle);
+            if (!vmm_pool_recycle_chunk(impl_->device, impl_->chunk_size,
+                                        h_u64, VMMChunkDonor::Arena, false)) {
+                (void)api.release(*entry.chunks[index].handle);
+            }
+            entry.chunks[index].handle = std::nullopt;
+        }
+    };
     for (size_t i = begin; i < end; ++i) {
         if (entry.chunks[i].handle.has_value()) continue;
+        uint64_t pooled_u64 = 0;
+        if (vmm_pool_acquire_chunk(impl_->device, impl_->chunk_size,
+                                   VMMChunkDonor::Arena, &pooled_u64)) {
+            entry.chunks[i].handle = u64ToHandle(pooled_u64);
+            created.push_back(i);
+            continue;
+        }
         VmmDriver::VmmHandle handle{};
         VmmDriver::VmmStatus status = api.create(&handle, impl_->chunk_size,
                                                  &impl_->alloc_prop);
+        if (!VmmDriver::isSuccess(status) && VmmDriver::isOom(status)) {
+            // Cross-pool OOM recovery: drain recycled physical chunks and ask
+            // CUDAAllocator to release idle cached segments, then retry once.
+            (void)vmm_trim_physical_pool(impl_->device, 0);
+            VMMPhysicalChunkPool::instance().invokeReclaimHook(impl_->device);
+            vmm_pool_record_oom_reclaim(impl_->device);
+            status = api.create(&handle, impl_->chunk_size, &impl_->alloc_prop);
+        }
         if (!VmmDriver::isSuccess(status)) {
-            for (size_t index : created) {
-                (void)api.release(*entry.chunks[index].handle);
-                entry.chunks[index].handle = std::nullopt;
-            }
+            rollbackCreated();
             if (VmmDriver::isOom(status)) {
                 TP_THROW(RuntimeError, "CUDA out of memory mapping VMM region '",
                          name, "' (", (end - begin) * impl_->chunk_size, " bytes)");
@@ -550,12 +794,7 @@ VMMRegionInfo VMMArena::map_region(const std::string& name, uint64_t offset,
                         impl_->base_ptr, region_offset + j * impl_->chunk_size),
                     impl_->chunk_size);
             }
-            for (size_t j : created) {
-                if (entry.chunks[j].handle.has_value()) {
-                    (void)api.release(*entry.chunks[j].handle);
-                    entry.chunks[j].handle = std::nullopt;
-                }
-            }
+            rollbackCreated();
             api.check(status, "memMap");
         }
         mapped.push_back(index);
@@ -574,7 +813,7 @@ VMMRegionInfo VMMArena::map_region(const std::string& name, uint64_t offset,
 }
 
 VMMRegionInfo VMMArena::unmap_region(const std::string& name, uint64_t offset,
-                                     uint64_t bytes) {
+                                     uint64_t bytes, bool recycle) {
     const auto& api = vmmDriver();
     std::lock_guard<std::mutex> lock(impl_->mutex);
     Region& entry = impl_->findLocked(name);
@@ -599,7 +838,11 @@ VMMRegionInfo VMMArena::unmap_region(const std::string& name, uint64_t offset,
         const VmmDriver::VmmAddress address = VmmDriver::offsetAddress(
             impl_->base_ptr, region_offset + i * impl_->chunk_size);
         api.check(api.unmap(address, impl_->chunk_size), "memUnmap");
-        api.check(api.release(*entry.chunks[i].handle), "memRelease");
+        const uint64_t h_u64 = handleToU64(*entry.chunks[i].handle);
+        if (!vmm_pool_recycle_chunk(impl_->device, impl_->chunk_size, h_u64,
+                                    VMMChunkDonor::Arena, recycle)) {
+            api.check(api.release(*entry.chunks[i].handle), "memRelease");
+        }
         entry.chunks[i].handle = std::nullopt;
     }
     return impl_->infoLocked(entry);
@@ -629,27 +872,69 @@ bool VMMArena::is_mapped(const std::string& name, uint64_t offset,
     return true;
 }
 
-void VMMArena::unmap_all() {
+void VMMArena::unmap_all(bool recycle) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     CudaDeviceGuard guard(impl_->device, "unmap_all");
     (void)cudaDeviceSynchronize();
     for (auto& [offset, entry] : impl_->regions) {
-        (void)offset;
         for (auto& chunk : entry.chunks) {
             if (chunk.handle.has_value()) {
-                // Delegate through the public path is impossible while holding
-                // the lock; perform the driver calls inline.
                 const auto& api = vmmDriver();
                 const uint64_t index =
                     static_cast<uint64_t>(&chunk - entry.chunks.data());
                 const VmmDriver::VmmAddress address = VmmDriver::offsetAddress(
                     impl_->base_ptr, offset + index * impl_->chunk_size);
                 (void)api.unmap(address, impl_->chunk_size);
-                (void)api.release(*chunk.handle);
+                const uint64_t h_u64 = handleToU64(*chunk.handle);
+                if (!vmm_pool_recycle_chunk(impl_->device, impl_->chunk_size,
+                                            h_u64, VMMChunkDonor::Arena,
+                                            recycle)) {
+                    (void)api.release(*chunk.handle);
+                }
                 chunk.handle = std::nullopt;
             }
         }
     }
+}
+
+void vmm_set_physical_pool_limit(int device, uint64_t limit_bytes) {
+    VMMPhysicalChunkPool::instance().setLimit(device, limit_bytes);
+}
+
+uint64_t vmm_get_physical_pool_limit(int device) {
+    return VMMPhysicalChunkPool::instance().getLimit(device);
+}
+
+uint64_t vmm_trim_physical_pool(int device, uint64_t target_bytes) {
+    return VMMPhysicalChunkPool::instance().trim(device, target_bytes);
+}
+
+VMMPoolStats vmm_physical_pool_stats(int device) {
+    return VMMPhysicalChunkPool::instance().stats(device);
+}
+
+void vmm_reset_physical_pool_stats(int device) {
+    VMMPhysicalChunkPool::instance().resetStats(device);
+}
+
+bool vmm_pool_acquire_chunk(int device, uint64_t chunk_size,
+                            VMMChunkDonor requester, uint64_t* out_handle) {
+    return VMMPhysicalChunkPool::instance().acquire(device, chunk_size,
+                                                    requester, out_handle);
+}
+
+bool vmm_pool_recycle_chunk(int device, uint64_t chunk_size, uint64_t handle,
+                            VMMChunkDonor donor, bool force_recycle) {
+    return VMMPhysicalChunkPool::instance().recycle(device, chunk_size, handle,
+                                                    donor, force_recycle);
+}
+
+void vmm_pool_record_oom_reclaim(int device) {
+    VMMPhysicalChunkPool::instance().recordOomReclaim(device);
+}
+
+void vmm_register_allocator_reclaim_hook(void (*hook)(int device)) {
+    VMMPhysicalChunkPool::instance().setReclaimHook(hook);
 }
 
 namespace {
@@ -738,13 +1023,30 @@ std::vector<VMMRegionInfo> VMMArena::regions() const { return {}; }
 VMMRegionInfo VMMArena::map_region(const std::string&, uint64_t, uint64_t) {
     TP_THROW(RuntimeError, "VMMArena is only available on the CUDA backend");
 }
-VMMRegionInfo VMMArena::unmap_region(const std::string&, uint64_t, uint64_t) {
+VMMRegionInfo VMMArena::unmap_region(const std::string&, uint64_t, uint64_t, bool) {
     TP_THROW(RuntimeError, "VMMArena is only available on the CUDA backend");
 }
 bool VMMArena::is_mapped(const std::string&, uint64_t, uint64_t) const {
     return false;
 }
-void VMMArena::unmap_all() {}
+void VMMArena::unmap_all(bool) {}
+void vmm_set_physical_pool_limit(int, uint64_t) {}
+uint64_t vmm_get_physical_pool_limit(int) { return 0; }
+uint64_t vmm_trim_physical_pool(int, uint64_t) { return 0; }
+VMMPoolStats vmm_physical_pool_stats(int device) {
+    VMMPoolStats s;
+    s.device = device;
+    return s;
+}
+void vmm_reset_physical_pool_stats(int) {}
+bool vmm_pool_acquire_chunk(int, uint64_t, VMMChunkDonor, uint64_t*) {
+    return false;
+}
+bool vmm_pool_recycle_chunk(int, uint64_t, uint64_t, VMMChunkDonor, bool) {
+    return false;
+}
+void vmm_pool_record_oom_reclaim(int) {}
+void vmm_register_allocator_reclaim_hook(void (*)(int)) {}
 Storage VMMArena::storage(const std::string&, uint64_t, uint64_t) const {
     TP_THROW(RuntimeError, "VMMArena is only available on the CUDA backend");
 }

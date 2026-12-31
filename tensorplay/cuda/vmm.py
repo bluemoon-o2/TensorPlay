@@ -16,7 +16,17 @@ import tensorplay
 from . import _get_device_index
 from . import _lcuda
 
-__all__ = ["VMMArena", "VMMRegion", "VMMRegionInfo"]
+__all__ = [
+    "VMMArena",
+    "VMMPoolStats",
+    "VMMRegion",
+    "VMMRegionInfo",
+    "get_vmm_pool_limit",
+    "reset_vmm_pool_stats",
+    "set_vmm_pool_limit",
+    "trim_vmm_pool",
+    "vmm_pool_stats",
+]
 
 
 def _cuda_available() -> bool:
@@ -127,10 +137,14 @@ class VMMRegion:
             self._arena._native.map_region(self._name, int(offset), bytes_)
         )
 
-    def unmap(self, offset: int = 0, size: int | None = None) -> VMMRegionInfo:
+    def unmap(
+        self, offset: int = 0, size: int | None = None, *, recycle: bool = False
+    ) -> VMMRegionInfo:
         bytes_ = 0 if size is None else int(size)
         return VMMRegionInfo(
-            self._arena._native.unmap_region(self._name, int(offset), bytes_)
+            self._arena._native.unmap_region(
+                self._name, int(offset), bytes_, bool(recycle)
+            )
         )
 
     def is_mapped(self, offset: int = 0, size: int | None = None) -> bool:
@@ -289,17 +303,22 @@ class VMMArena:
         return self.region(name).map(offset, size)
 
     def unmap_region(
-        self, name: str, offset: int = 0, size: int | None = None
+        self,
+        name: str,
+        offset: int = 0,
+        size: int | None = None,
+        *,
+        recycle: bool = False,
     ) -> VMMRegionInfo:
-        return self.region(name).unmap(offset, size)
+        return self.region(name).unmap(offset, size, recycle=recycle)
 
     def is_mapped(
         self, name: str, offset: int = 0, size: int | None = None
     ) -> bool:
         return self.region(name).is_mapped(offset, size)
 
-    def unmap_all(self) -> None:
-        self._native.unmap_all()
+    def unmap_all(self, *, recycle: bool = False) -> None:
+        self._native.unmap_all(bool(recycle))
 
     def stats(self) -> list[dict[str, int | str]]:
         return [info.as_dict() for info in self.regions()]
@@ -316,3 +335,82 @@ class VMMArena:
             f"reserved_bytes={self.reserved_bytes}, used_bytes={self.used_bytes}, "
             f"chunk_size={self.chunk_size})"
         )
+
+
+class VMMPoolStats:
+    """Snapshot of the per-device unified VMM physical chunk pool."""
+
+    __slots__ = (
+        "device",
+        "cached_chunks",
+        "cached_bytes",
+        "limit_bytes",
+        "pool_hits",
+        "pool_misses",
+        "chunks_recycled",
+        "chunks_released",
+        "cross_pool_stitches",
+        "oom_reclaims",
+    )
+
+    def __init__(self, native: Any) -> None:
+        self.device = int(native.device)
+        self.cached_chunks = int(native.cached_chunks)
+        self.cached_bytes = int(native.cached_bytes)
+        self.limit_bytes = int(native.limit_bytes)
+        self.pool_hits = int(native.pool_hits)
+        self.pool_misses = int(native.pool_misses)
+        self.chunks_recycled = int(native.chunks_recycled)
+        self.chunks_released = int(native.chunks_released)
+        self.cross_pool_stitches = int(native.cross_pool_stitches)
+        self.oom_reclaims = int(native.oom_reclaims)
+
+    def as_dict(self) -> dict[str, int]:
+        return {k: getattr(self, k) for k in self.__slots__}
+
+    def __repr__(self) -> str:
+        return (
+            f"VMMPoolStats(device={self.device}, cached_chunks={self.cached_chunks}, "
+            f"cached_bytes={self.cached_bytes}, hits={self.pool_hits}, "
+            f"misses={self.pool_misses}, cross_pool_stitches={self.cross_pool_stitches})"
+        )
+
+
+def set_vmm_pool_limit(limit_bytes: int, device: Any = None) -> None:
+    """Set the per-device unified VMM physical chunk pool budget (bytes)."""
+    if not _cuda_available():
+        return
+    idx = _get_device_index(device, optional=True)
+    _lcuda.vmm_set_physical_pool_limit(int(idx), max(0, int(limit_bytes)))
+
+
+def get_vmm_pool_limit(device: Any = None) -> int:
+    """Return the per-device unified VMM physical chunk pool budget (bytes)."""
+    if not _cuda_available():
+        return 0
+    idx = _get_device_index(device, optional=True)
+    return int(_lcuda.vmm_get_physical_pool_limit(int(idx)))
+
+
+def trim_vmm_pool(target_bytes: int = 0, device: Any = None) -> int:
+    """Release recycled VMM physical chunks back to the driver."""
+    if not _cuda_available():
+        return 0
+    idx = _get_device_index(device, optional=True)
+    return int(_lcuda.vmm_trim_physical_pool(int(idx), max(0, int(target_bytes))))
+
+
+def vmm_pool_stats(device: Any = None) -> VMMPoolStats:
+    """Return live telemetry for the per-device unified VMM physical chunk pool."""
+    if not _cuda_available():
+        raise RuntimeError("VMM physical chunk pool requires CUDA")
+    idx = _get_device_index(device, optional=True)
+    return VMMPoolStats(_lcuda.vmm_physical_pool_stats(int(idx)))
+
+
+def reset_vmm_pool_stats(device: Any = None) -> None:
+    """Reset cumulative hit/miss/stitch counters for the VMM physical pool."""
+    if not _cuda_available():
+        return
+    idx = _get_device_index(device, optional=True)
+    _lcuda.vmm_reset_physical_pool_stats(int(idx))

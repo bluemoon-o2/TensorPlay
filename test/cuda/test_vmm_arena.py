@@ -217,3 +217,103 @@ def test_arena_regions_are_independent_per_device():
         for arena in arenas:
             arena.unmap_all()
         tp.cuda.set_device(original)
+
+
+def test_unified_vmm_pool_cross_pool_handoff_arena_to_allocator():
+    import tensorplay.cuda.memory as cuda_mem
+
+    tp.cuda.empty_cache()
+    tp.cuda.set_vmm_pool_limit(256 * 1024 * 1024, 0)
+    tp.cuda.reset_vmm_pool_stats(0)
+    cuda_mem._set_allocator_settings("expandable_segments:True")
+    try:
+        arena = _arena(40)
+        chunk = arena.chunk_size
+        kv_bytes = 32 * chunk  # 64 MiB on 2 MiB VMM granularity
+        kv = arena.add_region("kv_sleep_wake", kv_bytes)
+        kv.map()
+        assert kv.mapped_bytes == kv_bytes
+
+        # Sleep KV cache: recycle live physical chunks into the unified pool.
+        kv.unmap(recycle=True)
+        assert kv.mapped_bytes == 0
+        st_sleep = tp.cuda.vmm_pool_stats(0)
+        assert st_sleep.cached_chunks >= 32
+        assert st_sleep.cached_bytes >= kv_bytes
+
+        # Wake training/activation tensor in CUDAAllocator expandable segments:
+        # must stitch all 32 recycled KV physical chunks with zero cuMemCreate calls.
+        tp.cuda.reset_vmm_pool_stats(0)
+        act = tp.full((kv_bytes // 4,), 3.5, dtype=tp.float32, device="cuda:0")
+        st_handoff = tp.cuda.vmm_pool_stats(0)
+        assert st_handoff.pool_hits == 32
+        assert st_handoff.cross_pool_stitches == 32
+        assert st_handoff.pool_misses == 0
+        assert float(act[:8].sum().item()) == pytest.approx(28.0)
+
+        # Release activation tensor & verify empty_cache() trims pool back to 0.
+        del act
+        tp.cuda.empty_cache()
+        st_drained = tp.cuda.vmm_pool_stats(0)
+        assert st_drained.cached_bytes == 0
+        assert st_drained.cached_chunks == 0
+        arena.unmap_all()
+    finally:
+        cuda_mem._set_allocator_settings("expandable_segments:False")
+        tp.cuda.set_vmm_pool_limit(0, 0)
+        tp.cuda.empty_cache()
+
+
+def test_expandable_vmm_virtual_defrag_eliminates_checkerboard_oom():
+    import tensorplay.cuda.memory as cuda_mem
+
+    total_vram = tp.cuda.get_device_properties(0).total_memory
+    # Cap allocator to ~640 MiB so checkerboard fragmentation (240 MiB live +
+    # 384 MiB fragmented holes) cannot fit a 300 MiB contiguous tensor without
+    # virtual defragmentation stitching.
+    cap_bytes = 640 * 1024 * 1024
+    frac = min(0.95, cap_bytes / float(total_vram))
+
+    def _run_checkerboard(expandable: bool):
+        tp.cuda.empty_cache()
+        tp.cuda.set_per_process_memory_fraction(1.0, 0)
+        cuda_mem._set_allocator_settings(
+            f"expandable_segments:{'True' if expandable else 'False'}"
+        )
+        tp.cuda.set_per_process_memory_fraction(frac, 0)
+        tp.cuda.reset_vmm_pool_stats(0)
+        anchors = []
+        holes = []
+        try:
+            # Interleave 16 MiB temporary blocks with 4 MiB live anchors:
+            # 24 * (16 + 4) = 480 MiB total (96 MiB live, 384 MiB freed in
+            # 24 non-contiguous 16 MiB holes).
+            for i in range(24):
+                holes.append(tp.empty((4 * 1024 * 1024,), dtype=tp.float32, device="cuda:0"))
+                anchors.append(
+                    tp.full((1024 * 1024,), float(i + 1), dtype=tp.float32, device="cuda:0")
+                )
+            holes.clear()
+            # Request a single contiguous 300 MiB tensor.
+            big = tp.full((75 * 1024 * 1024,), 7.0, dtype=tp.float32, device="cuda:0")
+            assert float(big[:4].sum().item()) == pytest.approx(28.0)
+            # All 24 live anchors must remain untouched.
+            assert float(anchors[0][0].item()) == pytest.approx(1.0)
+            assert float(anchors[-1][0].item()) == pytest.approx(24.0)
+            st = tp.cuda.vmm_pool_stats(0)
+            del big
+            return True, st
+        except RuntimeError:
+            return False, tp.cuda.vmm_pool_stats(0)
+        finally:
+            holes.clear()
+            anchors.clear()
+            tp.cuda.set_per_process_memory_fraction(1.0, 0)
+            cuda_mem._set_allocator_settings("expandable_segments:False")
+            tp.cuda.empty_cache()
+
+    ok_vmm, st_vmm = _run_checkerboard(expandable=True)
+    assert ok_vmm, "expandable VMM virtual defrag must succeed without OOM"
+    # Verify Tier-1 zero-syscall virtual defrag recycled & stitched 2 MiB chunks.
+    assert st_vmm.chunks_recycled > 0
+    assert st_vmm.pool_hits > 0

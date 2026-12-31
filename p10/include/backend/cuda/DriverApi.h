@@ -7,7 +7,9 @@
 
 #include <cuda.h>
 #include <cuda_runtime_api.h>
-#if (defined(USE_DCU) || defined(USE_ROCM)) && !defined(_WIN32)
+#include <cstring>
+#include <string>
+#if !defined(_WIN32)
 #include <dlfcn.h>
 #endif
 
@@ -56,10 +58,6 @@ Fn resolve_symbol(const char* name) {
         return reinterpret_cast<Fn>(symbol);
     }
 #elif defined(USE_ROCM)
-    // The AMD runtime exposes a single unversioned query: it looks the
-    // requested API base name up in the loaded runtime library, which is
-    // the exact counterpart of the two CUDA queries below (there is no
-    // versioned form and nothing is deprecated on this side).
     hipDriverEntryPointQueryResult query{};
     if (hipGetDriverEntryPoint(name, &symbol, hipEnableDefault, &query) ==
             hipSuccess &&
@@ -68,9 +66,8 @@ Fn resolve_symbol(const char* name) {
     }
 #else
 #if defined(USE_METAX) || defined(USE_COREX)
-    // The compatibility runtime ships the first-generation query: a plain
-    // three-argument call with no status out-parameter, where a successful
-    // return already means the symbol was found.
+    // Compatibility runtime ships the three-argument query; fall back to
+    // dynamic resolution across loaded runtime libraries and MetaX hc* aliases.
     if (cudaGetDriverEntryPoint(name, &symbol, cudaEnableDefault) == cudaSuccess &&
         symbol != nullptr) {
         return reinterpret_cast<Fn>(symbol);
@@ -89,6 +86,51 @@ Fn resolve_symbol(const char* name) {
             cudaSuccess &&
         query == cudaDriverEntryPointSuccess && symbol != nullptr) {
         return reinterpret_cast<Fn>(symbol);
+    }
+#endif
+#endif
+#if !defined(_WIN32)
+    // Zero-link-dep fallback for containerized CUDA drivers and MetaX HPCC
+    // (`cuMem*` / `hcMem*` VMM entry points via dlopen/dlsym).
+    auto lookupInLoaded = [](const char* sym) -> void* {
+#ifdef RTLD_DEFAULT
+        if (void* p = dlsym(RTLD_DEFAULT, sym)) {
+            return p;
+        }
+#endif
+        static void* drv_handle = []() -> void* {
+            const char* libs[] = {
+#if defined(USE_METAX)
+                "libhcruntime.so",
+                "libruntime_cu.so",
+                "libmaca_runtime.so",
+#endif
+                "libcuda.so.1",
+                "libcuda.so",
+            };
+            for (const char* lib : libs) {
+                if (void* h = dlopen(lib, RTLD_LAZY | RTLD_NOLOAD)) {
+                    return h;
+                }
+            }
+            for (const char* lib : libs) {
+                if (void* h = dlopen(lib, RTLD_LAZY | RTLD_LOCAL)) {
+                    return h;
+                }
+            }
+            return nullptr;
+        }();
+        return drv_handle ? dlsym(drv_handle, sym) : nullptr;
+    };
+    if (void* p = lookupInLoaded(name)) {
+        return reinterpret_cast<Fn>(p);
+    }
+#if defined(USE_METAX)
+    if (name && std::strncmp(name, "cu", 2) == 0) {
+        std::string hc_name = std::string("hc") + (name + 2);
+        if (void* p = lookupInLoaded(hc_name.c_str())) {
+            return reinterpret_cast<Fn>(p);
+        }
     }
 #endif
 #endif
