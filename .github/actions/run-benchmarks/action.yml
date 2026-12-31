@@ -1,13 +1,17 @@
 name: Run Performance Benchmarks and Floors
 description: >-
-  Run CPU or MPS operator/training/Stax benchmarks, enforce same-hardware
-  regression floors against the bench-data branch, publish step summaries,
-  and upload benchmark logs.
+  Run CPU, MPS, or CUDA operator/training/Stax/next-gen benchmarks, run bench
+  CI self-tests, enforce same-hardware regression floors against the bench-data
+  branch, publish rich step summaries, and upload benchmark artifacts.
 
 inputs:
   mode:
-    description: Benchmark mode ("cpu" or "mps").
+    description: Benchmark mode ("cpu", "mps", or "cuda").
     required: true
+  arch:
+    description: Target bench-data architecture key ("cpu", "cpu-arm64", "mps", "cuda"). Defaults to mode.
+    required: false
+    default: ""
   suite:
     description: Benchmark suite ("short", "long", or "all").
     required: false
@@ -22,6 +26,10 @@ inputs:
     description: Fail the job on regression floor violations (default false records summary/violations without noisy shared-VM false reds).
     required: false
     default: "false"
+  mps-dtype:
+    description: MPS operator benchmark dtype ("f32", "f16", or "bf16").
+    required: false
+    default: "f32"
   mps-chain-reps:
     description: MPS benchmark chain repetitions.
     required: false
@@ -42,10 +50,37 @@ inputs:
     description: Fail the job if MPS speedup gate fails.
     required: false
     default: "false"
+  mps-run-nextgen-e2e:
+    description: Also run bench_mps_nextgen_e2e.py (Launch + Core LLM ops + 4096D Transformer Decode Block).
+    required: false
+    default: "false"
+  cuda-dtype:
+    description: CUDA operator benchmark dtype ("f16", "bf16", or "f32").
+    required: false
+    default: "f16"
+  cuda-compare-reference:
+    description: Run paired reference comparison on CUDA.
+    required: false
+    default: "false"
+  cuda-reference-requirement:
+    description: Pip requirement string for the CUDA reference runtime.
+    required: false
+    default: ""
+  cuda-reference-skip-cases:
+    description: Comma-separated cases skipped in paired CUDA comparison.
+    required: false
+    default: ""
+  cuda-require-speedup-win:
+    description: Fail the job if CUDA speedup gate fails.
+    required: false
+    default: "false"
 
 runs:
   using: composite
   steps:
+    # ------------------------------------------------------------------
+    # CPU BENCHMARKS
+    # ------------------------------------------------------------------
     - name: Run CPU operator, training, and Stax benchmarks
       if: ${{ inputs.mode == 'cpu' }}
       shell: bash
@@ -61,17 +96,20 @@ runs:
         if [[ "$suite" == "all" ]]; then
           suite=long
         fi
-        python benchmark/host_probe.py --threads 2 \
+        python benchmark/host_probe.py --device cpu --threads 2 \
           --json-out benchmark-results/host-probe.json \
           | tee benchmark-results/host-probe.log
         python benchmark/bench_cpu_operator.py --suite "$suite" --dtype f32 \
-          --reps 3 --threads 2 --flops --json-out benchmark-results/cpu-operator.json \
+          --reps 3 --warmup 2 --min-run-time 0.005 --threads 2 --flops \
+          --json-out benchmark-results/cpu-operator.json \
           | tee benchmark-results/cpu-operator.log
         python benchmark/bench_cpu_operator.py --suite "$suite" --dtype f64 \
-          --reps 3 --threads 2 --flops --json-out benchmark-results/cpu-operator-f64.json \
+          --reps 3 --warmup 2 --min-run-time 0.005 --threads 2 --flops \
+          --json-out benchmark-results/cpu-operator-f64.json \
           | tee benchmark-results/cpu-operator-f64.log
         python benchmark/bench_cpu_operator.py --suite "$suite" --dtype bf16 \
-          --reps 3 --threads 2 --flops --json-out benchmark-results/cpu-operator-bf16.json \
+          --reps 3 --warmup 2 --min-run-time 0.005 --threads 2 --flops \
+          --json-out benchmark-results/cpu-operator-bf16.json \
           | tee benchmark-results/cpu-operator-bf16.log
         python benchmark/bench_train_cpu.py --reps 2 --threads 2 \
           --json-out benchmark-results/cpu-train.json \
@@ -89,8 +127,12 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.gh-token }}
         ENFORCE_FLOOR: ${{ inputs.enforce-floor }}
+        BENCH_ARCH: ${{ inputs.arch || 'cpu' }}
       run: |
         set -euo pipefail
+        if [[ -f benchmark/test_bench_ci.py ]]; then
+          python benchmark/test_bench_ci.py
+        fi
         rm -rf bench-data-history
         if git ls-remote --heads \
             "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
@@ -101,6 +143,7 @@ runs:
         fi
         set +e
         python benchmark/check_performance_regression.py \
+          --arch "$BENCH_ARCH" \
           --operator-json benchmark-results/cpu-operator.json \
           --operator-f64-json benchmark-results/cpu-operator-f64.json \
           --operator-bf16-json benchmark-results/cpu-operator-bf16.json \
@@ -141,11 +184,15 @@ runs:
         retention-days: 30
         if-no-files-found: warn
 
+    # ------------------------------------------------------------------
+    # MPS BENCHMARKS (Apple Silicon / Metal 4)
+    # ------------------------------------------------------------------
     - name: Run MPS operator benchmark
       if: ${{ inputs.mode == 'mps' }}
       shell: bash
       env:
         MPS_BENCH_SUITE: ${{ inputs.suite }}
+        MPS_BENCH_DTYPE: ${{ inputs.mps-dtype || 'f32' }}
         MPS_BENCH_CHAIN: ${{ inputs.mps-chain-reps || '1' }}
         MPS_COMPARE_REFERENCE: ${{ inputs.mps-compare-reference }}
         MPS_REFERENCE_REQUIREMENT: ${{ inputs.mps-reference-requirement }}
@@ -158,7 +205,7 @@ runs:
         if [[ "$suite" == "all" ]]; then
           suite=long
         fi
-        python benchmark/host_probe.py \
+        python benchmark/host_probe.py --device mps \
           --json-out benchmark-results/host-probe.json \
           | tee benchmark-results/host-probe.log
         if [[ "$MPS_COMPARE_REFERENCE" == "true" ]]; then
@@ -169,7 +216,7 @@ runs:
           fi
           set +e
           python benchmark/bench_mps_operator.py --paired \
-            --suite "$suite" --dtype f32 --reps 3 --chain "$MPS_BENCH_CHAIN" \
+            --suite "$suite" --dtype "$MPS_BENCH_DTYPE" --reps 3 --chain "$MPS_BENCH_CHAIN" \
             --skip-cases "$MPS_REFERENCE_SKIP_CASES" \
             --json-out benchmark-results/mps-operator.json \
             --reference-json-out benchmark-results/mps-operator-reference.json \
@@ -181,10 +228,21 @@ runs:
           fi
         else
           python benchmark/bench_mps_operator.py --suite "$suite" \
-            --dtype f32 --reps 3 --chain "$MPS_BENCH_CHAIN" \
+            --dtype "$MPS_BENCH_DTYPE" --reps 3 --chain "$MPS_BENCH_CHAIN" \
             --json-out benchmark-results/mps-operator.json \
             | tee benchmark-results/mps-operator.log
         fi
+
+    - name: Run Next-Gen MPS E2E suite (optional)
+      if: ${{ inputs.mode == 'mps' && inputs.mps-run-nextgen-e2e == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        python benchmark/bench_mps_nextgen_e2e.py --suite all --dtype bf16 \
+          --warmup 3 --iters 10 \
+          --json-out benchmark-results/mps-nextgen-e2e.json \
+          --md-out benchmark-results/mps-nextgen-e2e.md \
+          | tee benchmark-results/mps-nextgen-e2e.log
 
     - name: Enforce MPS performance floor
       if: ${{ inputs.mode == 'mps' }}
@@ -204,6 +262,9 @@ runs:
         fi
         python benchmark/test_mps_performance_regression.py
         python benchmark/test_mps_reference_speedup.py
+        if [[ -f benchmark/test_bench_ci.py ]]; then
+          python benchmark/test_bench_ci.py
+        fi
         set +e
         python benchmark/check_mps_performance_regression.py \
           --operator-json benchmark-results/mps-operator.json \
@@ -211,7 +272,8 @@ runs:
           --history bench-data-history/latest.json \
           --host-probe benchmark-results/host-probe.json \
           --operator-max-slowdown 0.30 \
-          --summary-out benchmark-results/mps-regression-summary.md
+          --summary-out benchmark-results/mps-regression-summary.md \
+          --violations-out benchmark-results/mps-regression-violations.json
         status=$?
         set -e
         if [[ "$ENFORCE_FLOOR" == "true" && "$status" != "0" ]]; then
@@ -257,12 +319,141 @@ runs:
         if [[ -f benchmark-results/mps-speedup-summary.md ]]; then
           cat benchmark-results/mps-speedup-summary.md >> "$GITHUB_STEP_SUMMARY"
         fi
+        if [[ -f benchmark-results/mps-nextgen-e2e.md ]]; then
+          cat benchmark-results/mps-nextgen-e2e.md >> "$GITHUB_STEP_SUMMARY"
+        fi
 
     - name: Upload MPS performance logs
       if: ${{ always() && inputs.mode == 'mps' }}
       uses: actions/upload-artifact@v7
       with:
         name: ${{ inputs.build-name }}-mps-performance
+        path: benchmark-results/
+        retention-days: 30
+        if-no-files-found: warn
+
+    # ------------------------------------------------------------------
+    # CUDA BENCHMARKS (NVIDIA GPU + Layer-0 Mega Ops)
+    # ------------------------------------------------------------------
+    - name: Run CUDA operator benchmark
+      if: ${{ inputs.mode == 'cuda' }}
+      shell: bash
+      env:
+        CUDA_BENCH_SUITE: ${{ inputs.suite }}
+        CUDA_BENCH_DTYPE: ${{ inputs.cuda-dtype || 'f16' }}
+        CUDA_COMPARE_REFERENCE: ${{ inputs.cuda-compare-reference }}
+        CUDA_REFERENCE_REQUIREMENT: ${{ inputs.cuda-reference-requirement }}
+        CUDA_REFERENCE_SKIP_CASES: ${{ inputs.cuda-reference-skip-cases }}
+      run: |
+        set -euo pipefail
+        mkdir -p benchmark-results
+        suite="$CUDA_BENCH_SUITE"
+        if [[ "$suite" == "all" ]]; then
+          suite=long
+        fi
+        python benchmark/host_probe.py --device cuda \
+          --json-out benchmark-results/host-probe.json \
+          | tee benchmark-results/host-probe.log
+        if [[ "$CUDA_COMPARE_REFERENCE" == "true" ]]; then
+          if [[ -n "$CUDA_REFERENCE_REQUIREMENT" ]]; then
+            if command -v uv >/dev/null 2>&1; then
+              uv pip install --python "$(command -v python)" -q "$CUDA_REFERENCE_REQUIREMENT"
+            else
+              python -m pip install -q "$CUDA_REFERENCE_REQUIREMENT"
+            fi
+          fi
+          python benchmark/bench_cuda_operator.py --paired \
+            --suite "$suite" --dtype "$CUDA_BENCH_DTYPE" --reps 10 --warmup 5 \
+            --skip-cases "$CUDA_REFERENCE_SKIP_CASES" \
+            --json-out benchmark-results/cuda-operator.json \
+            --reference-json-out benchmark-results/cuda-operator-reference.json \
+            | tee benchmark-results/cuda-operator.log
+        else
+          python benchmark/bench_cuda_operator.py --suite "$suite" \
+            --dtype "$CUDA_BENCH_DTYPE" --reps 10 --warmup 5 \
+            --json-out benchmark-results/cuda-operator.json \
+            | tee benchmark-results/cuda-operator.log
+        fi
+
+    - name: Enforce CUDA performance floor
+      if: ${{ inputs.mode == 'cuda' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.gh-token }}
+        ENFORCE_FLOOR: ${{ inputs.enforce-floor }}
+      run: |
+        set -euo pipefail
+        if [[ -f benchmark/test_bench_ci.py ]]; then
+          python benchmark/test_bench_ci.py
+        fi
+        rm -rf bench-data-history
+        if git ls-remote --heads \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            bench-data >/dev/null 2>&1; then
+          git clone -q --depth 1 --branch bench-data \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            bench-data-history || true
+        fi
+        set +e
+        python benchmark/check_cuda_performance_regression.py \
+          --operator-json benchmark-results/cuda-operator.json \
+          --operator-reference-json benchmark-results/cuda-operator-reference.json \
+          --history bench-data-history/latest.json \
+          --host-probe benchmark-results/host-probe.json \
+          --operator-max-slowdown 0.25 \
+          --summary-out benchmark-results/cuda-regression-summary.md \
+          --violations-out benchmark-results/cuda-regression-violations.json
+        status=$?
+        set -e
+        if [[ "$ENFORCE_FLOOR" == "true" && "$status" != "0" ]]; then
+          echo "::error::CUDA performance floor regression detected"
+          exit "$status"
+        fi
+        if [[ "$status" != "0" ]]; then
+          echo "::warning::CUDA performance floor reported regressions (recorded in summary and bench-data; enforce-floor=false)"
+        fi
+
+    - name: Enforce CUDA speedup over the reference
+      if: ${{ inputs.mode == 'cuda' && inputs.cuda-compare-reference == 'true' }}
+      shell: bash
+      env:
+        REQUIRE_SPEEDUP_WIN: ${{ inputs.cuda-require-speedup-win }}
+      run: |
+        set -euo pipefail
+        set +e
+        python benchmark/check_mps_reference_speedup.py \
+          --operator-json benchmark-results/cuda-operator.json \
+          --reference-json benchmark-results/cuda-operator-reference.json \
+          --min-geomean 1.0 \
+          --min-win-rate 0.0 \
+          --summary-out benchmark-results/cuda-speedup-summary.md \
+          | tee benchmark-results/cuda-speedup.log
+        status=${PIPESTATUS[0]}
+        set -e
+        if [[ "$REQUIRE_SPEEDUP_WIN" == "true" && "$status" != "0" ]]; then
+          echo "::error::CUDA speedup gate failed"
+          exit "$status"
+        fi
+        if [[ "$status" != "0" ]]; then
+          echo "::warning::CUDA speedup gate reported a shortfall; the run is recording only"
+        fi
+
+    - name: Publish CUDA performance summary
+      if: ${{ always() && inputs.mode == 'cuda' }}
+      shell: bash
+      run: |
+        if [[ -f benchmark-results/cuda-regression-summary.md ]]; then
+          cat benchmark-results/cuda-regression-summary.md >> "$GITHUB_STEP_SUMMARY"
+        fi
+        if [[ -f benchmark-results/cuda-speedup-summary.md ]]; then
+          cat benchmark-results/cuda-speedup-summary.md >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: Upload CUDA performance logs
+      if: ${{ always() && inputs.mode == 'cuda' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.build-name }}-cuda-performance
         path: benchmark-results/
         retention-days: 30
         if-no-files-found: warn

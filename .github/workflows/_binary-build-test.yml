@@ -158,6 +158,11 @@ on:
         type: boolean
         default: false
         description: Run CPU operator and compiler performance benchmarks
+      cpu_benchmark_arch:
+        required: false
+        type: string
+        default: cpu
+        description: Target bench-data architecture key for CPU benchmarks ("cpu" or "cpu-arm64")
       cpu_benchmark_suite:
         required: false
         type: string
@@ -173,6 +178,11 @@ on:
         type: string
         default: short
         description: "MPS benchmark suite size: short, long, or all"
+      mps_benchmark_dtype:
+        required: false
+        type: string
+        default: f32
+        description: "MPS operator benchmark dtype: f32, f16, or bf16"
       mps_benchmark_chain_reps:
         required: false
         type: string
@@ -214,12 +224,54 @@ on:
           Fail when the MPS benchmark is not faster than the second runtime
           overall. Off by default so a recording run still publishes its
           numbers. Only meaningful together with mps_compare_reference.
+      mps_run_nextgen_e2e:
+        required: false
+        type: boolean
+        default: false
+        description: >
+          Also run bench_mps_nextgen_e2e.py (Launch + Core LLM ops + 4096D
+          Transformer Decode Block) on Apple Silicon runners.
+      run_cuda_benchmarks:
+        required: false
+        type: boolean
+        default: false
+        description: Run CUDA operator and Layer-0 Mega-op benchmarks (GPU runner required)
+      cuda_benchmark_suite:
+        required: false
+        type: string
+        default: short
+        description: "CUDA benchmark suite size: short, long, or all"
+      cuda_benchmark_dtype:
+        required: false
+        type: string
+        default: f16
+        description: "CUDA operator benchmark dtype: f16, bf16, or f32"
+      cuda_compare_reference:
+        required: false
+        type: boolean
+        default: false
+        description: Time every CUDA benchmark case against a paired reference runtime
+      cuda_reference_requirement:
+        required: false
+        type: string
+        default: ""
+        description: Optional pip requirement for the paired CUDA reference runtime
+      cuda_reference_skip_cases:
+        required: false
+        type: string
+        default: ""
+        description: Comma-separated CUDA cases skipped in paired reference comparison
+      cuda_require_speedup_win:
+        required: false
+        type: boolean
+        default: false
+        description: Fail when CUDA paired benchmark geomean is below 1.0x
       enforce_benchmark_floor:
         required: false
         type: boolean
         default: false
         description: >
-          Fail the job when a CPU or MPS benchmark regresses past the
+          Fail the job when a CPU, MPS, or CUDA benchmark regresses past the
           recorded floor. Off by default on shared hosted VMs so transient
           host jitter is recorded in the step summary and bench-data without
           causing false-red failures.
@@ -297,7 +349,7 @@ on:
 jobs:
   build:
     name: ${{ inputs.build_name }}-build
-    runs-on: ${{ inputs.runs_on }}
+    runs-on: ${{ startsWith(inputs.runs_on, '[') && fromJSON(inputs.runs_on) || inputs.runs_on }}
     # ROCm lanes run inside the ROCm toolchain container; an empty
     # rocm_image leaves the lane on the runner host (CPU/CUDA).
     container: ${{ inputs.rocm_image }}
@@ -711,7 +763,7 @@ jobs:
     name: ${{ inputs.build_name }}-test-${{ matrix.name }}
     needs: build
     if: ${{ !inputs.prewarm_only }}
-    runs-on: ${{ inputs.runs_on }}
+    runs-on: ${{ startsWith(inputs.runs_on, '[') && fromJSON(inputs.runs_on) || inputs.runs_on }}
     # ROCm wheels need the container's HIP runtime to import; CPU/CUDA
     # lanes run directly on the runner host.
     container: ${{ inputs.rocm_image }}
@@ -759,7 +811,7 @@ jobs:
       # bare-host pip install experience). Windows CUDA and GPU acceptance runs
       # still provision the full toolkit.
       - name: Setup CUDA toolkit and runtime for tests
-        if: ${{ inputs.cuda != 'cpu' && (runner.os != 'Linux' || inputs.run_test_suite) }}
+        if: ${{ inputs.cuda != 'cpu' && (runner.os != 'Linux' || inputs.run_test_suite || inputs.run_cuda_benchmarks) }}
         uses: ./.github/actions/setup-cuda
         with:
           cuda: ${{ inputs.cuda }}
@@ -865,7 +917,7 @@ jobs:
         shell: bash
         working-directory: ${{ runner.temp }}
         env:
-          DEVICE_SUITE: ${{ inputs.run_test_suite }}
+          DEVICE_SUITE: ${{ inputs.run_test_suite || inputs.run_cuda_benchmarks }}
           REQUIRE_TWO_GPUS: ${{ inputs.require_two_gpus }}
         run: |
           python - <<'PY'
@@ -959,7 +1011,7 @@ jobs:
           PY
 
       - name: Upload test results
-        if: ${{ always() && ((inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '') || inputs.run_test_suite) }}
+        if: ${{ always() && ((inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '') || inputs.run_test_suite) && matrix.test_files != '' }}
         uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.build_name }}-tests-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -972,6 +1024,7 @@ jobs:
         uses: ./.github/actions/run-benchmarks
         with:
           mode: cpu
+          arch: ${{ inputs.cpu_benchmark_arch || 'cpu' }}
           suite: ${{ inputs.cpu_benchmark_suite }}
           build-name: ${{ inputs.build_name }}
           gh-token: ${{ github.token }}
@@ -982,15 +1035,34 @@ jobs:
         uses: ./.github/actions/run-benchmarks
         with:
           mode: mps
+          arch: mps
           suite: ${{ inputs.mps_benchmark_suite }}
           build-name: ${{ inputs.build_name }}
           gh-token: ${{ github.token }}
           enforce-floor: ${{ inputs.enforce_benchmark_floor }}
+          mps-dtype: ${{ inputs.mps_benchmark_dtype || 'f32' }}
           mps-chain-reps: ${{ inputs.mps_benchmark_chain_reps || '1' }}
           mps-compare-reference: ${{ inputs.mps_compare_reference }}
           mps-reference-requirement: ${{ inputs.mps_reference_requirement }}
           mps-reference-skip-cases: ${{ inputs.mps_reference_skip_cases }}
           mps-require-speedup-win: ${{ inputs.mps_require_speedup_win }}
+          mps-run-nextgen-e2e: ${{ inputs.mps_run_nextgen_e2e }}
+
+      - name: Run CUDA benchmarks and performance floor
+        if: ${{ inputs.run_cuda_benchmarks && inputs.cuda != 'cpu' && inputs.rocm == '' && inputs.dcu == '' }}
+        uses: ./.github/actions/run-benchmarks
+        with:
+          mode: cuda
+          arch: cuda
+          suite: ${{ inputs.cuda_benchmark_suite }}
+          build-name: ${{ inputs.build_name }}
+          gh-token: ${{ github.token }}
+          enforce-floor: ${{ inputs.enforce_benchmark_floor }}
+          cuda-dtype: ${{ inputs.cuda_benchmark_dtype || 'f16' }}
+          cuda-compare-reference: ${{ inputs.cuda_compare_reference }}
+          cuda-reference-requirement: ${{ inputs.cuda_reference_requirement }}
+          cuda-reference-skip-cases: ${{ inputs.cuda_reference_skip_cases }}
+          cuda-require-speedup-win: ${{ inputs.cuda_require_speedup_win }}
 
   release:
     name: ${{ inputs.build_name }}-release

@@ -10,6 +10,8 @@ the job; there is no reference-framework fallback or silent skip path.
 
 import argparse
 import json
+import math
+import statistics
 import time
 from pathlib import Path
 
@@ -74,14 +76,25 @@ def _factory(dtype, tp_dtype, operation, specs):
     return make
 
 
-def _time(fn, reps):
-    fn()
+def _time(fn, reps, warmup=2, min_run_time=0.0):
+    """Collect timing samples for at least `reps` calls and `min_run_time` seconds.
+
+    A small time window (e.g. 5 ms) lets sub-millisecond operators accumulate
+    dozens of samples on shared CI runners so single-call OS preemption spikes
+    do not distort the minimum or median, while multi-millisecond operators
+    still run only `reps` times.
+    """
+    for _ in range(warmup):
+        fn()
     samples = []
-    for _ in range(reps):
+    total = 0.0
+    while len(samples) < reps or total < min_run_time:
         started = time.perf_counter()
         fn()
-        samples.append(time.perf_counter() - started)
-    return min(samples)
+        elapsed = time.perf_counter() - started
+        samples.append(elapsed)
+        total += elapsed
+    return samples
 
 
 def _count_flops(fn):
@@ -1000,13 +1013,18 @@ def main():
     parser.add_argument("--suite", choices=("short", "long", "all"), default="short")
     parser.add_argument("--dtype", choices=("f32", "f64", "bf16"), default="f32")
     parser.add_argument("--reps", type=int, default=5)
+    parser.add_argument("--warmup", type=int, default=2)
+    parser.add_argument("--min-run-time", type=float, default=0.005,
+                        help="minimum sampling window in seconds per case to reduce shared-VM jitter")
     parser.add_argument("--threads", type=int, default=0)
     parser.add_argument("--flops", action="store_true",
                         help="attach per-op FLOP counts via the native profiler")
     parser.add_argument("--json-out", type=Path, required=True)
     args = parser.parse_args()
-    if args.reps < 1 or args.threads < 0:
-        parser.error("reps must be positive and threads must be non-negative")
+    if args.reps < 1 or args.warmup < 1 or args.threads < 0:
+        parser.error("reps/warmup must be positive and threads must be non-negative")
+    if not math.isfinite(args.min_run_time) or args.min_run_time < 0:
+        parser.error("min-run-time must be finite and non-negative")
     if args.threads and hasattr(tp, "set_num_threads"):
         tp.set_num_threads(args.threads)
     suite = "long" if args.suite == "all" else args.suite
@@ -1024,18 +1042,21 @@ def main():
             print(f"{name:42} [skipped: {exc}]")
             del fn
             continue
-        seconds = _time(fn, args.reps)
+        samples = _time(fn, args.reps, warmup=args.warmup, min_run_time=args.min_run_time)
+        seconds = min(samples)
         entry = {
             "name": name,
             "category": category,
             "input_shapes": [list(value[1]) for value in specs],
             "seconds": seconds,
+            "median_seconds": statistics.median(samples),
+            "sample_count": len(samples),
         }
         if args.flops:
             entry["flops"] = _count_flops(fn)
             if _moves_data(name):
                 entry["bytes_moved"] = _estimate_bytes(specs, _ITEMSIZE[args.dtype])
-        print(f"{name:42} {seconds * 1e3:10.3f} ms")
+        print(f"{name:42} {seconds * 1e3:10.3f} ms ({len(samples)} samples)")
         measurements.append(entry)
         del fn
 
@@ -1045,6 +1066,17 @@ def main():
         "suite": suite,
         "dtype": args.dtype,
         "threads": args.threads or getattr(tp, "get_num_threads", lambda: 0)(),
+        "runtime": {
+            "name": "tensorplay",
+            "version": getattr(tp, "__version__", "unknown"),
+            "device": "cpu",
+        },
+        "timing": {
+            "statistic": "minimum",
+            "min_reps": args.reps,
+            "min_run_time": args.min_run_time,
+            "warmup": args.warmup,
+        },
         "measurements": measurements,
     }
     args.json_out.parent.mkdir(parents=True, exist_ok=True)

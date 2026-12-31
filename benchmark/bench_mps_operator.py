@@ -47,7 +47,7 @@ import numpy as np
 import tensorplay as tp
 import tensorplay.functional as F
 
-_ITEMSIZE = {"f32": 4, "f16": 2}
+_ITEMSIZE = {"f32": 4, "f16": 2, "bf16": 2}
 # Device memory one chained case may hold.  The runner's allocator caps a
 # single request at a few tens of megabytes, and an in-flight chain keeps every
 # output it produced until its synchronize.
@@ -85,7 +85,7 @@ class _TreeBackend:
     """This tree's runtime: tensors, dispatch and synchronization."""
 
     name = "tensorplay"
-    _DTYPE = {"f32": tp.float32, "f16": tp.float16}
+    _DTYPE = {"f32": tp.float32, "f16": tp.float16, "bf16": tp.bfloat16}
 
     def __init__(self, device="mps"):
         self.device = device
@@ -121,7 +121,7 @@ class _ReferenceBackend:
     """The comparison runtime: same calls, same device, independent kernels."""
 
     name = "reference"
-    _DTYPE = {"f32": "float32", "f16": "float16"}
+    _DTYPE = {"f32": "float32", "f16": "float16", "bf16": "bfloat16"}
 
     def __init__(self, device="mps"):
         import torch
@@ -562,7 +562,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--suite", choices=("short", "long", "all"),
                         default="short")
-    parser.add_argument("--dtype", choices=("f32", "f16"), default="f32")
+    parser.add_argument("--dtype", choices=("f32", "f16", "bf16"), default="f32")
     parser.add_argument("--reps", type=int, default=5)
     parser.add_argument("--min-run-time", type=float, default=1.0,
                         help="minimum timed seconds per case")

@@ -11,8 +11,8 @@ ROCm 10.2 (`rocm102`), Hygon DCU DTK 26.10 (`dtk2610`), OIDC Trusted Publishing,
   - `setup-dcu/` — DTK 26.10 tarball download, checksum verification, caching, and runtime library preload setup
   - `setup-sccache/` — Mandatory object-storage `sccache` configuration
   - `resolve-version/` — PEP 440 version resolution for release tags, RCs, and nightlies
-  - `run-benchmarks/` — CPU and MPS operator/training/Stax benchmarks and regression floors
-  - `publish-bench-data/` — Merge benchmark artifacts and publish single-commit `bench-data` snapshots
+  - `run-benchmarks/` — CPU (`x86_64` / `arm64`), Apple MPS (operator + optional Next-Gen E2E), and CUDA operator/Layer-0 benchmarks, self-tests, and two-run regression floors
+  - `publish-bench-data/` — Merge benchmark artifacts into multi-arch `bench-data` snapshots with atomic compare-and-swap (`--force-with-lease`) retry
 - `config/` — Declarative release matrices and repository taxonomy:
   - `wheel-platforms.json` — Supported Python versions and platform runners
   - `cuda-variants.json` — Active CUDA release variant (`cu132` / `13.2.2`)
@@ -25,5 +25,5 @@ ROCm 10.2 (`rocm102`), Hygon DCU DTK 26.10 (`dtk2610`), OIDC Trusted Publishing,
   - **Core engine**: `_binary-build-test.yml`, `_prewarm-shards.yml`, `auto-retry-timeout.yml`
   - **Code & PR gates**: `pull.yml`, `trunk.yml`, `lint.yml`
   - **Release & index**: `publish.yml`, `publish-tag.yml`, `nightly.yml`, `wheel-index.yml`, `release-sign.yml`
-  - **Hardware acceptance & benchmarks**: `cuda-acceptance.yml`, `mps-acceptance.yml`, `operator-benchmark.yml`, `mps-benchmark.yml`
+  - **Hardware acceptance & benchmarks**: `cuda-acceptance.yml`, `mps-acceptance.yml`, `operator-benchmark.yml`, `mps-benchmark.yml`, `cuda-benchmark.yml`
   - **Docs & repo ops**: `docs.yml`, `readme-stats.yml`, `submodule-update.yml`, `labeler.yml`, `label-sync.yml`, `add-to-project.yml`, `project-status-sync.yml`, `milestone-guard.yml`, `stale.yml`

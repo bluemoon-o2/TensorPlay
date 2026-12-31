@@ -15,6 +15,14 @@ on:
           - long
           - all
         default: short
+      runs_on:
+        description: Linux CPU runner image (ubuntu-24.04 for x86_64, ubuntu-24.04-arm for ARM64)
+        required: false
+        type: choice
+        options:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+        default: ubuntu-24.04
       enforce_floor:
         description: Fail the job on regression floor violations (default false records summary without shared-VM false reds)
         required: false
@@ -24,22 +32,26 @@ on:
     - cron: "0 7 * * 0"
   pull_request:
     paths:
-      - "benchmark/**"
+      - "benchmark/bench_cpu_operator.py"
+      - "benchmark/bench_train_cpu.py"
+      - "benchmark/bench_stax_cpu.py"
+      - "benchmark/bench_scaling_curves.py"
+      - "benchmark/host_probe.py"
+      - "benchmark/check_performance_regression.py"
+      - "benchmark/test_bench_ci.py"
+      - "tools/publish_bench_data.py"
       - ".github/workflows/operator-benchmark.yml"
       - ".github/actions/run-benchmarks/**"
       - ".github/actions/publish-bench-data/**"
 permissions: read-all
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event_name == 'workflow_dispatch' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ inputs.runs_on || 'ubuntu-24.04' }}-${{ github.event_name == 'workflow_dispatch' }}
   cancel-in-progress: true
 
 jobs:
   cpu-operator-benchmark:
     name: cpu-operator-benchmark
-    # This dedicated workflow provides the operator benchmark trigger.
-    # pull.yml still runs the same gate for source changes, because a
-    # protected required check cannot be path-filtered safely.
     # The permissions must cover the reusable workflow's release job
     # (contents/id-token/attestations write), even though that job is
     # disabled here via upload_release: false; GitHub rejects the whole
@@ -51,12 +63,13 @@ jobs:
       attestations: write
     uses: ./.github/workflows/_binary-build-test.yml
     with:
-      build_name: tensorplay-cpu-operator
-      build_environment: cpu-operator-benchmark
-      runs_on: ubuntu-24.04
+      build_name: ${{ inputs.runs_on == 'ubuntu-24.04-arm' && 'tensorplay-cpu-arm64-operator' || 'tensorplay-cpu-operator' }}
+      build_environment: ${{ inputs.runs_on == 'ubuntu-24.04-arm' && 'cpu-arm64-operator-benchmark' || 'cpu-operator-benchmark' }}
+      runs_on: ${{ inputs.runs_on || 'ubuntu-24.04' }}
       python_version: "3.12"
       test_matrix: '[{"name":"bench","test_files":""}]'
       run_cpu_benchmarks: true
+      cpu_benchmark_arch: ${{ inputs.runs_on == 'ubuntu-24.04-arm' && 'cpu-arm64' || 'cpu' }}
       cpu_benchmark_suite: ${{ inputs.test_mode || 'short' }}
       enforce_benchmark_floor: ${{ inputs.enforce_floor == true }}
       upload_release: false
@@ -66,16 +79,20 @@ jobs:
     name: publish-bench-data
     # Publishes the merged benchmark snapshot to the bench-data branch so the
     # website benchmark page can fetch it directly. Scheduled, tagged, and
-    # manually dispatched runs publish; pull requests never do.
+    # main-branch dispatched runs publish; pull requests and feature branches
+    # never do.
     needs: cpu-operator-benchmark
-    # Every completed benchmark run is recorded into the same-hardware
-    # history, whether or not the performance gate passed, so new operators
-    # and dtypes become part of the baseline from their first run onward.
-    if: ${{ github.event_name != 'pull_request' && needs.cpu-operator-benchmark.result == 'success' }}
+    if: >-
+      github.event_name != 'pull_request'
+      && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/ciflow/op-benchmark/'))
+      && needs.cpu-operator-benchmark.result == 'success'
+    concurrency:
+      group: publish-bench-data
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    # The workflow defaults to read-all; the forced push to the orphan
-    # bench-data branch needs contents write on the job's own token.
+    # The workflow defaults to read-all; pushing to the orphan bench-data
+    # branch needs contents write on the job's own token.
     permissions:
       contents: write
     steps:
@@ -88,7 +105,8 @@ jobs:
       - name: Publish CPU benchmark snapshot
         uses: ./.github/actions/publish-bench-data
         with:
-          artifact-name: tensorplay-cpu-operator-performance
-          arch: cpu
+          artifact-name: ${{ inputs.runs_on == 'ubuntu-24.04-arm' && 'tensorplay-cpu-arm64-operator-performance' || 'tensorplay-cpu-operator-performance' }}
+          arch: ${{ inputs.runs_on == 'ubuntu-24.04-arm' && 'cpu-arm64' || 'cpu' }}
+          baselines-dir: ${{ inputs.runs_on == 'ubuntu-24.04-arm' && '' || 'benchmark/baselines' }}
           violations-file: benchmark-results/cpu-regression-violations.json
           gh-token: ${{ github.token }}

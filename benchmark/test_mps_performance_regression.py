@@ -1,8 +1,16 @@
 """Regression checks for MPS latency comparisons."""
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
-from check_mps_performance_regression import compare, median_baseline
+from check_mps_performance_regression import (
+    compare,
+    load_reference,
+    median_baseline,
+    write_summary,
+)
 
 
 def results(seconds):
@@ -76,6 +84,44 @@ class TestMPSPerformanceRegression(unittest.TestCase):
         baseline = median_baseline(current, [history_run([0.05] * 5,
                                                          [0.1] * 5)], {})
         self.assertAlmostEqual(baseline["measurements"][0]["seconds"], 0.05)
+
+    def test_load_reference_accepts_paired_operator_format(self):
+        paired_ref = results([0.1, 0.2])
+        paired_ref["schema_version"] = 1
+        paired_ref["side"] = "reference"
+        paired_ref["paired"] = True
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mps-operator-reference.json"
+            path.write_text(json.dumps(paired_ref), encoding="utf-8")
+            loaded = load_reference(path)
+            self.assertEqual(loaded, {"case-0": 0.1, "case-1": 0.2})
+
+    def test_load_reference_ignores_ours_side(self):
+        ours = results([0.1, 0.2])
+        ours["schema_version"] = 1
+        ours["side"] = "ours"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mps-operator.json"
+            path.write_text(json.dumps(ours), encoding="utf-8")
+            self.assertEqual(load_reference(path), {})
+
+    def test_write_summary_formats_max_slowdown_and_two_run_sections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "summary.md"
+            write_summary(
+                out,
+                10,
+                ["mps-operator/a/seconds: 1.50x", "mps-operator/b/seconds: 1.60x"],
+                max_slowdown=0.25,
+                first_seen=["mps-operator/a/seconds: 1.50x"],
+                confirmed=["mps-operator/b/seconds: 1.60x"],
+                calibrated=True,
+            )
+            text = out.read_text(encoding="utf-8")
+            self.assertIn("max 25% slower", text)
+            self.assertIn("reference-calibrated", text)
+            self.assertIn("## Confirmed regressions", text)
+            self.assertIn("## First seen", text)
 
 
 if __name__ == "__main__":

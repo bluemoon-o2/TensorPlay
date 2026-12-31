@@ -12,6 +12,7 @@ Usage: host_probe.py --json-out host.json [--threads N]
 import argparse
 import json
 import multiprocessing
+import os
 import platform
 import re
 import time
@@ -66,13 +67,44 @@ def _memory_bytes():
     return 0
 
 
-def _measure_mem_bw_gbps(threads):
-    """Effective DRAM streaming bandwidth via a large scalar multiply.
+def _measure_mem_bw_gbps(threads, device="cpu"):
+    """Effective streaming bandwidth via a large scalar multiply.
 
-    Cache-tier anchors proved too noisy across machines to publish as
-    utilization denominators; only the DRAM-tier figure is recorded, as a
-    coarse context metric rather than a per-op reference.
+    On CPU, cache-tier anchors proved too noisy across machines to publish as
+    utilization denominators; only the DRAM-tier figure is recorded. On CUDA
+    and MPS, a device-resident buffer measures device memory bandwidth.
     """
+    if device == "cuda" and tp.cuda.is_available():
+        n = 1 << 26  # 64M f32 elements -> 256 MiB per tensor
+        a = tp.randn(n, device="cuda")
+        c = a * 1.000001
+        tp.cuda.synchronize()
+        best_ms = float("inf")
+        for _ in range(8):
+            start = tp.cuda.Event(enable_timing=True)
+            end = tp.cuda.Event(enable_timing=True)
+            start.record()
+            c = a * 1.000001
+            end.record()
+            tp.cuda.synchronize()
+            best_ms = min(best_ms, float(start.elapsed_time(end)))
+        del a, c
+        return round((2 * n * 4) / (best_ms * 1e-3) / 1e9, 2)
+    if device == "mps" and hasattr(tp, "mps") and tp.mps.is_available():
+        n = 1 << 24  # 16M f32 elements -> 64 MiB per tensor (fits small VM pools)
+        a = tp.randn(n, device="mps")
+        c = a * 1.000001
+        tp.mps.synchronize()
+        best = float("inf")
+        for _ in range(8):
+            tp.mps.synchronize()
+            started = time.perf_counter()
+            c = a * 1.000001
+            tp.mps.synchronize()
+            best = min(best, time.perf_counter() - started)
+        del a, c
+        return round((2 * n * 4) / best / 1e9, 2)
+
     if threads and hasattr(tp, "set_num_threads"):
         tp.set_num_threads(threads)
     n = 1 << 27  # 128M f32 elements -> 512 MiB per tensor
@@ -87,13 +119,53 @@ def _measure_mem_bw_gbps(threads):
     return round((2 * n * 4) / best / 1e9, 2)
 
 
-def _measure_mm_gflops(threads):
-    """Achievable matmul throughput on this host.
+def _measure_mm_gflops(threads, device="cpu"):
+    """Achievable matmul throughput on this host/device.
 
-    Returns (peak, realistic): the best over repeated 2048^3 runs as the
-    ceiling, and the best 1024^3 run as a realistic mid-size anchor that
-    accounts for cache pressure at typical training shapes.
+    Returns (peak, realistic): the best over repeated large runs as the
+    ceiling, and a mid-size run as a realistic anchor that accounts for cache
+    or launch pressure at typical training shapes.
     """
+    if device == "cuda" and tp.cuda.is_available():
+        best_ms = {}
+        for size in (2048, 4096):
+            a = tp.randn(size, size, device="cuda", dtype=tp.float16)
+            b = tp.randn(size, size, device="cuda", dtype=tp.float16)
+            c = a @ b
+            tp.cuda.synchronize()
+            best = float("inf")
+            for _ in range(10):
+                start = tp.cuda.Event(enable_timing=True)
+                end = tp.cuda.Event(enable_timing=True)
+                start.record()
+                c = a @ b
+                end.record()
+                tp.cuda.synchronize()
+                best = min(best, float(start.elapsed_time(end)))
+            best_ms[size] = best
+            del a, b, c
+        peak = (2 * 4096 ** 3) / (best_ms[4096] * 1e-3) / 1e9
+        realistic = (2 * 2048 ** 3) / (best_ms[2048] * 1e-3) / 1e9
+        return peak, realistic
+
+    if device == "mps" and hasattr(tp, "mps") and tp.mps.is_available():
+        best = {"1024": float("inf"), "2048": float("inf")}
+        for size in (1024, 2048):
+            a = tp.randn(size, size, device="mps", dtype=tp.float32)
+            b = tp.randn(size, size, device="mps", dtype=tp.float32)
+            c = a @ b
+            tp.mps.synchronize()
+            for _ in range(8):
+                tp.mps.synchronize()
+                started = time.perf_counter()
+                c = a @ b
+                tp.mps.synchronize()
+                best[str(size)] = min(best[str(size)], time.perf_counter() - started)
+            del a, b, c
+        peak = (2 * 2048 ** 3) / best["2048"] / 1e9
+        realistic = (2 * 1024 ** 3) / best["1024"] / 1e9
+        return peak, realistic
+
     if threads and hasattr(tp, "set_num_threads"):
         tp.set_num_threads(threads)
     best = {"1024": float("inf"), "2048": float("inf")}
@@ -110,6 +182,40 @@ def _measure_mm_gflops(threads):
     peak = (2 * 1024 ** 3) / best["1024"] / 1e9
     realistic = (2 * 2048 ** 3) / best["2048"] / 1e9
     return peak, realistic
+
+
+def _device_metadata(device):
+    """Collect accelerator-specific hardware details when probing CUDA or MPS."""
+    info = {"device": device}
+    if device == "cuda" and tp.cuda.is_available():
+        info["device_name"] = tp.cuda.get_device_name(0)
+        info["device_count"] = int(tp.cuda.device_count())
+        info["cuda_version"] = str(getattr(getattr(tp, "version", None), "cuda", "") or "")
+        try:
+            props = tp.cuda.get_device_properties(0)
+            info["gpu_memory_bytes"] = int(getattr(props, "total_memory", 0) or 0)
+            info["compute_capability"] = (
+                f"{getattr(props, 'major', 0)}.{getattr(props, 'minor', 0)}"
+                if hasattr(props, "major")
+                else ""
+            )
+        except Exception:
+            pass
+    elif device == "mps" and hasattr(tp, "mps") and tp.mps.is_available():
+        try:
+            props = tp.mps.get_device_properties()
+            if isinstance(props, dict):
+                info["device_name"] = str(props.get("name", "") or "")
+                info["mps_core_count"] = int(props.get("core_count", 0) or 0)
+                info["gpu_memory_bytes"] = int(props.get("recommended_max_memory", 0) or 0)
+        except Exception:
+            pass
+        try:
+            mps_mod = getattr(getattr(tp, "_C", None), "_mps", None)
+            info["mps_has_metal4"] = bool(getattr(mps_mod, "has_metal4", lambda: False)())
+        except Exception:
+            pass
+    return info
 
 
 # Training-task anchors so benchmark numbers translate into "how long would
@@ -159,12 +265,14 @@ def _estimate_tasks(realistic_gflops, peak_gflops):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--threads", type=int, default=0)
+    parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--json-out", type=Path, required=True)
     args = parser.parse_args()
 
     threads = args.threads or getattr(tp, "get_num_threads", lambda: 0)() or multiprocessing.cpu_count()
-    peak_gflops, realistic_gflops = _measure_mm_gflops(threads)
-    mem_bw_gbps = _measure_mem_bw_gbps(threads)
+    peak_gflops, realistic_gflops = _measure_mm_gflops(threads, device=args.device)
+    mem_bw_gbps = _measure_mem_bw_gbps(threads, device=args.device)
+    device_meta = _device_metadata(args.device)
 
     payload = {
         "schema_version": 1,
@@ -172,6 +280,10 @@ def main():
         "cpu_model": _cpu_model(),
         "host_arch": platform.machine(),
         "os": f"{platform.system()} {platform.release()}",
+        "runner_image": os.environ.get("ImageOS") or os.environ.get("TP_RUNNER_IMAGE") or "",
+        "runner_os": os.environ.get("RUNNER_OS") or platform.system(),
+        "runner_arch": os.environ.get("RUNNER_ARCH") or platform.machine(),
+        "tensorplay_version": str(getattr(tp, "__version__", "") or ""),
         "logical_cores": multiprocessing.cpu_count(),
         "threads": threads,
         "memory_bytes": _memory_bytes(),
@@ -180,13 +292,15 @@ def main():
         "measured_mem_bw_gbps": mem_bw_gbps,
         "task_estimates": _estimate_tasks(realistic_gflops, peak_gflops),
         "python": platform.python_version(),
+        **device_meta,
     }
     args.json_out.parent.mkdir(parents=True, exist_ok=True)
     args.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    label = payload.get("device_name") or payload["cpu_model"]
     print(
-        f"host: {payload['cpu_model']} | {threads}T | "
+        f"host: {label} ({args.device}) | {threads}T | "
         f"peak {peak_gflops:.1f} / realistic {realistic_gflops:.1f} GFLOP/s | "
-        f"DRAM {mem_bw_gbps:.1f} GB/s"
+        f"BW {mem_bw_gbps:.1f} GB/s"
     )
 
 

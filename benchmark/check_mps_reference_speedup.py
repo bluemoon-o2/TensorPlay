@@ -39,8 +39,9 @@ def load(path, require_measurements=True):
             f"{path} has unsupported schema_version "
             f"{payload.get('schema_version')!r}"
         )
-    if payload.get("benchmark") != "mps-operator":
-        raise ValueError(f"{path} is not an mps-operator benchmark")
+    benchmark = str(payload.get("benchmark") or "")
+    if benchmark not in ("mps-operator", "cuda-operator"):
+        raise ValueError(f"{path} is not a supported operator benchmark ({benchmark!r})")
     measurements = payload.get("measurements")
     if not isinstance(measurements, list):
         raise ValueError(f"{path} has no measurements")
@@ -216,8 +217,11 @@ def evaluate(summary, min_geomean, min_win_rate, max_case_slowdown):
     return violations
 
 
-def write_summary(path, summary, violations, min_geomean, min_win_rate):
-    lines = ["# MPS speedup against the reference runtime", ""]
+def write_summary(path, summary, violations, min_geomean, min_win_rate, *,
+                  title=None):
+    device = str((summary.get("reference") or {}).get("device") or "mps").upper()
+    heading = title or f"# {device} speedup against the reference runtime"
+    lines = [heading, ""]
     if summary["compared"] == 0:
         lines.append("No paired timings in this run.")
         lines.append("")

@@ -64,6 +64,9 @@ def load_history(path):
 def load_reference(path):
     """Load the same-run timings of the comparison runtime, keyed by case.
 
+    Accepts both legacy `benchmark == "mps-operator-reference"` payloads and
+    the paired format emitted by `bench_mps_operator.py --paired`
+    (`benchmark == "mps-operator"` with `side == "reference"`).
     A missing, unparsable or non-reference file leaves the calibration off,
     which falls back to comparing raw timings."""
     if path is None or not Path(path).exists():
@@ -74,7 +77,12 @@ def load_reference(path):
         return {}
     if not isinstance(payload, dict):
         return {}
-    if payload.get("benchmark") != "mps-operator-reference":
+    benchmark = payload.get("benchmark")
+    is_ref = (
+        benchmark == "mps-operator-reference"
+        or (benchmark == "mps-operator" and payload.get("side") == "reference")
+    )
+    if not is_ref:
         return {}
     reference = {}
     for item in payload.get("measurements", []):
@@ -232,14 +240,46 @@ def compare(current, baseline, max_slowdown):
     return violations
 
 
-def write_summary(path, count, violations, note=None):
+def violation_key(message):
+    """Identity of a violation, without the measured ratio."""
+    return message.split(":", 1)[0]
+
+
+def write_summary(path, count, violations, note=None, *,
+                  max_slowdown=0.30, first_seen=None, confirmed=None,
+                  host_line=None, calibrated=False):
     lines = ["# MPS performance gate", ""]
+    if host_line:
+        lines.append(host_line)
+        lines.append("")
     if note:
         lines.append(note)
         lines.append("")
-    lines.append(f"- mps-operator: max 30% slower; {count} measurements")
+    cal_note = " (reference-calibrated)" if calibrated else ""
+    lines.append(
+        f"- mps-operator: max {max_slowdown:.0%} slower; {count} measurements{cal_note}"
+    )
     lines.append("")
-    if violations:
+    if confirmed is not None or first_seen is not None:
+        confirmed_list = list(confirmed or ())
+        first_seen_list = list(first_seen or ())
+        if confirmed_list or first_seen_list:
+            if confirmed_list:
+                lines.extend(["## Confirmed regressions", ""])
+                lines.extend(f"- {item}" for item in confirmed_list)
+                lines.append("")
+            if first_seen_list:
+                lines.extend([
+                    "## First seen (recorded, not failing this run)",
+                    "",
+                    "A violation fails the gate once the same measurement is also",
+                    "over the limit in the next run.",
+                    "",
+                ])
+                lines.extend(f"- {item}" for item in first_seen_list)
+        else:
+            lines.append("No performance-floor violations detected.")
+    elif violations:
         lines.extend(["## Regressions", ""])
         lines.extend(f"- {item}" for item in violations)
     else:
@@ -258,6 +298,8 @@ def main():
     parser.add_argument("--host-probe", type=Path, required=True)
     parser.add_argument("--operator-max-slowdown", type=float, default=0.30)
     parser.add_argument("--summary-out", type=Path, required=True)
+    parser.add_argument("--violations-out", type=Path, default=None,
+                        help="write this run's violation keys for two-run confirmation")
     args = parser.parse_args()
     if not math.isfinite(args.operator_max_slowdown) or args.operator_max_slowdown < 0:
         parser.error("slowdown limit must be finite and non-negative")
@@ -275,18 +317,82 @@ def main():
     if not isinstance(runs, list):
         runs = []
 
-    baseline = median_baseline(current, runs,
-                               load_reference(args.operator_reference_json))
+    host_line = None
+    if probe:
+        label = probe.get("device_name") or cpu_model
+        parts = [f"**Device**: `{label}`"]
+        if probe.get("mps_has_metal4") is True:
+            parts.append("Metal 4")
+        if probe.get("measured_mm_gflops"):
+            parts.append(f"peak `{probe['measured_mm_gflops']}` GFLOP/s")
+        if probe.get("measured_mem_bw_gbps"):
+            parts.append(f"BW `{probe['measured_mem_bw_gbps']}` GB/s")
+        host_line = " | ".join(parts)
+
+    reference = load_reference(args.operator_reference_json)
+    baseline = median_baseline(current, runs, reference)
     violations = []
     note = None
     if baseline is None:
         # First run on this hardware model: record the baseline and pass.
-        note = "No prior MPS baseline for this hardware model; recording only."
+        note = f"No prior MPS baseline for {cpu_model!r}; recording only."
     else:
         violations = compare(current, baseline, args.operator_max_slowdown)
 
-    write_summary(args.summary_out, len(current["measurements"]),
-                  violations, note=note)
+    previous = arch.get("last_violations", []) if isinstance(arch, dict) else []
+    if not isinstance(previous, list):
+        previous = []
+    previous_keys = {str(item) for item in previous}
+    if args.violations_out is not None:
+        confirmed = [item for item in violations if violation_key(item) in previous_keys]
+        first_seen = [item for item in violations if violation_key(item) not in previous_keys]
+        args.violations_out.parent.mkdir(parents=True, exist_ok=True)
+        args.violations_out.write_text(
+            json.dumps({
+                "cpu_model": cpu_model,
+                "keys": [violation_key(item) for item in violations],
+                "confirmed": [violation_key(item) for item in confirmed],
+                "first_seen": [violation_key(item) for item in first_seen],
+            }, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        write_summary(
+            args.summary_out,
+            len(current["measurements"]),
+            violations,
+            note=note,
+            max_slowdown=args.operator_max_slowdown,
+            first_seen=first_seen,
+            confirmed=confirmed,
+            host_line=host_line,
+            calibrated=bool(reference),
+        )
+        if confirmed:
+            print("MPS performance baseline check failed:")
+            for item in confirmed:
+                print(f"  {item}")
+            if first_seen:
+                print("First seen (recorded, gated from the next run):")
+                for item in first_seen:
+                    print(f"  {item}")
+            return 1
+        if first_seen:
+            print("MPS performance gate passed; first-seen violations recorded for confirmation:")
+            for item in first_seen:
+                print(f"  {item}")
+            return 0
+        print("MPS performance gate: OK")
+        return 0
+
+    write_summary(
+        args.summary_out,
+        len(current["measurements"]),
+        violations,
+        note=note,
+        max_slowdown=args.operator_max_slowdown,
+        host_line=host_line,
+        calibrated=bool(reference),
+    )
     if violations:
         print("\n".join(violations))
         return 1

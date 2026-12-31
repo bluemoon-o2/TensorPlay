@@ -102,7 +102,7 @@ def median_baseline(current, runs, suite_key):
     return base
 
 
-def compare(current, baseline, metrics, max_slowdown, label):
+def compare_detailed(current, baseline, metrics, max_slowdown, label):
     if current["benchmark"] != baseline["benchmark"]:
         raise ValueError(f"{label}: benchmark names do not match")
     if current.get("suite") != baseline.get("suite"):
@@ -125,9 +125,10 @@ def compare(current, baseline, metrics, max_slowdown, label):
     # neighbour, than the one that produced the committed baseline.  Measure
     # the run's own overall shift against the baseline as the median ratio
     # over every shared measurement, then treat only deviations beyond that
-    # shift as regressions.  The median stays robust when a handful of
-    # operators genuinely regress.
+    # shift as regressions. Clamp the lower bound at 1.0 so an overall speedup
+    # never turns unchanged cases into false regressions.
     scale = {}
+    median_ratios = {}
     for metric in metrics:
         ratios = []
         for name in compared_names:
@@ -142,9 +143,12 @@ def compare(current, baseline, metrics, max_slowdown, label):
                 and actual > 0 and previous > 0
             ):
                 ratios.append(actual / previous)
-        scale[metric] = statistics.median(ratios) if ratios else 1.0
+        med = statistics.median(ratios) if ratios else 1.0
+        median_ratios[metric] = med
+        scale[metric] = max(1.0, med)
 
     violations = []
+    speedups = []
     for name in compared_names:
         current_item = current_by_name[name]
         baseline_item = baseline_by_name[name]
@@ -188,6 +192,15 @@ def compare(current, baseline, metrics, max_slowdown, label):
                     f"{label}/{name}/{metric}: {ratio:.2f}x of baseline "
                     f"(limit {limit:.2f}x)"
                 )
+            elif ratio <= 0.85:
+                speedups.append((previous / actual, f"{label}/{name}/{metric}", previous, actual))
+    speedups.sort(key=lambda item: -item[0])
+    primary_median = median_ratios[metrics[0]] if metrics else 1.0
+    return violations, primary_median, speedups
+
+
+def compare(current, baseline, metrics, max_slowdown, label):
+    violations, _, _ = compare_detailed(current, baseline, metrics, max_slowdown, label)
     return violations
 
 
@@ -201,14 +214,40 @@ def violation_key(message):
     return message.split(":", 1)[0]
 
 
-def write_summary(path, sections, first_seen, confirmed, note=None):
-    lines = ["# CPU performance gate", ""]
+def write_summary(path, sections, first_seen, confirmed, note=None,
+                  host_line=None, top_speedups=None, arch="cpu"):
+    lines = [f"# {arch.upper()} performance gate", ""]
+    if host_line:
+        lines.append(host_line)
+        lines.append("")
     if note:
         lines.append(note)
         lines.append("")
-    for title, limit, count in sections:
-        lines.append(f"- {title}: max {limit:.0%} slower; {count} measurements")
+    lines.extend([
+        "| Suite | Max slowdown | Measurements | Median vs baseline |",
+        "| --- | ---: | ---: | ---: |",
+    ])
+    for item in sections:
+        if len(item) == 4:
+            title, limit, count, med_ratio = item
+            med_text = f"{med_ratio:.2f}x" if med_ratio is not None else "n/a"
+        else:
+            title, limit, count = item
+            med_text = "n/a"
+        lines.append(f"| {title} | {limit:.0%} | {count} | {med_text} |")
     lines.append("")
+    if top_speedups:
+        lines.extend([
+            "## Top speedups vs baseline",
+            "",
+            "| Measurement | Baseline (ms) | Current (ms) | Speedup |",
+            "| --- | ---: | ---: | ---: |",
+        ])
+        for factor, key, prev_s, curr_s in top_speedups[:8]:
+            lines.append(
+                f"| `{key}` | {prev_s * 1e3:.3f} | {curr_s * 1e3:.3f} | **{factor:.2f}x** |"
+            )
+        lines.append("")
     if confirmed or first_seen:
         if confirmed:
             lines.extend(["## Confirmed regressions", ""])
@@ -256,6 +295,8 @@ def main():
     parser.add_argument("--train-max-slowdown", type=float, default=0.20)
     parser.add_argument("--stax-max-slowdown", type=float, default=0.25)
     parser.add_argument("--stax-compile-max-slowdown", type=float, default=0.50)
+    parser.add_argument("--arch", default="cpu",
+                        help="bench-data architecture key (default: cpu)")
     parser.add_argument("--summary-out", type=Path, required=True)
     parser.add_argument("--violations-out", type=Path,
                         help="write this run's violation keys for the next run")
@@ -283,10 +324,24 @@ def main():
     probe = _load_json_optional(args.host_probe)
     cpu_model = str(probe.get("cpu_model", "") or "unknown")
     history = load_history(args.history)
-    arch = history.get("arches", {}).get("cpu", {})
+    arch = history.get("arches", {}).get(args.arch, {})
     runs = arch.get("history", {}).get(cpu_model, []) if isinstance(arch, dict) else []
     if not isinstance(runs, list):
         runs = []
+
+    host_line = None
+    if probe:
+        peak = probe.get("measured_mm_gflops")
+        bw = probe.get("measured_mem_bw_gbps")
+        threads = probe.get("threads")
+        parts = [f"**Host**: `{cpu_model}`"]
+        if threads:
+            parts.append(f"{threads}T")
+        if peak:
+            parts.append(f"peak `{peak}` GFLOP/s")
+        if bw:
+            parts.append(f"DRAM `{bw}` GB/s")
+        host_line = " | ".join(parts)
 
     def baseline_for(current, suite_key, legacy_path):
         baseline = median_baseline(current, runs, suite_key)
@@ -315,6 +370,7 @@ def main():
 
     violations = []
     sections = []
+    all_speedups = []
     for title, current, baseline, metrics, limit in (
         ("operator", operator, operator_baseline, ("seconds",),
          args.operator_max_slowdown),
@@ -331,10 +387,16 @@ def main():
     ):
         if current is None or baseline is None:
             if current is not None:
-                sections.append((title, limit, len(current["measurements"])))
+                sections.append((title, limit, len(current["measurements"]), None))
             continue
-        violations.extend(compare(current, baseline, metrics, limit, title))
-        sections.append((title, limit, len(current["measurements"])))
+        suite_violations, med_ratio, speedups = compare_detailed(
+            current, baseline, metrics, limit, title
+        )
+        violations.extend(suite_violations)
+        all_speedups.extend(speedups)
+        sections.append((title, limit, len(current["measurements"]), med_ratio))
+
+    all_speedups.sort(key=lambda item: -item[0])
 
     note = None
     if not runs:
@@ -348,7 +410,16 @@ def main():
     previous_keys = {str(item) for item in previous}
     confirmed = [item for item in violations if violation_key(item) in previous_keys]
     first_seen = [item for item in violations if violation_key(item) not in previous_keys]
-    write_summary(args.summary_out, sections, first_seen, confirmed, note=note)
+    write_summary(
+        args.summary_out,
+        sections,
+        first_seen,
+        confirmed,
+        note=note,
+        host_line=host_line,
+        top_speedups=all_speedups,
+        arch=args.arch,
+    )
     if args.violations_out is not None:
         args.violations_out.write_text(
             json.dumps({

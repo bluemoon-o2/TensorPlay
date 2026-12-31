@@ -1,17 +1,27 @@
 name: Publish Benchmark Data Snapshot
 description: >-
   Download benchmark artifacts, merge them into the orphan bench-data branch's
-  latest.json snapshot, and force-push a single-commit history update.
+  latest.json snapshot, and atomically publish a single-commit history update
+  with compare-and-swap retry so concurrent architecture lanes never clobber
+  one another.
 
 inputs:
   artifact-name:
     description: Artifact name containing benchmark-results/*.json.
     required: true
   arch:
-    description: Target architecture key in bench-data ("cpu", "mps", etc.).
+    description: Target architecture key in bench-data ("cpu", "cpu-arm64", "mps", "cuda").
     required: true
   violations-file:
     description: Optional regression violations JSON path inside benchmark-results.
+    required: false
+    default: ""
+  baselines-dir:
+    description: Optional directory of versioned baseline JSONs to embed (used for cpu).
+    required: false
+    default: ""
+  runner-image:
+    description: Optional override for source.runner_image when host-probe lacks ImageOS.
     required: false
     default: ""
   gh-token:
@@ -27,47 +37,75 @@ runs:
         name: ${{ inputs.artifact-name }}
         path: benchmark-results
 
-    - name: Merge benchmark snapshot
+    - name: Merge and atomically push bench-data snapshot
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.gh-token }}
         TP_BENCH_ARCH: ${{ inputs.arch }}
         VIOLATIONS_FILE: ${{ inputs.violations-file }}
+        BASELINES_DIR: ${{ inputs.baselines-dir }}
+        RUNNER_IMAGE: ${{ inputs.runner-image }}
       run: |
         set -euo pipefail
-        git clone --depth 1 --branch bench-data \
-          "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
-          bench-data-clone || true
-        previous=""
-        if [[ -f bench-data-clone/latest.json ]]; then
-          previous="bench-data-clone/latest.json"
-        fi
-        args=(
-          tools/publish_bench_data.py benchmark-results latest.json
-          --arch "$TP_BENCH_ARCH"
-          --merge "$previous"
-          --baselines-dir benchmark/baselines
-          --host-probe benchmark-results/host-probe.json
-        )
-        if [[ -n "$VIOLATIONS_FILE" && -f "$VIOLATIONS_FILE" ]]; then
-          args+=(--violations-file "$VIOLATIONS_FILE")
-        fi
-        python3 "${args[@]}"
+        remote_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+        max_attempts=4
+        for attempt in $(seq 1 "$max_attempts"); do
+          rm -rf bench-data-clone bench-data-worktree latest.json publish-summary.md
+          old_sha=""
+          previous=""
+          if git clone -q --depth 1 --branch bench-data "$remote_url" bench-data-clone 2>/dev/null; then
+            old_sha="$(git -C bench-data-clone rev-parse HEAD)"
+            if [[ -f bench-data-clone/latest.json ]]; then
+              previous="bench-data-clone/latest.json"
+            fi
+          fi
 
-    - name: Push to bench-data branch
-      shell: bash
-      env:
-        GH_TOKEN: ${{ inputs.gh-token }}
-      run: |
-        set -euo pipefail
-        # Keep exactly one orphan commit on the branch so history never grows.
-        git init -q bench-data-worktree
-        cd bench-data-worktree
-        git config user.name "TensorPlay CI"
-        git config user.email "actions@users.noreply.github.com"
-        git checkout --orphan bench-data
-        cp ../latest.json .
-        git add latest.json
-        git commit -m "bench data snapshot ${GITHUB_SHA::7} (${GITHUB_EVENT_NAME})"
-        git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-        git push --force origin bench-data
+          args=(
+            tools/publish_bench_data.py benchmark-results latest.json
+            --arch "$TP_BENCH_ARCH"
+            --host-probe benchmark-results/host-probe.json
+            --summary-out publish-summary.md
+          )
+          if [[ -n "$previous" ]]; then
+            args+=(--merge "$previous")
+          fi
+          if [[ -n "$BASELINES_DIR" && -d "$BASELINES_DIR" ]]; then
+            args+=(--baselines-dir "$BASELINES_DIR")
+          fi
+          if [[ -n "$VIOLATIONS_FILE" && -f "$VIOLATIONS_FILE" ]]; then
+            args+=(--violations-file "$VIOLATIONS_FILE")
+          fi
+          if [[ -n "$RUNNER_IMAGE" ]]; then
+            args+=(--runner-image "$RUNNER_IMAGE")
+          fi
+          python3 "${args[@]}"
+
+          # Keep exactly one orphan commit on the branch so history never grows.
+          git init -q bench-data-worktree
+          (
+            cd bench-data-worktree
+            git config user.name "TensorPlay CI"
+            git config user.email "actions@users.noreply.github.com"
+            git checkout -q --orphan bench-data
+            cp ../latest.json .
+            git add latest.json
+            git commit -q -m "bench data snapshot ${GITHUB_SHA::7} (${TP_BENCH_ARCH}, ${GITHUB_EVENT_NAME})"
+            git remote add origin "$remote_url"
+            if [[ -n "$old_sha" ]]; then
+              git push --force-with-lease="refs/heads/bench-data:${old_sha}" origin bench-data
+            else
+              git push origin bench-data
+            fi
+          ) && break
+
+          if (( attempt == max_attempts )); then
+            echo "::error::Failed to push bench-data snapshot after ${max_attempts} attempts"
+            exit 1
+          fi
+          echo "bench-data moved concurrently (attempt ${attempt}/${max_attempts}); refetching and retrying..."
+          sleep "$((attempt * 3))"
+        done
+
+        if [[ -f publish-summary.md && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+          cat publish-summary.md >> "$GITHUB_STEP_SUMMARY"
+        fi
