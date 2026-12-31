@@ -168,6 +168,31 @@ on:
         type: string
         default: short
         description: "CPU benchmark suite size: short, long, or all"
+      cpu_compare_reference:
+        required: false
+        type: boolean
+        default: false
+        description: Time every CPU operator case against a same-host reference runtime (separate process)
+      cpu_reference_requirement:
+        required: false
+        type: string
+        default: "torch"
+        description: Pip requirement installed for the CPU reference pass
+      cpu_reference_index_url:
+        required: false
+        type: string
+        default: "https://download.pytorch.org/whl/cpu"
+        description: Optional pip index URL for CPU-only wheels of the reference runtime
+      cpu_reference_skip_cases:
+        required: false
+        type: string
+        default: ""
+        description: Comma-separated CPU cases skipped in the reference pass
+      cpu_require_speedup_win:
+        required: false
+        type: boolean
+        default: false
+        description: Fail when CPU overall speedup over the reference is below 1.0x
       run_mps_benchmarks:
         required: false
         type: boolean
@@ -1029,6 +1054,11 @@ jobs:
           build-name: ${{ inputs.build_name }}
           gh-token: ${{ github.token }}
           enforce-floor: ${{ inputs.enforce_benchmark_floor }}
+          cpu-compare-reference: ${{ inputs.cpu_compare_reference }}
+          cpu-reference-requirement: ${{ inputs.cpu_reference_requirement }}
+          cpu-reference-index-url: ${{ inputs.cpu_reference_index_url }}
+          cpu-reference-skip-cases: ${{ inputs.cpu_reference_skip_cases }}
+          cpu-require-speedup-win: ${{ inputs.cpu_require_speedup_win }}
 
       - name: Run MPS benchmarks and performance floor
         if: ${{ inputs.run_mps_benchmarks && runner.os == 'macOS' }}

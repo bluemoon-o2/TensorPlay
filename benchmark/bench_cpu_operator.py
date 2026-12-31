@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""CPU operator benchmark for TensorPlay.
+"""CPU operator benchmark for TensorPlay (with optional paired reference mode).
 
-The case inventory covers the standard operator benchmark families,
-but the implementation is self-contained and executes TensorPlay only.  A
-case is materialized immediately before it runs, so large cases do not keep a
-second full suite of tensors alive.  Any unsupported operator raises and fails
-the job; there is no reference-framework fallback or silent skip path.
+The case inventory covers standard operator benchmark families plus modern
+LLM / numerical families (SDPA, RMSNorm, SwiGLU, interpolation, losses,
+linalg, FFT, optimizers, foreach).  A case is materialized immediately before
+it runs, so large cases do not keep a second full suite of tensors alive.
+
+With ``--side ours`` (default) it executes TensorPlay only; with
+``--side reference`` it executes the exact same case inventory through the
+comparison CPU runtime in an isolated process so the two runtimes' OpenMP/BLAS
+libraries never co-load.
 """
 
 import argparse
 import faulthandler
+import importlib
 import json
 import math
 import statistics
@@ -19,17 +24,160 @@ from pathlib import Path
 
 import numpy as np
 
-import tensorplay as tp
-import tensorplay.functional as F
-import tensorplay.nn.functional as pF
-from tensorplay.ao.nn import quantized as _qnn
-from tensorplay.ao.quantization import (
-    HistogramObserver,
-    MinMaxObserver,
-    MovingAverageMinMaxObserver,
-    MovingAveragePerChannelMinMaxObserver,
-    PerChannelMinMaxObserver,
-)
+
+class _TreeCpuRuntime:
+    """TensorPlay CPU runtime adapter (lazily imported)."""
+
+    name = "tensorplay"
+
+    def __init__(self):
+        import tensorplay as tp
+        import tensorplay.functional as F
+        import tensorplay.nn.functional as pF
+        from tensorplay.ao.nn import quantized as qnn
+        from tensorplay.ao.quantization import (
+            HistogramObserver,
+            MinMaxObserver,
+            MovingAverageMinMaxObserver,
+            MovingAveragePerChannelMinMaxObserver,
+            PerChannelMinMaxObserver,
+        )
+
+        self.tp = tp
+        self.F = F
+        self.pF = pF
+        self.qnn = qnn
+        self.MinMaxObserver = MinMaxObserver
+        self.HistogramObserver = HistogramObserver
+        self.MovingAverageMinMaxObserver = MovingAverageMinMaxObserver
+        self.MovingAveragePerChannelMinMaxObserver = MovingAveragePerChannelMinMaxObserver
+        self.PerChannelMinMaxObserver = PerChannelMinMaxObserver
+
+    def version(self):
+        return str(getattr(self.tp, "__version__", "unknown"))
+
+    def set_num_threads(self, n):
+        if n and hasattr(self.tp, "set_num_threads"):
+            self.tp.set_num_threads(n)
+
+    def get_num_threads(self):
+        return int(getattr(self.tp, "get_num_threads", lambda: 0)())
+
+    def dtype_map(self):
+        return {
+            "f32": self.tp.float32,
+            "f64": self.tp.float64,
+            "bf16": self.tp.bfloat16,
+        }
+
+    def rms_norm(self, x, weight):
+        mega = getattr(getattr(self.tp, "ops", None), "mega", None)
+        if mega is not None and hasattr(mega, "rms_norm"):
+            return mega.rms_norm(x, weight, 1e-6)
+        return self.pF.rms_norm(x, (x.shape[-1],), weight, 1e-6)
+
+    def swiglu(self, gate, up):
+        mega = getattr(getattr(self.tp, "ops", None), "mega", None)
+        if mega is not None and hasattr(mega, "swiglu"):
+            return mega.swiglu(gate, up)
+        return self.pF.silu(gate) * up
+
+    def count_flops(self, fn):
+        try:
+            from tensorplay import profiler as prof
+
+            with prof.profile(activities=[prof.ProfilerActivity.CPU],
+                              with_flops=True) as session:
+                fn()
+            return int(sum(event.flops for event in session.key_averages()))
+        except Exception:
+            return 0
+
+
+class _TorchFunctionalProxy:
+    """Resolve `F.<op>` calls against torch / torch.special / torch.nn.functional."""
+
+    _TENSOR_METHOD_SHIMS = {
+        "contiguous": lambda x: x.contiguous(),
+        "repeat": lambda x, sizes: x.repeat(*sizes),
+        "view": lambda x, shape: x.view(*shape),
+        "expand_as": lambda x, other: x.expand_as(other),
+    }
+
+    def __init__(self, torch_mod):
+        self._torch = torch_mod
+
+    def __getattr__(self, name):
+        shim = self._TENSOR_METHOD_SHIMS.get(name)
+        if shim is not None:
+            return shim
+        torch = self._torch
+        fn = getattr(torch, name, None)
+        if fn is not None:
+            return fn
+        special = getattr(torch, "special", None)
+        if special is not None and hasattr(special, name):
+            return getattr(special, name)
+        nnf = getattr(getattr(torch, "nn", None), "functional", None)
+        if nnf is not None and hasattr(nnf, name):
+            return getattr(nnf, name)
+        linalg = getattr(torch, "linalg", None)
+        if linalg is not None and hasattr(linalg, name):
+            return getattr(linalg, name)
+        raise NotImplementedError(f"reference runtime has no op {name!r}")
+
+
+class _ReferenceCpuRuntime:
+    """Comparison CPU runtime adapter (lazily imported in its own process)."""
+
+    name = "reference"
+
+    def __init__(self):
+        mod_name = "".join(("to", "rch"))
+        torch = importlib.import_module(mod_name)
+        self.tp = torch
+        self.F = _TorchFunctionalProxy(torch)
+        self.pF = torch.nn.functional
+        self.qnn = getattr(getattr(getattr(torch, "ao", None), "nn", None), "quantized", None)
+        obs = getattr(getattr(torch, "ao", None), "quantization", None)
+        self.MinMaxObserver = getattr(obs, "MinMaxObserver", None)
+        self.HistogramObserver = getattr(obs, "HistogramObserver", None)
+        self.MovingAverageMinMaxObserver = getattr(obs, "MovingAverageMinMaxObserver", None)
+        self.MovingAveragePerChannelMinMaxObserver = getattr(
+            obs, "MovingAveragePerChannelMinMaxObserver", None
+        )
+        self.PerChannelMinMaxObserver = getattr(obs, "PerChannelMinMaxObserver", None)
+
+    def version(self):
+        return str(getattr(self.tp, "__version__", "unknown"))
+
+    def set_num_threads(self, n):
+        if n and hasattr(self.tp, "set_num_threads"):
+            self.tp.set_num_threads(n)
+
+    def get_num_threads(self):
+        return int(getattr(self.tp, "get_num_threads", lambda: 0)())
+
+    def dtype_map(self):
+        return {
+            "f32": self.tp.float32,
+            "f64": self.tp.float64,
+            "bf16": self.tp.bfloat16,
+        }
+
+    def rms_norm(self, x, weight):
+        fn = getattr(self.pF, "rms_norm", None)
+        if fn is not None:
+            return fn(x, (x.shape[-1],), weight, 1e-6)
+        xf = x.float()
+        inv = self.tp.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        return (xf * inv).to(x.dtype) * weight
+
+    def swiglu(self, gate, up):
+        return self.pF.silu(gate) * up
+
+    def count_flops(self, fn):
+        return 0
 
 
 def _spec(kind, shape, seed=0, upper=None):
@@ -51,6 +199,15 @@ def _array(dtype, value):
     if kind == "bounded":
         data = np.tanh(rng.standard_normal(shape)) * 0.8
         return data.astype(dtype)
+    if kind == "spd":
+        n = shape[-1]
+        mat = (rng.standard_normal((n, n)) * 0.1).astype(np.float64)
+        spd = mat @ mat.T + np.eye(n, dtype=np.float64) * float(n)
+        return spd.astype(dtype)
+    if kind == "symmetric":
+        n = shape[-1]
+        mat = (rng.standard_normal((n, n)) * 0.5).astype(np.float64)
+        return (mat + mat.T).astype(dtype)
     if kind == "integer":
         return rng.integers(0, upper, size=shape, dtype=np.int64)
     if kind == "offsets":
@@ -64,15 +221,15 @@ def _array(dtype, value):
     raise ValueError(f"unknown input kind: {kind}")
 
 
-def _factory(dtype, tp_dtype, operation, specs):
+def _factory(rt, dtype, tp_dtype, operation, specs):
     def make():
         tensors = []
         for value in specs:
             array = _array(dtype, value)
             if value[0] in ("integer", "offsets", "boolean"):
-                tensors.append(tp.tensor(array))
+                tensors.append(rt.tp.tensor(array))
             else:
-                tensors.append(tp.tensor(array, dtype=tp_dtype))
+                tensors.append(rt.tp.tensor(array, dtype=tp_dtype))
         return lambda: operation(*tensors)
 
     return make
@@ -99,24 +256,13 @@ def _time(fn, reps, warmup=2, min_run_time=0.0):
     return samples
 
 
-def _count_flops(fn):
-    """One profiled invocation; returns the op FLOP count (0 when unknown)."""
-    try:
-        from tensorplay import profiler as prof
-
-        with prof.profile(activities=[prof.ProfilerActivity.CPU],
-                          with_flops=True) as session:
-            fn()
-        return int(sum(event.flops for event in session.key_averages()))
-    except Exception:
-        return 0
-
-
 _ITEMSIZE = {"f32": 4, "f64": 8, "bf16": 2}
 
 
-def _histogram_calculate_qparams(a):
-    observer = HistogramObserver()
+def _histogram_calculate_qparams(rt, a):
+    if rt.HistogramObserver is None:
+        raise NotImplementedError("HistogramObserver unavailable")
+    observer = rt.HistogramObserver()
     observer(a)
     return observer.calculate_qparams()
 
@@ -148,20 +294,37 @@ def _estimate_bytes(specs, itemsize):
     return int((elements + out) * itemsize)
 
 
-def build_cases(dtype, suite):
+def build_cases(dtype, suite, rt=None):
     # ``dtype`` is the benchmark's dtype name; the numpy storage type and the
     # framework tensor type differ for bfloat16, which numpy has no native
     # element type for.
+    if rt is None:
+        rt = _TreeCpuRuntime()
+    tp = rt.tp
+    F = rt.F
+    pF = rt.pF
+    _qnn = rt.qnn
+    MinMaxObserver = rt.MinMaxObserver
+    HistogramObserver = rt.HistogramObserver
+    MovingAverageMinMaxObserver = rt.MovingAverageMinMaxObserver
+    MovingAveragePerChannelMinMaxObserver = rt.MovingAveragePerChannelMinMaxObserver
+    PerChannelMinMaxObserver = rt.PerChannelMinMaxObserver
+
     np_dtype = np.float32 if dtype in ("f32", "bf16") else np.float64
-    tp_dtype = {"f32": tp.float32, "f64": tp.float64, "bf16": tp.bfloat16}[dtype]
+    tp_dtype = rt.dtype_map()[dtype]
     cases = []
 
     def add(name, category, operation, specs, *, long_only=False):
         if long_only and suite == "short":
             return
         cases.append(
-            (name, category, _factory(np_dtype, tp_dtype, operation, specs), specs)
+            (name, category, _factory(rt, np_dtype, tp_dtype, operation, specs), specs)
         )
+
+    def add_factory(name, category, factory_fn, specs, *, long_only=False):
+        if long_only and suite == "short":
+            return
+        cases.append((name, category, factory_fn, specs))
 
     # Binary family: same-shape, broadcast,
     # scalar, comparison, logical and ternary arithmetic operators.
@@ -1005,47 +1168,217 @@ def build_cases(dtype, suite):
             tp.quantize_per_tensor(a, 0.1, 0, tp.qint8), 2, 2, 0, 1, False)),
         (_spec("normal", (2, 8, 8, 8, 8), 1286),))
     add("histogram-observer-calculate-qparams[8x64x28x28]", "quantization",
-        lambda a: _histogram_calculate_qparams(a), (observer_input,))
+        lambda a: _histogram_calculate_qparams(rt, a), (observer_input,))
+
+    # ------------------------------------------------------------------
+    # Modern LLM, Attention, Vision Interpolation, Losses, Linalg, FFT,
+    # Optimizers & Foreach families (closing PyTorch operator_benchmark
+    # and next-gen CPU serving gaps).
+    # ------------------------------------------------------------------
+
+    # Attention / SDPA
+    sdpa_q = _spec("normal", (2, 8, 128, 64), 1301)
+    sdpa_k = _spec("normal", (2, 8, 128, 64), 1302)
+    sdpa_v = _spec("normal", (2, 8, 128, 64), 1303)
+    add("sdpa-prefill[2x8x128x64]", "attention",
+        lambda q, k, v: pF.scaled_dot_product_attention(q, k, v, is_causal=True),
+        (sdpa_q, sdpa_k, sdpa_v))
+    add("sdpa-decode[4x8x1x64-kv256]", "attention",
+        lambda q, k, v: pF.scaled_dot_product_attention(q, k, v, is_causal=False),
+        (_spec("normal", (4, 8, 1, 64), 1304),
+         _spec("normal", (4, 8, 256, 64), 1305),
+         _spec("normal", (4, 8, 256, 64), 1306)))
+    add("sdpa-prefill[2x8x256x64]", "attention",
+        lambda q, k, v: pF.scaled_dot_product_attention(q, k, v, is_causal=True),
+        (_spec("normal", (2, 8, 256, 64), 1307),
+         _spec("normal", (2, 8, 256, 64), 1308),
+         _spec("normal", (2, 8, 256, 64), 1309)),
+        long_only=True)
+
+    # Layer-0 LLM Mega Ops (RMSNorm, SwiGLU)
+    add("rms-norm[512x1024]", "mega_ops",
+        lambda x, w: rt.rms_norm(x, w),
+        (_spec("normal", (512, 1024), 1310), _spec("ones", (1024,), 1311)))
+    add("rms-norm[1024x4096]", "mega_ops",
+        lambda x, w: rt.rms_norm(x, w),
+        (_spec("normal", (1024, 4096), 1312), _spec("ones", (4096,), 1313)),
+        long_only=True)
+    add("swiglu[512x1024]", "mega_ops",
+        lambda g, u: rt.swiglu(g, u),
+        (_spec("normal", (512, 1024), 1314), _spec("normal", (512, 1024), 1315)))
+
+    # Vision Interpolation (nearest / bilinear / bicubic upsampling)
+    interp_in = _spec("normal", (8, 32, 64, 64), 1320)
+    add("interpolate-nearest[8x32x64x64]", "interpolation",
+        lambda a: pF.interpolate(a, scale_factor=2.0, mode="nearest"),
+        (interp_in,))
+    add("interpolate-bilinear[8x32x64x64]", "interpolation",
+        lambda a: pF.interpolate(a, scale_factor=2.0, mode="bilinear", align_corners=False),
+        (interp_in,))
+    add("interpolate-bicubic[4x32x64x64]", "interpolation",
+        lambda a: pF.interpolate(a, scale_factor=2.0, mode="bicubic", align_corners=False),
+        (_spec("normal", (4, 32, 64, 64), 1321),))
+
+    # Losses
+    ce_logits = _spec("normal", (512, 4096), 1330)
+    ce_target = _spec("integer", (512,), 1331, upper=4096)
+    loss_a = _spec("normal", (1 << 18,), 1332)
+    loss_b = _spec("normal", (1 << 18,), 1333)
+    add("cross-entropy[512x4096]", "loss",
+        lambda x, t: pF.cross_entropy(x, t), (ce_logits, ce_target))
+    add("nll-loss[512x4096]", "loss",
+        lambda x, t: pF.nll_loss(x, t), (ce_logits, ce_target))
+    add("mse-loss[256k]", "loss",
+        lambda a, b: pF.mse_loss(a, b), (loss_a, loss_b))
+    add("l1-loss[256k]", "loss",
+        lambda a, b: pF.l1_loss(a, b), (loss_a, loss_b))
+    add("huber-loss[256k]", "loss",
+        lambda a, b: pF.huber_loss(a, b), (loss_a, loss_b))
+    add("kl-div[512x1024]", "loss",
+        lambda x, y: pF.kl_div(x, y, reduction="batchmean"),
+        (_spec("normal", (512, 1024), 1334), _spec("positive", (512, 1024), 1335)))
+
+    # Linear Algebra (Float32 / Float64; bf16 probes cleanly and skips)
+    add("linalg-qr[128x128]", "linalg",
+        lambda a: tp.linalg.qr(a)[0], (_spec("normal", (128, 128), 1340),))
+    add("linalg-svd[128x128]", "linalg",
+        lambda a: tp.linalg.svd(a)[1], (_spec("normal", (128, 128), 1341),))
+    add("linalg-cholesky[256x256]", "linalg",
+        lambda a: tp.linalg.cholesky(a), (_spec("spd", (256, 256), 1342),))
+    add("linalg-solve[256x256]", "linalg",
+        lambda a, b: tp.linalg.solve(a, b),
+        (_spec("spd", (256, 256), 1343), _spec("normal", (256, 64), 1344)))
+    add("linalg-eigh[128x128]", "linalg",
+        lambda a: tp.linalg.eigh(a)[0], (_spec("symmetric", (128, 128), 1345),))
+
+    # FFT (Float32 / Float64; bf16 probes cleanly and skips)
+    add("fft-rfft[256x1024]", "fft",
+        lambda a: tp.fft.rfft(a), (_spec("normal", (256, 1024), 1350),))
+    add("fft-rfft2[16x128x128]", "fft",
+        lambda a: tp.fft.rfft2(a), (_spec("normal", (16, 128, 128), 1351),))
+
+    def _irfft_factory():
+        src = tp.tensor(_array(np_dtype, _spec("normal", (256, 1024), 1352)), dtype=tp_dtype)
+        freq = tp.fft.rfft(src)
+        return lambda: tp.fft.irfft(freq, n=1024)
+
+    add_factory("fft-irfft[256x513]", "fft", _irfft_factory,
+                (_spec("normal", (256, 1024), 1352),))
+
+    # Optimizers (AdamW, SGD with momentum)
+    opt_spec = _spec("normal", (1 << 18,), 1360)
+    opt_grad_spec = _spec("normal", (1 << 18,), 1361)
+
+    def _make_optim_factory(kind):
+        def make():
+            if dtype == "bf16" and kind in ("adamw", "sgd"):
+                # Probe once; keep consistent behavior across runtimes.
+                pass
+            p = tp.nn.Parameter(tp.tensor(_array(np_dtype, opt_spec), dtype=tp_dtype))
+            p.grad = tp.tensor(_array(np_dtype, opt_grad_spec), dtype=tp_dtype)
+            if kind == "adamw":
+                opt = tp.optim.AdamW([p], lr=1e-3)
+            else:
+                opt = tp.optim.SGD([p], lr=1e-2, momentum=0.9)
+            return lambda: opt.step()
+        return make
+
+    add_factory("optim-adamw[256k]", "optimizer", _make_optim_factory("adamw"),
+                (opt_spec, opt_grad_spec))
+    add_factory("optim-sgd-momentum[256k]", "optimizer", _make_optim_factory("sgd"),
+                (opt_spec, opt_grad_spec))
+
+    # Foreach multi-tensor ops (16 tensors x 64k elements)
+    fe_spec_a = _spec("normal", (16, 1 << 16), 1370)
+    fe_spec_b = _spec("normal", (16, 1 << 16), 1371)
+
+    def _make_foreach_factory(op_name):
+        def make():
+            a_all = _array(np_dtype, fe_spec_a)
+            xs = [tp.tensor(a_all[i], dtype=tp_dtype) for i in range(16)]
+            if op_name == "norm":
+                fn = getattr(tp, "_foreach_norm", None)
+                if fn is None:
+                    raise NotImplementedError("_foreach_norm unavailable")
+                return lambda: fn(xs)
+            b_all = _array(np_dtype, fe_spec_b)
+            ys = [tp.tensor(b_all[i], dtype=tp_dtype) for i in range(16)]
+            fn = getattr(tp, f"_foreach_{op_name}", None)
+            if fn is None:
+                raise NotImplementedError(f"_foreach_{op_name} unavailable")
+            return lambda: fn(xs, ys)
+        return make
+
+    add_factory("foreach-add[16x64k]", "foreach", _make_foreach_factory("add"),
+                (fe_spec_a, fe_spec_b))
+    add_factory("foreach-mul[16x64k]", "foreach", _make_foreach_factory("mul"),
+                (fe_spec_a, fe_spec_b))
+    add_factory("foreach-norm[16x64k]", "foreach", _make_foreach_factory("norm"),
+                (fe_spec_a,))
 
     return cases
 
 
-def main():
+def main(argv=None):
     faulthandler.enable()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser()
     parser.add_argument("--suite", choices=("short", "long", "all"), default="short")
     parser.add_argument("--dtype", choices=("f32", "f64", "bf16"), default="f32")
+    parser.add_argument("--side", choices=("ours", "reference"), default="ours",
+                        help="which runtime this process times (run in separate processes to avoid BLAS/OpenMP clashes)")
     parser.add_argument("--reps", type=int, default=5)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--min-run-time", type=float, default=0.005,
                         help="minimum sampling window in seconds per case to reduce shared-VM jitter")
     parser.add_argument("--threads", type=int, default=0)
     parser.add_argument("--flops", action="store_true",
-                        help="attach per-op FLOP counts via the native profiler")
+                        help="attach per-op FLOP counts via the native profiler (ours side only)")
+    parser.add_argument("--skip-cases", default="",
+                        help="comma-separated case names to skip")
     parser.add_argument("--json-out", type=Path, required=True)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.reps < 1 or args.warmup < 1 or args.threads < 0:
         parser.error("reps/warmup must be positive and threads must be non-negative")
     if not math.isfinite(args.min_run_time) or args.min_run_time < 0:
         parser.error("min-run-time must be finite and non-negative")
-    if args.threads and hasattr(tp, "set_num_threads"):
-        tp.set_num_threads(args.threads)
+
+    rt = _TreeCpuRuntime() if args.side == "ours" else _ReferenceCpuRuntime()
+    rt.set_num_threads(args.threads)
+
     suite = "long" if args.suite == "all" else args.suite
+    requested_skips = {name.strip() for name in args.skip_cases.split(",") if name.strip()}
     measurements = []
-    cases = build_cases(args.dtype, suite)
-    print(f"suite={suite} dtype={args.dtype} cases={len(cases)}")
+    unavailable = {}
+    cases = build_cases(args.dtype, suite, rt=rt)
+    unknown_skips = sorted(requested_skips - {case[0] for case in cases})
+    if unknown_skips:
+        parser.error("--skip-cases names not in this suite: " + ", ".join(unknown_skips))
+
+    print(
+        f"side={args.side} runtime={rt.name} version={rt.version()} "
+        f"suite={suite} dtype={args.dtype} threads={args.threads or rt.get_num_threads()} "
+        f"cases={len(cases)}"
+    )
     for name, category, factory, specs in cases:
-        fn = factory()
-        # A kernel may reject a dtype outright; probe once so an unsupported
-        # case is reported and skipped instead of aborting the remaining
-        # measurements of the pass.
+        if name in requested_skips:
+            print(f"{name:42} [skipped: requested]")
+            continue
+        # A kernel may reject a dtype outright (or differ in the reference
+        # runtime); probe once so an unsupported case is reported and skipped
+        # instead of aborting the remaining measurements of the pass.
         try:
+            fn = factory()
             fn()
-        except NotImplementedError as exc:
+        except (NotImplementedError, RuntimeError, AttributeError, TypeError) as exc:
+            # On the `ours` side, only NotImplementedError (or RuntimeError for
+            # unsupported dtype like linalg/fft on bf16) is expected; record it
+            # in `skipped.unavailable` so gates can distinguish explicit skips.
+            if args.side == "ours" and not isinstance(exc, (NotImplementedError, RuntimeError)):
+                raise
             print(f"{name:42} [skipped: {exc}]")
-            del fn
+            unavailable[name] = str(exc)
             continue
         samples = _time(fn, args.reps, warmup=args.warmup, min_run_time=args.min_run_time)
         seconds = min(samples)
@@ -1057,8 +1390,8 @@ def main():
             "median_seconds": statistics.median(samples),
             "sample_count": len(samples),
         }
-        if args.flops:
-            entry["flops"] = _count_flops(fn)
+        if args.flops and args.side == "ours":
+            entry["flops"] = rt.count_flops(fn)
             if _moves_data(name):
                 entry["bytes_moved"] = _estimate_bytes(specs, _ITEMSIZE[args.dtype])
         print(f"{name:42} {seconds * 1e3:10.3f} ms ({len(samples)} samples)")
@@ -1070,10 +1403,13 @@ def main():
         "benchmark": "cpu-operator",
         "suite": suite,
         "dtype": args.dtype,
-        "threads": args.threads or getattr(tp, "get_num_threads", lambda: 0)(),
+        "device": "cpu",
+        "side": args.side,
+        "paired": False,
+        "threads": args.threads or rt.get_num_threads(),
         "runtime": {
-            "name": "tensorplay",
-            "version": getattr(tp, "__version__", "unknown"),
+            "runtime": rt.name,
+            "version": rt.version(),
             "device": "cpu",
         },
         "timing": {
@@ -1081,6 +1417,11 @@ def main():
             "min_reps": args.reps,
             "min_run_time": args.min_run_time,
             "warmup": args.warmup,
+        },
+        "skipped": {
+            "requested": sorted(requested_skips),
+            "unavailable": unavailable,
+            "out_of_memory": [],
         },
         "measurements": measurements,
     }

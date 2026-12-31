@@ -57,12 +57,74 @@ def load_history(path):
     return payload if isinstance(payload, dict) else {}
 
 
-def median_baseline(current, runs, suite_key):
+def _positive(value):
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    )
+
+
+def load_reference(path):
+    """Load an optional same-run CPU reference benchmark payload."""
+    if path is None or not Path(path).exists():
+        return None
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("schema_version") != SCHEMA_VERSION:
+        return None
+    bench = payload.get("benchmark")
+    if bench != "cpu-operator-reference" and not (
+        bench == "cpu-operator" and payload.get("side") == "reference"
+    ):
+        return None
+    measurements = payload.get("measurements")
+    if not isinstance(measurements, list) or not measurements:
+        return None
+    return payload
+
+
+def _reference_times(payload, current):
+    """Map case name -> positive seconds for a compatible reference payload."""
+    if not isinstance(payload, dict):
+        return {}
+    bench = payload.get("benchmark")
+    if bench != "cpu-operator-reference" and not (
+        bench == "cpu-operator" and payload.get("side") == "reference"
+    ):
+        return {}
+    for field in ("suite", "dtype", "threads"):
+        if payload.get(field) != current.get(field):
+            return {}
+    result = {}
+    for item in payload.get("measurements") or []:
+        if isinstance(item, dict) and item.get("name") and _positive(item.get("seconds")):
+            result[item["name"]] = item["seconds"]
+    return result
+
+
+def median_baseline(current, runs, suite_key, current_reference=None,
+                    reference_suite_key=None):
     """Build a comparison baseline for one suite as the per-measurement
-    median over the matching runs of the same hardware history."""
+    median over the matching runs of the same hardware history.
+
+    When both the current run and a historical run carry a compatible
+    reference pass (`cpu-operator-reference`), each historical timing is
+    calibrated by `ref_now / ref_then` so shared-VM host speed differences
+    cancel out per operator.
+    """
+    current_ref_map = (
+        _reference_times(current_reference, current)
+        if current_reference is not None and reference_suite_key
+        else {}
+    )
     matching = []
     for run in runs:
-        payload = run.get("suites", {}).get(suite_key)
+        suites = run.get("suites", {})
+        payload = suites.get(suite_key)
         if not isinstance(payload, dict):
             continue
         if payload.get("benchmark") != current.get("benchmark"):
@@ -73,28 +135,34 @@ def median_baseline(current, runs, suite_key):
             continue
         if payload.get("threads") != current.get("threads"):
             continue
-        matching.append(payload)
+        ref_map = (
+            _reference_times(suites.get(reference_suite_key), current)
+            if current_ref_map and reference_suite_key
+            else {}
+        )
+        matching.append((payload, ref_map))
     if not matching:
         return None
     base = dict(current)
     base["measurements"] = []
     for current_item in current["measurements"]:
         baseline_item = dict(current_item)
+        name = current_item["name"]
+        ref_now = current_ref_map.get(name)
         for metric in ("seconds", "forward_seconds", "step_seconds",
                        "compiled_seconds", "compile_seconds"):
             if metric not in current_item:
                 continue
             values = []
-            for payload in matching:
+            for payload, ref_map in matching:
                 for item in payload["measurements"]:
-                    if item.get("name") == current_item["name"] and metric in item:
+                    if item.get("name") == name and metric in item:
                         value = item[metric]
-                        if (
-                            isinstance(value, (int, float))
-                            and not isinstance(value, bool)
-                            and math.isfinite(value)
-                            and value > 0
-                        ):
+                        if _positive(value):
+                            if metric == "seconds" and _positive(ref_now):
+                                ref_then = ref_map.get(name)
+                                if _positive(ref_then):
+                                    value = value * (ref_now / ref_then)
                             values.append(value)
             if values:
                 baseline_item[metric] = statistics.median(values)
@@ -277,6 +345,8 @@ def _load_json_optional(path):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--operator-json", type=Path, required=True)
+    parser.add_argument("--operator-reference-json", type=Path,
+                        help="optional same-run CPU reference pass for per-case calibration")
     parser.add_argument("--operator-f64-json", type=Path)
     parser.add_argument("--operator-bf16-json", type=Path)
     parser.add_argument("--train-json", type=Path, required=True)
@@ -312,6 +382,7 @@ def main():
         parser.error("slowdown limits must be finite and non-negative")
 
     operator = load(args.operator_json)
+    operator_reference = load_reference(args.operator_reference_json)
     operator_f64 = (
         load(args.operator_f64_json) if args.operator_f64_json is not None else None
     )
@@ -343,8 +414,13 @@ def main():
             parts.append(f"DRAM `{bw}` GB/s")
         host_line = " | ".join(parts)
 
-    def baseline_for(current, suite_key, legacy_path):
-        baseline = median_baseline(current, runs, suite_key)
+    def baseline_for(current, suite_key, legacy_path, *,
+                     current_reference=None, reference_suite_key=None):
+        baseline = median_baseline(
+            current, runs, suite_key,
+            current_reference=current_reference,
+            reference_suite_key=reference_suite_key,
+        )
         if baseline is not None:
             return baseline
         if legacy_path is not None:
@@ -352,7 +428,10 @@ def main():
         return None
 
     operator_baseline = baseline_for(
-        operator, "cpu-operator", args.operator_baseline_json)
+        operator, "cpu-operator", args.operator_baseline_json,
+        current_reference=operator_reference,
+        reference_suite_key="cpu-operator-reference",
+    )
     operator_f64_baseline = (
         baseline_for(operator_f64, "cpu-operator-f64",
                      args.operator_f64_baseline_json)

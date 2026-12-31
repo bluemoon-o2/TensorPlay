@@ -40,7 +40,7 @@ def load(path, require_measurements=True):
             f"{payload.get('schema_version')!r}"
         )
     benchmark = str(payload.get("benchmark") or "")
-    if benchmark not in ("mps-operator", "cuda-operator"):
+    if benchmark not in ("cpu-operator", "mps-operator", "cuda-operator"):
         raise ValueError(f"{path} is not a supported operator benchmark ({benchmark!r})")
     measurements = payload.get("measurements")
     if not isinstance(measurements, list):
@@ -67,9 +67,12 @@ def _positive(value):
 
 def join(ours, reference):
     """Pair each of our measurements with the reference's time for the case."""
-    for field in ("suite", "dtype", "device"):
+    for field in ("benchmark", "suite", "dtype", "device"):
         if ours.get(field) != reference.get(field):
             raise ValueError(f"{field} differs between the two runs")
+    if ours.get("benchmark") == "cpu-operator":
+        if ours.get("threads") != reference.get("threads"):
+            raise ValueError("threads differs between the two runs")
     if ours.get("side") != "ours":
         raise ValueError("the operator run is not the 'ours' side")
     if reference.get("side") != "reference":
@@ -228,7 +231,7 @@ def write_summary(path, summary, violations, min_geomean, min_win_rate, *,
         Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
         return
     reference = summary["reference"] or {}
-    runtime = reference.get("runtime", "reference")
+    runtime = reference.get("runtime") or reference.get("name") or "reference"
     version = reference.get("version", "")
     lines.append(f"- cases compared: {summary['compared']}")
     lines.append(f"- reference: {runtime} {version}".rstrip())

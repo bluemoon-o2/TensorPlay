@@ -28,6 +28,31 @@ on:
         required: false
         type: boolean
         default: false
+      compare_reference:
+        description: Run same-host comparison against PyTorch CPU (separate process)
+        required: false
+        type: boolean
+        default: true
+      require_speedup_win:
+        description: Fail the job if overall CPU speedup over reference is below 1.0x
+        required: false
+        type: boolean
+        default: false
+      reference_requirement:
+        description: Pip requirement string for the CPU reference runtime
+        required: false
+        type: string
+        default: "torch"
+      reference_index_url:
+        description: Optional pip index URL for CPU-only wheels of the reference runtime
+        required: false
+        type: string
+        default: "https://download.pytorch.org/whl/cpu"
+      reference_skip_cases:
+        description: Comma-separated CPU cases skipped in reference comparison
+        required: false
+        type: string
+        default: ""
   schedule:
     - cron: "0 7 * * 0"
   pull_request:
@@ -38,6 +63,7 @@ on:
       - "benchmark/bench_scaling_curves.py"
       - "benchmark/host_probe.py"
       - "benchmark/check_performance_regression.py"
+      - "benchmark/check_mps_reference_speedup.py"
       - "benchmark/test_bench_ci.py"
       - "tools/publish_bench_data.py"
       - ".github/workflows/operator-benchmark.yml"
@@ -71,6 +97,11 @@ jobs:
       run_cpu_benchmarks: true
       cpu_benchmark_arch: ${{ inputs.runs_on == 'ubuntu-24.04-arm' && 'cpu-arm64' || 'cpu' }}
       cpu_benchmark_suite: ${{ inputs.test_mode || 'short' }}
+      cpu_compare_reference: ${{ github.event_name != 'workflow_dispatch' || inputs.compare_reference == true }}
+      cpu_reference_requirement: ${{ inputs.reference_requirement || 'torch' }}
+      cpu_reference_index_url: ${{ inputs.reference_index_url || 'https://download.pytorch.org/whl/cpu' }}
+      cpu_reference_skip_cases: ${{ inputs.reference_skip_cases || '' }}
+      cpu_require_speedup_win: ${{ inputs.require_speedup_win == true }}
       enforce_benchmark_floor: ${{ inputs.enforce_floor == true }}
       upload_release: false
     secrets: inherit
@@ -107,6 +138,6 @@ jobs:
         with:
           artifact-name: ${{ inputs.runs_on == 'ubuntu-24.04-arm' && 'tensorplay-cpu-arm64-operator-performance' || 'tensorplay-cpu-operator-performance' }}
           arch: ${{ inputs.runs_on == 'ubuntu-24.04-arm' && 'cpu-arm64' || 'cpu' }}
-          baselines-dir: ${{ inputs.runs_on == 'ubuntu-24.04-arm' && '' || 'benchmark/baselines' }}
+          baselines-dir: ${{ inputs.runs_on != 'ubuntu-24.04-arm' && 'benchmark/baselines' || '' }}
           violations-file: benchmark-results/cpu-regression-violations.json
           gh-token: ${{ github.token }}

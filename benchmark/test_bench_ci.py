@@ -35,13 +35,27 @@ import check_performance_regression as cpu_gate  # noqa: E402
 import publish_bench_data  # noqa: E402
 
 
-def _cpu_suite(seconds: list[float], *, dtype: str = "f32", threads: int = 2) -> dict:
+def _cpu_suite(
+    seconds: list[float],
+    *,
+    dtype: str = "f32",
+    threads: int = 2,
+    side: str = "ours",
+) -> dict:
     return {
         "schema_version": 1,
         "benchmark": "cpu-operator",
         "suite": "short",
         "dtype": dtype,
+        "device": "cpu",
+        "side": side,
+        "paired": False,
         "threads": threads,
+        "runtime": {
+            "runtime": "tensorplay" if side == "ours" else "reference",
+            "version": "1.5.0" if side == "ours" else "2.10.0",
+            "device": "cpu",
+        },
         "measurements": [
             {
                 "name": f"op-{i}",
@@ -103,6 +117,58 @@ class TestCpuRegressionGate(unittest.TestCase):
         violations = cpu_gate.compare(current, baseline, ("seconds",), 0.30, "operator")
         self.assertEqual(len(violations), 1)
         self.assertIn("op-4", violations[0])
+
+    def test_cpu_reference_calibration_normalizes_host_shift(self):
+        hist_run = {
+            "suites": {
+                "cpu-operator": _cpu_suite([0.01, 0.02, 0.03, 0.04], side="ours"),
+                "cpu-operator-reference": _cpu_suite([0.01, 0.02, 0.03, 0.04], side="reference"),
+            }
+        }
+        # Host is 2x slower today, affecting both TensorPlay and the reference equally.
+        current = _cpu_suite([0.02, 0.04, 0.06, 0.08], side="ours")
+        current_ref = _cpu_suite([0.02, 0.04, 0.06, 0.08], side="reference")
+        baseline = cpu_gate.median_baseline(
+            current,
+            [hist_run],
+            "cpu-operator",
+            current_reference=current_ref,
+            reference_suite_key="cpu-operator-reference",
+        )
+        self.assertAlmostEqual(baseline["measurements"][0]["seconds"], 0.02)
+        self.assertEqual(cpu_gate.compare(current, baseline, ("seconds",), 0.30, "operator"), [])
+
+        # A real regression on op-3 (2.8x slower while ref is only 2x slower -> 1.4x) is caught.
+        regressed = _cpu_suite([0.02, 0.04, 0.06, 0.112], side="ours")
+        violations = cpu_gate.compare(regressed, baseline, ("seconds",), 0.30, "operator")
+        self.assertEqual(len(violations), 1)
+        self.assertIn("op-3", violations[0])
+
+    def test_speedup_gate_supports_cpu_operator_payloads(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ours_p = tmp / "cpu-operator.json"
+            ref_p = tmp / "cpu-operator-reference.json"
+            ours_p.write_text(json.dumps(_cpu_suite([0.001, 0.002], side="ours")), encoding="utf-8")
+            ref_p.write_text(json.dumps(_cpu_suite([0.002, 0.004], side="reference")), encoding="utf-8")
+            joined = speedup_gate.join(speedup_gate.load(ours_p), speedup_gate.load(ref_p))
+            summary = speedup_gate.summarize(joined)
+            self.assertAlmostEqual(summary["geomean"], 2.0)
+            self.assertEqual(speedup_gate.evaluate(summary, 1.0, 0.5, None), [])
+            out_md = tmp / "cpu-speedup.md"
+            speedup_gate.write_summary(out_md, summary, [], 1.0, 0.5)
+            text = out_md.read_text(encoding="utf-8")
+            self.assertIn("# CPU speedup against the reference runtime", text)
+            self.assertIn("reference 2.10.0", text)
+
+            # Mismatched thread counts must be rejected.
+            bad_ref_p = tmp / "cpu-operator-reference-bad.json"
+            bad_ref_p.write_text(
+                json.dumps(_cpu_suite([0.002, 0.004], side="reference", threads=4)),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                speedup_gate.join(speedup_gate.load(ours_p), speedup_gate.load(bad_ref_p))
 
 
 class TestCudaRegressionAndSpeedupGates(unittest.TestCase):
