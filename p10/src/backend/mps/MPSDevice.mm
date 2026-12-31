@@ -102,8 +102,13 @@ MPSDevice::MPSDevice() : _mtl_device(nil), _caps{} {
     if (!dev) {
       return;
     }
-    // Require Apple Silicon (MTLGPUFamilyApple7+, M1 and newer).
-    if (![dev supportsFamily:MTLGPUFamilyApple7]) {
+    // Accept Apple Silicon (MTLGPUFamilyApple7+, M1 and newer) as well as
+    // Metal 2+ paravirtualized Apple Silicon GPUs (MTLGPUFamilyMac2 on macOS
+    // VMs such as GitHub-hosted macos-26 runners). Gate Metal 4 and MPP
+    // cooperative-tensor fast paths on Apple7+ hardware.
+    const bool is_apple7 = [dev supportsFamily:MTLGPUFamilyApple7];
+    const bool is_mac2 = [dev supportsFamily:MTLGPUFamilyMac2];
+    if (!is_apple7 && !is_mac2) {
       [dev release];
       return;
     }
@@ -113,8 +118,8 @@ MPSDevice::MPSDevice() : _mtl_device(nil), _caps{} {
     _caps.gpuFamily = detectAppleGPUFamily(_mtl_device);
     _caps.coreCount = queryAGXCoreCount();
     _caps.hasMetal4 =
-        [_mtl_device respondsToSelector:@selector(newMTL4CommandQueue)];
-    _caps.hasMPP = is_macos_at_least(MacOSVersion::MACOS_26_2);
+        is_apple7 && [_mtl_device respondsToSelector:@selector(newMTL4CommandQueue)];
+    _caps.hasMPP = is_apple7 && is_macos_at_least(MacOSVersion::MACOS_26_2);
     _caps.hasResidencySet =
         [_mtl_device respondsToSelector:@selector(newResidencySetWithDescriptor:error:)];
     _caps.hasCounterSampling = detectTimestampCounterSampling(_mtl_device);
