@@ -251,7 +251,6 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.gh-token }}
         ENFORCE_FLOOR: ${{ inputs.enforce-floor }}
-        KMP_DUPLICATE_LIB_OK: "TRUE"
       run: |
         set -euo pipefail
         rm -rf bench-data-history

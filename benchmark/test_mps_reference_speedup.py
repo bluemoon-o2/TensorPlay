@@ -332,7 +332,7 @@ class TestTwoPassRun(unittest.TestCase):
                         f"'--rounds', '1', '--json-out', {str(out)!r}])"
                     )
                     subprocess.run([sys.executable, "-c", code], check=True,
-                                   stdout=subprocess.DEVNULL)
+                                   cwd=tmp, stdout=subprocess.DEVNULL)
                 ours = json.loads(ours_path.read_text(encoding="utf-8"))
                 theirs = json.loads(ref_path.read_text(encoding="utf-8"))
             else:
