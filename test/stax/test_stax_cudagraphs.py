@@ -1100,3 +1100,25 @@ def test_reduce_overhead_replays_a_training_region():
     for name, buffer in model.named_buffers():
         expected = dict(reference.named_buffers())[name]
         assert (buffer - expected).abs().max().item() < 1e-5, name
+
+
+@requires_cuda
+def test_single_op_large_output_skips_cudagraph_capture():
+    """A single-kernel large CUDA output skips graph replay whose clone dwarfs launch savings."""
+
+    x = tp.randn(4096, 4096, device="cuda", dtype=tp.bfloat16)
+    w = tp.ones(4096, device="cuda", dtype=tp.bfloat16)
+
+    def single_rmsnorm(inp, weight):
+        return tp.nn.functional.rms_norm(inp, (inp.shape[-1],), weight=weight, eps=1e-6)
+
+    ref = single_rmsnorm(x, w)
+    gm = _trace_gm(single_rmsnorm, x, w)
+    from tensorplay.compiler.backends.cudagraphs import cudagraph_wrap
+
+    wrapped, reason = cudagraph_wrap(single_rmsnorm, gm, [x, w])
+    assert reason is None
+    assert isinstance(wrapped, CudagraphCompiledCallable)
+    out = wrapped(x, w)
+    assert wrapped._state == "fallback"
+    assert tp.allclose(out.float(), ref.float(), atol=1e-2, rtol=1e-2)

@@ -1426,10 +1426,14 @@ class CudagraphCompiledCallable:
         mutated_positions: Optional[Sequence[int]] = None,
         device_index: Optional[int] = None,
         static_inputs: Optional[Sequence[int]] = None,
+        estimated_ops: Optional[int] = None,
     ) -> None:
         self._compiled = compiled
         self._native = native
         self._device_index = device_index
+        self._estimated_ops = (
+            None if estimated_ops is None else max(1, int(estimated_ops))
+        )
         self._owned_keys: set[str] = set()
         self._static_inputs: tuple[int, ...] = tuple(
             int(index) for index in (static_inputs or ())
@@ -1755,6 +1759,42 @@ class CudagraphCompiledCallable:
                     format_default_skip_message("unsupported output structure")
                 )
             return self._compiled(*args)
+        # Cost-model gate: when a caller-visible graph output must be cloned
+        # on every replay, skip capture if the D2D output clone clearly dwarfs
+        # the kernel launch latency eliminated by CUDA Graph replay (e.g. a
+        # single high-bandwidth kernel returning a tens-of-MB tensor).
+        if (
+            self._native is None
+            and not self._alias_outputs
+            and not self._mutates_inputs
+            and self._estimated_ops is not None
+        ):
+            visible = self._visible
+            clone_bytes = 0
+            for index, value in enumerate(node.static_outputs):
+                if visible is not None and index not in visible:
+                    continue
+                if _is_tensor(value) and value.device.is_cuda():
+                    try:
+                        clone_bytes += int(value.numel()) * int(value.element_size())
+                    except Exception:  # noqa: BLE001 - best-effort sizing
+                        pass
+            min_skip_bytes = 4 * 1024 * 1024
+            op_budget_bytes = self._estimated_ops * 2 * 1024 * 1024
+            if clone_bytes >= min_skip_bytes and clone_bytes > op_budget_bytes:
+                try:
+                    self._manager.clear(key)
+                except Exception:  # noqa: BLE001 - best-effort cleanup
+                    pass
+                if first:
+                    self._state = "fallback"
+                    log.info(
+                        "skipping cudagraph capture: output clone (%d B) "
+                        "outweighs estimated launch savings (%d op(s))",
+                        clone_bytes,
+                        self._estimated_ops,
+                    )
+                return self._compiled(*args)
         self._single_output = node.warmup_structure == ("single",)
         self._arity = len(args)
         self._state = "live"
@@ -2123,6 +2163,9 @@ class CudagraphCompiledCallable:
         changes while the region stays live.
         """
 
+        if self._state == "fallback":
+            entry = getattr(self._compiled, "_steady_state_entry", None)
+            return entry(nargs) if callable(entry) else None
         if self._state != "live" or self._trees or self._alias_outputs:
             return None
         if self._needs_eager_when_grad and _grad_enabled():
@@ -2142,6 +2185,9 @@ class CudagraphCompiledCallable:
         only part the argument memo has to check.
         """
 
+        if self._state == "fallback":
+            make = getattr(self._compiled, "_replay_entry", None)
+            return make(head=head, nargs=nargs) if callable(make) else None
         if self._state != "live":
             return None
         if self._trees or self._alias_outputs:
@@ -2157,6 +2203,20 @@ class CudagraphCompiledCallable:
             # refused by the certificate the dispatcher installs alongside.
             return None
         return self._build_fast_call(head, nargs)
+
+
+def _estimate_graph_ops(gm: Any) -> Optional[int]:
+    """Count callable FX nodes in ``gm`` as a rough launch-count proxy."""
+
+    graph = getattr(gm, "graph", None)
+    nodes = getattr(graph, "nodes", None)
+    if nodes is None:
+        return None
+    count = 0
+    for node in nodes:
+        if getattr(node, "op", None) in ("call_function", "call_method", "call_module"):
+            count += 1
+    return count if count > 0 else None
 
 
 def cudagraph_wrap(
@@ -2205,6 +2265,7 @@ def cudagraph_wrap(
             mutated_positions=mutated_positions,
             device_index=device_index,
             static_inputs=_static_input_indices(gm),
+            estimated_ops=_estimate_graph_ops(gm),
         ),
         None,
     )
