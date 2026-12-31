@@ -3,9 +3,10 @@
 import contextlib
 import os
 
-os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 import io
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,6 +21,13 @@ from check_mps_reference_speedup import evaluate, join, load, summarize
 # runtimes materializes both sides at once, which is more than a CI shell wants
 # to hold for a correctness check that only needs the argument order to agree.
 MAX_CASE_BYTES = 512 << 20
+
+_SKIP_MACOS_DUAL_OMP = (
+    sys.platform == "darwin" and not os.environ.get("TP_ALLOW_DUAL_LIBOMP")
+)
+_SKIP_MACOS_DUAL_OMP_REASON = (
+    "bundled tensorplay and torch libomp.dylib cannot co-load in one macOS process"
+)
 
 
 def payload(pairs, reference=True):
@@ -199,6 +207,7 @@ class TestCaseInventory(unittest.TestCase):
         index_shape = specs[1][1]
         self.assertEqual(source_shape[1] * index_shape[0], 1 << 20)
 
+    @unittest.skipIf(_SKIP_MACOS_DUAL_OMP, _SKIP_MACOS_DUAL_OMP_REASON)
     def test_paired_cases_compute_the_same_thing(self):
         for suite in ("short", "long"):
             ours = build_cases(_TreeBackend("cpu"), suite, "f32")
@@ -272,6 +281,7 @@ class TestTwoPassRun(unittest.TestCase):
         return (json.loads(out.read_text(encoding="utf-8")),
                 json.loads(reference_out.read_text(encoding="utf-8")))
 
+    @unittest.skipIf(_SKIP_MACOS_DUAL_OMP, _SKIP_MACOS_DUAL_OMP_REASON)
     def test_paired_run_writes_both_sides(self):
         with tempfile.TemporaryDirectory() as tmp:
             ours, theirs = self._run_paired(Path(tmp) / "ours.json",
@@ -290,6 +300,7 @@ class TestTwoPassRun(unittest.TestCase):
         self.assertGreater(summary["compared"], 50)
         self.assertIsNotNone(summary["paired_win_rate"])
 
+    @unittest.skipIf(_SKIP_MACOS_DUAL_OMP, _SKIP_MACOS_DUAL_OMP_REASON)
     def test_paired_run_keeps_a_declared_skip_unpaired(self):
         skipped = "layer_norm[64x1024]"
         with tempfile.TemporaryDirectory() as tmp:
@@ -306,8 +317,27 @@ class TestTwoPassRun(unittest.TestCase):
 
     def test_two_passes_join_into_pairs(self):
         with tempfile.TemporaryDirectory() as tmp:
-            ours = self._run("ours", Path(tmp) / "ours.json")
-            theirs = self._run("reference", Path(tmp) / "ref.json")
+            ours_path = Path(tmp) / "ours.json"
+            ref_path = Path(tmp) / "ref.json"
+            if _SKIP_MACOS_DUAL_OMP:
+                script = Path(bench_mps_operator.__file__).resolve()
+                for side, out in (("ours", ours_path), ("reference", ref_path)):
+                    code = (
+                        "import sys; "
+                        f"sys.path.insert(0, {str(script.parent)!r}); "
+                        "import bench_mps_operator as m; "
+                        "m._DEVICE = 'cpu'; "
+                        f"m.main(['--side', {side!r}, '--suite', 'short', "
+                        "'--reps', '1', '--min-run-time', '0', '--warmup', '1', "
+                        f"'--rounds', '1', '--json-out', {str(out)!r}])"
+                    )
+                    subprocess.run([sys.executable, "-c", code], check=True,
+                                   stdout=subprocess.DEVNULL)
+                ours = json.loads(ours_path.read_text(encoding="utf-8"))
+                theirs = json.loads(ref_path.read_text(encoding="utf-8"))
+            else:
+                ours = self._run("ours", ours_path)
+                theirs = self._run("reference", ref_path)
         self.assertEqual(ours["side"], "ours")
         self.assertEqual(theirs["side"], "reference")
         self.assertEqual([item["name"] for item in ours["measurements"]],
@@ -364,6 +394,7 @@ class TestUnavailableReference(unittest.TestCase):
         bench_mps_operator._DEVICE = self._device
         bench_mps_operator._ReferenceBackend.tensor = self._tensor
 
+    @unittest.skipIf(_SKIP_MACOS_DUAL_OMP, _SKIP_MACOS_DUAL_OMP_REASON)
     def test_run_records_skips_instead_of_aborting(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "mps-operator.json"
@@ -405,6 +436,7 @@ class TestReferenceOutOfMemory(unittest.TestCase):
         bench_mps_operator._DEVICE = self._device
         bench_mps_operator._ReferenceBackend.tensor = self._tensor
 
+    @unittest.skipIf(_SKIP_MACOS_DUAL_OMP, _SKIP_MACOS_DUAL_OMP_REASON)
     def test_run_records_the_cases_that_ran_out_of_memory(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "mps-operator.json"
