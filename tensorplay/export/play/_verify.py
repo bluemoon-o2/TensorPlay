@@ -267,6 +267,19 @@ def verify_play_archive(path: str | Path) -> dict[str, Any]:
                         f"overlapping payload blobs {prev_d[:12]} and {cur_d[:12]} at byte {cur_start}"
                     )
 
+            blobs_table = reader.manifest.get("blobs", {})
+            for mname, mentry in reader.manifest.get("models", {}).items():
+                if not isinstance(mentry, dict):
+                    continue
+                for trec in mentry.get("targets", ()):
+                    if not isinstance(trec, dict):
+                        continue
+                    dsha = trec.get("delegate_blob")
+                    if dsha and dsha not in blobs_table:
+                        errors.append(
+                            f"missing delegate_blob for model {mname!r} target {trec.get('id')!r}"
+                        )
+
             mb = reader.manifest.get("multi_bucket")
             if isinstance(mb, dict):
                 recorded = str(mb.get("abi_contract_sha256", ""))

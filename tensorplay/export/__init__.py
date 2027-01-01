@@ -16,6 +16,8 @@ from .play import (
     is_play_file,
     load_play,
     load_play_programs,
+    probe_intel_npu,
+    probe_play_delegate,
     save_play,
 )
 from .dynamic_shapes import (
@@ -103,6 +105,8 @@ __all__ = [
     "load",
     "load_play",
     "load_play_programs",
+    "probe_intel_npu",
+    "probe_play_delegate",
     "refine_dynamic_shapes_from_suggested_fixes",
     "register_dataclass",
     "save",

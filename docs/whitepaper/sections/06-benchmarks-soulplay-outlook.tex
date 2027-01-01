@@ -80,7 +80,7 @@
     前沿注意力与跨机实测 & 尚未内置绑定 Hopper FA-3 与 Blackwell FA-4（2-CTA MMA、TMEM、TMA）；单节点 \tpcode{device\_comm} 融合 \tpcode{GEMM+put+signal} 与原生 C++ \tpcode{ProcessGroupHetero} RDMA/UCX 数据面已落地，跨厂商多节点物理 RDMA 集群吞吐与 SM90+ PDL 待目标真机实测。 & 将前沿硬件原语接入 Stax 多 DSL 后端，在 Hopper/Blackwell 与跨厂商 IB/RoCEv2 集群完成实机回归。 \\
     TensorRT NVFP4 校准 & 离线未校准 NVFP4 单层余弦相似度达 0.9910，但多层连续块衰减至 \tpnum{0.8719}。 & 生产启用须配合校准集 PTQ 或 QAT，强化自动敏感度护栏。 \\
     树外插件与驱动边角 & 4 大插件纯 C11 边界切换持续推进；海光 DTK 26.04 下 HIP VMM 预留存在 OOM（关闭后 0 OOM）；C550 全 64L 原型图存 3.61 单步偏差。 & 推进厂商驱动协同修复与全量实机回归，完成 C550 全图数值收口。 \\
-    动态维与移动 NPU & 含数据依赖无界动态维度的子图自动跳过设备图捕获；\tpcode{.play v2} 移动 NPU 委派（QNN、CoreML、Ethos-U）尚在路线图阶段。 & 扩展符号形状边界推导覆盖面，分批开放移动 NPU 委派。 \\
+    动态维与端侧 NPU & 含数据依赖无界动态维度的子图自动跳过设备图捕获；\tpcode{.play v2} 通用 C11 NPU 委派（ABI v1.3）与 Intel NPU（Arrow Lake \tpcode{npu3720}，纯 Level Zero 零 OpenVINO 运行时，重卷积/FFN 较 20 核桌面 CPU 提速 \tpnum{2.44$\times$--5.37$\times$}）已真机闭环，移动端 NPU 委派（QNN、CoreML、Ethos-U）尚在路线图阶段。 & 扩展符号形状边界推导覆盖面，基于统一 C11 Delegate ABI 分批接入移动与边缘 NPU。 \\
     公共 GPU 池与复数核 & 公开托管 CI 缺免费 GPU 池（49 个 GPU 分片运行于自托管集群）；GPU 线代后端暂缺非对称复数特征分解原生例程。 & 扩大社区共享算力验证节点，补全非对称复数特征分解内核。 \\
     \tpbottomrule
   \end{tabularx}

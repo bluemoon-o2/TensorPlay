@@ -21,6 +21,11 @@ import tensorplay as tp
 
 from ..exported_program import ExportedProgram
 from ._container import PlayFormatError, PlayReader, PlayWriter, is_play_file
+from ._npu_delegate import (
+    CPlayDelegateRunner,
+    compile_intel_npu_delegate,
+    probe_play_delegate,
+)
 from .constants import (
     DEFAULT_BLOB_ALIGNMENT,
     DEFAULT_MODEL_NAME,
@@ -851,6 +856,27 @@ def save_play(
     return dest
 
 
+def _is_npu_target_spec(spec: str) -> bool:
+    head = spec.strip().lower().split(":", 1)[0]
+    return head in ("npu", "intel_npu", "intel-npu")
+
+
+def _parse_npu_target_spec(spec: str) -> tuple[str, str, str | None]:
+    """Parse ``npu`` / ``intel_npu`` / ``intel_npu:fp16`` / ``npu:npu3720`` specs."""
+    parts = [p.strip().lower() for p in spec.strip().split(":") if p.strip()]
+    delegate = "intel_npu"
+    arch = "auto"
+    precision: str | None = None
+    for part in parts[1:]:
+        if part in ("fp16", "f16", "float16", "fp32", "f32", "float32"):
+            precision = part
+        elif part in ("intel", "intel_npu", "intel-npu"):
+            delegate = "intel_npu"
+        else:
+            arch = part
+    return delegate, arch, precision
+
+
 def compile_play(
     model_or_ep: Any,
     example_inputs: Sequence[Any] | None = None,
@@ -951,6 +977,46 @@ def compile_play(
     target_entries: list[dict[str, Any]] = []
     with PlayWriter(dest) as writer:
         for dev_spec in target_list:
+            if _is_npu_target_spec(dev_spec):
+                delegate_name, arch_hint, precision_hint = _parse_npu_target_spec(
+                    dev_spec
+                )
+                compiled_del = compile_intel_npu_delegate(
+                    model_or_ep,
+                    example_inputs,
+                    arch=arch_hint,
+                    precision=precision_hint,
+                )
+                blob_digest = writer.add_blob(
+                    compiled_del["blob_bytes"],
+                    media_type="application/x-tensorplay-delegate-bin",
+                    alignment=DEFAULT_PAGE_ALIGNMENT,
+                )
+                meta_digest = writer.add_blob(
+                    compiled_del["metadata_bytes"],
+                    media_type="application/json",
+                    alignment=DEFAULT_BLOB_ALIGNMENT,
+                )
+                target_entries.append(
+                    {
+                        "id": f"npu:{delegate_name}:{compiled_del['arch']}",
+                        "device_type": "npu",
+                        "delegate": delegate_name,
+                        "arch": compiled_del["arch"],
+                        "abi": compiled_del["abi"],
+                        "format": "tensorplay-play-delegate-v1",
+                        "delegate_blob": blob_digest,
+                        "metadata_blob": meta_digest,
+                        "weights_blob": None,
+                        "external_weights": False,
+                        "single_output": bool(compiled_del["single_output"]),
+                        "kernels": {},
+                        "constant_fqns": [],
+                        "priority": 80,
+                    }
+                )
+                continue
+
             dev_type = dev_spec.split(":", 1)[0]
             if dev_type == "cuda" and not tp.cuda.is_available():
                 raise PlayFormatError(
@@ -1054,17 +1120,26 @@ def _select_target(
         else None
     )
     want_type: str | None = None
+    want_delegate: str | None = None
     if device != "auto":
-        want_type = device.split(":", 1)[0].lower()
+        head = device.split(":", 1)[0].lower()
+        if head in ("intel_npu", "intel-npu"):
+            want_type = "npu"
+            want_delegate = "intel_npu"
+        else:
+            want_type = head
 
     best: tuple[int, Mapping[str, Any]] | None = None
     for t in targets:
         t_abi = str(t.get("abi", host_abi))
-        if t_abi != host_abi:
+        if t_abi not in (host_abi, "any", ""):
             continue
         t_dev = str(t.get("device_type", "cpu")).lower()
         t_arch = str(t.get("arch", ""))
+        t_delegate = str(t.get("delegate", "")).lower()
         if want_type is not None and t_dev != want_type:
+            continue
+        if want_delegate is not None and t_delegate != want_delegate:
             continue
         if t_dev == "cuda":
             if not has_cuda:
@@ -1073,7 +1148,23 @@ def _select_target(
             if t_arch != cuda_arch:
                 continue
         score = int(t.get("priority", 50))
-        if t_dev == "cuda" and t_arch == cuda_arch:
+        if t_dev == "npu" or t_delegate:
+            probe = probe_play_delegate(
+                t_delegate or "intel_npu",
+                device_index=device_index if device_index >= 0 else 0,
+            )
+            if not probe["available"]:
+                continue
+            probed_arch = str(probe.get("arch", ""))
+            if (
+                t_arch
+                and t_arch not in ("any", t_delegate)
+                and probed_arch
+                and t_arch != probed_arch
+            ):
+                continue
+            score += 60 if (t_arch and t_arch == probed_arch) else 40
+        elif t_dev == "cuda" and t_arch == cuda_arch:
             score += 100
         elif t_dev == "cpu" and t_arch == (platform.machine().lower() or "x86_64"):
             score += 20
@@ -1292,14 +1383,20 @@ class PlayRunner:
             if spec is not None
             else 0
         )
-        return {
+        delegate_name = getattr(self._native, "delegate_name", "")
+        device_type = (
+            "npu"
+            if (self.execution_mode == "delegate" and self.target_id.startswith("npu:"))
+            else str(self.device.type)
+        )
+        meta = {
             "format": self.manifest.format,
             "version": str(self.manifest.version),
             "model_name": self.model_name,
             "execution_mode": self.execution_mode,
             "target_id": self.target_id,
             "device": str(self.device),
-            "device_type": str(self.device.type),
+            "device_type": device_type,
             "num_triton_kernels": str(triton_kernels),
             "blob_count": str(self.manifest.blob_count),
             "dedup_saved_bytes": str(self.manifest.dedup_saved_bytes),
@@ -1307,8 +1404,13 @@ class PlayRunner:
             if (self._native is not None and getattr(self._native, "_zero_copy_external_mmap", False))
             else "false",
         }
+        if delegate_name:
+            meta["delegate"] = str(delegate_name)
+        return meta
 
     def close(self) -> None:
+        if self._native is not None and hasattr(self._native, "close"):
+            self._native.close()
         self._native = None
         self._ep = None
         if self._reader is not None:
@@ -1382,11 +1484,11 @@ def load_play(
                 raw.decode("utf-8") if emeta.get("is_text", True) else raw
             )
 
-        # Parse explicit "cuda:1" device selector if given
+        # Parse explicit "cuda:1" / "npu:0" device selector if given
         resolved_dev_index = int(device_index)
         if isinstance(device, str) and ":" in device:
             dev_prefix, idx_str = device.split(":", 1)
-            if dev_prefix.lower() == "cuda" and idx_str.isdigit():
+            if dev_prefix.lower() in ("cuda", "npu", "intel_npu", "intel-npu") and idx_str.isdigit():
                 resolved_dev_index = int(idx_str)
 
         chosen = _select_target(
@@ -1394,6 +1496,43 @@ def load_play(
             device=device,
             device_index=resolved_dev_index,
         )
+        if chosen is not None and chosen.get("delegate"):
+            single_output = bool(chosen.get("single_output", True))
+            if "single_output" not in chosen and chosen.get("metadata_blob"):
+                try:
+                    tmeta = json.loads(
+                        reader.blob_bytes(
+                            str(chosen["metadata_blob"]), verify=verify
+                        ).decode("utf-8")
+                    )
+                    single_output = bool(tmeta.get("single_output", True))
+                except Exception:
+                    single_output = True
+            raw_bytes: bytes | None = None
+            file_path: str | None = reader.path
+            if file_path is None:
+                mm_buf, _ = reader.open_mmap_buffer()
+                raw_bytes = bytes(mm_buf)
+            reader.close()
+            delegate_runner = CPlayDelegateRunner(
+                path=file_path,
+                raw_bytes=raw_bytes,
+                model_name=model_name,
+                device_index=max(0, resolved_dev_index),
+                verify_crc32=verify,
+                single_output=single_output,
+                delegate_name=str(chosen["delegate"]),
+            )
+            return PlayRunner(
+                model_name=model_name,
+                manifest=manifest,
+                execution_mode="delegate",
+                target_id=str(chosen["id"]),
+                device=delegate_runner.device,
+                native_module=delegate_runner,
+                extra_files=extra_files,
+            )
+
         if chosen is not None:
             from ...compiler.backends.stax.aot_package import AOTIModule
 

@@ -11,6 +11,7 @@ import argparse
 import json
 import sys
 
+from ._npu_delegate import probe_play_delegate
 from ._verify import verify_play_archive
 
 CLI_SCHEMA = "tensorplay.cli/v1"
@@ -21,7 +22,28 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_ver = sub.add_parser("verify", help="Verify header, CRC32, SHA-256 blobs, and ABI contract")
     p_ver.add_argument("path", help="Path to .play archive")
+    p_probe = sub.add_parser("probe", help="Probe available C11 .play hardware delegates")
+    p_probe.add_argument("--delegate", default="intel_npu", help="Delegate name to probe")
+    p_probe.add_argument("--device-index", type=int, default=0, help="Accelerator device index")
     args = parser.parse_args(argv)
+
+    if args.cmd == "probe":
+        res = probe_play_delegate(args.delegate, device_index=args.device_index)
+        print(
+            json.dumps(
+                {
+                    "schema": CLI_SCHEMA,
+                    "command": "play.probe",
+                    "ok": True,
+                    "exit_code": 0,
+                    "result": res,
+                },
+                indent=2,
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+        )
+        return 0
 
     if args.cmd == "verify":
         res = verify_play_archive(args.path)

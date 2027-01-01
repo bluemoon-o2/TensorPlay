@@ -21,6 +21,12 @@ from ._container import (
     PlayWriter,
     is_play_file,
 )
+from ._npu_delegate import (
+    CPlayDelegateRunner,
+    compile_intel_npu_delegate,
+    probe_intel_npu,
+    probe_play_delegate,
+)
 from ._verify import (
     MULTI_BUCKET_SCHEMA,
     VERIFY_SCHEMA,
@@ -38,6 +44,7 @@ from .constants import (
 )
 
 __all__ = [
+    "CPlayDelegateRunner",
     "DEFAULT_MODEL_NAME",
     "MULTI_BUCKET_SCHEMA",
     "PLAY_EXTENSION",
@@ -53,11 +60,14 @@ __all__ = [
     "PlayWriter",
     "VERIFY_SCHEMA",
     "WeightType",
+    "compile_intel_npu_delegate",
     "compile_play",
     "inspect_play",
     "is_play_file",
     "load_play",
     "load_play_programs",
+    "probe_intel_npu",
+    "probe_play_delegate",
     "save_multi_bucket_play",
     "save_play",
     "verify_play_archive",

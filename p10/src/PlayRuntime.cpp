@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -509,6 +510,651 @@ CudaDynApi& cuda_dyn() {
     return api;
 }
 
+// ---------------------------------------------------------------------------
+// Dynamic Level Zero + ZE_extension_graph loader for Intel NPU delegate
+// (zero compile-time header dependency and zero link-time dependency)
+// ---------------------------------------------------------------------------
+
+namespace intel_npu_ze {
+
+using ze_result_t = uint32_t;
+using ze_driver_handle_t = void*;
+using ze_device_handle_t = void*;
+using ze_context_handle_t = void*;
+using ze_command_queue_handle_t = void*;
+using ze_command_list_handle_t = void*;
+using ze_event_handle_t = void*;
+using ze_fence_handle_t = void*;
+using ze_graph_handle_t = void*;
+
+constexpr ze_result_t kZeSuccess = 0u;
+constexpr uint32_t kZeInitFlagVpuOnly = 0x2u;
+constexpr uint32_t kZeDeviceTypeVpu = 5u;
+constexpr uint32_t kZeStypeDeviceProperties = 0x3u;
+constexpr uint32_t kZeStypeContextDesc = 0xDu;
+constexpr uint32_t kZeStypeCommandQueueDesc = 0xEu;
+constexpr uint32_t kZeStypeCommandListDesc = 0xFu;
+constexpr uint32_t kZeStypeHostMemAllocDesc = 0x16u;
+
+constexpr uint32_t kZeGraphFormatNative = 0x1u;
+constexpr uint32_t kZeStypeGraphDesc = 0x2u;
+constexpr uint32_t kZeStypeGraphProperties = 0x3u;
+constexpr uint32_t kZeStypeGraphArgProperties = 0x4u;
+constexpr uint32_t kZeGraphArgInput = 0u;
+constexpr uint32_t kZeGraphArgOutput = 1u;
+
+struct ZeDeviceProperties {
+    uint32_t stype;
+    uint32_t pad0;
+    void* pNext;
+    uint32_t type;
+    uint32_t vendorId;
+    uint32_t deviceId;
+    uint8_t mid[84];
+    char name[256];
+};
+static_assert(sizeof(ZeDeviceProperties) == 368, "ZeDeviceProperties ABI size mismatch");
+static_assert(offsetof(ZeDeviceProperties, type) == 16, "ZeDeviceProperties.type offset");
+static_assert(offsetof(ZeDeviceProperties, vendorId) == 20, "ZeDeviceProperties.vendorId offset");
+static_assert(offsetof(ZeDeviceProperties, deviceId) == 24, "ZeDeviceProperties.deviceId offset");
+static_assert(offsetof(ZeDeviceProperties, name) == 112, "ZeDeviceProperties.name offset");
+
+struct ZeContextDesc {
+    uint32_t stype;
+    const void* pNext;
+    uint32_t flags;
+};
+static_assert(sizeof(ZeContextDesc) == 24, "ZeContextDesc ABI size mismatch");
+
+struct ZeHostMemAllocDesc {
+    uint32_t stype;
+    const void* pNext;
+    uint32_t flags;
+};
+static_assert(sizeof(ZeHostMemAllocDesc) == 24, "ZeHostMemAllocDesc ABI size mismatch");
+
+struct ZeCommandQueueDesc {
+    uint32_t stype;
+    const void* pNext;
+    uint32_t ordinal;
+    uint32_t index;
+    uint32_t flags;
+    uint32_t mode;
+    uint32_t priority;
+};
+static_assert(sizeof(ZeCommandQueueDesc) == 40, "ZeCommandQueueDesc ABI size mismatch");
+
+struct ZeCommandListDesc {
+    uint32_t stype;
+    const void* pNext;
+    uint32_t commandQueueGroupOrdinal;
+    uint32_t flags;
+};
+static_assert(sizeof(ZeCommandListDesc) == 24, "ZeCommandListDesc ABI size mismatch");
+
+struct ZeGraphDesc {
+    uint32_t stype;
+    void* pNext;
+    uint32_t format;
+    size_t inputSize;
+    const uint8_t* pInput;
+    const char* pBuildFlags;
+};
+
+struct ZeGraphProps {
+    uint32_t stype;
+    void* pNext;
+    uint32_t numGraphArgs;
+};
+
+struct ZeGraphArgProps {
+    uint32_t stype;
+    void* pNext;
+    char name[256];
+    uint32_t type;
+    uint32_t dims[5];
+    uint32_t networkPrecision;
+    uint32_t networkLayout;
+    uint32_t devicePrecision;
+    uint32_t deviceLayout;
+};
+
+struct ZeGraphDdiV1 {
+    ze_result_t (*pfnCreate)(ze_context_handle_t, ze_device_handle_t, const ZeGraphDesc*, ze_graph_handle_t*);
+    ze_result_t (*pfnDestroy)(ze_graph_handle_t);
+    ze_result_t (*pfnGetProperties)(ze_graph_handle_t, ZeGraphProps*);
+    ze_result_t (*pfnGetArgumentProperties)(ze_graph_handle_t, uint32_t, ZeGraphArgProps*);
+    ze_result_t (*pfnSetArgumentValue)(ze_graph_handle_t, uint32_t, const void*);
+    ze_result_t (*pfnAppendGraphInitialize)(ze_command_list_handle_t, ze_graph_handle_t, ze_event_handle_t, uint32_t, ze_event_handle_t*);
+    ze_result_t (*pfnAppendGraphExecute)(ze_command_list_handle_t, ze_graph_handle_t, void*, ze_event_handle_t, uint32_t, ze_event_handle_t*);
+    ze_result_t (*pfnGetNativeBinary)(ze_graph_handle_t, size_t*, uint8_t*);
+    ze_result_t (*pfnDeviceGetGraphProperties)(ze_device_handle_t, void*);
+};
+
+struct DiscoveredDevice {
+    ze_driver_handle_t driver = nullptr;
+    ze_device_handle_t device = nullptr;
+    ZeGraphDdiV1* graph_ddi = nullptr;
+    uint32_t device_id = 0;
+    std::string arch;
+    std::string name;
+};
+
+std::string npu_arch_from_pci_id(uint32_t device_id) {
+    switch (device_id) {
+        case 0x7d1du:  // Meteor Lake NPU (3720)
+        case 0xad1du:  // Arrow Lake NPU (3720)
+            return "npu3720";
+        case 0x643eu:  // Lunar Lake NPU (4000)
+            return "npu4000";
+        case 0xb03eu:  // Panther Lake NPU (5000)
+            return "npu5000";
+        default:
+            return "intel_npu";
+    }
+}
+
+size_t ze_precision_itemsize(uint32_t prec) {
+    switch (prec) {
+        case 0x01u:  // FP32
+        case 0x0Au:  // U32
+        case 0x05u:  // I32
+            return 4u;
+        case 0x02u:  // FP16
+        case 0x09u:  // BF16
+        case 0x03u:  // U16
+        case 0x06u:  // I16
+            return 2u;
+        case 0x0Fu:  // FP64
+        case 0x10u:  // U64
+        case 0x11u:  // I64
+            return 8u;
+        case 0x04u:  // U8
+        case 0x07u:  // I8
+        case 0x0Eu:  // BOOL
+        case 0x13u:  // FP8_E4M3
+        case 0x14u:  // FP8_E5M2
+            return 1u;
+        default:
+            return 0u;
+    }
+}
+
+struct IntelNpuDynApi {
+    using ZeInitFn = ze_result_t (*)(uint32_t);
+    using ZeDriverGetFn = ze_result_t (*)(uint32_t*, ze_driver_handle_t*);
+    using ZeDeviceGetFn = ze_result_t (*)(ze_driver_handle_t, uint32_t*, ze_device_handle_t*);
+    using ZeDeviceGetPropsFn = ze_result_t (*)(ze_device_handle_t, ZeDeviceProperties*);
+    using ZeDriverGetExtFn = ze_result_t (*)(ze_driver_handle_t, const char*, void**);
+    using ZeCtxCreateFn = ze_result_t (*)(ze_driver_handle_t, const ZeContextDesc*, ze_context_handle_t*);
+    using ZeCtxDestroyFn = ze_result_t (*)(ze_context_handle_t);
+    using ZeQCreateFn = ze_result_t (*)(ze_context_handle_t, ze_device_handle_t, const ZeCommandQueueDesc*, ze_command_queue_handle_t*);
+    using ZeQDestroyFn = ze_result_t (*)(ze_command_queue_handle_t);
+    using ZeQExecFn = ze_result_t (*)(ze_command_queue_handle_t, uint32_t, ze_command_list_handle_t*, ze_fence_handle_t);
+    using ZeQSyncFn = ze_result_t (*)(ze_command_queue_handle_t, uint64_t);
+    using ZeCLCreateFn = ze_result_t (*)(ze_context_handle_t, ze_device_handle_t, const ZeCommandListDesc*, ze_command_list_handle_t*);
+    using ZeCLDestroyFn = ze_result_t (*)(ze_command_list_handle_t);
+    using ZeCLCloseFn = ze_result_t (*)(ze_command_list_handle_t);
+    using ZeCLResetFn = ze_result_t (*)(ze_command_list_handle_t);
+    using ZeMemAllocHostFn = ze_result_t (*)(ze_context_handle_t, const ZeHostMemAllocDesc*, size_t, size_t, void**);
+    using ZeMemFreeFn = ze_result_t (*)(ze_context_handle_t, void*);
+
+    ZeInitFn zeInit = nullptr;
+    ZeDriverGetFn zeDriverGet = nullptr;
+    ZeDeviceGetFn zeDeviceGet = nullptr;
+    ZeDeviceGetPropsFn zeDeviceGetProperties = nullptr;
+    ZeDriverGetExtFn zeDriverGetExtensionFunctionAddress = nullptr;
+    ZeCtxCreateFn zeContextCreate = nullptr;
+    ZeCtxDestroyFn zeContextDestroy = nullptr;
+    ZeQCreateFn zeCommandQueueCreate = nullptr;
+    ZeQDestroyFn zeCommandQueueDestroy = nullptr;
+    ZeQExecFn zeCommandQueueExecuteCommandLists = nullptr;
+    ZeQSyncFn zeCommandQueueSynchronize = nullptr;
+    ZeCLCreateFn zeCommandListCreate = nullptr;
+    ZeCLDestroyFn zeCommandListDestroy = nullptr;
+    ZeCLCloseFn zeCommandListClose = nullptr;
+    ZeCLResetFn zeCommandListReset = nullptr;
+    ZeMemAllocHostFn zeMemAllocHost = nullptr;
+    ZeMemFreeFn zeMemFree = nullptr;
+
+    std::vector<DiscoveredDevice> devices;
+    std::once_flag init_flag;
+
+    static void* resolve_sym(void* handle, const char* name) {
+#ifdef _WIN32
+        if (!handle) return nullptr;
+        return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(handle), name));
+#else
+        if (!handle) return nullptr;
+        return dlsym(handle, name);
+#endif
+    }
+
+    void init() {
+        std::call_once(init_flag, [this]() {
+#ifdef _WIN32
+            void* lib = static_cast<void*>(LoadLibraryA("ze_loader.dll"));
+#else
+            void* lib = dlopen("libze_loader.so.1", RTLD_LAZY | RTLD_LOCAL);
+            if (!lib) lib = dlopen("libze_loader.so", RTLD_LAZY | RTLD_LOCAL);
+#endif
+            if (!lib) return;
+
+            zeInit = reinterpret_cast<ZeInitFn>(resolve_sym(lib, "zeInit"));
+            zeDriverGet = reinterpret_cast<ZeDriverGetFn>(resolve_sym(lib, "zeDriverGet"));
+            zeDeviceGet = reinterpret_cast<ZeDeviceGetFn>(resolve_sym(lib, "zeDeviceGet"));
+            zeDeviceGetProperties = reinterpret_cast<ZeDeviceGetPropsFn>(resolve_sym(lib, "zeDeviceGetProperties"));
+            zeDriverGetExtensionFunctionAddress = reinterpret_cast<ZeDriverGetExtFn>(
+                resolve_sym(lib, "zeDriverGetExtensionFunctionAddress"));
+            zeContextCreate = reinterpret_cast<ZeCtxCreateFn>(resolve_sym(lib, "zeContextCreate"));
+            zeContextDestroy = reinterpret_cast<ZeCtxDestroyFn>(resolve_sym(lib, "zeContextDestroy"));
+            zeCommandQueueCreate = reinterpret_cast<ZeQCreateFn>(resolve_sym(lib, "zeCommandQueueCreate"));
+            zeCommandQueueDestroy = reinterpret_cast<ZeQDestroyFn>(resolve_sym(lib, "zeCommandQueueDestroy"));
+            zeCommandQueueExecuteCommandLists = reinterpret_cast<ZeQExecFn>(
+                resolve_sym(lib, "zeCommandQueueExecuteCommandLists"));
+            zeCommandQueueSynchronize = reinterpret_cast<ZeQSyncFn>(resolve_sym(lib, "zeCommandQueueSynchronize"));
+            zeCommandListCreate = reinterpret_cast<ZeCLCreateFn>(resolve_sym(lib, "zeCommandListCreate"));
+            zeCommandListDestroy = reinterpret_cast<ZeCLDestroyFn>(resolve_sym(lib, "zeCommandListDestroy"));
+            zeCommandListClose = reinterpret_cast<ZeCLCloseFn>(resolve_sym(lib, "zeCommandListClose"));
+            zeCommandListReset = reinterpret_cast<ZeCLResetFn>(resolve_sym(lib, "zeCommandListReset"));
+            zeMemAllocHost = reinterpret_cast<ZeMemAllocHostFn>(resolve_sym(lib, "zeMemAllocHost"));
+            zeMemFree = reinterpret_cast<ZeMemFreeFn>(resolve_sym(lib, "zeMemFree"));
+
+            if (!zeInit || !zeDriverGet || !zeDeviceGet || !zeDeviceGetProperties ||
+                !zeDriverGetExtensionFunctionAddress || !zeContextCreate || !zeContextDestroy ||
+                !zeCommandQueueCreate || !zeCommandQueueDestroy || !zeCommandQueueExecuteCommandLists ||
+                !zeCommandQueueSynchronize || !zeCommandListCreate || !zeCommandListDestroy ||
+                !zeCommandListClose || !zeCommandListReset || !zeMemAllocHost || !zeMemFree) {
+                return;
+            }
+
+            ze_result_t rc = zeInit(kZeInitFlagVpuOnly);
+            if (rc != kZeSuccess) {
+                rc = zeInit(0);
+            }
+            if (rc != kZeSuccess) return;
+
+            uint32_t ndrv = 0;
+            if (zeDriverGet(&ndrv, nullptr) != kZeSuccess || ndrv == 0) return;
+            std::vector<ze_driver_handle_t> drvs(ndrv, nullptr);
+            if (zeDriverGet(&ndrv, drvs.data()) != kZeSuccess) return;
+
+            for (auto drv : drvs) {
+                uint32_t ndev = 0;
+                if (zeDeviceGet(drv, &ndev, nullptr) != kZeSuccess || ndev == 0) continue;
+                std::vector<ze_device_handle_t> devs(ndev, nullptr);
+                if (zeDeviceGet(drv, &ndev, devs.data()) != kZeSuccess) continue;
+
+                ZeGraphDdiV1* gddi = nullptr;
+                for (const char* ext_name : {"ZE_extension_graph", "ZE_extension_graph_1_5", "ZE_extension_graph_1_2"}) {
+                    if (zeDriverGetExtensionFunctionAddress(drv, ext_name, reinterpret_cast<void**>(&gddi)) == kZeSuccess &&
+                        gddi && gddi->pfnCreate && gddi->pfnDestroy && gddi->pfnGetProperties &&
+                        gddi->pfnGetArgumentProperties && gddi->pfnSetArgumentValue &&
+                        gddi->pfnAppendGraphInitialize && gddi->pfnAppendGraphExecute) {
+                        break;
+                    }
+                    gddi = nullptr;
+                }
+                if (!gddi) continue;
+
+                for (auto dev : devs) {
+                    ZeDeviceProperties props{};
+                    props.stype = kZeStypeDeviceProperties;
+                    if (zeDeviceGetProperties(dev, &props) != kZeSuccess) continue;
+                    if (props.type == kZeDeviceTypeVpu) {
+                        DiscoveredDevice dd;
+                        dd.driver = drv;
+                        dd.device = dev;
+                        dd.graph_ddi = gddi;
+                        dd.device_id = props.deviceId;
+                        dd.arch = npu_arch_from_pci_id(props.deviceId);
+                        props.name[sizeof(props.name) - 1] = '\0';
+                        dd.name = props.name;
+                        devices.push_back(std::move(dd));
+                    }
+                }
+            }
+        });
+    }
+};
+
+IntelNpuDynApi& npu_dyn() {
+    static IntelNpuDynApi api;
+    return api;
+}
+
+void write_err(char* buf, size_t cap, const std::string& msg) {
+    if (!buf || cap == 0) return;
+    const size_t n = std::min(msg.size(), cap - 1);
+    std::memcpy(buf, msg.data(), n);
+    buf[n] = '\0';
+}
+
+struct IntelNpuInstance {
+    IntelNpuDynApi* api = nullptr;
+    ZeGraphDdiV1* gddi = nullptr;
+    ze_context_handle_t ctx = nullptr;
+    ze_command_queue_handle_t queue = nullptr;
+    ze_command_list_handle_t exec_cl = nullptr;
+    ze_graph_handle_t graph = nullptr;
+    std::vector<void*> in_dma_bufs;
+    std::vector<size_t> in_copy_bytes;
+    std::vector<void*> out_dma_bufs;
+    std::vector<size_t> out_copy_bytes;
+
+    ~IntelNpuInstance() {
+        if (!api) return;
+        for (void* p : in_dma_bufs) {
+            if (p && ctx) api->zeMemFree(ctx, p);
+        }
+        for (void* p : out_dma_bufs) {
+            if (p && ctx) api->zeMemFree(ctx, p);
+        }
+        if (exec_cl) api->zeCommandListDestroy(exec_cl);
+        if (queue) api->zeCommandQueueDestroy(queue);
+        if (graph && gddi) gddi->pfnDestroy(graph);
+        if (ctx) api->zeContextDestroy(ctx);
+    }
+};
+
+int intel_npu_probe(int32_t device_index, char* out_arch, size_t out_arch_cap) {
+    auto& api = npu_dyn();
+    api.init();
+    const int32_t idx = device_index >= 0 ? device_index : 0;
+    if (static_cast<size_t>(idx) >= api.devices.size()) {
+        return 0;
+    }
+    if (out_arch && out_arch_cap > 0) {
+        const std::string& arch = api.devices[static_cast<size_t>(idx)].arch;
+        const size_t n = std::min(arch.size(), out_arch_cap - 1);
+        std::memcpy(out_arch, arch.data(), n);
+        out_arch[n] = '\0';
+    }
+    return 1;
+}
+
+TP_PlayStatus intel_npu_create(
+    const TP_PlayDelegateSpec* spec,
+    void** out_instance,
+    char* err_buf,
+    size_t err_buf_cap) {
+    if (!spec || !out_instance || !spec->blob_data || spec->blob_size == 0) {
+        write_err(err_buf, err_buf_cap, "intel_npu delegate requires non-empty blob_data");
+        return TP_PLAY_ERR_INVALID_ARG;
+    }
+    auto& api = npu_dyn();
+    api.init();
+    const int32_t idx = spec->device_index >= 0 ? spec->device_index : 0;
+    if (static_cast<size_t>(idx) >= api.devices.size()) {
+        write_err(err_buf, err_buf_cap, "Intel NPU Level Zero device not available");
+        return TP_PLAY_ERR_NO_TARGET;
+    }
+    const auto& dev = api.devices[static_cast<size_t>(idx)];
+    auto inst = std::make_unique<IntelNpuInstance>();
+    inst->api = &api;
+    inst->gddi = dev.graph_ddi;
+
+    ZeContextDesc cdesc{kZeStypeContextDesc, nullptr, 0};
+    ze_result_t rc = api.zeContextCreate(dev.driver, &cdesc, &inst->ctx);
+    if (rc != kZeSuccess || !inst->ctx) {
+        write_err(err_buf, err_buf_cap, "zeContextCreate failed: " + std::to_string(rc));
+        return TP_PLAY_ERR_RUNTIME;
+    }
+
+    ZeGraphDesc gdesc{};
+    gdesc.stype = kZeStypeGraphDesc;
+    gdesc.pNext = nullptr;
+    gdesc.format = kZeGraphFormatNative;
+    gdesc.inputSize = spec->blob_size;
+    gdesc.pInput = static_cast<const uint8_t*>(spec->blob_data);
+    gdesc.pBuildFlags = nullptr;
+
+    rc = inst->gddi->pfnCreate(inst->ctx, dev.device, &gdesc, &inst->graph);
+    if (rc != kZeSuccess || !inst->graph) {
+        write_err(err_buf, err_buf_cap, "zeGraphCreate(NATIVE) failed: " + std::to_string(rc));
+        return TP_PLAY_ERR_RUNTIME;
+    }
+
+    ZeGraphProps gprops{kZeStypeGraphProperties, nullptr, 0};
+    rc = inst->gddi->pfnGetProperties(inst->graph, &gprops);
+    if (rc != kZeSuccess) {
+        write_err(err_buf, err_buf_cap, "zeGraphGetProperties failed: " + std::to_string(rc));
+        return TP_PLAY_ERR_RUNTIME;
+    }
+
+    std::vector<uint32_t> in_arg_indices;
+    std::vector<size_t> in_arg_nbytes;
+    std::vector<uint32_t> out_arg_indices;
+    std::vector<size_t> out_arg_nbytes;
+    for (uint32_t i = 0; i < gprops.numGraphArgs; ++i) {
+        ZeGraphArgProps ap{};
+        ap.stype = kZeStypeGraphArgProperties;
+        rc = inst->gddi->pfnGetArgumentProperties(inst->graph, i, &ap);
+        if (rc != kZeSuccess) {
+            write_err(err_buf, err_buf_cap, "zeGraphGetArgumentProperties failed");
+            return TP_PLAY_ERR_RUNTIME;
+        }
+        size_t numel = 1;
+        for (int d = 0; d < 5; ++d) {
+            if (ap.dims[d] > 0) numel *= static_cast<size_t>(ap.dims[d]);
+        }
+        const size_t itemsize = ze_precision_itemsize(ap.devicePrecision);
+        const size_t arg_bytes = itemsize > 0 ? (numel * itemsize) : 0u;
+        if (ap.type == kZeGraphArgInput) {
+            in_arg_indices.push_back(i);
+            in_arg_nbytes.push_back(arg_bytes);
+        } else if (ap.type == kZeGraphArgOutput) {
+            out_arg_indices.push_back(i);
+            out_arg_nbytes.push_back(arg_bytes);
+        }
+    }
+
+    if (static_cast<int32_t>(in_arg_indices.size()) != spec->num_inputs ||
+        static_cast<int32_t>(out_arg_indices.size()) != spec->num_outputs) {
+        write_err(
+            err_buf,
+            err_buf_cap,
+            "Intel NPU graph I/O count mismatch: blob has " +
+                std::to_string(in_arg_indices.size()) + " inputs / " +
+                std::to_string(out_arg_indices.size()) + " outputs, manifest declares " +
+                std::to_string(spec->num_inputs) + " / " + std::to_string(spec->num_outputs));
+        return TP_PLAY_ERR_FORMAT;
+    }
+
+    ZeHostMemAllocDesc hdesc{kZeStypeHostMemAllocDesc, nullptr, 0};
+    inst->in_dma_bufs.reserve(in_arg_indices.size());
+    inst->in_copy_bytes.reserve(in_arg_indices.size());
+    for (size_t i = 0; i < in_arg_indices.size(); ++i) {
+        const size_t slot_nb = (spec->inputs && spec->inputs[i].nbytes > 0)
+            ? static_cast<size_t>(spec->inputs[i].nbytes)
+            : in_arg_nbytes[i];
+        const size_t alloc_nb = std::max<size_t>(64u, std::max(slot_nb, in_arg_nbytes[i]));
+        void* ptr = nullptr;
+        rc = api.zeMemAllocHost(inst->ctx, &hdesc, alloc_nb, 64u, &ptr);
+        if (rc != kZeSuccess || !ptr) {
+            write_err(err_buf, err_buf_cap, "zeMemAllocHost failed for NPU input buffer");
+            return TP_PLAY_ERR_OOM;
+        }
+        std::memset(ptr, 0, alloc_nb);
+        inst->in_dma_bufs.push_back(ptr);
+        inst->in_copy_bytes.push_back(slot_nb);
+    }
+
+    inst->out_dma_bufs.reserve(out_arg_indices.size());
+    inst->out_copy_bytes.reserve(out_arg_indices.size());
+    for (size_t i = 0; i < out_arg_indices.size(); ++i) {
+        const size_t slot_nb = (spec->outputs && spec->outputs[i].nbytes > 0)
+            ? static_cast<size_t>(spec->outputs[i].nbytes)
+            : out_arg_nbytes[i];
+        const size_t alloc_nb = std::max<size_t>(64u, std::max(slot_nb, out_arg_nbytes[i]));
+        void* ptr = nullptr;
+        rc = api.zeMemAllocHost(inst->ctx, &hdesc, alloc_nb, 64u, &ptr);
+        if (rc != kZeSuccess || !ptr) {
+            write_err(err_buf, err_buf_cap, "zeMemAllocHost failed for NPU output buffer");
+            return TP_PLAY_ERR_OOM;
+        }
+        std::memset(ptr, 0, alloc_nb);
+        inst->out_dma_bufs.push_back(ptr);
+        inst->out_copy_bytes.push_back(slot_nb);
+    }
+
+    ZeCommandQueueDesc qdesc{kZeStypeCommandQueueDesc, nullptr, 0, 0, 0, 0, 0};
+    rc = api.zeCommandQueueCreate(inst->ctx, dev.device, &qdesc, &inst->queue);
+    if (rc != kZeSuccess || !inst->queue) {
+        write_err(err_buf, err_buf_cap, "zeCommandQueueCreate failed");
+        return TP_PLAY_ERR_RUNTIME;
+    }
+
+    ZeCommandListDesc cldesc{kZeStypeCommandListDesc, nullptr, 0, 0};
+    rc = api.zeCommandListCreate(inst->ctx, dev.device, &cldesc, &inst->exec_cl);
+    if (rc != kZeSuccess || !inst->exec_cl) {
+        write_err(err_buf, err_buf_cap, "zeCommandListCreate failed");
+        return TP_PLAY_ERR_RUNTIME;
+    }
+
+    // One-time graph initialization on NPU device
+    rc = inst->gddi->pfnAppendGraphInitialize(inst->exec_cl, inst->graph, nullptr, 0, nullptr);
+    if (rc != kZeSuccess ||
+        api.zeCommandListClose(inst->exec_cl) != kZeSuccess ||
+        api.zeCommandQueueExecuteCommandLists(inst->queue, 1, &inst->exec_cl, nullptr) != kZeSuccess ||
+        api.zeCommandQueueSynchronize(inst->queue, UINT64_MAX) != kZeSuccess) {
+        write_err(err_buf, err_buf_cap, "Intel NPU graph initialization failed");
+        return TP_PLAY_ERR_RUNTIME;
+    }
+
+    // Pre-bind persistent DMA host buffers and record reusable execute command list
+    if (api.zeCommandListReset(inst->exec_cl) != kZeSuccess) {
+        write_err(err_buf, err_buf_cap, "zeCommandListReset failed");
+        return TP_PLAY_ERR_RUNTIME;
+    }
+    for (size_t i = 0; i < in_arg_indices.size(); ++i) {
+        rc = inst->gddi->pfnSetArgumentValue(inst->graph, in_arg_indices[i], inst->in_dma_bufs[i]);
+        if (rc != kZeSuccess) {
+            write_err(err_buf, err_buf_cap, "zeGraphSetArgumentValue failed for input");
+            return TP_PLAY_ERR_RUNTIME;
+        }
+    }
+    for (size_t i = 0; i < out_arg_indices.size(); ++i) {
+        rc = inst->gddi->pfnSetArgumentValue(inst->graph, out_arg_indices[i], inst->out_dma_bufs[i]);
+        if (rc != kZeSuccess) {
+            write_err(err_buf, err_buf_cap, "zeGraphSetArgumentValue failed for output");
+            return TP_PLAY_ERR_RUNTIME;
+        }
+    }
+    rc = inst->gddi->pfnAppendGraphExecute(inst->exec_cl, inst->graph, nullptr, nullptr, 0, nullptr);
+    if (rc != kZeSuccess || api.zeCommandListClose(inst->exec_cl) != kZeSuccess) {
+        write_err(err_buf, err_buf_cap, "zeCommandListAppendGraphExecute failed");
+        return TP_PLAY_ERR_RUNTIME;
+    }
+
+    *out_instance = inst.release();
+    return TP_PLAY_OK;
+}
+
+TP_PlayStatus intel_npu_run(
+    void* instance,
+    const void* const* inputs,
+    int32_t num_inputs,
+    void* const* outputs,
+    int32_t num_outputs,
+    void* /*stream*/,
+    char* err_buf,
+    size_t err_buf_cap) {
+    auto* inst = static_cast<IntelNpuInstance*>(instance);
+    if (!inst || !inst->api) {
+        write_err(err_buf, err_buf_cap, "invalid intel_npu instance");
+        return TP_PLAY_ERR_INVALID_ARG;
+    }
+    if (static_cast<size_t>(num_inputs) != inst->in_dma_bufs.size() ||
+        static_cast<size_t>(num_outputs) != inst->out_dma_bufs.size()) {
+        write_err(err_buf, err_buf_cap, "intel_npu input/output count mismatch");
+        return TP_PLAY_ERR_INVALID_ARG;
+    }
+    for (size_t i = 0; i < inst->in_dma_bufs.size(); ++i) {
+        if (inst->in_copy_bytes[i] > 0) {
+            if (!inputs || !inputs[i]) {
+                write_err(err_buf, err_buf_cap, "null input buffer passed to intel_npu");
+                return TP_PLAY_ERR_INVALID_ARG;
+            }
+            std::memcpy(inst->in_dma_bufs[i], inputs[i], inst->in_copy_bytes[i]);
+        }
+    }
+    ze_result_t rc = inst->api->zeCommandQueueExecuteCommandLists(inst->queue, 1, &inst->exec_cl, nullptr);
+    if (rc != kZeSuccess) {
+        write_err(err_buf, err_buf_cap, "zeCommandQueueExecuteCommandLists failed: " + std::to_string(rc));
+        return TP_PLAY_ERR_RUNTIME;
+    }
+    rc = inst->api->zeCommandQueueSynchronize(inst->queue, UINT64_MAX);
+    if (rc != kZeSuccess) {
+        write_err(err_buf, err_buf_cap, "zeCommandQueueSynchronize failed: " + std::to_string(rc));
+        return TP_PLAY_ERR_RUNTIME;
+    }
+    for (size_t i = 0; i < inst->out_dma_bufs.size(); ++i) {
+        if (inst->out_copy_bytes[i] > 0) {
+            if (!outputs || !outputs[i]) {
+                write_err(err_buf, err_buf_cap, "null output buffer passed to intel_npu");
+                return TP_PLAY_ERR_INVALID_ARG;
+            }
+            std::memcpy(outputs[i], inst->out_dma_bufs[i], inst->out_copy_bytes[i]);
+        }
+    }
+    return TP_PLAY_OK;
+}
+
+void intel_npu_destroy(void* instance) {
+    delete static_cast<IntelNpuInstance*>(instance);
+}
+
+TP_PlayDelegateVTable make_intel_npu_vtable() {
+    TP_PlayDelegateVTable vt{};
+    vt.struct_size = sizeof(TP_PlayDelegateVTable);
+    vt.name = "intel_npu";
+    vt.probe = &intel_npu_probe;
+    vt.create = &intel_npu_create;
+    vt.run = &intel_npu_run;
+    vt.destroy = &intel_npu_destroy;
+    return vt;
+}
+
+}  // namespace intel_npu_ze
+
+// ---------------------------------------------------------------------------
+// Process-wide C11 hardware delegate registry (built-ins + external plugins)
+// ---------------------------------------------------------------------------
+
+struct RegisteredDelegate {
+    std::string name_storage;
+    TP_PlayDelegateVTable vtable{};
+};
+
+std::mutex& delegate_registry_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::map<std::string, RegisteredDelegate>& delegate_registry_map() {
+    static std::map<std::string, RegisteredDelegate> reg;
+    static std::once_flag init_builtins;
+    std::call_once(init_builtins, [&]() {
+        RegisteredDelegate entry;
+        entry.name_storage = "intel_npu";
+        entry.vtable = intel_npu_ze::make_intel_npu_vtable();
+        entry.vtable.name = entry.name_storage.c_str();
+        reg.emplace(entry.name_storage, std::move(entry));
+    });
+    return reg;
+}
+
+bool lookup_delegate(const std::string& name, TP_PlayDelegateVTable& out) {
+    if (name.empty()) return false;
+    std::lock_guard<std::mutex> lock(delegate_registry_mutex());
+    auto& reg = delegate_registry_map();
+    auto it = reg.find(name);
+    if (it == reg.end()) return false;
+    out = it->second.vtable;
+    return true;
+}
+
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -674,6 +1320,9 @@ struct TP_PlayHandle_ {
     SetConstantsFn set_constants_fn = nullptr;
     QueryOutputShapeFn query_output_shape_fn = nullptr;
 
+    TP_PlayDelegateVTable delegate_vtable{};
+    void* delegate_instance = nullptr;
+
     TP_PlayInfo info{};
     std::vector<TP_PlaySlotInfo> input_slots;
     std::vector<TP_PlaySlotInfo> output_slots;
@@ -684,6 +1333,10 @@ struct TP_PlayHandle_ {
     std::mutex run_mutex;
 
     ~TP_PlayHandle_() {
+        if (delegate_instance && delegate_vtable.destroy) {
+            delegate_vtable.destroy(delegate_instance);
+            delegate_instance = nullptr;
+        }
         if (!cuda_constant_allocs.empty()) {
             auto& api = cuda_dyn();
             api.init();
@@ -766,7 +1419,13 @@ TP_PlaySlotInfo parse_slot_info(const JsonValue& entry) {
     }
     if (const auto* dev = entry.get("device")) {
         const std::string& ds = dev->as_string();
-        slot.device = (ds.rfind("cuda", 0) == 0) ? 1 : 0;
+        if (ds.rfind("cuda", 0) == 0) {
+            slot.device = 1;
+        } else if (ds.rfind("npu", 0) == 0 || ds.rfind("intel_npu", 0) == 0) {
+            slot.device = 2;
+        } else {
+            slot.device = 0;
+        }
     }
     if (const auto* it = entry.get("itemsize")) {
         slot.itemsize = static_cast<int32_t>(it->as_int(0));
@@ -894,7 +1553,8 @@ TP_PlayStatus open_play_from_buffer(
     const std::string abi = host_abi_string();
     const std::string cpu_arch = host_cpu_arch();
     std::string cuda_arch;
-    const bool has_cuda = (cfg.device_preference != TP_PLAY_DEVICE_CPU) &&
+    const bool has_cuda = (cfg.device_preference != TP_PLAY_DEVICE_CPU &&
+                           cfg.device_preference != TP_PLAY_DEVICE_NPU) &&
                           cuda_dyn().query_cuda_arch(requested_dev_idx, cuda_arch);
 
     const JsonValue* best_target = nullptr;
@@ -902,7 +1562,10 @@ TP_PlayStatus open_play_from_buffer(
     for (const auto& t : *targets_arr) {
         if (!t.is_object()) continue;
         const auto* t_abi = t.get("abi");
-        if (t_abi && t_abi->as_string() != abi) continue;
+        if (t_abi && !t_abi->as_string().empty() &&
+            t_abi->as_string() != abi && t_abi->as_string() != "any") {
+            continue;
+        }
         const auto* t_dev_v = t.get("device_type");
         const std::string t_dev = t_dev_v ? t_dev_v->as_string("cpu") : "cpu";
         const auto* t_arch_v = t.get("arch");
@@ -910,12 +1573,29 @@ TP_PlayStatus open_play_from_buffer(
 
         if (cfg.device_preference == TP_PLAY_DEVICE_CPU && t_dev != "cpu") continue;
         if (cfg.device_preference == TP_PLAY_DEVICE_CUDA && t_dev != "cuda") continue;
+        if (cfg.device_preference == TP_PLAY_DEVICE_NPU && t_dev != "npu") continue;
         if (t_dev == "cuda") {
             if (!has_cuda || t_arch != cuda_arch) continue;
         }
         int score = static_cast<int>(t.get("priority") ? t.get("priority")->as_int(50) : 50);
-        if (t_dev == "cuda" && t_arch == cuda_arch) score += 100;
-        if (t_dev == "cpu" && t_arch == cpu_arch) score += 20;
+        if (t_dev == "npu" || (t.get("delegate") && !t.get("delegate")->as_string().empty())) {
+            const auto* del_v = t.get("delegate");
+            const std::string del_name = del_v ? del_v->as_string() : "";
+            TP_PlayDelegateVTable vt{};
+            if (!lookup_delegate(del_name, vt) || !vt.probe) continue;
+            char probed_arch[64] = {};
+            if (!vt.probe(requested_dev_idx, probed_arch, sizeof(probed_arch))) continue;
+            const std::string host_npu_arch(probed_arch);
+            if (!t_arch.empty() && t_arch != "any" && t_arch != del_name &&
+                !host_npu_arch.empty() && t_arch != host_npu_arch) {
+                continue;
+            }
+            score += (!t_arch.empty() && t_arch == host_npu_arch) ? 60 : 40;
+        } else if (t_dev == "cuda" && t_arch == cuda_arch) {
+            score += 100;
+        } else if (t_dev == "cpu" && t_arch == cpu_arch) {
+            score += 20;
+        }
         if (score > best_score) {
             best_score = score;
             best_target = &t;
@@ -925,19 +1605,30 @@ TP_PlayStatus open_play_from_buffer(
         return set_error(TP_PLAY_ERR_NO_TARGET, "no compatible native target in .play for this host/device");
     }
 
-    const bool is_cuda = best_target->get("device_type") &&
-                         best_target->get("device_type")->as_string() == "cuda";
+    const std::string best_dev_type = best_target->get("device_type")
+        ? best_target->get("device_type")->as_string("cpu")
+        : "cpu";
+    const bool is_cuda = (best_dev_type == "cuda");
+    const bool is_npu = (best_dev_type == "npu");
+    const std::string delegate_name = best_target->get("delegate")
+        ? best_target->get("delegate")->as_string()
+        : "";
     const bool is_external_weights = best_target->get("external_weights") &&
                                      best_target->get("external_weights")->as_bool(false);
 
     // Parse target metadata JSON (slot table, sizevars, constants offsets, triton kernel count)
     const auto* meta_digest_v = best_target->get("metadata_blob");
     const auto* so_digest_v = best_target->get("entry_so");
+    const auto* delegate_blob_v = best_target->get("delegate_blob");
     const auto* builtin_v = best_target->get("builtin_kernel");
     const std::string builtin_name =
         (builtin_v && builtin_v->is_string()) ? builtin_v->as_string() : std::string();
-    if (!meta_digest_v || (!so_digest_v && builtin_name.empty())) {
-        return set_error(TP_PLAY_ERR_FORMAT, "target missing metadata_blob or entry_so/builtin_kernel");
+    if (!meta_digest_v ||
+        (delegate_name.empty() && !so_digest_v && builtin_name.empty()) ||
+        (!delegate_name.empty() && (!delegate_blob_v || !delegate_blob_v->is_string() || delegate_blob_v->as_string().empty()))) {
+        return set_error(
+            TP_PLAY_ERR_FORMAT,
+            "target missing metadata_blob or entry_so/builtin_kernel/delegate_blob");
     }
 
     size_t meta_off = 0, meta_sz = 0;
@@ -958,6 +1649,74 @@ TP_PlayStatus open_play_from_buffer(
                 handle->sizevar_names.push_back(item.as_string());
             }
         }
+    }
+
+    // Hardware delegate target path (zero-copy mmap blob -> C11 delegate vtable)
+    if (!delegate_name.empty()) {
+        TP_PlayDelegateVTable vt{};
+        if (!lookup_delegate(delegate_name, vt) || !vt.create || !vt.run || !vt.destroy) {
+            return set_error(TP_PLAY_ERR_NO_TARGET, "delegate not registered: " + delegate_name);
+        }
+        size_t dblob_off = 0, dblob_sz = 0;
+        if (!lookup_blob_span(*blobs_obj, delegate_blob_v->as_string(), total_size, dblob_off, dblob_sz, span_err)) {
+            return set_error(TP_PLAY_ERR_FORMAT, span_err);
+        }
+        if (const auto* slots_v = target_meta.get("slots")) {
+            if (const auto* slots_arr = slots_v->as_array()) {
+                for (const auto& s : *slots_arr) {
+                    TP_PlaySlotInfo slot = parse_slot_info(s);
+                    if (slot.role == TP_PLAY_ROLE_INPUT) {
+                        handle->input_slots.push_back(slot);
+                    } else if (slot.role == TP_PLAY_ROLE_OUTPUT) {
+                        handle->output_slots.push_back(slot);
+                    }
+                }
+            }
+        }
+        const std::string target_id_str = best_target->get("id") ? best_target->get("id")->as_string() : "";
+        const std::string arch_str = best_target->get("arch") ? best_target->get("arch")->as_string() : "";
+        TP_PlayDelegateSpec dspec{};
+        dspec.struct_size = sizeof(TP_PlayDelegateSpec);
+        dspec.target_id = target_id_str.c_str();
+        dspec.arch = arch_str.c_str();
+        dspec.blob_data = base + dblob_off;
+        dspec.blob_size = dblob_sz;
+        dspec.inputs = handle->input_slots.empty() ? nullptr : handle->input_slots.data();
+        dspec.num_inputs = static_cast<int32_t>(handle->input_slots.size());
+        dspec.outputs = handle->output_slots.empty() ? nullptr : handle->output_slots.data();
+        dspec.num_outputs = static_cast<int32_t>(handle->output_slots.size());
+        dspec.device_index = requested_dev_idx;
+        dspec.metadata_json = reinterpret_cast<const char*>(base + meta_off);
+        dspec.metadata_json_size = meta_sz;
+
+        char err_buf[512] = {};
+        void* del_inst = nullptr;
+        const TP_PlayStatus rc = vt.create(&dspec, &del_inst, err_buf, sizeof(err_buf));
+        if (rc != TP_PLAY_OK || !del_inst) {
+            return set_error(
+                rc == TP_PLAY_OK ? TP_PLAY_ERR_RUNTIME : rc,
+                err_buf[0] != '\0' ? std::string(err_buf) : ("delegate create failed: " + delegate_name));
+        }
+        handle->delegate_vtable = vt;
+        handle->delegate_instance = del_inst;
+        handle->constants_bound = true;
+
+        handle->info.format_version = 1;
+        handle->info.flags = hdr.flags;
+        handle->info.page_alignment = hdr.page_alignment;
+        handle->info.total_file_size = hdr.total_file_size;
+        handle->info.device_type = is_npu ? 2 : (is_cuda ? 1 : 0);
+        handle->info.device_index = requested_dev_idx;
+        handle->info.zero_copy_mmap = is_mmap ? 1 : 0;
+        handle->info.num_inputs = static_cast<int32_t>(handle->input_slots.size());
+        handle->info.num_outputs = static_cast<int32_t>(handle->output_slots.size());
+        handle->info.num_constants = 0;
+        handle->info.num_triton_kernels = 0;
+        copy_str_field(handle->info.target_id, sizeof(handle->info.target_id), target_id_str);
+        copy_str_field(handle->info.model_name, sizeof(handle->info.model_name), chosen_model);
+
+        *out_handle = handle.release();
+        return TP_PLAY_OK;
     }
 
     int32_t num_triton = 0;
@@ -1423,6 +2182,25 @@ TP_PLAY_API TP_PlayStatus tp_play_run(
             "sizevars must be non-null for dynamic-shape models");
     }
     std::lock_guard<std::mutex> lock(handle->run_mutex);
+    if (handle->delegate_instance && handle->delegate_vtable.run) {
+        char err_buf[512] = {};
+        const TP_PlayStatus drc = handle->delegate_vtable.run(
+            handle->delegate_instance,
+            inputs,
+            handle->info.num_inputs,
+            outputs,
+            handle->info.num_outputs,
+            stream,
+            err_buf,
+            sizeof(err_buf));
+        if (drc != TP_PLAY_OK) {
+            return set_error(
+                drc,
+                err_buf[0] != '\0' ? std::string(err_buf) : "hardware delegate run failed");
+        }
+        clear_error();
+        return TP_PLAY_OK;
+    }
     if (handle->info.num_constants > 0 && !handle->constants_bound) {
         return set_error(
             TP_PLAY_ERR_RUNTIME,
@@ -1463,6 +2241,49 @@ TP_PLAY_API TP_PlayStatus tp_play_register_builtin_kernel(
     }
     std::lock_guard<std::mutex> lock(builtin_kernel_mutex());
     builtin_kernel_map()[std::string(name)] = BuiltinKernelEntry{set_constants, entry};
+    clear_error();
+    return TP_PLAY_OK;
+}
+
+TP_PLAY_API TP_PlayStatus tp_play_register_delegate(const TP_PlayDelegateVTable* vtable) {
+    if (!vtable || vtable->struct_size < sizeof(TP_PlayDelegateVTable) ||
+        !vtable->name || vtable->name[0] == '\0' ||
+        !vtable->probe || !vtable->create || !vtable->run || !vtable->destroy) {
+        return set_error(
+            TP_PLAY_ERR_INVALID_ARG,
+            "invalid TP_PlayDelegateVTable (struct_size, name, probe, create, run, destroy required)");
+    }
+    std::lock_guard<std::mutex> lock(delegate_registry_mutex());
+    auto& reg = delegate_registry_map();
+    RegisteredDelegate entry;
+    entry.name_storage = vtable->name;
+    entry.vtable = *vtable;
+    entry.vtable.name = entry.name_storage.c_str();
+    reg[entry.name_storage] = std::move(entry);
+    clear_error();
+    return TP_PLAY_OK;
+}
+
+TP_PLAY_API TP_PlayStatus tp_play_probe_delegate(
+    const char* name,
+    int32_t device_index,
+    int32_t* out_available,
+    char* out_arch,
+    size_t out_arch_cap) {
+    if (!name || name[0] == '\0' || !out_available) {
+        return set_error(TP_PLAY_ERR_INVALID_ARG, "name and out_available must be non-null");
+    }
+    *out_available = 0;
+    if (out_arch && out_arch_cap > 0) {
+        out_arch[0] = '\0';
+    }
+    TP_PlayDelegateVTable vt{};
+    if (!lookup_delegate(std::string(name), vt) || !vt.probe) {
+        clear_error();
+        return TP_PLAY_OK;
+    }
+    const int avail = vt.probe(device_index, out_arch, out_arch_cap);
+    *out_available = avail ? 1 : 0;
     clear_error();
     return TP_PLAY_OK;
 }

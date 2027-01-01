@@ -2,7 +2,7 @@
 #define TENSORPLAY_PLAY_C_API_H
 
 /*
- * TensorPlay .play Zero-Python Native Runtime C ABI (v1.1)
+ * TensorPlay .play Zero-Python Native Runtime C ABI (v1.3)
  *
  * Self-contained C11 interface for loading and executing .play universal
  * executable model binaries directly from C, C++, Rust, Go, or embedded
@@ -13,6 +13,9 @@
  *   - CPU weights are served via direct zero-copy OS mmap into the .play file.
  *   - CUDA targets automatically load embedded Triton .cubin binaries and
  *     stage weights onto the target device.
+ *   - NPU / edge delegate targets execute page-aligned precompiled blobs via
+ *     pluggable C11 hardware delegates (built-in Intel NPU Level Zero delegate,
+ *     plus out-of-tree QNN / CoreML / Ethos-U / AMD XDNA / RKNN delegates).
  *   - All functions return TP_PlayStatus and never throw across the C boundary.
  */
 
@@ -20,7 +23,7 @@
 #include <stdint.h>
 
 #define TP_PLAY_ABI_VERSION_MAJOR 1u
-#define TP_PLAY_ABI_VERSION_MINOR 2u
+#define TP_PLAY_ABI_VERSION_MINOR 3u
 
 #if defined(TP_STATIC_BUILD)
     #define TP_PLAY_API
@@ -56,7 +59,8 @@ enum {
 typedef enum TP_PlayDevicePreference {
     TP_PLAY_DEVICE_AUTO = 0,
     TP_PLAY_DEVICE_CPU = 1,
-    TP_PLAY_DEVICE_CUDA = 2
+    TP_PLAY_DEVICE_CUDA = 2,
+    TP_PLAY_DEVICE_NPU = 3
 } TP_PlayDevicePreference;
 
 typedef enum TP_PlaySlotRole {
@@ -82,7 +86,7 @@ typedef struct TP_PlaySlotInfo {
     char name[64];
     int32_t role;
     int32_t dtype;
-    int32_t device;             /* 0=cpu, 1=cuda */
+    int32_t device;             /* 0=cpu, 1=cuda, 2=npu */
     int32_t dim;
     int32_t itemsize;
     int64_t sizes[TP_PLAY_MAX_RANK];
@@ -95,14 +99,14 @@ typedef struct TP_PlayInfo {
     uint32_t flags;
     uint32_t page_alignment;
     uint64_t total_file_size;
-    int32_t device_type;        /* 0=cpu, 1=cuda */
+    int32_t device_type;        /* 0=cpu, 1=cuda, 2=npu */
     int32_t device_index;
-    int32_t zero_copy_mmap;     /* 1 when CPU weights point directly into .play mmap */
+    int32_t zero_copy_mmap;     /* 1 when weights or delegate blob point directly into .play mmap */
     int32_t num_inputs;
     int32_t num_outputs;
     int32_t num_constants;
     int32_t num_triton_kernels;
-    char target_id[64];         /* e.g. "cuda:sm86", "cpu:x86_64" */
+    char target_id[64];         /* e.g. "cuda:sm86", "npu:npu3720", "cpu:x86_64" */
     char model_name[64];
 } TP_PlayInfo;
 
@@ -176,6 +180,63 @@ TP_PLAY_API TP_PlayStatus tp_play_register_builtin_kernel(
     const char* name,
     TP_PlayBuiltinSetConstantsFn set_constants,
     TP_PlayBuiltinEntryFn entry);
+
+/*
+ * Pluggable Hardware Delegate ABI (v1.3)
+ *
+ * Allows .play archives to embed precompiled static-graph binaries for edge
+ * NPUs and accelerators (Intel NPU via Level Zero, Qualcomm QNN, Apple CoreML,
+ * ARM Ethos-U, AMD XDNA, Rockchip RKNN) with zero hard dependencies in libp10.
+ */
+typedef struct TP_PlayDelegateSpec {
+    uint32_t struct_size;           /* Must be sizeof(TP_PlayDelegateSpec) */
+    const char* target_id;          /* Target identifier from manifest */
+    const char* arch;               /* Architecture tag, e.g. "npu3720" */
+    const void* blob_data;          /* Direct pointer into .play mmap or memory image */
+    size_t blob_size;               /* Byte size of precompiled delegate blob */
+    const TP_PlaySlotInfo* inputs;  /* Input slot descriptors (length num_inputs) */
+    int32_t num_inputs;
+    const TP_PlaySlotInfo* outputs; /* Output slot descriptors (length num_outputs) */
+    int32_t num_outputs;
+    int32_t device_index;           /* Requested accelerator index (0 = default) */
+    const char* metadata_json;      /* Raw UTF-8 target metadata JSON (may be NULL) */
+    size_t metadata_json_size;
+} TP_PlayDelegateSpec;
+
+typedef struct TP_PlayDelegateVTable {
+    uint32_t struct_size;           /* Must be sizeof(TP_PlayDelegateVTable) */
+    const char* name;               /* Delegate name, e.g. "intel_npu", "qnn", "coreml" */
+    /* Return non-zero if device_index is usable on this host. If out_arch is
+     * non-NULL and out_arch_cap > 0, populate a NUL-terminated arch tag. */
+    int (*probe)(int32_t device_index, char* out_arch, size_t out_arch_cap);
+    /* Create an executable delegate instance from a precompiled binary blob. */
+    TP_PlayStatus (*create)(const TP_PlayDelegateSpec* spec,
+                            void** out_instance,
+                            char* err_buf,
+                            size_t err_buf_cap);
+    /* Execute one inference pass on caller-supplied host input/output buffers. */
+    TP_PlayStatus (*run)(void* instance,
+                         const void* const* inputs,
+                         int32_t num_inputs,
+                         void* const* outputs,
+                         int32_t num_outputs,
+                         void* stream,
+                         char* err_buf,
+                         size_t err_buf_cap);
+    /* Destroy the delegate instance and release hardware allocations. */
+    void (*destroy)(void* instance);
+} TP_PlayDelegateVTable;
+
+/* Register or replace a named hardware delegate in the process-wide table. */
+TP_PLAY_API TP_PlayStatus tp_play_register_delegate(const TP_PlayDelegateVTable* vtable);
+
+/* Probe whether a named delegate is registered and detects usable hardware on
+ * `device_index`. Sets `*out_available` to 1 if usable, 0 otherwise. */
+TP_PLAY_API TP_PlayStatus tp_play_probe_delegate(const char* name,
+                                                 int32_t device_index,
+                                                 int32_t* out_available,
+                                                 char* out_arch,
+                                                 size_t out_arch_cap);
 
 /* Release all resources, unload native shared object, unmap .play, and clean temp dir. */
 TP_PLAY_API void tp_play_close(TP_PlayHandle handle);

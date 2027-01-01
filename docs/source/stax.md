@@ -210,7 +210,8 @@ capabilities that require physical next-generation silicon or multi-node cluster
 | Non-CUDA `TargetSpec` routing via Layer 0 `tensorplay.ops.mega` | **Contract verified offline (CPU/mocked targets)** | Physical Ascend A2/A3, MUSA S4000, MLU590, GCU400 silicon benchmarks **deferred to hardware bring-up** |
 | Hopper SM90 / Blackwell SM100/SM120 CuTeDSL FA4 (2-CTA MMA / TMEM / TMA), native NVFP4/MXFP4 tensor cores, native SM89+ FP8 MMA | **Deferred (hardware-blocked on SM86)** | Provider contracts and template emitters are in place; physical silicon tuning awaits SM90/SM100 hardware |
 | Multi-GPU NVSHMEM in-kernel compute-communication overlap (SM-level persistent megakernels across ranks) | **Deferred (multi-GPU cluster-blocked)** | Single-GPU persistent cooperative decode is verified; multi-rank NVSHMEM overlap awaits NVLink/IB cluster bring-up |
-| Mobile NPU delegates (QNN / CoreML / Arm Ethos-U / NeuroPilot) for `.play v2` | **Deferred (edge hardware-blocked)** | CPU AVX2/NEON/RVV C++20 `.play v2` codegen is active; vendor mobile NPU delegates remain on the roadmap |
+| Intel AI PC NPU `.play v2` delegate (`intel-npu-3720` / `4000` / `5000`, C11 ABI v1.3 `TP_PlayDelegateVTable` + Level Zero `ZE_extension_graph`) | **Verified locally (Intel Core Ultra 7 265K Arrow Lake NPU `npu3720`)** | Zero-Python, zero-OpenVINO runtime via `libze_loader.so.1`; single `.play` fat archive spans CUDA + Intel NPU + CPU (`HeavyResStage` **5.37×** vs CPU, `FFNBlock` **2.44×** vs CPU) |
+| Mobile NPU delegates (QNN / CoreML / Arm Ethos-U / NeuroPilot) for `.play v2` | **Deferred (edge hardware-blocked)** | Generic C11 `tp_play_register_delegate` ABI v1.3 is live; vendor mobile NPU plugins remain on the roadmap |
 
 ### Verified Local Measurements (NVIDIA RTX 3090 SM86, BF16, Warm GPU)
 
