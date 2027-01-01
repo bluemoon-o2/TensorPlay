@@ -53,18 +53,24 @@ nightly builds) belongs to the nightly and publish pipelines.
   matrix in full every night while `main` stayed put. One attempt per commit;
   retry by hand with a dispatch.
 - `prepare` computes the `X.Y.0.dev<date>` base from `version.txt`. The
-  `version` input overrides it, and `build_number > 1` appends `.post<N>` so a
-  same-day republish ships under a distinct, higher version.
+  `version` input overrides it, and `build_number > 1` inserts `.post<N>`
+  before `.dev<date>` (`X.Y.0.post<N>.dev<date>`, per PEP 440) so a same-day
+  republish ships under a distinct, higher version.
 - `define-wheel-matrix` drops every lane whose wheel for the computed version
   is already on the `nightly` release, so a retry only builds the missing
   wheels; `cpu_platforms` / `cuda_variants` / `rocm_variants` / `dcu_variants`
   narrow the matrix further.
 - `cpu-build` / `cuda-build` / `rocm-build` / `dcu-build` build, test and
-  upload to the rolling `nightly` release.
+  upload to the rolling `nightly` release. Nightly wheels skip `.sigstore.json`
+  provenance sidecars to preserve the GitHub Release asset budget (stable and
+  RC releases keep them).
 
-The nightly index overwrites `whl/nightly/<variant>/` on `pypi-pages` and
-prunes older assets from the rolling release (prune aborts if no wheel of the
-new version made it). Only the latest published day is kept.
+`wheel-index.yml` runs `prune_superseded_wheels.py --keep-days 3` serially
+after `nightly`/`publish` runs (and daily at 04:23 UTC), retaining the newest
+3 distinct calendar days independently per `(variant, python/platform)` group
+(and only the highest same-day `.post<N>` build). It also dispatches
+`bluemoon-o2/tensorplay-index` to refresh `whl/nightly/<variant>/` whenever
+new wheels appear on non-draft releases.
 
 ```bash
 pip install --pre tensorplay --index-url https://download.tensorplay.cn/whl/nightly/cu132/ --extra-index-url https://pypi.org/simple

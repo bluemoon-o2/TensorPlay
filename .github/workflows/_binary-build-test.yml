@@ -113,6 +113,46 @@ on:
         type: string
         default: "/opt/dtk"
         description: Extraction directory for the DTK toolchain (DTK_ROOT).
+      maca:
+        required: false
+        type: string
+        default: ""
+        description: >
+          MetaX MACA variant tag (e.g. "maca310"). Empty means this lane
+          is not a MACA build; a non-empty value activates the MXMACA SDK
+          path on a GPU-less runner.
+      maca_arch:
+        required: false
+        type: string
+        default: ""
+        description: >
+          MetaX offload architecture (e.g. "xcore1000"), forwarded as
+          TP_MACA_DEVICE_ARCH.
+      maca_toolkit:
+        required: false
+        type: string
+        default: ""
+        description: MACA SDK major.minor.patch line for APT package names (e.g. "3.10.3").
+      maca_sdk_version:
+        required: false
+        type: string
+        default: ""
+        description: Exact MACA APT package version pin (e.g. "3.10.3.5").
+      maca_apt_repo:
+        required: false
+        type: string
+        default: "https://repos.metax-tech.com/r/maca-sdk-deb/"
+        description: Official MetaX APT repository base URL.
+      maca_apt_key_url:
+        required: false
+        type: string
+        default: "https://repos.metax-tech.com/public.gpg.key"
+        description: GPG public key URL for the MetaX APT repository.
+      maca_root:
+        required: false
+        type: string
+        default: "/opt/maca"
+        description: Root directory exposed as MACA_PATH.
       upload_release:
         required: false
         type: boolean
@@ -542,6 +582,7 @@ jobs:
           cuda: ${{ inputs.cuda }}
           rocm: ${{ inputs.rocm }}
           dcu: ${{ inputs.dcu }}
+          maca: ${{ inputs.maca }}
           release-tag-name: ${{ inputs.release_tag_name }}
           build-version: ${{ inputs.build_version }}
           build-number: ${{ inputs.build_number }}
@@ -582,7 +623,7 @@ jobs:
       # unused by CUDA wheel builds; reclaiming them keeps headroom for the
       # CUDA toolkit, 24 GB swapfile and multi-architecture fatbin links.
       - name: Free disk space on hosted Linux CUDA runner
-        if: ${{ runner.os == 'Linux' && (inputs.cuda != 'cpu' || inputs.dcu != '') && runner.environment == 'github-hosted' }}
+        if: ${{ runner.os == 'Linux' && (inputs.cuda != 'cpu' || inputs.dcu != '' || inputs.maca != '') && runner.environment == 'github-hosted' }}
         shell: bash
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
@@ -623,14 +664,24 @@ jobs:
           $SUDO apt-get install -y -qq --no-install-recommends \
             libgfortran5 1>/dev/null
 
+      - name: Setup MetaX MACA SDK
+        if: ${{ inputs.maca != '' }}
+        uses: ./.github/actions/setup-maca
+        with:
+          toolkit: ${{ inputs.maca_toolkit }}
+          sdk-version: ${{ inputs.maca_sdk_version }}
+          apt-repo: ${{ inputs.maca_apt_repo }}
+          apt-key-url: ${{ inputs.maca_apt_key_url }}
+          root: ${{ inputs.maca_root }}
+
       # The hosted Linux runners carry 16 GB of RAM and a 3 GB swap file.
       # Multi-architecture compiles and the remaining reduction TUs still
       # push ptxas hard; the per-dtype aminmax split in p10 lowers the peak,
       # and this swap keeps a second compile job from starving the runner
       # until GitHub drops it ("lost communication with the server").  The
       # temporary disk has room to spare: back the build with real swap.
-      - name: Add swap for the CUDA/DCU build
-        if: ${{ runner.os == 'Linux' && (inputs.cuda != 'cpu' || inputs.dcu != '') && runner.environment == 'github-hosted' }}
+      - name: Add swap for the CUDA/DCU/MACA build
+        if: ${{ runner.os == 'Linux' && (inputs.cuda != 'cpu' || inputs.dcu != '' || inputs.maca != '') && runner.environment == 'github-hosted' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -648,14 +699,15 @@ jobs:
       - name: Build wheel
         shell: bash
         env:
-          GPU_ARCH_TYPE: ${{ inputs.dcu != '' && 'dcu' || (inputs.rocm != '' && 'rocm' || (inputs.cuda != 'cpu' && 'cuda' || 'cpu')) }}
+          GPU_ARCH_TYPE: ${{ inputs.maca != '' && 'metax' || (inputs.dcu != '' && 'dcu' || (inputs.rocm != '' && 'rocm' || (inputs.cuda != 'cpu' && 'cuda' || 'cpu'))) }}
           SKBUILD_CMAKE_DEFINE: >-
-            ${{ inputs.dcu != '' && 'USE_CUDA=OFF;USE_DCU=ON' || (inputs.rocm != '' && 'USE_CUDA=OFF;USE_ROCM=ON' || (inputs.cuda != 'cpu' && 'USE_CUDA=ON' || 'USE_CUDA=OFF')) }};USE_MPI=OFF${{ inputs.run_test_suite && inputs.cuda != 'cpu' && ';TP_CUDA_ARCH_LIST=Auto' || '' }}${{ inputs.cuda_fast_fatbin && inputs.cuda != 'cpu' && ';TP_CUDA_FAST_FATBIN=ON' || '' }}
+            ${{ inputs.maca != '' && 'USE_CUDA=OFF;USE_METAX=ON' || (inputs.dcu != '' && 'USE_CUDA=OFF;USE_DCU=ON' || (inputs.rocm != '' && 'USE_CUDA=OFF;USE_ROCM=ON' || (inputs.cuda != 'cpu' && 'USE_CUDA=ON' || 'USE_CUDA=OFF'))) }};USE_MPI=OFF${{ inputs.run_test_suite && inputs.cuda != 'cpu' && ';TP_CUDA_ARCH_LIST=Auto' || '' }}${{ inputs.cuda_fast_fatbin && inputs.cuda != 'cpu' && ';TP_CUDA_FAST_FATBIN=ON' || '' }}
           TP_CUDA_ARCH_LIST: ${{ inputs.cuda_arch_list }}
           TP_ROCM_ARCH: ${{ inputs.rocm_arch }}
           TP_DCU_ARCH: ${{ inputs.dcu_arch }}
+          TP_MACA_DEVICE_ARCH: ${{ inputs.maca_arch }}
           TP_MKL_WHEEL_DIR: ${{ runner.os == 'Linux' && runner.arch == 'X64' && inputs.rocm == '' && runner.environment == 'github-hosted' && format('{0}/mkl-wheels', runner.temp) || '' }}
-          MAX_JOBS: ${{ contains(runner.name, 'tensorplay-runner-48c') && (inputs.max_jobs == '' || inputs.max_jobs == '2') && '8' || (inputs.max_jobs != '' && inputs.max_jobs || (runner.os == 'Windows' && (inputs.cuda != 'cpu' && '2' || '3') || ((inputs.cuda != 'cpu' || inputs.rocm != '' || inputs.dcu != '') && (contains(runner.name, 'tensorplay-runner') && '4' || '2') || ''))) }}
+          MAX_JOBS: ${{ contains(runner.name, 'tensorplay-runner-48c') && (inputs.max_jobs == '' || inputs.max_jobs == '2') && '8' || (inputs.max_jobs != '' && inputs.max_jobs || (runner.os == 'Windows' && (inputs.cuda != 'cpu' && '2' || '3') || ((inputs.cuda != 'cpu' || inputs.rocm != '' || inputs.dcu != '' || inputs.maca != '') && (contains(runner.name, 'tensorplay-runner') && '4' || '2') || ''))) }}
           FLASH_ATTENTION_MAX_JOBS: ${{ inputs.cuda != 'cpu' && (contains(runner.name, 'tensorplay-runner-48c') && '8' || contains(runner.name, 'tensorplay-runner') && '3' || '2') || '' }}
           TP_CUDA_COMPILE_JOBS: ${{ inputs.cuda != 'cpu' && contains(runner.name, 'tensorplay-runner-48c') && '6' || '' }}
           CCACHE_MAXSIZE: 2G
@@ -687,6 +739,9 @@ jobs:
           fi
           if [[ -n "${DTK_ROOT:-}" ]]; then
             basedirs+=("$DTK_ROOT")
+          fi
+          if [[ -n "${MACA_PATH:-}" ]]; then
+            basedirs+=("$MACA_PATH")
           fi
           if [[ -n "${pythonLocation:-}" ]]; then
             basedirs+=("$pythonLocation")
@@ -733,7 +788,7 @@ jobs:
           echo "lib=$unpacked/tensorplay/lib" >> "$GITHUB_OUTPUT"
 
       - name: Exercise the packaged C++ runtime
-        if: ${{ !inputs.prewarm_only && runner.os == 'Linux' && runner.arch == 'X64' && inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '' && inputs.python_version == '3.12' }}
+        if: ${{ !inputs.prewarm_only && runner.os == 'Linux' && runner.arch == 'X64' && inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '' && inputs.maca == '' && inputs.python_version == '3.12' }}
         shell: bash
         env:
           TP_LIBRARY_DIR: ${{ steps.wheel-layout.outputs.lib }}
@@ -917,8 +972,25 @@ jobs:
           root: ${{ inputs.dcu_root }}
           cache-key: ${{ inputs.dcu_cache_key }}
 
+      - name: Free disk space for MACA SDK
+        if: ${{ inputs.maca != '' && runner.environment == 'github-hosted' }}
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h / /mnt || df -h /
+
+      - name: Setup MetaX MACA SDK for tests
+        if: ${{ inputs.maca != '' }}
+        uses: ./.github/actions/setup-maca
+        with:
+          toolkit: ${{ inputs.maca_toolkit }}
+          sdk-version: ${{ inputs.maca_sdk_version }}
+          apt-repo: ${{ inputs.maca_apt_repo }}
+          apt-key-url: ${{ inputs.maca_apt_key_url }}
+          root: ${{ inputs.maca_root }}
+
       - name: Install Linux CPU runtime dependencies
-        if: ${{ inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '' && runner.os == 'Linux' }}
+        if: ${{ inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '' && inputs.maca == '' && runner.os == 'Linux' }}
         shell: bash
         run: |
           # Runner images ship a Microsoft apt list whose jammy/prod release
@@ -958,6 +1030,19 @@ jobs:
           $SUDO apt-get install -y -qq --no-install-recommends \
             libopenblas0 libgomp1 libgfortran5 1>/dev/null
 
+      - name: Install MACA runtime dependencies
+        if: ${{ inputs.maca != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SUDO=""
+          if [ "$(id -u)" != "0" ]; then SUDO=sudo; fi
+          $SUDO rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+            /etc/apt/sources.list.d/microsoft-prod.sources
+          $SUDO apt-get update -qq
+          $SUDO apt-get install -y -qq --no-install-recommends \
+            libopenblas0 libgomp1 1>/dev/null
+
       - name: Download built wheel
         uses: actions/download-artifact@v8
         with:
@@ -979,7 +1064,7 @@ jobs:
             --wheelhouse test-wheelhouse
 
       - name: Smoke test (CPU import plus tiny op)
-        if: ${{ inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '' }}
+        if: ${{ inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '' && inputs.maca == '' }}
         shell: bash
         # Run outside the checkout: the source tree carries the CMake-generated
         # version.py and the _C shared object, so a repo-root import would
@@ -995,7 +1080,7 @@ jobs:
           PY
 
       - name: Check CUDA wheel and requested hardware
-        if: ${{ inputs.cuda != 'cpu' && inputs.rocm == '' && inputs.dcu == '' }}
+        if: ${{ inputs.cuda != 'cpu' && inputs.rocm == '' && inputs.dcu == '' && inputs.maca == '' }}
         shell: bash
         working-directory: ${{ runner.temp }}
         env:
@@ -1040,8 +1125,23 @@ jobs:
           print("DCU toolkit:", getattr(tp.version, "dcu", None), "arch:", getattr(tp.version, "dcu_arch", None))
           PY
 
+      - name: Smoke test (MACA import only)
+        if: ${{ inputs.maca != '' }}
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          python - <<'PY'
+          import tensorplay as tp
+          print("MACA wheel import ok:", getattr(tp, "__version__", "ok"))
+          print(
+              "MACA toolkit:", getattr(tp.version, "metax", None),
+              "stack:", getattr(tp.version, "metax_stack", None),
+              "arch:", getattr(tp.version, "metax_arch", None),
+          )
+          PY
+
       - name: Run regression tests
-        if: ${{ ((inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '') || inputs.run_test_suite) && matrix.test_files != '' }}
+        if: ${{ ((inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '' && inputs.maca == '') || inputs.run_test_suite) && matrix.test_files != '' }}
         shell: bash
         env:
           TEST_FILES: ${{ matrix.test_files }}
@@ -1093,7 +1193,7 @@ jobs:
           PY
 
       - name: Upload test results
-        if: ${{ always() && ((inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '') || inputs.run_test_suite) && matrix.test_files != '' }}
+        if: ${{ always() && ((inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '' && inputs.maca == '') || inputs.run_test_suite) && matrix.test_files != '' }}
         uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.build_name }}-tests-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -1102,7 +1202,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Run CPU benchmarks and performance floor
-        if: ${{ inputs.run_cpu_benchmarks && inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '' }}
+        if: ${{ inputs.run_cpu_benchmarks && inputs.cuda == 'cpu' && inputs.rocm == '' && inputs.dcu == '' && inputs.maca == '' }}
         uses: ./.github/actions/run-benchmarks
         with:
           mode: cpu
@@ -1136,7 +1236,7 @@ jobs:
           mps-run-nextgen-e2e: ${{ inputs.mps_run_nextgen_e2e }}
 
       - name: Run CUDA benchmarks and performance floor
-        if: ${{ inputs.run_cuda_benchmarks && inputs.cuda != 'cpu' && inputs.rocm == '' && inputs.dcu == '' }}
+        if: ${{ inputs.run_cuda_benchmarks && inputs.cuda != 'cpu' && inputs.rocm == '' && inputs.dcu == '' && inputs.maca == '' }}
         uses: ./.github/actions/run-benchmarks
         with:
           mode: cuda
@@ -1175,13 +1275,18 @@ jobs:
           name: tensorplay-wheel-${{ inputs.build_environment }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist
 
+      # Nightly wheels stay on a single rolling GitHub Release without
+      # .sigstore.json sidecars to save release asset budget; stable/RC
+      # releases (where build_version is empty) keep Sigstore provenance.
       - name: Generate Sigstore build provenance
+        if: ${{ inputs.build_version == '' }}
         id: provenance
         uses: actions/attest@v4
         with:
           subject-path: dist/*.whl
 
       - name: Store Sigstore bundle beside wheel
+        if: ${{ inputs.build_version == '' }}
         shell: bash
         env:
           BUNDLE_PATH: ${{ steps.provenance.outputs.bundle-path }}
@@ -1218,7 +1323,11 @@ jobs:
           else
             release="$GITHUB_REF_NAME"
           fi
-          gh release upload "$release" dist/*.whl dist/*.sigstore.json \
+          assets=(dist/*.whl)
+          if [[ "${{ inputs.build_version }}" == "" ]]; then
+            assets+=(dist/*.sigstore.json)
+          fi
+          gh release upload "$release" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --clobber
           # Matrix lanes only upload. Retention pruning runs solely in the

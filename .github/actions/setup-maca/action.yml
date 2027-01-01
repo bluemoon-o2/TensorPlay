@@ -1,0 +1,210 @@
+name: Setup MetaX MACA SDK
+description: >-
+  Install a pinned MetaX MXMACA SDK from the official public APT repository on
+  a GPU-less Ubuntu 24.04 runner (no auth required, no Actions Cache footprint)
+  and export MACA_PATH / PATH / LD_LIBRARY_PATH / CMAKE_PREFIX_PATH.
+
+inputs:
+  toolkit:
+    description: MACA SDK major.minor.patch line used in package names (e.g. "3.10.3").
+    required: true
+  sdk-version:
+    description: Exact APT package version to pin (e.g. "3.10.3.5"). Empty installs the latest matching toolkit line.
+    required: false
+    default: ""
+  apt-repo:
+    description: Official MetaX APT repository base URL.
+    required: false
+    default: "https://repos.metax-tech.com/r/maca-sdk-deb/"
+  apt-key-url:
+    description: GPG public key URL for the MetaX APT repository.
+    required: false
+    default: "https://repos.metax-tech.com/public.gpg.key"
+  root:
+    description: Target symlink/root directory exposed as MACA_PATH.
+    required: false
+    default: /opt/maca
+
+runs:
+  using: composite
+  steps:
+    - name: Install MetaX MACA SDK from official APT repository
+      shell: bash
+      env:
+        MACA_TOOLKIT: ${{ inputs.toolkit }}
+        MACA_SDK_VERSION: ${{ inputs.sdk-version }}
+        MACA_APT_REPO: ${{ inputs.apt-repo }}
+        MACA_APT_KEY_URL: ${{ inputs.apt-key-url }}
+        MACA_TARGET_ROOT: ${{ inputs.root }}
+      run: |
+        set -euo pipefail
+        SUDO=""
+        if [[ "$(id -u)" != "0" ]]; then SUDO=sudo; fi
+
+        # Drop stale Microsoft apt source that can 404 on hosted runners.
+        $SUDO rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+          /etc/apt/sources.list.d/microsoft-prod.sources
+
+        $SUDO install -d -m 0755 /etc/apt/keyrings
+        curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
+          "$MACA_APT_KEY_URL" \
+          | $SUDO gpg --dearmor --yes -o /etc/apt/keyrings/metax.gpg
+        $SUDO chmod a+r /etc/apt/keyrings/metax.gpg
+
+        repo_url="${MACA_APT_REPO%/}/"
+        arch="$(dpkg --print-architecture)"
+        echo "deb [arch=${arch} signed-by=/etc/apt/keyrings/metax.gpg] ${repo_url} stable main" \
+          | $SUDO tee /etc/apt/sources.list.d/maca-sdk-deb.list >/dev/null
+
+        $SUDO apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=60 update -qq
+
+        # Install the curated compile/runtime closure for TensorPlay (excludes
+        # ffmpeg/vpu/vscode/samples/tests/sanitizer/ompi/ucx bloat while keeping
+        # cu-bridge, math/dnn/ccl/tlassEx/flashattn/kernellib/thrust intact).
+        # Note: mcdnnlt and mctlassex are not declared in maca_sdk's Depends.
+        pkg_bases=(
+          commonlib
+          cu-bridge
+          maca_sdk_pkg_config
+          macainfo
+          mcblas
+          mcblaslt
+          mccl
+          mccompiler
+          mcdnn
+          mcdnnlt
+          mcfft
+          mcflashattn
+          mcflashinfer
+          mckernellib
+          mcmathlib
+          mcpti
+          mcrand
+          mcruntime
+          mcsolver
+          mcsparse
+          mcthrust
+          mctlass
+          mctlassex
+          mxcompute
+          mxgpu_llvm
+          mxmaca-install
+        )
+        hyphen_bases=(
+          mxsml-devel
+        )
+
+        pin=""
+        if [[ -n "$MACA_SDK_VERSION" ]]; then
+          pin="=${MACA_SDK_VERSION}"
+        fi
+
+        pkgs=()
+        for base in "${pkg_bases[@]}"; do
+          pkgs+=("${base}_${MACA_TOOLKIT}${pin}")
+        done
+        for base in "${hyphen_bases[@]}"; do
+          pkgs+=("${base}-${MACA_TOOLKIT}${pin}")
+        done
+
+        echo "Installing ${#pkgs[@]} MetaX MACA ${MACA_TOOLKIT}${pin} packages..."
+        DEBIAN_FRONTEND=noninteractive $SUDO apt-get \
+          -o Acquire::Retries=5 \
+          -o Acquire::http::Timeout=120 \
+          install -y --no-install-recommends \
+          libelf1 libltdl7 libnuma1 \
+          "${pkgs[@]}"
+
+        # Clean downloaded .deb files immediately to preserve runner disk space.
+        $SUDO apt-get clean
+        $SUDO rm -rf /var/lib/apt/lists/*
+
+        # Some package versions unpack into /opt/maca-<version> rather than
+        # /opt/maca directly; normalize MACA_TARGET_ROOT so downstream tools
+        # always see a stable path.
+        resolved_root="$MACA_TARGET_ROOT"
+        if [[ ! -d "$resolved_root/include/mcr" ]]; then
+          versioned_dir="/opt/maca-${MACA_TOOLKIT}"
+          if [[ -d "$versioned_dir/include/mcr" ]]; then
+            if [[ ! -e "$MACA_TARGET_ROOT" ]]; then
+              $SUDO ln -s "$versioned_dir" "$MACA_TARGET_ROOT"
+            else
+              resolved_root="$versioned_dir"
+            fi
+          fi
+        fi
+
+        # Fail fast here with the actual layout instead of deep inside CMake.
+        lib_dir="$resolved_root/lib"
+        if [[ -d "$resolved_root/lib64" ]]; then
+          lib_dir="$resolved_root/lib64"
+        fi
+        for required in \
+          include/mcr/mc_runtime_api.h \
+          mxgpu_llvm/bin/mxcc \
+          tools/cu-bridge/include/cuda_runtime.h \
+          "${lib_dir#"$resolved_root/"}/libmcruntime.so" \
+          "${lib_dir#"$resolved_root/"}/libruntime_cu.so" \
+          "${lib_dir#"$resolved_root/"}/libmccompiler.so" \
+          "${lib_dir#"$resolved_root/"}/libmcblas.so" \
+          "${lib_dir#"$resolved_root/"}/libmcblasLt.so" \
+          "${lib_dir#"$resolved_root/"}/libmcdnn.so" \
+          "${lib_dir#"$resolved_root/"}/libmccl.so" \
+          "${lib_dir#"$resolved_root/"}/libmcrand.so" \
+          "${lib_dir#"$resolved_root/"}/libmcfft.so" \
+          "${lib_dir#"$resolved_root/"}/libmcsolver.so" \
+          "${lib_dir#"$resolved_root/"}/libmcsparse.so" \
+          "${lib_dir#"$resolved_root/"}/libmcpti.so" \
+          "${lib_dir#"$resolved_root/"}/libmcFlashAttn.so" \
+          "${lib_dir#"$resolved_root/"}/libmctlassEx.so" \
+          "${lib_dir#"$resolved_root/"}/libmcdnnLt.so"; do
+          if [[ ! -e "$resolved_root/$required" ]]; then
+            echo "::error::MACA SDK layout is missing $resolved_root/$required"
+            $SUDO find "$resolved_root" -maxdepth 2 -mindepth 1 | sort | head -80
+            exit 1
+          fi
+        done
+
+        # Register runtime libraries system-wide (matching official MetaX
+        # container images) so wheel-import smoke tests resolve libmc*.so.
+        {
+          echo "$resolved_root/lib"
+          [[ -d "$resolved_root/lib64" ]] && echo "$resolved_root/lib64"
+          [[ -d "$resolved_root/mxgpu_llvm/lib" ]] && echo "$resolved_root/mxgpu_llvm/lib"
+        } | $SUDO tee /etc/ld.so.conf.d/maca.conf >/dev/null
+        $SUDO ldconfig
+
+        echo "MACA_PATH=$resolved_root" >> "$GITHUB_ENV"
+        echo "MACA_CLANG_PATH=$resolved_root/mxgpu_llvm/bin" >> "$GITHUB_ENV"
+
+        for dir in \
+          "$resolved_root/bin" \
+          "$resolved_root/mxgpu_llvm/bin" \
+          "$resolved_root/tools/cu-bridge/bin"; do
+          if [[ -d "$dir" ]]; then
+            echo "$dir" >> "$GITHUB_PATH"
+          fi
+        done
+
+        lib_dirs=()
+        for dir in \
+          "$resolved_root/lib" \
+          "$resolved_root/lib64" \
+          "$resolved_root/mxgpu_llvm/lib"; do
+          if [[ -d "$dir" ]] && [[ ":${LD_LIBRARY_PATH:-}:" != *":$dir:"* ]]; then
+            lib_dirs+=("$dir")
+          fi
+        done
+        if (( ${#lib_dirs[@]} > 0 )); then
+          joined="$(IFS=:; echo "${lib_dirs[*]}")"
+          echo "LD_LIBRARY_PATH=${joined}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+        fi
+
+        echo "CMAKE_PREFIX_PATH=${resolved_root}${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}" >> "$GITHUB_ENV"
+
+        echo "MACA_PATH=$resolved_root"
+        if [[ -f "$resolved_root/Version.txt" ]]; then
+          cat "$resolved_root/Version.txt"
+        fi
+        "$resolved_root/mxgpu_llvm/bin/mxcc" --version | head -n 3 || true
+        df -h /

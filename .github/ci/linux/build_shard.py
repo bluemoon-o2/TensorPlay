@@ -76,7 +76,11 @@ def compiler_object_targets(ninja: str, build_dir: Path) -> list[str]:
         rule = rule.strip()
         if not target.endswith((".obj", ".o")):
             continue
-        if "_COMPILER__" not in rule:
+        is_metax_obj = (
+            rule == "CUSTOM_COMMAND"
+            and "/metax_objects/" in f"/{target.replace(chr(92), '/')}"
+        )
+        if "_COMPILER__" not in rule and not is_metax_obj:
             continue
         if target.replace("\\", "/").startswith("third_party/"):
             continue

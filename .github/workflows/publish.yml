@@ -116,6 +116,7 @@ jobs:
       cuda: ${{ steps.read-matrix.outputs.cuda }}
       rocm: ${{ steps.read-matrix.outputs.rocm }}
       dcu: ${{ steps.read-matrix.outputs.dcu }}
+      maca: ${{ steps.read-matrix.outputs.maca }}
       release_tag: ${{ steps.read-matrix.outputs.release_tag }}
       stable_tag: ${{ steps.read-matrix.outputs.stable_tag }}
     steps:
@@ -259,6 +260,31 @@ jobs:
                 }
             ]
           ' .github/config/wheel-platforms.json)"
+          # The MetaX MACA matrix installs a pinned MXMACA SDK directly from
+          # MetaX's public APT repository (no Actions Cache footprint) and
+          # builds xcore1000 wheels covering C500/C550 x86_64.
+          maca_matrix="$(jq -c --slurpfile variants .github/config/maca-variants.json '
+            [
+              .maca_platforms[] as $platform
+              | .python_versions[] as $python
+              | $variants[0][] as $maca
+              | select(($platform.variants | index($maca.variant)))
+              | {
+                  platform: $platform.name,
+                  runner: $platform.runner,
+                  python: $python,
+                  variant: $maca.variant,
+                  toolkit: $maca.toolkit,
+                  sdk_version: $maca.sdk_version,
+                  apt_repo: $maca.apt_repo,
+                  apt_key_url: $maca.apt_key_url,
+                  arch: (if ($maca.arch | type) == "array"
+                         then ($maca.arch | join(";"))
+                         else $maca.arch end),
+                  build_name: ("tensorplay-" + $platform.name + "-" + $maca.variant + "-py" + ($python | gsub("\\."; "_")))
+                }
+            ]
+          ' .github/config/wheel-platforms.json)"
           # A repair dispatch narrows the matrices to build names whose
           # text matches any comma-separated substring; an empty filter
           # keeps every lane.
@@ -269,11 +295,13 @@ jobs:
             cpu_matrix="$(jq -c --arg re "$lane_pattern" 'map(select(.build_name | test($re)))' <<<"$cpu_matrix")"
             rocm_matrix="$(jq -c --arg re "$lane_pattern" 'map(select(.build_name | test($re)))' <<<"$rocm_matrix")"
             dcu_matrix="$(jq -c --arg re "$lane_pattern" 'map(select(.build_name | test($re)))' <<<"$dcu_matrix")"
+            maca_matrix="$(jq -c --arg re "$lane_pattern" 'map(select(.build_name | test($re)))' <<<"$maca_matrix")"
           fi
           echo "cuda=$cuda_matrix" >> "$GITHUB_OUTPUT"
           echo "cpu=$cpu_matrix" >> "$GITHUB_OUTPUT"
           echo "rocm=$rocm_matrix" >> "$GITHUB_OUTPUT"
           echo "dcu=$dcu_matrix" >> "$GITHUB_OUTPUT"
+          echo "maca=$maca_matrix" >> "$GITHUB_OUTPUT"
 
   # The release exists before any matrix job uploads its tested wheel. A
   # manual dispatch from a branch simply skips this step and runs CI locally.
@@ -646,6 +674,84 @@ jobs:
       dcu_sha256: ${{ matrix.sha256 }}
       dcu_cache_key: ${{ matrix.cache_key }}
       test_matrix: '[{"name":"dcu","test_files":""}]'
+      upload_release: ${{ needs.define-wheel-matrix.outputs.release_tag == 'true' }}
+      save_cache: false
+      checkout_ref: ${{ inputs.build_ref != '' && inputs.build_ref || inputs.tag }}
+      release_tag_name: ${{ inputs.tag }}
+      max_jobs: ${{ inputs.max_jobs }}
+      s3_cache: ${{ inputs.s3_cache }}
+    secrets: inherit
+
+  # Fan MetaX MACA compiles out over 6 parallel hosted shards to populate the
+  # shared S3 ccache before the three Python wheel lanes run, avoiding 3x
+  # redundant device compiles across 3.11/3.12/3.13.
+  linux-maca-prewarm:
+    name: linux-maca-prewarm
+    if: >-
+      inputs.pypi_only != 'true' && !cancelled()
+      && needs.define-wheel-matrix.outputs.maca != '[]'
+    needs:
+      - define-wheel-matrix
+      - create-release
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_prewarm-shards.yml
+    with:
+      build_name_prefix: ${{ format('tensorplay-linux-x86_64-{0}-prewarm', fromJSON(needs.define-wheel-matrix.outputs.maca)[0].variant) }}
+      build_environment_prefix: ${{ format('release-linux-x86_64-py3.12-{0}-prewarm', fromJSON(needs.define-wheel-matrix.outputs.maca)[0].variant) }}
+      runs_on: ${{ fromJSON(needs.define-wheel-matrix.outputs.maca)[0].runner }}
+      maca: ${{ fromJSON(needs.define-wheel-matrix.outputs.maca)[0].variant }}
+      maca_arch: ${{ fromJSON(needs.define-wheel-matrix.outputs.maca)[0].arch }}
+      maca_toolkit: ${{ fromJSON(needs.define-wheel-matrix.outputs.maca)[0].toolkit }}
+      maca_sdk_version: ${{ fromJSON(needs.define-wheel-matrix.outputs.maca)[0].sdk_version }}
+      maca_apt_repo: ${{ fromJSON(needs.define-wheel-matrix.outputs.maca)[0].apt_repo }}
+      maca_apt_key_url: ${{ fromJSON(needs.define-wheel-matrix.outputs.maca)[0].apt_key_url }}
+      maca_root: /opt/maca
+      checkout_ref: ${{ inputs.build_ref != '' && inputs.build_ref || inputs.tag }}
+      release_tag_name: ${{ inputs.tag }}
+      max_jobs: ${{ inputs.max_jobs }}
+      s3_cache: ${{ inputs.s3_cache }}
+      fail_fast: false
+    secrets: inherit
+
+  maca-build:
+    name: ${{ matrix.build_name }}-build-test
+    if: >-
+      inputs.pypi_only != 'true' && !cancelled()
+      && needs.define-wheel-matrix.outputs.maca != '[]'
+      && (needs.linux-maca-prewarm.result == 'success'
+          || needs.linux-maca-prewarm.result == 'skipped')
+    needs:
+      - define-wheel-matrix
+      - create-release
+      - linux-maca-prewarm
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.max_parallel == '' && 20 || fromJSON(inputs.max_parallel) }}
+      matrix:
+        include: ${{ fromJSON(needs.define-wheel-matrix.outputs.maca) }}
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_binary-build-test.yml
+    with:
+      build_name: ${{ matrix.build_name }}
+      build_environment: ${{ format('release-{0}-py{1}-{2}', matrix.platform, matrix.python, matrix.variant) }}
+      runs_on: ${{ matrix.runner }}
+      python_version: ${{ matrix.python }}
+      maca: ${{ matrix.variant }}
+      maca_arch: ${{ matrix.arch }}
+      maca_toolkit: ${{ matrix.toolkit }}
+      maca_sdk_version: ${{ matrix.sdk_version }}
+      maca_apt_repo: ${{ matrix.apt_repo }}
+      maca_apt_key_url: ${{ matrix.apt_key_url }}
+      maca_root: /opt/maca
+      test_matrix: '[{"name":"maca","test_files":""}]'
       upload_release: ${{ needs.define-wheel-matrix.outputs.release_tag == 'true' }}
       save_cache: false
       checkout_ref: ${{ inputs.build_ref != '' && inputs.build_ref || inputs.tag }}

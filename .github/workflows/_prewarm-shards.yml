@@ -1,9 +1,9 @@
 name: prewarm-shards
 
 # Reusable 6-shard ccache prewarm workflow shared by trunk, nightly, and
-# publish. Fans heavy multi-arch CUDA/ROCm/DCU compiles across 6 parallel runners
-# via _binary-build-test.yml (prewarm_only=true) so downstream wheel builds
-# reuse cached objects without hitting the 6-hour GitHub Actions job timeout.
+# publish. Fans heavy multi-arch CUDA/ROCm/DCU/MACA compiles across 6 parallel
+# runners via _binary-build-test.yml (prewarm_only=true) so downstream wheel
+# builds reuse cached objects without hitting the 6-hour GitHub Actions timeout.
 
 on:
   workflow_call:
@@ -85,6 +85,34 @@ on:
         required: false
         type: string
         default: "/opt/dtk"
+      maca:
+        required: false
+        type: string
+        default: ""
+      maca_arch:
+        required: false
+        type: string
+        default: ""
+      maca_toolkit:
+        required: false
+        type: string
+        default: ""
+      maca_sdk_version:
+        required: false
+        type: string
+        default: ""
+      maca_apt_repo:
+        required: false
+        type: string
+        default: "https://repos.metax-tech.com/r/maca-sdk-deb/"
+      maca_apt_key_url:
+        required: false
+        type: string
+        default: "https://repos.metax-tech.com/public.gpg.key"
+      maca_root:
+        required: false
+        type: string
+        default: "/opt/maca"
       build_version:
         required: false
         type: string
@@ -146,6 +174,13 @@ jobs:
       dcu_sha256: ${{ inputs.dcu_sha256 }}
       dcu_cache_key: ${{ inputs.dcu_cache_key }}
       dcu_root: ${{ inputs.dcu_root }}
+      maca: ${{ inputs.maca }}
+      maca_arch: ${{ inputs.maca_arch }}
+      maca_toolkit: ${{ inputs.maca_toolkit }}
+      maca_sdk_version: ${{ inputs.maca_sdk_version }}
+      maca_apt_repo: ${{ inputs.maca_apt_repo }}
+      maca_apt_key_url: ${{ inputs.maca_apt_key_url }}
+      maca_root: ${{ inputs.maca_root }}
       build_version: ${{ inputs.build_version }}
       build_number: ${{ inputs.build_number }}
       checkout_ref: ${{ inputs.checkout_ref }}

@@ -26,12 +26,19 @@ The DCU lane runs on a GPU-less hosted runner with the Hygon DTK tree
 extracted by the workflow's setup-dcu action; GPU_ARCH_TYPE=dcu translates
 into USE_DCU / TP_DCU_ARCH / DTK_ROOT for the CMake LoadDCU detector.
 
+The MetaX MACA lane runs on a GPU-less hosted runner with the MXMACA SDK
+installed by the workflow's setup-maca action; GPU_ARCH_TYPE=metax translates
+into USE_METAX / TP_MACA_DEVICE_ARCH / MACA_PATH for the CMake LoadMACA
+detector.
+
 Environment variables expected:
-    GPU_ARCH_TYPE - cpu, cuda, rocm or dcu
-    CUDA_PATH     - CUDA toolkit root (CUDA lanes only)
-    TP_ROCM_ARCH  - semicolon-separated HIP architecture list (ROCm lanes only)
-    DTK_ROOT      - extracted Hygon DTK root (DCU lanes only)
-    TP_DCU_ARCH   - semicolon-separated DCU architecture list (DCU lanes only)
+    GPU_ARCH_TYPE       - cpu, cuda, rocm, dcu or metax
+    CUDA_PATH           - CUDA toolkit root (CUDA lanes only)
+    TP_ROCM_ARCH        - semicolon-separated HIP architecture list (ROCm lanes only)
+    DTK_ROOT            - extracted Hygon DTK root (DCU lanes only)
+    TP_DCU_ARCH         - semicolon-separated DCU architecture list (DCU lanes only)
+    MACA_PATH           - installed MetaX MACA SDK root (MACA lanes only)
+    TP_MACA_DEVICE_ARCH - MetaX offload architecture (MACA lanes only)
 """
 
 import argparse
@@ -325,6 +332,47 @@ def setup_dcu() -> dict[str, str]:
     return env
 
 
+def setup_maca() -> dict[str, str]:
+    """Wire the MetaX MXMACA SDK installed by setup-maca."""
+    maca_path = os.environ.get("MACA_PATH", "")
+    if not maca_path or not (Path(maca_path) / "mxgpu_llvm" / "bin" / "mxcc").is_file():
+        sys.exit(
+            f"MetaX MACA SDK not found under MACA_PATH={maca_path!r}; "
+            "provision MACA before the build phase"
+        )
+    maca_arch = os.environ.get("TP_MACA_DEVICE_ARCH", "").strip()
+    if not maca_arch:
+        sys.exit("TP_MACA_DEVICE_ARCH is not set for the MACA build")
+    root = Path(maca_path)
+    path_entries = [
+        str(root / sub)
+        for sub in ("bin", "mxgpu_llvm/bin", "tools/cu-bridge/bin")
+        if (root / sub).is_dir()
+    ]
+    path_entries.append(os.environ.get("PATH", ""))
+    lib_entries = [
+        str(root / sub)
+        for sub in ("lib", "lib64", "mxgpu_llvm/lib")
+        if (root / sub).is_dir()
+    ]
+    env = {
+        "USE_CUDA": "0",
+        "USE_METAX": "1",
+        "MACA_PATH": maca_path,
+        "MACA_CLANG_PATH": str(root / "mxgpu_llvm" / "bin"),
+        "TP_MACA_DEVICE_ARCH": maca_arch,
+        "PATH": ":".join(entry for entry in path_entries if entry),
+        "CMAKE_PREFIX_PATH": ":".join(
+            [maca_path] + _split_env_path("CMAKE_PREFIX_PATH")
+        ),
+    }
+    if lib_entries:
+        env["LD_LIBRARY_PATH"] = ":".join(
+            lib_entries + _split_env_path("LD_LIBRARY_PATH")
+        )
+    return env
+
+
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as fh:
@@ -537,6 +585,8 @@ def main() -> None:
         env_out.update(setup_rocm())
     elif gpu_arch_type == "dcu":
         env_out.update(setup_dcu())
+    elif gpu_arch_type == "metax":
+        env_out.update(setup_maca())
     else:
         env_out.update(CPU_BUILD_ENV)
 

@@ -45,5 +45,12 @@
       "runner": "ubuntu-24.04",
       "variants": ["dtk2610"]
     }
+  ],
+  "maca_platforms": [
+    {
+      "name": "linux-x86_64",
+      "runner": "ubuntu-24.04",
+      "variants": ["maca310"]
+    }
   ]
 }
