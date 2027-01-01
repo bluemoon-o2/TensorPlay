@@ -175,7 +175,7 @@ if(TP_MACA_IS_HPCC)
     "${TP_MACA_CU_BRIDGE}/include"
   )
   set(_tp_dev_subdirs
-      hcr hcblas hcdnn hcdnnLt hccl hcrand hcfft hcsolver hcsparse hcpti
+      common hcr hcblas hcdnn hcdnnLt hccl hcrand hcfft hcsolver hcsparse hcpti
       hcimage hcjpeg hctlass hctlassEx hcflashinfer flash_attn hccub cute)
   set(_tp_host_subdirs
       hcr hcblas hcdnn hcdnnLt hccl hcrand hcfft hcsolver hcsparse hcpti
@@ -187,7 +187,7 @@ else()
     "${TP_MACA_PATH}/include"
   )
   set(_tp_dev_subdirs
-      mcr mcblas mcdnn mccl mcrand mcfft mcsolver mcsparse mcpti mcimage
+      common mcr mcblas mcdnn mccl mcrand mcfft mcsolver mcsparse mcpti mcimage
       mcjpeg mctlass mctlassEx mcflashinfer flash_attn mccub cute)
   set(_tp_host_subdirs
       mcr mcblas mcdnn mccl mcrand mcfft mcsolver mcsparse mcpti
