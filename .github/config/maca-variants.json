@@ -5,6 +5,7 @@
     "sdk_version": "3.10.3.5",
     "apt_repo": "https://repos.metax-tech.com/r/maca-sdk-deb/",
     "apt_key_url": "https://repos.metax-tech.com/public.gpg.key",
-    "arch": ["xcore1000"]
+    "arch": ["xcore1000"],
+    "image": "ghcr.io/ohtensorplay/tensorplay-maca:3.10.3.5"
   }
 ]

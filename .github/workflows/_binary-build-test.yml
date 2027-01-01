@@ -153,6 +153,14 @@ on:
         type: string
         default: "/opt/maca"
         description: Root directory exposed as MACA_PATH.
+      maca_image:
+        required: false
+        type: string
+        default: ""
+        description: >
+          Prebuilt Docker image carrying the MetaX MXMACA SDK (e.g.
+          "ghcr.io/ohtensorplay/tensorplay-maca:3.10.3.5"). When set, jobs run
+          inside this container and skip APT SDK installation.
       upload_release:
         required: false
         type: boolean
@@ -423,9 +431,9 @@ jobs:
   build:
     name: ${{ inputs.build_name }}-build
     runs-on: ${{ startsWith(inputs.runs_on, '[') && fromJSON(inputs.runs_on) || inputs.runs_on }}
-    # ROCm lanes run inside the ROCm toolchain container; an empty
-    # rocm_image leaves the lane on the runner host (CPU/CUDA).
-    container: ${{ inputs.rocm_image }}
+    # ROCm and MACA container lanes run inside their prebuilt toolchain images;
+    # leaving both empty keeps the lane on the runner host (CPU/CUDA/DCU).
+    container: ${{ inputs.rocm_image || inputs.maca_image }}
     outputs:
       test_wheelhouse: ${{ steps.test-wheelhouse.outputs.ready }}
     permissions:
@@ -623,7 +631,7 @@ jobs:
       # unused by CUDA wheel builds; reclaiming them keeps headroom for the
       # CUDA toolkit, 24 GB swapfile and multi-architecture fatbin links.
       - name: Free disk space on hosted Linux CUDA runner
-        if: ${{ runner.os == 'Linux' && (inputs.cuda != 'cpu' || inputs.dcu != '' || inputs.maca != '') && runner.environment == 'github-hosted' }}
+        if: ${{ runner.os == 'Linux' && (inputs.cuda != 'cpu' || inputs.dcu != '' || (inputs.maca != '' && inputs.maca_image == '')) && runner.environment == 'github-hosted' }}
         shell: bash
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
@@ -665,7 +673,7 @@ jobs:
             libgfortran5 1>/dev/null
 
       - name: Setup MetaX MACA SDK
-        if: ${{ inputs.maca != '' }}
+        if: ${{ inputs.maca != '' && inputs.maca_image == '' }}
         uses: ./.github/actions/setup-maca
         with:
           toolkit: ${{ inputs.maca_toolkit }}
@@ -681,7 +689,7 @@ jobs:
       # until GitHub drops it ("lost communication with the server").  The
       # temporary disk has room to spare: back the build with real swap.
       - name: Add swap for the CUDA/DCU/MACA build
-        if: ${{ runner.os == 'Linux' && (inputs.cuda != 'cpu' || inputs.dcu != '' || inputs.maca != '') && runner.environment == 'github-hosted' }}
+        if: ${{ runner.os == 'Linux' && (inputs.cuda != 'cpu' || inputs.dcu != '' || (inputs.maca != '' && inputs.maca_image == '')) && runner.environment == 'github-hosted' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -881,9 +889,9 @@ jobs:
     needs: build
     if: ${{ !inputs.prewarm_only }}
     runs-on: ${{ startsWith(inputs.runs_on, '[') && fromJSON(inputs.runs_on) || inputs.runs_on }}
-    # ROCm wheels need the container's HIP runtime to import; CPU/CUDA
-    # lanes run directly on the runner host.
-    container: ${{ inputs.rocm_image }}
+    # ROCm and MACA wheels need their container's runtime libraries to import;
+    # CPU/CUDA/DCU lanes run directly on the runner host.
+    container: ${{ inputs.rocm_image || inputs.maca_image }}
     strategy:
       fail-fast: false
       matrix:
@@ -973,14 +981,14 @@ jobs:
           cache-key: ${{ inputs.dcu_cache_key }}
 
       - name: Free disk space for MACA SDK
-        if: ${{ inputs.maca != '' && runner.environment == 'github-hosted' }}
+        if: ${{ inputs.maca != '' && inputs.maca_image == '' && runner.environment == 'github-hosted' }}
         shell: bash
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
           df -h / /mnt || df -h /
 
       - name: Setup MetaX MACA SDK for tests
-        if: ${{ inputs.maca != '' }}
+        if: ${{ inputs.maca != '' && inputs.maca_image == '' }}
         uses: ./.github/actions/setup-maca
         with:
           toolkit: ${{ inputs.maca_toolkit }}
@@ -1031,7 +1039,7 @@ jobs:
             libopenblas0 libgomp1 libgfortran5 1>/dev/null
 
       - name: Install MACA runtime dependencies
-        if: ${{ inputs.maca != '' }}
+        if: ${{ inputs.maca != '' && inputs.maca_image == '' }}
         shell: bash
         run: |
           set -euo pipefail

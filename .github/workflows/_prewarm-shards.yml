@@ -113,6 +113,10 @@ on:
         required: false
         type: string
         default: "/opt/maca"
+      maca_image:
+        required: false
+        type: string
+        default: ""
       build_version:
         required: false
         type: string
@@ -181,6 +185,7 @@ jobs:
       maca_apt_repo: ${{ inputs.maca_apt_repo }}
       maca_apt_key_url: ${{ inputs.maca_apt_key_url }}
       maca_root: ${{ inputs.maca_root }}
+      maca_image: ${{ inputs.maca_image }}
       build_version: ${{ inputs.build_version }}
       build_number: ${{ inputs.build_number }}
       checkout_ref: ${{ inputs.checkout_ref }}

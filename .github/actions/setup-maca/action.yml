@@ -88,9 +88,9 @@ runs:
           mctlassex
           mxcompute
           mxgpu_llvm
-          mxmaca-install
         )
         hyphen_bases=(
+          mxmaca-install
           mxsml-devel
         )
 

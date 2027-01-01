@@ -256,6 +256,7 @@ jobs:
                   sdk_version: $maca.sdk_version,
                   apt_repo: $maca.apt_repo,
                   apt_key_url: $maca.apt_key_url,
+                  image: ($maca.image // ""),
                   arch: (if ($maca.arch | type) == "array"
                          then ($maca.arch | join(";"))
                          else $maca.arch end),
@@ -787,6 +788,7 @@ jobs:
       maca_apt_repo: ${{ fromJSON(needs.define-wheel-matrix.outputs.maca)[0].apt_repo }}
       maca_apt_key_url: ${{ fromJSON(needs.define-wheel-matrix.outputs.maca)[0].apt_key_url }}
       maca_root: /opt/maca
+      maca_image: ${{ fromJSON(needs.define-wheel-matrix.outputs.maca)[0].image }}
       build_version: ${{ needs.prepare.outputs.version }}
       build_number: ${{ needs.prepare.outputs.build_number }}
       fail_fast: false
@@ -826,6 +828,7 @@ jobs:
       maca_apt_repo: ${{ matrix.apt_repo }}
       maca_apt_key_url: ${{ matrix.apt_key_url }}
       maca_root: /opt/maca
+      maca_image: ${{ matrix.image }}
       test_matrix: '[{"name":"maca","test_files":""}]'
       build_version: ${{ needs.prepare.outputs.version }}
       build_number: ${{ needs.prepare.outputs.build_number }}
