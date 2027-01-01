@@ -716,6 +716,13 @@ static inline __m256d v_sinc_f64x4(__m256d x) {
                             _mm256_set1_pd(1.0), near_zero);
 }
 
+__attribute__((target("avx2,fma"), always_inline))
+static inline __m256 v_rsqrt_nr_f32(__m256 x, __m256 half, __m256 three) {
+    const __m256 y = _mm256_rsqrt_ps(x);
+    const __m256 xyy = _mm256_mul_ps(_mm256_mul_ps(x, y), y);
+    return _mm256_mul_ps(_mm256_mul_ps(half, y), _mm256_sub_ps(three, xyy));
+}
+
 __attribute__((target("avx2,fma"), noinline))
 static void f32_chunk_avx2(VOp op, VParams prm, const float* src, float* dst, int64_t b, int64_t e) {
     const float* s = src + b;
@@ -746,9 +753,47 @@ static void f32_chunk_avx2(VOp op, VParams prm, const float* src, float* dst, in
         case VOp::Sqrt:
             TP_F32_SIMPLE_LOOP_8(_mm256_sqrt_ps(x));
             break;
-        case VOp::Rsqrt:
-            TP_F32_SIMPLE_LOOP_8(_mm256_div_ps(one, _mm256_sqrt_ps(x)));
+        case VOp::Rsqrt: {
+            // Fast _mm256_rsqrt_ps + 1 Newton-Raphson refinement (~23.5-bit
+            // precision, <1 ULP) for positive normal floats; blocks containing
+            // <=0, subnormal, huge, Inf, or NaN fall back to exact 1/sqrt(x).
+            const __m256 lo = _mm256_set1_ps(1.1754944e-38f);
+            const __m256 hi = _mm256_set1_ps(1.0e37f);
+            const __m256 half = _mm256_set1_ps(0.5f);
+            const __m256 three = _mm256_set1_ps(3.0f);
+            for (; i + 32 <= n; i += 32) {
+                __m256 x0 = _mm256_loadu_ps(s + i);
+                __m256 x1 = _mm256_loadu_ps(s + i + 8);
+                __m256 x2 = _mm256_loadu_ps(s + i + 16);
+                __m256 x3 = _mm256_loadu_ps(s + i + 24);
+                __m256 bad = _mm256_or_ps(
+                    _mm256_or_ps(_mm256_cmp_ps(x0, lo, _CMP_NGE_UQ),
+                                 _mm256_cmp_ps(x0, hi, _CMP_NLE_UQ)),
+                    _mm256_or_ps(_mm256_cmp_ps(x1, lo, _CMP_NGE_UQ),
+                                 _mm256_cmp_ps(x1, hi, _CMP_NLE_UQ)));
+                bad = _mm256_or_ps(bad, _mm256_or_ps(
+                    _mm256_or_ps(_mm256_cmp_ps(x2, lo, _CMP_NGE_UQ),
+                                 _mm256_cmp_ps(x2, hi, _CMP_NLE_UQ)),
+                    _mm256_or_ps(_mm256_cmp_ps(x3, lo, _CMP_NGE_UQ),
+                                 _mm256_cmp_ps(x3, hi, _CMP_NLE_UQ))));
+                if (_mm256_movemask_ps(bad) == 0) {
+                    _mm256_storeu_ps(d + i,      v_rsqrt_nr_f32(x0, half, three));
+                    _mm256_storeu_ps(d + i + 8,  v_rsqrt_nr_f32(x1, half, three));
+                    _mm256_storeu_ps(d + i + 16, v_rsqrt_nr_f32(x2, half, three));
+                    _mm256_storeu_ps(d + i + 24, v_rsqrt_nr_f32(x3, half, three));
+                } else {
+                    _mm256_storeu_ps(d + i,      _mm256_div_ps(one, _mm256_sqrt_ps(x0)));
+                    _mm256_storeu_ps(d + i + 8,  _mm256_div_ps(one, _mm256_sqrt_ps(x1)));
+                    _mm256_storeu_ps(d + i + 16, _mm256_div_ps(one, _mm256_sqrt_ps(x2)));
+                    _mm256_storeu_ps(d + i + 24, _mm256_div_ps(one, _mm256_sqrt_ps(x3)));
+                }
+            }
+            for (; i + 8 <= n; i += 8) {
+                __m256 x = _mm256_loadu_ps(s + i);
+                _mm256_storeu_ps(d + i, _mm256_div_ps(one, _mm256_sqrt_ps(x)));
+            }
             break;
+        }
         case VOp::Floor:
             TP_F32_SIMPLE_LOOP_8(_mm256_floor_ps(x));
             break;
@@ -924,15 +969,46 @@ static void f32_chunk_avx2(VOp op, VParams prm, const float* src, float* dst, in
         case VOp::Hardswish: {
             const __m256 three = _mm256_set1_ps(3.0f);
             const __m256 six = _mm256_set1_ps(6.0f);
-            TP_F32_SIMPLE_LOOP_8(_mm256_div_ps(
-                _mm256_mul_ps(x, _mm256_min_ps(six, _mm256_max_ps(zero, _mm256_add_ps(x, three)))), six));
+            const __m256 inv6 = _mm256_set1_ps(1.0f / 6.0f);
+            TP_F32_SIMPLE_LOOP_8(_mm256_mul_ps(
+                _mm256_mul_ps(x, _mm256_min_ps(six, _mm256_max_ps(zero, _mm256_add_ps(x, three)))), inv6));
             break;
         }
         case VOp::Hardsigmoid: {
             const __m256 three = _mm256_set1_ps(3.0f);
             const __m256 six = _mm256_set1_ps(6.0f);
-            TP_F32_SIMPLE_LOOP_8(_mm256_div_ps(
-                _mm256_min_ps(six, _mm256_max_ps(zero, _mm256_add_ps(x, three))), six));
+            const __m256 inv6 = _mm256_set1_ps(1.0f / 6.0f);
+            TP_F32_SIMPLE_LOOP_8(_mm256_mul_ps(
+                _mm256_min_ps(six, _mm256_max_ps(zero, _mm256_add_ps(x, three))), inv6));
+            break;
+        }
+        case VOp::Threshold: {
+            const __m256 thr = _mm256_set1_ps(static_cast<float>(prm.p0));
+            const __m256 val = _mm256_set1_ps(static_cast<float>(prm.p1));
+            TP_F32_SIMPLE_LOOP_8(_mm256_blendv_ps(x, val, _mm256_cmp_ps(x, thr, _CMP_LE_OQ)));
+            break;
+        }
+        case VOp::Hardshrink: {
+            const __m256 lam = _mm256_set1_ps(static_cast<float>(prm.p0));
+            const __m256 nlam = _mm256_sub_ps(zero, lam);
+            TP_F32_SIMPLE_LOOP_8(_mm256_blendv_ps(
+                x, zero,
+                _mm256_and_ps(_mm256_cmp_ps(x, nlam, _CMP_GE_OQ),
+                              _mm256_cmp_ps(x, lam, _CMP_LE_OQ))));
+            break;
+        }
+        case VOp::Softshrink: {
+            const __m256 lam = _mm256_set1_ps(static_cast<float>(prm.p0));
+            const __m256 nlam = _mm256_sub_ps(zero, lam);
+            TP_F32_SIMPLE_LOOP_8(
+                _mm256_blendv_ps(
+                    _mm256_blendv_ps(
+                        _mm256_mul_ps(x, zero),
+                        _mm256_sub_ps(x, lam),
+                        _mm256_or_ps(_mm256_cmp_ps(x, lam, _CMP_GT_OQ),
+                                     _mm256_cmp_ps(x, x, _CMP_UNORD_Q))),
+                    _mm256_add_ps(x, lam),
+                    _mm256_cmp_ps(x, nlam, _CMP_LT_OQ)));
             break;
         }
         case VOp::Sin:
@@ -2305,9 +2381,47 @@ static void f32_chunk_avx512(VOp op, VParams prm, const float* src, float* dst, 
         case VOp::Sqrt:
             TP_F32_SIMPLE_LOOP_16(_mm512_sqrt_ps(x));
             break;
-        case VOp::Rsqrt:
-            TP_F32_SIMPLE_LOOP_16(_mm512_div_ps(one, _mm512_sqrt_ps(x)));
+        case VOp::Rsqrt: {
+            const __m512 lo = _mm512_set1_ps(1.1754944e-38f);
+            const __m512 hi = _mm512_set1_ps(1.0e37f);
+            const __m512 half = _mm512_set1_ps(0.5f);
+            const __m512 three = _mm512_set1_ps(3.0f);
+            for (; i + 64 <= n; i += 64) {
+                __m512 x0 = _mm512_loadu_ps(s + i);
+                __m512 x1 = _mm512_loadu_ps(s + i + 16);
+                __m512 x2 = _mm512_loadu_ps(s + i + 32);
+                __m512 x3 = _mm512_loadu_ps(s + i + 48);
+                __mmask16 bad =
+                    _mm512_cmp_ps_mask(x0, lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x0, hi, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(x1, lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x1, hi, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(x2, lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x2, hi, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(x3, lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x3, hi, _CMP_NLE_UQ);
+                if (bad == 0) {
+                    __m512 y0 = _mm512_rsqrt14_ps(x0);
+                    __m512 y1 = _mm512_rsqrt14_ps(x1);
+                    __m512 y2 = _mm512_rsqrt14_ps(x2);
+                    __m512 y3 = _mm512_rsqrt14_ps(x3);
+                    y0 = _mm512_mul_ps(_mm512_mul_ps(half, y0), _mm512_sub_ps(three, _mm512_mul_ps(_mm512_mul_ps(x0, y0), y0)));
+                    y1 = _mm512_mul_ps(_mm512_mul_ps(half, y1), _mm512_sub_ps(three, _mm512_mul_ps(_mm512_mul_ps(x1, y1), y1)));
+                    y2 = _mm512_mul_ps(_mm512_mul_ps(half, y2), _mm512_sub_ps(three, _mm512_mul_ps(_mm512_mul_ps(x2, y2), y2)));
+                    y3 = _mm512_mul_ps(_mm512_mul_ps(half, y3), _mm512_sub_ps(three, _mm512_mul_ps(_mm512_mul_ps(x3, y3), y3)));
+                    _mm512_storeu_ps(d + i,      y0);
+                    _mm512_storeu_ps(d + i + 16, y1);
+                    _mm512_storeu_ps(d + i + 32, y2);
+                    _mm512_storeu_ps(d + i + 48, y3);
+                } else {
+                    _mm512_storeu_ps(d + i,      _mm512_div_ps(one, _mm512_sqrt_ps(x0)));
+                    _mm512_storeu_ps(d + i + 16, _mm512_div_ps(one, _mm512_sqrt_ps(x1)));
+                    _mm512_storeu_ps(d + i + 32, _mm512_div_ps(one, _mm512_sqrt_ps(x2)));
+                    _mm512_storeu_ps(d + i + 48, _mm512_div_ps(one, _mm512_sqrt_ps(x3)));
+                }
+            }
+            for (; i + 16 <= n; i += 16) {
+                __m512 x = _mm512_loadu_ps(s + i);
+                _mm512_storeu_ps(d + i, _mm512_div_ps(one, _mm512_sqrt_ps(x)));
+            }
             break;
+        }
         case VOp::Floor:
             TP_F32_SIMPLE_LOOP_16(_mm512_floor_ps(x));
             break;
@@ -2333,6 +2447,106 @@ static void f32_chunk_avx512(VOp op, VParams prm, const float* src, float* dst, 
             TP_F32_SIMPLE_LOOP_16(_mm512_min_ps(hi, _mm512_max_ps(lo, x)));
             break;
         }
+        case VOp::Relu6: {
+            const __m512 six = _mm512_set1_ps(6.0f);
+            TP_F32_SIMPLE_LOOP_16(_mm512_min_ps(six, _mm512_max_ps(zero, x)));
+            break;
+        }
+        case VOp::LeakyRelu: {
+            const __m512 slope = _mm512_set1_ps(static_cast<float>(prm.p0));
+            TP_F32_SIMPLE_LOOP_16(_mm512_mask_mov_ps(
+                x, _mm512_cmp_ps_mask(x, zero, _CMP_LT_OQ), _mm512_mul_ps(slope, x)));
+            break;
+        }
+        case VOp::Hardswish: {
+            const __m512 three = _mm512_set1_ps(3.0f);
+            const __m512 six = _mm512_set1_ps(6.0f);
+            const __m512 inv_six = _mm512_set1_ps(1.0f / 6.0f);
+            TP_F32_SIMPLE_LOOP_16(_mm512_mul_ps(
+                _mm512_mul_ps(x, _mm512_min_ps(six, _mm512_max_ps(zero, _mm512_add_ps(x, three)))),
+                inv_six));
+            break;
+        }
+        case VOp::Hardsigmoid: {
+            const __m512 three = _mm512_set1_ps(3.0f);
+            const __m512 six = _mm512_set1_ps(6.0f);
+            const __m512 inv_six = _mm512_set1_ps(1.0f / 6.0f);
+            TP_F32_SIMPLE_LOOP_16(_mm512_mul_ps(
+                _mm512_min_ps(six, _mm512_max_ps(zero, _mm512_add_ps(x, three))),
+                inv_six));
+            break;
+        }
+        case VOp::Threshold: {
+            const __m512 thr = _mm512_set1_ps(static_cast<float>(prm.p0));
+            const __m512 val = _mm512_set1_ps(static_cast<float>(prm.p1));
+            TP_F32_SIMPLE_LOOP_16(_mm512_mask_mov_ps(
+                x, _mm512_cmp_ps_mask(x, thr, _CMP_LE_OQ), val));
+            break;
+        }
+        case VOp::Hardshrink: {
+            const __m512 lam = _mm512_set1_ps(static_cast<float>(prm.p0));
+            const __m512 nlam = _mm512_sub_ps(zero, lam);
+            TP_F32_SIMPLE_LOOP_16(_mm512_mask_mov_ps(
+                x,
+                _mm512_cmp_ps_mask(x, nlam, _CMP_GE_OQ) &
+                _mm512_cmp_ps_mask(x, lam, _CMP_LE_OQ),
+                zero));
+            break;
+        }
+        case VOp::Softshrink: {
+            const __m512 lam = _mm512_set1_ps(static_cast<float>(prm.p0));
+            const __m512 nlam = _mm512_sub_ps(zero, lam);
+            TP_F32_SIMPLE_LOOP_16(_mm512_mask_mov_ps(
+                _mm512_mask_mov_ps(
+                    _mm512_mul_ps(x, zero),
+                    _mm512_cmp_ps_mask(x, lam, _CMP_GT_OQ) | _mm512_cmp_ps_mask(x, x, _CMP_UNORD_Q),
+                    _mm512_sub_ps(x, lam)),
+                _mm512_cmp_ps_mask(x, nlam, _CMP_LT_OQ),
+                _mm512_add_ps(x, lam)));
+            break;
+        }
+        case VOp::Exp:
+            TP_F32_SIMPLE_LOOP_16(tensorplay::tpsleef::exp(x));
+            break;
+        case VOp::Tanh:
+            TP_F32_SIMPLE_LOOP_16(tensorplay::tpsleef::tanh(x));
+            break;
+        case VOp::Sigmoid:
+            TP_F32_SIMPLE_LOOP_16(_mm512_div_ps(
+                one, _mm512_add_ps(one, tensorplay::tpsleef::exp(_mm512_xor_ps(x, signbit)))));
+            break;
+        case VOp::Silu:
+            TP_F32_SIMPLE_LOOP_16(_mm512_mul_ps(
+                x, v_rcp_nr_ps(_mm512_add_ps(one, tensorplay::tpsleef::exp(_mm512_xor_ps(x, signbit))))));
+            break;
+        case VOp::Erf:
+            TP_F32_SIMPLE_LOOP_16(v_erf_f32_512(x));
+            break;
+        case VOp::GeluTanh: {
+            const __m512 kBeta = _mm512_set1_ps(static_cast<float>(1.41421356237309504880 * 1.12837916709551257390 * 0.5));
+            const __m512 kKappa = _mm512_set1_ps(0.044715f);
+            const __m512 half = _mm512_set1_ps(0.5f);
+            TP_F32_SIMPLE_LOOP_16(_mm512_mul_ps(
+                _mm512_mul_ps(half, x),
+                _mm512_add_ps(one, tensorplay::tpsleef::tanh(
+                    _mm512_mul_ps(kBeta, _mm512_fmadd_ps(kKappa, _mm512_mul_ps(_mm512_mul_ps(x, x), x), x))))));
+            break;
+        }
+        case VOp::Sin:
+            TP_F32_SIMPLE_LOOP_16(tensorplay::tpsleef::sin(x));
+            break;
+        case VOp::Cos:
+            TP_F32_SIMPLE_LOOP_16(tensorplay::tpsleef::cos(x));
+            break;
+        case VOp::Log:
+            TP_F32_SIMPLE_LOOP_16(tensorplay::tpsleef::log(x));
+            break;
+        case VOp::Log2:
+            TP_F32_SIMPLE_LOOP_16(tensorplay::tpsleef::log2(x));
+            break;
+        case VOp::Log10:
+            TP_F32_SIMPLE_LOOP_16(tensorplay::tpsleef::log10(x));
+            break;
         case VOp::Elu: {
             const __m512 negcoef = _mm512_set1_ps(static_cast<float>(prm.p0)); // alpha*scale
             const __m512 poscoef = _mm512_set1_ps(static_cast<float>(prm.p1)); // scale
@@ -3414,7 +3628,7 @@ inline float32x4_t neon_eval_f32(VOp op, VParams prm, float32x4_t x) {
         case VOp::Sign: {
             const float32x4_t neg_one = vdupq_n_f32(-1.0f);
             return vbslq_f32(vcgtq_f32(x, zero), one,
-                             vbslq_f32(vcltq_f32(x, zero), neg_one, x));
+                             vbslq_f32(vcltq_f32(x, zero), neg_one, zero));
         }
         case VOp::Square: return vmulq_f32(x, x);
         case VOp::Reciprocal: return vdivq_f32(one, x);
@@ -3686,11 +3900,292 @@ void f32_chunk_neon(VOp op, VParams prm, const float* src, float* dst, int64_t b
         }
         case VOp::Rsqrt: {
             const float32x4_t o = vdupq_n_f32(1.0f);
+            const float32x4_t lo = vdupq_n_f32(1.1754944e-38f);
+            const float32x4_t hi = vdupq_n_f32(1.0e37f);
+            auto rsqrt_nr_neon = [](float32x4_t x) __attribute__((always_inline)) {
+                float32x4_t y = vrsqrteq_f32(x);
+                y = vmulq_f32(y, vrsqrtsq_f32(vmulq_f32(x, y), y));
+                y = vmulq_f32(y, vrsqrtsq_f32(vmulq_f32(x, y), y));
+                return y;
+            };
             for (; i + 16 <= n; i += 16) {
-                vst1q_f32(d + i,      vdivq_f32(o, vsqrtq_f32(vld1q_f32(s + i))));
-                vst1q_f32(d + i + 4,  vdivq_f32(o, vsqrtq_f32(vld1q_f32(s + i + 4))));
-                vst1q_f32(d + i + 8,  vdivq_f32(o, vsqrtq_f32(vld1q_f32(s + i + 8))));
-                vst1q_f32(d + i + 12, vdivq_f32(o, vsqrtq_f32(vld1q_f32(s + i + 12))));
+                float32x4_t x0 = vld1q_f32(s + i),     x1 = vld1q_f32(s + i + 4);
+                float32x4_t x2 = vld1q_f32(s + i + 8), x3 = vld1q_f32(s + i + 12);
+                uint32x4_t ok = vandq_u32(
+                    vandq_u32(vandq_u32(vcgeq_f32(x0, lo), vcleq_f32(x0, hi)),
+                              vandq_u32(vcgeq_f32(x1, lo), vcleq_f32(x1, hi))),
+                    vandq_u32(vandq_u32(vcgeq_f32(x2, lo), vcleq_f32(x2, hi)),
+                              vandq_u32(vcgeq_f32(x3, lo), vcleq_f32(x3, hi))));
+                if (vminvq_u32(ok) != 0) {
+                    vst1q_f32(d + i,      rsqrt_nr_neon(x0));
+                    vst1q_f32(d + i + 4,  rsqrt_nr_neon(x1));
+                    vst1q_f32(d + i + 8,  rsqrt_nr_neon(x2));
+                    vst1q_f32(d + i + 12, rsqrt_nr_neon(x3));
+                } else {
+                    vst1q_f32(d + i,      vdivq_f32(o, vsqrtq_f32(x0)));
+                    vst1q_f32(d + i + 4,  vdivq_f32(o, vsqrtq_f32(x1)));
+                    vst1q_f32(d + i + 8,  vdivq_f32(o, vsqrtq_f32(x2)));
+                    vst1q_f32(d + i + 12, vdivq_f32(o, vsqrtq_f32(x3)));
+                }
+            }
+            break;
+        }
+        case VOp::Relu6: {
+            const float32x4_t z = vdupq_n_f32(0.0f);
+            const float32x4_t six = vdupq_n_f32(6.0f);
+            for (; i + 16 <= n; i += 16) {
+                vst1q_f32(d + i,      vminq_f32(six, vmaxq_f32(z, vld1q_f32(s + i))));
+                vst1q_f32(d + i + 4,  vminq_f32(six, vmaxq_f32(z, vld1q_f32(s + i + 4))));
+                vst1q_f32(d + i + 8,  vminq_f32(six, vmaxq_f32(z, vld1q_f32(s + i + 8))));
+                vst1q_f32(d + i + 12, vminq_f32(six, vmaxq_f32(z, vld1q_f32(s + i + 12))));
+            }
+            break;
+        }
+        case VOp::Hardtanh: {
+            const float32x4_t lo = vdupq_n_f32(static_cast<float>(prm.p0));
+            const float32x4_t hi = vdupq_n_f32(static_cast<float>(prm.p1));
+            for (; i + 16 <= n; i += 16) {
+                vst1q_f32(d + i,      vminq_f32(hi, vmaxq_f32(lo, vld1q_f32(s + i))));
+                vst1q_f32(d + i + 4,  vminq_f32(hi, vmaxq_f32(lo, vld1q_f32(s + i + 4))));
+                vst1q_f32(d + i + 8,  vminq_f32(hi, vmaxq_f32(lo, vld1q_f32(s + i + 8))));
+                vst1q_f32(d + i + 12, vminq_f32(hi, vmaxq_f32(lo, vld1q_f32(s + i + 12))));
+            }
+            break;
+        }
+        case VOp::Hardswish: {
+            const float32x4_t z = vdupq_n_f32(0.0f);
+            const float32x4_t three = vdupq_n_f32(3.0f);
+            const float32x4_t six = vdupq_n_f32(6.0f);
+            const float32x4_t inv6 = vdupq_n_f32(1.0f / 6.0f);
+            for (; i + 16 <= n; i += 16) {
+                float32x4_t x0 = vld1q_f32(s + i),     x1 = vld1q_f32(s + i + 4);
+                float32x4_t x2 = vld1q_f32(s + i + 8), x3 = vld1q_f32(s + i + 12);
+                vst1q_f32(d + i,      vmulq_f32(vmulq_f32(x0, vminq_f32(six, vmaxq_f32(z, vaddq_f32(x0, three)))), inv6));
+                vst1q_f32(d + i + 4,  vmulq_f32(vmulq_f32(x1, vminq_f32(six, vmaxq_f32(z, vaddq_f32(x1, three)))), inv6));
+                vst1q_f32(d + i + 8,  vmulq_f32(vmulq_f32(x2, vminq_f32(six, vmaxq_f32(z, vaddq_f32(x2, three)))), inv6));
+                vst1q_f32(d + i + 12, vmulq_f32(vmulq_f32(x3, vminq_f32(six, vmaxq_f32(z, vaddq_f32(x3, three)))), inv6));
+            }
+            break;
+        }
+        case VOp::Hardsigmoid: {
+            const float32x4_t z = vdupq_n_f32(0.0f);
+            const float32x4_t three = vdupq_n_f32(3.0f);
+            const float32x4_t six = vdupq_n_f32(6.0f);
+            const float32x4_t inv6 = vdupq_n_f32(1.0f / 6.0f);
+            for (; i + 16 <= n; i += 16) {
+                vst1q_f32(d + i,      vmulq_f32(vminq_f32(six, vmaxq_f32(z, vaddq_f32(vld1q_f32(s + i), three))), inv6));
+                vst1q_f32(d + i + 4,  vmulq_f32(vminq_f32(six, vmaxq_f32(z, vaddq_f32(vld1q_f32(s + i + 4), three))), inv6));
+                vst1q_f32(d + i + 8,  vmulq_f32(vminq_f32(six, vmaxq_f32(z, vaddq_f32(vld1q_f32(s + i + 8), three))), inv6));
+                vst1q_f32(d + i + 12, vmulq_f32(vminq_f32(six, vmaxq_f32(z, vaddq_f32(vld1q_f32(s + i + 12), three))), inv6));
+            }
+            break;
+        }
+        case VOp::Sign: {
+            const float32x4_t z = vdupq_n_f32(0.0f);
+            const float32x4_t o = vdupq_n_f32(1.0f);
+            const float32x4_t m = vdupq_n_f32(-1.0f);
+            for (; i + 16 <= n; i += 16) {
+                float32x4_t x0 = vld1q_f32(s + i),     x1 = vld1q_f32(s + i + 4);
+                float32x4_t x2 = vld1q_f32(s + i + 8), x3 = vld1q_f32(s + i + 12);
+                vst1q_f32(d + i,      vbslq_f32(vcgtq_f32(x0, z), o, vbslq_f32(vcltq_f32(x0, z), m, z)));
+                vst1q_f32(d + i + 4,  vbslq_f32(vcgtq_f32(x1, z), o, vbslq_f32(vcltq_f32(x1, z), m, z)));
+                vst1q_f32(d + i + 8,  vbslq_f32(vcgtq_f32(x2, z), o, vbslq_f32(vcltq_f32(x2, z), m, z)));
+                vst1q_f32(d + i + 12, vbslq_f32(vcgtq_f32(x3, z), o, vbslq_f32(vcltq_f32(x3, z), m, z)));
+            }
+            break;
+        }
+        case VOp::Floor:
+            for (; i + 16 <= n; i += 16) {
+                vst1q_f32(d + i,      vrndmq_f32(vld1q_f32(s + i)));
+                vst1q_f32(d + i + 4,  vrndmq_f32(vld1q_f32(s + i + 4)));
+                vst1q_f32(d + i + 8,  vrndmq_f32(vld1q_f32(s + i + 8)));
+                vst1q_f32(d + i + 12, vrndmq_f32(vld1q_f32(s + i + 12)));
+            }
+            break;
+        case VOp::Ceil:
+            for (; i + 16 <= n; i += 16) {
+                vst1q_f32(d + i,      vrndpq_f32(vld1q_f32(s + i)));
+                vst1q_f32(d + i + 4,  vrndpq_f32(vld1q_f32(s + i + 4)));
+                vst1q_f32(d + i + 8,  vrndpq_f32(vld1q_f32(s + i + 8)));
+                vst1q_f32(d + i + 12, vrndpq_f32(vld1q_f32(s + i + 12)));
+            }
+            break;
+        case VOp::Trunc:
+            for (; i + 16 <= n; i += 16) {
+                vst1q_f32(d + i,      vrndq_f32(vld1q_f32(s + i)));
+                vst1q_f32(d + i + 4,  vrndq_f32(vld1q_f32(s + i + 4)));
+                vst1q_f32(d + i + 8,  vrndq_f32(vld1q_f32(s + i + 8)));
+                vst1q_f32(d + i + 12, vrndq_f32(vld1q_f32(s + i + 12)));
+            }
+            break;
+        case VOp::Round:
+            for (; i + 16 <= n; i += 16) {
+                vst1q_f32(d + i,      vrndnq_f32(vld1q_f32(s + i)));
+                vst1q_f32(d + i + 4,  vrndnq_f32(vld1q_f32(s + i + 4)));
+                vst1q_f32(d + i + 8,  vrndnq_f32(vld1q_f32(s + i + 8)));
+                vst1q_f32(d + i + 12, vrndnq_f32(vld1q_f32(s + i + 12)));
+            }
+            break;
+        case VOp::Frac:
+            for (; i + 16 <= n; i += 16) {
+                float32x4_t x0 = vld1q_f32(s + i),     x1 = vld1q_f32(s + i + 4);
+                float32x4_t x2 = vld1q_f32(s + i + 8), x3 = vld1q_f32(s + i + 12);
+                vst1q_f32(d + i,      vsubq_f32(x0, vrndq_f32(x0)));
+                vst1q_f32(d + i + 4,  vsubq_f32(x1, vrndq_f32(x1)));
+                vst1q_f32(d + i + 8,  vsubq_f32(x2, vrndq_f32(x2)));
+                vst1q_f32(d + i + 12, vsubq_f32(x3, vrndq_f32(x3)));
+            }
+            break;
+        case VOp::Exp:
+            for (; i + 8 <= n; i += 8) {
+                vst1q_f32(d + i,     tensorplay::tpsleef::exp(vld1q_f32(s + i)));
+                vst1q_f32(d + i + 4, tensorplay::tpsleef::exp(vld1q_f32(s + i + 4)));
+            }
+            break;
+        case VOp::Tanh:
+            for (; i + 8 <= n; i += 8) {
+                vst1q_f32(d + i,     tensorplay::tpsleef::tanh(vld1q_f32(s + i)));
+                vst1q_f32(d + i + 4, tensorplay::tpsleef::tanh(vld1q_f32(s + i + 4)));
+            }
+            break;
+        case VOp::Sigmoid: {
+            const float32x4_t o = vdupq_n_f32(1.0f);
+            for (; i + 8 <= n; i += 8) {
+                vst1q_f32(d + i,     vdivq_f32(o, vaddq_f32(o, tensorplay::tpsleef::exp(vnegq_f32(vld1q_f32(s + i))))));
+                vst1q_f32(d + i + 4, vdivq_f32(o, vaddq_f32(o, tensorplay::tpsleef::exp(vnegq_f32(vld1q_f32(s + i + 4))))));
+            }
+            break;
+        }
+        case VOp::Silu: {
+            const float32x4_t o = vdupq_n_f32(1.0f);
+            for (; i + 8 <= n; i += 8) {
+                float32x4_t x0 = vld1q_f32(s + i), x1 = vld1q_f32(s + i + 4);
+                vst1q_f32(d + i,     vdivq_f32(x0, vaddq_f32(o, tensorplay::tpsleef::exp(vnegq_f32(x0)))));
+                vst1q_f32(d + i + 4, vdivq_f32(x1, vaddq_f32(o, tensorplay::tpsleef::exp(vnegq_f32(x1)))));
+            }
+            break;
+        }
+        case VOp::Erf: {
+            // Inline Abramowitz-Stegun polynomial (ErfPoly.h) + fast Cody-Waite
+            // exp(-min(x^2, 87)): matches AVX2/AVX-512 v_erf_f32 (~5e-7 max abs
+            // error) and avoids per-vector SLEEF erf overhead on ARM64.
+            const float32x4_t o = vdupq_n_f32(1.0f);
+            const float32x4_t p_scale = vdupq_n_f32(tensorplay::vecmath::kErfTailScale);
+            const float32x4_t c0 = vdupq_n_f32(tensorplay::vecmath::kErfTail[0]);
+            const float32x4_t c1 = vdupq_n_f32(tensorplay::vecmath::kErfTail[1]);
+            const float32x4_t c2 = vdupq_n_f32(tensorplay::vecmath::kErfTail[2]);
+            const float32x4_t c3 = vdupq_n_f32(tensorplay::vecmath::kErfTail[3]);
+            const float32x4_t c4 = vdupq_n_f32(tensorplay::vecmath::kErfTail[4]);
+            const float32x4_t cap = vdupq_n_f32(87.0f);
+            const float32x4_t log2e = vdupq_n_f32(1.4426950408889634f);
+            const float32x4_t ln2_hi = vdupq_n_f32(0.693145751953125f);
+            const float32x4_t ln2_lo = vdupq_n_f32(1.428606765330187045e-6f);
+            const float32x4_t ec6 = vdupq_n_f32(0.00138888889f);
+            const float32x4_t ec5 = vdupq_n_f32(0.00833333333f);
+            const float32x4_t ec4 = vdupq_n_f32(0.0416666667f);
+            const float32x4_t ec3 = vdupq_n_f32(0.166666667f);
+            const float32x4_t ec2 = vdupq_n_f32(0.5f);
+            const int32x4_t c127 = vdupq_n_s32(127);
+            const uint32x4_t sign_mask = vdupq_n_u32(0x80000000u);
+            auto neon_erf = [&](float32x4_t x) __attribute__((always_inline)) {
+                const float32x4_t ax = vabsq_f32(x);
+                const float32x4_t t = vdivq_f32(o, vfmaq_f32(o, p_scale, ax));
+                float32x4_t poly = vfmaq_f32(c3, c4, t);
+                poly = vfmaq_f32(c2, poly, t);
+                poly = vfmaq_f32(c1, poly, t);
+                poly = vfmaq_f32(c0, poly, t);
+                const float32x4_t z = vnegq_f32(vminq_f32(vmulq_f32(ax, ax), cap));
+                const float32x4_t k = vrndnq_f32(vmulq_f32(z, log2e));
+                float32x4_t r = vfmsq_f32(z, k, ln2_hi);
+                r = vfmsq_f32(r, k, ln2_lo);
+                float32x4_t ep = vfmaq_f32(ec5, ec6, r);
+                ep = vfmaq_f32(ec4, ep, r);
+                ep = vfmaq_f32(ec3, ep, r);
+                ep = vfmaq_f32(ec2, ep, r);
+                ep = vfmaq_f32(o, ep, r);
+                ep = vfmaq_f32(o, ep, r);
+                const float32x4_t pow2k = vreinterpretq_f32_s32(
+                    vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(k), c127), 23));
+                const float32x4_t ex = vmulq_f32(ep, pow2k);
+                const float32x4_t mag = vfmsq_f32(o, vmulq_f32(poly, t), ex);
+                const float32x4_t res = vreinterpretq_f32_u32(
+                    vorrq_u32(vandq_u32(vreinterpretq_u32_f32(x), sign_mask),
+                              vreinterpretq_u32_f32(mag)));
+                // Propagate NaN unchanged.
+                return vbslq_f32(vceqq_f32(x, x), res, x);
+            };
+            for (; i + 8 <= n; i += 8) {
+                vst1q_f32(d + i,     neon_erf(vld1q_f32(s + i)));
+                vst1q_f32(d + i + 4, neon_erf(vld1q_f32(s + i + 4)));
+            }
+            break;
+        }
+        case VOp::GeluNone: {
+            const float32x4_t half = vdupq_n_f32(0.5f);
+            const float32x4_t o = vdupq_n_f32(1.0f);
+            const float32x4_t alpha = vdupq_n_f32(0.70710678118654752440f);
+            const float32x4_t p_scale = vdupq_n_f32(tensorplay::vecmath::kErfTailScale);
+            const float32x4_t c0 = vdupq_n_f32(tensorplay::vecmath::kErfTail[0]);
+            const float32x4_t c1 = vdupq_n_f32(tensorplay::vecmath::kErfTail[1]);
+            const float32x4_t c2 = vdupq_n_f32(tensorplay::vecmath::kErfTail[2]);
+            const float32x4_t c3 = vdupq_n_f32(tensorplay::vecmath::kErfTail[3]);
+            const float32x4_t c4 = vdupq_n_f32(tensorplay::vecmath::kErfTail[4]);
+            const float32x4_t cap = vdupq_n_f32(87.0f);
+            const float32x4_t log2e = vdupq_n_f32(1.4426950408889634f);
+            const float32x4_t ln2_hi = vdupq_n_f32(0.693145751953125f);
+            const float32x4_t ln2_lo = vdupq_n_f32(1.428606765330187045e-6f);
+            const float32x4_t ec6 = vdupq_n_f32(0.00138888889f);
+            const float32x4_t ec5 = vdupq_n_f32(0.00833333333f);
+            const float32x4_t ec4 = vdupq_n_f32(0.0416666667f);
+            const float32x4_t ec3 = vdupq_n_f32(0.166666667f);
+            const float32x4_t ec2 = vdupq_n_f32(0.5f);
+            const int32x4_t c127 = vdupq_n_s32(127);
+            const uint32x4_t sign_mask = vdupq_n_u32(0x80000000u);
+            auto neon_gelu = [&](float32x4_t x) __attribute__((always_inline)) {
+                const float32x4_t xa = vmulq_f32(x, alpha);
+                const float32x4_t ax = vabsq_f32(xa);
+                const float32x4_t t = vdivq_f32(o, vfmaq_f32(o, p_scale, ax));
+                float32x4_t poly = vfmaq_f32(c3, c4, t);
+                poly = vfmaq_f32(c2, poly, t);
+                poly = vfmaq_f32(c1, poly, t);
+                poly = vfmaq_f32(c0, poly, t);
+                const float32x4_t z = vnegq_f32(vminq_f32(vmulq_f32(ax, ax), cap));
+                const float32x4_t k = vrndnq_f32(vmulq_f32(z, log2e));
+                float32x4_t r = vfmsq_f32(z, k, ln2_hi);
+                r = vfmsq_f32(r, k, ln2_lo);
+                float32x4_t ep = vfmaq_f32(ec5, ec6, r);
+                ep = vfmaq_f32(ec4, ep, r);
+                ep = vfmaq_f32(ec3, ep, r);
+                ep = vfmaq_f32(ec2, ep, r);
+                ep = vfmaq_f32(o, ep, r);
+                ep = vfmaq_f32(o, ep, r);
+                const float32x4_t pow2k = vreinterpretq_f32_s32(
+                    vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(k), c127), 23));
+                const float32x4_t ex = vmulq_f32(ep, pow2k);
+                const float32x4_t mag = vfmsq_f32(o, vmulq_f32(poly, t), ex);
+                const float32x4_t erf_val = vreinterpretq_f32_u32(
+                    vorrq_u32(vandq_u32(vreinterpretq_u32_f32(xa), sign_mask),
+                              vreinterpretq_u32_f32(mag)));
+                const float32x4_t res = vmulq_f32(vmulq_f32(half, x), vaddq_f32(o, erf_val));
+                return vbslq_f32(vceqq_f32(x, x), res, x);
+            };
+            for (; i + 8 <= n; i += 8) {
+                vst1q_f32(d + i,     neon_gelu(vld1q_f32(s + i)));
+                vst1q_f32(d + i + 4, neon_gelu(vld1q_f32(s + i + 4)));
+            }
+            break;
+        }
+        case VOp::GeluTanh: {
+            const float32x4_t half = vdupq_n_f32(0.5f);
+            const float32x4_t o = vdupq_n_f32(1.0f);
+            const float32x4_t beta = vdupq_n_f32(0.79788456080286535588f);
+            const float32x4_t kappa = vdupq_n_f32(0.044715f);
+            for (; i + 8 <= n; i += 8) {
+                float32x4_t x0 = vld1q_f32(s + i), x1 = vld1q_f32(s + i + 4);
+                float32x4_t in0 = vmulq_f32(beta, vfmaq_f32(x0, kappa, vmulq_f32(vmulq_f32(x0, x0), x0)));
+                float32x4_t in1 = vmulq_f32(beta, vfmaq_f32(x1, kappa, vmulq_f32(vmulq_f32(x1, x1), x1)));
+                vst1q_f32(d + i,     vmulq_f32(vmulq_f32(half, x0), vaddq_f32(o, tensorplay::tpsleef::tanh(in0))));
+                vst1q_f32(d + i + 4, vmulq_f32(vmulq_f32(half, x1), vaddq_f32(o, tensorplay::tpsleef::tanh(in1))));
             }
             break;
         }
@@ -3712,7 +4207,7 @@ inline float64x2_t neon_eval_f64(VOp op, VParams prm, float64x2_t x) {
         case VOp::Sign: {
             const float64x2_t neg_one = vdupq_n_f64(-1.0);
             return vbslq_f64(vcgtq_f64(x, zero), one,
-                             vbslq_f64(vcltq_f64(x, zero), neg_one, x));
+                             vbslq_f64(vcltq_f64(x, zero), neg_one, zero));
         }
         case VOp::Square: return vmulq_f64(x, x);
         case VOp::Reciprocal: return vdivq_f64(one, x);
@@ -3875,10 +4370,23 @@ void run_f32(VOp op, VParams prm, const float* src, float* dst, int64_t b, int64
 #ifdef USE_MKL
     if (Vml32Entry fn = vml32_entry(op)) {
         const int prev_mkl_threads = MKL_Set_Num_Threads_Local(1);
-        constexpr int64_t kSpan = int64_t(1) << 24;
-        for (int64_t i = b; i < e; i += kSpan) {
-            const int64_t m = (e - i) < kSpan ? (e - i) : kSpan;
-            fn(static_cast<int>(m), src + i, dst + i, kVmlMode);
+        if (src == dst) {
+            // Several Intel MKL VML kernels (notably vmsExpm1, vmsCosh) take a
+            // 4-6x slower aliased path when src == dst; staging through a tiny
+            // L1-resident scratch buffer keeps the fast non-aliased kernel.
+            constexpr int64_t kTile = 1024;
+            alignas(64) float tmp[kTile];
+            for (int64_t i = b; i < e; i += kTile) {
+                const int64_t m = (e - i) < kTile ? (e - i) : kTile;
+                fn(static_cast<int>(m), src + i, tmp, kVmlMode);
+                std::memcpy(dst + i, tmp, static_cast<size_t>(m) * sizeof(float));
+            }
+        } else {
+            constexpr int64_t kSpan = int64_t(1) << 24;
+            for (int64_t i = b; i < e; i += kSpan) {
+                const int64_t m = (e - i) < kSpan ? (e - i) : kSpan;
+                fn(static_cast<int>(m), src + i, dst + i, kVmlMode);
+            }
         }
         MKL_Set_Num_Threads_Local(prev_mkl_threads);
         return;

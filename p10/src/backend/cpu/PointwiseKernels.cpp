@@ -321,6 +321,29 @@ Tensor cot_kernel_impl(const Tensor& self) {
 Tensor tanhshrink_kernel_impl(const Tensor& self) {
     if (isComplexType(self.dtype()))
         return complex_unary_op_kernel(self, [](auto x) { return x - tensorplay::tanh(x); });
+    const DType dt = self.dtype();
+    if (vecunary::vec_ready() && (dt == DType::Float32 || dt == DType::Float64)) {
+        Tensor sc = self.contiguous();
+        Tensor out = Tensor::empty(static_cast<std::vector<int64_t>>(sc.shape()),
+                                   dt, sc.device());
+        const int64_t n = sc.numel();
+        if (dt == DType::Float32) {
+            const float* sp = sc.data_ptr<float>();
+            float* dp = out.data_ptr<float>();
+            parallel_for(0, n, kUnaryGrain, [&](int64_t b, int64_t e) {
+                vecunary::run_f32(vecunary::VOp::Tanh, {}, sp, dp, b, e);
+                for (int64_t i = b; i < e; ++i) dp[i] = sp[i] - dp[i];
+            });
+        } else {
+            const double* sp = sc.data_ptr<double>();
+            double* dp = out.data_ptr<double>();
+            parallel_for(0, n, kUnaryGrain, [&](int64_t b, int64_t e) {
+                vecunary::run_f64(vecunary::VOp::Tanh, {}, sp, dp, b, e);
+                for (int64_t i = b; i < e; ++i) dp[i] = sp[i] - dp[i];
+            });
+        }
+        return out;
+    }
     return unary_float_op_kernel(self, [](auto x) { return x - std::tanh(x); });
 }
 Tensor squared_difference_kernel_impl(const Tensor& self, const Tensor& other) {

@@ -209,6 +209,10 @@ static void zero_numel_check_dims(const Tensor& self,
 Tensor amax_cpu(const Tensor& self, const std::vector<int64_t>& dim_in,
                 bool keepdim) {
     if (self.numel() == 0) zero_numel_check_dims(self, dim_in, "amax()");
+    if (dim_in.empty() && self.numel() > 0) {
+        Tensor r = max_stub(DeviceType::CPU, self);
+        return keepdim ? r.reshape(std::vector<int64_t>(self.dim(), 1)) : r;
+    }
     std::vector<int64_t> resolved = dim_in;
     if (resolved.empty()) {
         for (int64_t i = 0; i < self.dim(); ++i) resolved.push_back(i);
@@ -219,6 +223,10 @@ Tensor amax_cpu(const Tensor& self, const std::vector<int64_t>& dim_in,
 Tensor amin_cpu(const Tensor& self, const std::vector<int64_t>& dim_in,
                 bool keepdim) {
     if (self.numel() == 0) zero_numel_check_dims(self, dim_in, "amin()");
+    if (dim_in.empty() && self.numel() > 0) {
+        Tensor r = min_stub(DeviceType::CPU, self);
+        return keepdim ? r.reshape(std::vector<int64_t>(self.dim(), 1)) : r;
+    }
     std::vector<int64_t> resolved = dim_in;
     if (resolved.empty()) {
         for (int64_t i = 0; i < self.dim(); ++i) resolved.push_back(i);

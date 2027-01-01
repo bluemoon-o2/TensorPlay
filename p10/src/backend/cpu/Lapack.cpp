@@ -16,6 +16,872 @@
 
 #include "Exception.h"
 
+#ifdef USE_MKL
+#include <mkl_cblas.h>
+#include <mkl_lapack.h>
+#include <algorithm>
+#include <vector>
+
+namespace tensorplay {
+namespace cpu {
+
+namespace {
+
+static_assert(sizeof(complex<float>) == sizeof(MKL_Complex8),
+              "complex<float> must match MKL_Complex8 layout");
+static_assert(sizeof(complex<double>) == sizeof(MKL_Complex16),
+              "complex<double> must match MKL_Complex16 layout");
+
+struct SmallMklIntBuf {
+    MKL_INT stack[512];
+    std::vector<MKL_INT> heap;
+    MKL_INT* ptr = stack;
+    explicit SmallMklIntBuf(int64_t n) {
+        if (n > 512) {
+            heap.resize(static_cast<size_t>(n));
+            ptr = heap.data();
+        }
+    }
+};
+
+inline MKL_Complex8* c8(complex<float>* p) {
+    return reinterpret_cast<MKL_Complex8*>(p);
+}
+inline const MKL_Complex8* c8(const complex<float>* p) {
+    return reinterpret_cast<const MKL_Complex8*>(p);
+}
+inline MKL_Complex16* c16(complex<double>* p) {
+    return reinterpret_cast<MKL_Complex16*>(p);
+}
+inline const MKL_Complex16* c16(const complex<double>* p) {
+    return reinterpret_cast<const MKL_Complex16*>(p);
+}
+
+inline void copy_to_mkl_int(const int64_t* src, MKL_INT* dst, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) dst[i] = static_cast<MKL_INT>(src[i]);
+}
+inline void copy_from_mkl_int(const MKL_INT* src, int64_t* dst, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) dst[i] = static_cast<int64_t>(src[i]);
+}
+
+}  // namespace
+
+bool lapack_available() { return true; }
+
+void require_lapack(const char* /*api_name*/) {}
+
+int64_t lapack_sgetrf(int64_t m, int64_t n, float* a, int64_t lda, int64_t* ipiv) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  l = static_cast<MKL_INT>(lda);
+    const int64_t k = std::min(m, n);
+    SmallMklIntBuf piv(std::max<int64_t>(1, k));
+    MKL_INT info = 0;
+    sgetrf_(&mm, &nn, a, &l, piv.ptr, &info);
+    if (ipiv && k > 0) copy_from_mkl_int(piv.ptr, ipiv, k);
+    return info;
+}
+int64_t lapack_dgetrf(int64_t m, int64_t n, double* a, int64_t lda, int64_t* ipiv) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  l = static_cast<MKL_INT>(lda);
+    const int64_t k = std::min(m, n);
+    SmallMklIntBuf piv(std::max<int64_t>(1, k));
+    MKL_INT info = 0;
+    dgetrf_(&mm, &nn, a, &l, piv.ptr, &info);
+    if (ipiv && k > 0) copy_from_mkl_int(piv.ptr, ipiv, k);
+    return info;
+}
+int64_t lapack_sgetrs(char trans, int64_t n, int64_t nrhs, const float* a,
+                      int64_t lda, const int64_t* ipiv, float* b, int64_t ldb) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), nr = static_cast<MKL_INT>(nrhs),
+                  la = static_cast<MKL_INT>(lda), lb = static_cast<MKL_INT>(ldb);
+    SmallMklIntBuf piv(std::max<int64_t>(1, n));
+    if (ipiv && n > 0) copy_to_mkl_int(ipiv, piv.ptr, n);
+    MKL_INT info = 0;
+    sgetrs_(&trans, &nn, &nr, a, &la, piv.ptr, b, &lb, &info);
+    return info;
+}
+int64_t lapack_dgetrs(char trans, int64_t n, int64_t nrhs, const double* a,
+                      int64_t lda, const int64_t* ipiv, double* b, int64_t ldb) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), nr = static_cast<MKL_INT>(nrhs),
+                  la = static_cast<MKL_INT>(lda), lb = static_cast<MKL_INT>(ldb);
+    SmallMklIntBuf piv(std::max<int64_t>(1, n));
+    if (ipiv && n > 0) copy_to_mkl_int(ipiv, piv.ptr, n);
+    MKL_INT info = 0;
+    dgetrs_(&trans, &nn, &nr, a, &la, piv.ptr, b, &lb, &info);
+    return info;
+}
+int64_t lapack_cgetrf(int64_t m, int64_t n, complex<float>* a, int64_t lda,
+                      int64_t* ipiv) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  l = static_cast<MKL_INT>(lda);
+    const int64_t k = std::min(m, n);
+    SmallMklIntBuf piv(std::max<int64_t>(1, k));
+    MKL_INT info = 0;
+    cgetrf_(&mm, &nn, c8(a), &l, piv.ptr, &info);
+    if (ipiv && k > 0) copy_from_mkl_int(piv.ptr, ipiv, k);
+    return info;
+}
+int64_t lapack_zgetrf(int64_t m, int64_t n, complex<double>* a, int64_t lda,
+                      int64_t* ipiv) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  l = static_cast<MKL_INT>(lda);
+    const int64_t k = std::min(m, n);
+    SmallMklIntBuf piv(std::max<int64_t>(1, k));
+    MKL_INT info = 0;
+    zgetrf_(&mm, &nn, c16(a), &l, piv.ptr, &info);
+    if (ipiv && k > 0) copy_from_mkl_int(piv.ptr, ipiv, k);
+    return info;
+}
+int64_t lapack_cgetrs(char trans, int64_t n, int64_t nrhs,
+                      const complex<float>* a, int64_t lda,
+                      const int64_t* ipiv, complex<float>* b, int64_t ldb) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), nr = static_cast<MKL_INT>(nrhs),
+                  la = static_cast<MKL_INT>(lda), lb = static_cast<MKL_INT>(ldb);
+    SmallMklIntBuf piv(std::max<int64_t>(1, n));
+    if (ipiv && n > 0) copy_to_mkl_int(ipiv, piv.ptr, n);
+    MKL_INT info = 0;
+    cgetrs_(&trans, &nn, &nr, c8(a), &la, piv.ptr, c8(b), &lb, &info);
+    return info;
+}
+int64_t lapack_zgetrs(char trans, int64_t n, int64_t nrhs,
+                      const complex<double>* a, int64_t lda,
+                      const int64_t* ipiv, complex<double>* b, int64_t ldb) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), nr = static_cast<MKL_INT>(nrhs),
+                  la = static_cast<MKL_INT>(lda), lb = static_cast<MKL_INT>(ldb);
+    SmallMklIntBuf piv(std::max<int64_t>(1, n));
+    if (ipiv && n > 0) copy_to_mkl_int(ipiv, piv.ptr, n);
+    MKL_INT info = 0;
+    zgetrs_(&trans, &nn, &nr, c16(a), &la, piv.ptr, c16(b), &lb, &info);
+    return info;
+}
+int64_t lapack_spotrf(char uplo, int64_t n, float* a, int64_t lda) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), l = static_cast<MKL_INT>(lda);
+    MKL_INT info = 0;
+    spotrf_(&uplo, &nn, a, &l, &info);
+    return info;
+}
+int64_t lapack_dpotrf(char uplo, int64_t n, double* a, int64_t lda) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), l = static_cast<MKL_INT>(lda);
+    MKL_INT info = 0;
+    dpotrf_(&uplo, &nn, a, &l, &info);
+    return info;
+}
+int64_t lapack_cpotrf(char uplo, int64_t n, complex<float>* a, int64_t lda) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), l = static_cast<MKL_INT>(lda);
+    MKL_INT info = 0;
+    cpotrf_(&uplo, &nn, c8(a), &l, &info);
+    return info;
+}
+int64_t lapack_zpotrf(char uplo, int64_t n, complex<double>* a, int64_t lda) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), l = static_cast<MKL_INT>(lda);
+    MKL_INT info = 0;
+    zpotrf_(&uplo, &nn, c16(a), &l, &info);
+    return info;
+}
+int64_t lapack_spotrs(char uplo, int64_t n, int64_t nrhs, const float* a,
+                      int64_t lda, float* b, int64_t ldb) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), nr = static_cast<MKL_INT>(nrhs),
+                  la = static_cast<MKL_INT>(lda), lb = static_cast<MKL_INT>(ldb);
+    MKL_INT info = 0;
+    spotrs_(&uplo, &nn, &nr, a, &la, b, &lb, &info);
+    return info;
+}
+int64_t lapack_dpotrs(char uplo, int64_t n, int64_t nrhs, const double* a,
+                      int64_t lda, double* b, int64_t ldb) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), nr = static_cast<MKL_INT>(nrhs),
+                  la = static_cast<MKL_INT>(lda), lb = static_cast<MKL_INT>(ldb);
+    MKL_INT info = 0;
+    dpotrs_(&uplo, &nn, &nr, a, &la, b, &lb, &info);
+    return info;
+}
+int64_t lapack_cpotrs(char uplo, int64_t n, int64_t nrhs,
+                      const complex<float>* a, int64_t lda,
+                      complex<float>* b, int64_t ldb) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), nr = static_cast<MKL_INT>(nrhs),
+                  la = static_cast<MKL_INT>(lda), lb = static_cast<MKL_INT>(ldb);
+    MKL_INT info = 0;
+    cpotrs_(&uplo, &nn, &nr, c8(a), &la, c8(b), &lb, &info);
+    return info;
+}
+int64_t lapack_zpotrs(char uplo, int64_t n, int64_t nrhs,
+                      const complex<double>* a, int64_t lda,
+                      complex<double>* b, int64_t ldb) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), nr = static_cast<MKL_INT>(nrhs),
+                  la = static_cast<MKL_INT>(lda), lb = static_cast<MKL_INT>(ldb);
+    MKL_INT info = 0;
+    zpotrs_(&uplo, &nn, &nr, c16(a), &la, c16(b), &lb, &info);
+    return info;
+}
+int64_t lapack_spotri(char uplo, int64_t n, float* a, int64_t lda) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), l = static_cast<MKL_INT>(lda);
+    MKL_INT info = 0;
+    spotri_(&uplo, &nn, a, &l, &info);
+    return info;
+}
+int64_t lapack_dpotri(char uplo, int64_t n, double* a, int64_t lda) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), l = static_cast<MKL_INT>(lda);
+    MKL_INT info = 0;
+    dpotri_(&uplo, &nn, a, &l, &info);
+    return info;
+}
+int64_t lapack_cpotri(char uplo, int64_t n, complex<float>* a, int64_t lda) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), l = static_cast<MKL_INT>(lda);
+    MKL_INT info = 0;
+    cpotri_(&uplo, &nn, c8(a), &l, &info);
+    return info;
+}
+int64_t lapack_zpotri(char uplo, int64_t n, complex<double>* a, int64_t lda) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), l = static_cast<MKL_INT>(lda);
+    MKL_INT info = 0;
+    zpotri_(&uplo, &nn, c16(a), &l, &info);
+    return info;
+}
+int64_t lapack_sgeqrf(int64_t m, int64_t n, float* a, int64_t lda, float* tau,
+                      float* work, int64_t lwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  l = static_cast<MKL_INT>(lda), lw = static_cast<MKL_INT>(lwork);
+    MKL_INT info = 0;
+    sgeqrf_(&mm, &nn, a, &l, tau, work, &lw, &info);
+    return info;
+}
+int64_t lapack_dgeqrf(int64_t m, int64_t n, double* a, int64_t lda, double* tau,
+                      double* work, int64_t lwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  l = static_cast<MKL_INT>(lda), lw = static_cast<MKL_INT>(lwork);
+    MKL_INT info = 0;
+    dgeqrf_(&mm, &nn, a, &l, tau, work, &lw, &info);
+    return info;
+}
+int64_t lapack_sorgqr(int64_t m, int64_t n, int64_t k, float* a, int64_t lda,
+                      const float* tau, float* work, int64_t lwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  kk = static_cast<MKL_INT>(k), l = static_cast<MKL_INT>(lda),
+                  lw = static_cast<MKL_INT>(lwork);
+    MKL_INT info = 0;
+    sorgqr_(&mm, &nn, &kk, a, &l, tau, work, &lw, &info);
+    return info;
+}
+int64_t lapack_dorgqr(int64_t m, int64_t n, int64_t k, double* a, int64_t lda,
+                      const double* tau, double* work, int64_t lwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  kk = static_cast<MKL_INT>(k), l = static_cast<MKL_INT>(lda),
+                  lw = static_cast<MKL_INT>(lwork);
+    MKL_INT info = 0;
+    dorgqr_(&mm, &nn, &kk, a, &l, tau, work, &lw, &info);
+    return info;
+}
+int64_t lapack_cgeqrf(int64_t m, int64_t n, complex<float>* a, int64_t lda,
+                      complex<float>* tau, complex<float>* work,
+                      int64_t lwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  l = static_cast<MKL_INT>(lda), lw = static_cast<MKL_INT>(lwork);
+    MKL_INT info = 0;
+    cgeqrf_(&mm, &nn, c8(a), &l, c8(tau), c8(work), &lw, &info);
+    return info;
+}
+int64_t lapack_zgeqrf(int64_t m, int64_t n, complex<double>* a, int64_t lda,
+                      complex<double>* tau, complex<double>* work,
+                      int64_t lwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  l = static_cast<MKL_INT>(lda), lw = static_cast<MKL_INT>(lwork);
+    MKL_INT info = 0;
+    zgeqrf_(&mm, &nn, c16(a), &l, c16(tau), c16(work), &lw, &info);
+    return info;
+}
+int64_t lapack_cungqr(int64_t m, int64_t n, int64_t k, complex<float>* a,
+                      int64_t lda, const complex<float>* tau,
+                      complex<float>* work, int64_t lwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  kk = static_cast<MKL_INT>(k), l = static_cast<MKL_INT>(lda),
+                  lw = static_cast<MKL_INT>(lwork);
+    MKL_INT info = 0;
+    cungqr_(&mm, &nn, &kk, c8(a), &l, c8(tau), c8(work), &lw, &info);
+    return info;
+}
+int64_t lapack_zungqr(int64_t m, int64_t n, int64_t k, complex<double>* a,
+                      int64_t lda, const complex<double>* tau,
+                      complex<double>* work, int64_t lwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  kk = static_cast<MKL_INT>(k), l = static_cast<MKL_INT>(lda),
+                  lw = static_cast<MKL_INT>(lwork);
+    MKL_INT info = 0;
+    zungqr_(&mm, &nn, &kk, c16(a), &l, c16(tau), c16(work), &lw, &info);
+    return info;
+}
+int64_t lapack_sgesdd(char jobz, int64_t m, int64_t n, float* a, int64_t lda,
+                      float* s, float* u, int64_t ldu, float* vt, int64_t ldvt,
+                      float* work, int64_t lwork, int64_t* /*iwork*/) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  la = static_cast<MKL_INT>(lda), lu = static_cast<MKL_INT>(ldu),
+                  lv = static_cast<MKL_INT>(ldvt), lw = static_cast<MKL_INT>(lwork);
+    SmallMklIntBuf iw(lwork == -1 ? 1 : std::max<int64_t>(1, 8 * std::min(m, n)));
+    MKL_INT info = 0;
+    sgesdd_(&jobz, &mm, &nn, a, &la, s, u, &lu, vt, &lv, work, &lw, iw.ptr, &info);
+    return info;
+}
+int64_t lapack_dgesdd(char jobz, int64_t m, int64_t n, double* a, int64_t lda,
+                      double* s, double* u, int64_t ldu, double* vt,
+                      int64_t ldvt, double* work, int64_t lwork, int64_t* /*iwork*/) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  la = static_cast<MKL_INT>(lda), lu = static_cast<MKL_INT>(ldu),
+                  lv = static_cast<MKL_INT>(ldvt), lw = static_cast<MKL_INT>(lwork);
+    SmallMklIntBuf iw(lwork == -1 ? 1 : std::max<int64_t>(1, 8 * std::min(m, n)));
+    MKL_INT info = 0;
+    dgesdd_(&jobz, &mm, &nn, a, &la, s, u, &lu, vt, &lv, work, &lw, iw.ptr, &info);
+    return info;
+}
+int64_t lapack_cgesdd(char jobz, int64_t m, int64_t n, complex<float>* a,
+                      int64_t lda, float* s, complex<float>* u,
+                      int64_t ldu, complex<float>* vt, int64_t ldvt,
+                      complex<float>* work, int64_t lwork, float* rwork,
+                      int64_t* /*iwork*/) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  la = static_cast<MKL_INT>(lda), lu = static_cast<MKL_INT>(ldu),
+                  lv = static_cast<MKL_INT>(ldvt), lw = static_cast<MKL_INT>(lwork);
+    SmallMklIntBuf iw(lwork == -1 ? 1 : std::max<int64_t>(1, 8 * std::min(m, n)));
+    MKL_INT info = 0;
+    cgesdd_(&jobz, &mm, &nn, c8(a), &la, s, c8(u), &lu, c8(vt), &lv,
+            c8(work), &lw, rwork, iw.ptr, &info);
+    return info;
+}
+int64_t lapack_zgesdd(char jobz, int64_t m, int64_t n, complex<double>* a,
+                      int64_t lda, double* s, complex<double>* u,
+                      int64_t ldu, complex<double>* vt, int64_t ldvt,
+                      complex<double>* work, int64_t lwork, double* rwork,
+                      int64_t* /*iwork*/) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  la = static_cast<MKL_INT>(lda), lu = static_cast<MKL_INT>(ldu),
+                  lv = static_cast<MKL_INT>(ldvt), lw = static_cast<MKL_INT>(lwork);
+    SmallMklIntBuf iw(lwork == -1 ? 1 : std::max<int64_t>(1, 8 * std::min(m, n)));
+    MKL_INT info = 0;
+    zgesdd_(&jobz, &mm, &nn, c16(a), &la, s, c16(u), &lu, c16(vt), &lv,
+            c16(work), &lw, rwork, iw.ptr, &info);
+    return info;
+}
+int64_t lapack_ssyevd(char jobz, char uplo, int64_t n, float* a, int64_t lda,
+                      float* w, float* work, int64_t lwork, int64_t* iwork,
+                      int64_t liwork) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), la = static_cast<MKL_INT>(lda),
+                  lw = static_cast<MKL_INT>(lwork), liw = static_cast<MKL_INT>(liwork);
+    SmallMklIntBuf iw((lwork == -1 || liwork == -1) ? 1 : std::max<int64_t>(1, liwork));
+    iw.ptr[0] = 0;
+    MKL_INT info = 0;
+    ssyevd_(&jobz, &uplo, &nn, a, &la, w, work, &lw, iw.ptr, &liw, &info);
+    if (iwork) iwork[0] = static_cast<int64_t>(iw.ptr[0]);
+    return info;
+}
+int64_t lapack_dsyevd(char jobz, char uplo, int64_t n, double* a, int64_t lda,
+                      double* w, double* work, int64_t lwork, int64_t* iwork,
+                      int64_t liwork) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), la = static_cast<MKL_INT>(lda),
+                  lw = static_cast<MKL_INT>(lwork), liw = static_cast<MKL_INT>(liwork);
+    SmallMklIntBuf iw((lwork == -1 || liwork == -1) ? 1 : std::max<int64_t>(1, liwork));
+    iw.ptr[0] = 0;
+    MKL_INT info = 0;
+    dsyevd_(&jobz, &uplo, &nn, a, &la, w, work, &lw, iw.ptr, &liw, &info);
+    if (iwork) iwork[0] = static_cast<int64_t>(iw.ptr[0]);
+    return info;
+}
+int64_t lapack_cheevd(char jobz, char uplo, int64_t n, complex<float>* a,
+                      int64_t lda, float* w, complex<float>* work,
+                      int64_t lwork, float* rwork, int64_t lrwork,
+                      int64_t* iwork, int64_t liwork) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), la = static_cast<MKL_INT>(lda),
+                  lw = static_cast<MKL_INT>(lwork), lrw = static_cast<MKL_INT>(lrwork),
+                  liw = static_cast<MKL_INT>(liwork);
+    SmallMklIntBuf iw((lwork == -1 || liwork == -1) ? 1 : std::max<int64_t>(1, liwork));
+    iw.ptr[0] = 0;
+    MKL_INT info = 0;
+    cheevd_(&jobz, &uplo, &nn, c8(a), &la, w, c8(work), &lw, rwork, &lrw, iw.ptr, &liw, &info);
+    if (iwork) iwork[0] = static_cast<int64_t>(iw.ptr[0]);
+    return info;
+}
+int64_t lapack_zheevd(char jobz, char uplo, int64_t n, complex<double>* a,
+                      int64_t lda, double* w, complex<double>* work,
+                      int64_t lwork, double* rwork, int64_t lrwork,
+                      int64_t* iwork, int64_t liwork) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), la = static_cast<MKL_INT>(lda),
+                  lw = static_cast<MKL_INT>(lwork), lrw = static_cast<MKL_INT>(lrwork),
+                  liw = static_cast<MKL_INT>(liwork);
+    SmallMklIntBuf iw((lwork == -1 || liwork == -1) ? 1 : std::max<int64_t>(1, liwork));
+    iw.ptr[0] = 0;
+    MKL_INT info = 0;
+    zheevd_(&jobz, &uplo, &nn, c16(a), &la, w, c16(work), &lw, rwork, &lrw, iw.ptr, &liw, &info);
+    if (iwork) iwork[0] = static_cast<int64_t>(iw.ptr[0]);
+    return info;
+}
+int64_t lapack_sgeev(char jobvl, char jobvr, int64_t n, float* a, int64_t lda,
+                     float* wr, float* wi, float* vl, int64_t ldvl, float* vr,
+                     int64_t ldvr, float* work, int64_t lwork) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), la = static_cast<MKL_INT>(lda),
+                  lvl = static_cast<MKL_INT>(ldvl), lvr = static_cast<MKL_INT>(ldvr),
+                  lw = static_cast<MKL_INT>(lwork);
+    MKL_INT info = 0;
+    sgeev_(&jobvl, &jobvr, &nn, a, &la, wr, wi, vl, &lvl, vr, &lvr, work, &lw, &info);
+    return info;
+}
+int64_t lapack_dgeev(char jobvl, char jobvr, int64_t n, double* a, int64_t lda,
+                     double* wr, double* wi, double* vl, int64_t ldvl,
+                     double* vr, int64_t ldvr, double* work, int64_t lwork) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), la = static_cast<MKL_INT>(lda),
+                  lvl = static_cast<MKL_INT>(ldvl), lvr = static_cast<MKL_INT>(ldvr),
+                  lw = static_cast<MKL_INT>(lwork);
+    MKL_INT info = 0;
+    dgeev_(&jobvl, &jobvr, &nn, a, &la, wr, wi, vl, &lvl, vr, &lvr, work, &lw, &info);
+    return info;
+}
+int64_t lapack_cgeev(char jobvl, char jobvr, int64_t n, complex<float>* a,
+                     int64_t lda, complex<float>* w,
+                     complex<float>* vl, int64_t ldvl,
+                     complex<float>* vr, int64_t ldvr,
+                     complex<float>* work, int64_t lwork, float* rwork) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), la = static_cast<MKL_INT>(lda),
+                  lvl = static_cast<MKL_INT>(ldvl), lvr = static_cast<MKL_INT>(ldvr),
+                  lw = static_cast<MKL_INT>(lwork);
+    MKL_INT info = 0;
+    cgeev_(&jobvl, &jobvr, &nn, c8(a), &la, c8(w), c8(vl), &lvl, c8(vr), &lvr,
+           c8(work), &lw, rwork, &info);
+    return info;
+}
+int64_t lapack_zgeev(char jobvl, char jobvr, int64_t n, complex<double>* a,
+                     int64_t lda, complex<double>* w,
+                     complex<double>* vl, int64_t ldvl,
+                     complex<double>* vr, int64_t ldvr,
+                     complex<double>* work, int64_t lwork, double* rwork) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), la = static_cast<MKL_INT>(lda),
+                  lvl = static_cast<MKL_INT>(ldvl), lvr = static_cast<MKL_INT>(ldvr),
+                  lw = static_cast<MKL_INT>(lwork);
+    MKL_INT info = 0;
+    zgeev_(&jobvl, &jobvr, &nn, c16(a), &la, c16(w), c16(vl), &lvl, c16(vr), &lvr,
+           c16(work), &lw, rwork, &info);
+    return info;
+}
+int64_t lapack_strtrs(char uplo, char transa, char diag, int64_t n,
+                      int64_t nrhs, const float* a, int64_t lda, float* b,
+                      int64_t ldb) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), nr = static_cast<MKL_INT>(nrhs),
+                  la = static_cast<MKL_INT>(lda), lb = static_cast<MKL_INT>(ldb);
+    MKL_INT info = 0;
+    strtrs_(&uplo, &transa, &diag, &nn, &nr, a, &la, b, &lb, &info);
+    return info;
+}
+int64_t lapack_dtrtrs(char uplo, char transa, char diag, int64_t n,
+                      int64_t nrhs, const double* a, int64_t lda, double* b,
+                      int64_t ldb) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), nr = static_cast<MKL_INT>(nrhs),
+                  la = static_cast<MKL_INT>(lda), lb = static_cast<MKL_INT>(ldb);
+    MKL_INT info = 0;
+    dtrtrs_(&uplo, &transa, &diag, &nn, &nr, a, &la, b, &lb, &info);
+    return info;
+}
+int64_t lapack_ctrtrs(char uplo, char transa, char diag, int64_t n,
+                      int64_t nrhs, const complex<float>* a, int64_t lda,
+                      complex<float>* b, int64_t ldb) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), nr = static_cast<MKL_INT>(nrhs),
+                  la = static_cast<MKL_INT>(lda), lb = static_cast<MKL_INT>(ldb);
+    MKL_INT info = 0;
+    ctrtrs_(&uplo, &transa, &diag, &nn, &nr, c8(a), &la, c8(b), &lb, &info);
+    return info;
+}
+int64_t lapack_ztrtrs(char uplo, char transa, char diag, int64_t n,
+                      int64_t nrhs, const complex<double>* a, int64_t lda,
+                      complex<double>* b, int64_t ldb) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), nr = static_cast<MKL_INT>(nrhs),
+                  la = static_cast<MKL_INT>(lda), lb = static_cast<MKL_INT>(ldb);
+    MKL_INT info = 0;
+    ztrtrs_(&uplo, &transa, &diag, &nn, &nr, c16(a), &la, c16(b), &lb, &info);
+    return info;
+}
+void lapack_strsm(int64_t order, int64_t side, int64_t uplo, int64_t trans,
+                  int64_t diag, int64_t m, int64_t n, float alpha,
+                  const float* a, int64_t lda, float* b, int64_t ldb) {
+    cblas_strsm(static_cast<CBLAS_LAYOUT>(order), static_cast<CBLAS_SIDE>(side),
+                static_cast<CBLAS_UPLO>(uplo), static_cast<CBLAS_TRANSPOSE>(trans),
+                static_cast<CBLAS_DIAG>(diag), static_cast<MKL_INT>(m),
+                static_cast<MKL_INT>(n), alpha, a, static_cast<MKL_INT>(lda),
+                b, static_cast<MKL_INT>(ldb));
+}
+void lapack_dtrsm(int64_t order, int64_t side, int64_t uplo, int64_t trans,
+                  int64_t diag, int64_t m, int64_t n, double alpha,
+                  const double* a, int64_t lda, double* b, int64_t ldb) {
+    cblas_dtrsm(static_cast<CBLAS_LAYOUT>(order), static_cast<CBLAS_SIDE>(side),
+                static_cast<CBLAS_UPLO>(uplo), static_cast<CBLAS_TRANSPOSE>(trans),
+                static_cast<CBLAS_DIAG>(diag), static_cast<MKL_INT>(m),
+                static_cast<MKL_INT>(n), alpha, a, static_cast<MKL_INT>(lda),
+                b, static_cast<MKL_INT>(ldb));
+}
+void lapack_ctrsm(int64_t order, int64_t side, int64_t uplo, int64_t trans,
+                  int64_t diag, int64_t m, int64_t n,
+                  const complex<float>* alpha,
+                  const complex<float>* a, int64_t lda,
+                  complex<float>* b, int64_t ldb) {
+    cblas_ctrsm(static_cast<CBLAS_LAYOUT>(order), static_cast<CBLAS_SIDE>(side),
+                static_cast<CBLAS_UPLO>(uplo), static_cast<CBLAS_TRANSPOSE>(trans),
+                static_cast<CBLAS_DIAG>(diag), static_cast<MKL_INT>(m),
+                static_cast<MKL_INT>(n), alpha, a, static_cast<MKL_INT>(lda),
+                b, static_cast<MKL_INT>(ldb));
+}
+void lapack_ztrsm(int64_t order, int64_t side, int64_t uplo, int64_t trans,
+                  int64_t diag, int64_t m, int64_t n,
+                  const complex<double>* alpha,
+                  const complex<double>* a, int64_t lda,
+                  complex<double>* b, int64_t ldb) {
+    cblas_ztrsm(static_cast<CBLAS_LAYOUT>(order), static_cast<CBLAS_SIDE>(side),
+                static_cast<CBLAS_UPLO>(uplo), static_cast<CBLAS_TRANSPOSE>(trans),
+                static_cast<CBLAS_DIAG>(diag), static_cast<MKL_INT>(m),
+                static_cast<MKL_INT>(n), alpha, a, static_cast<MKL_INT>(lda),
+                b, static_cast<MKL_INT>(ldb));
+}
+int64_t lapack_sgels(char trans, int64_t m, int64_t n, int64_t nrhs, float* a,
+                     int64_t lda, float* b, int64_t ldb, float* work,
+                     int64_t lwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  nr = static_cast<MKL_INT>(nrhs), la = static_cast<MKL_INT>(lda),
+                  lb = static_cast<MKL_INT>(ldb), lw = static_cast<MKL_INT>(lwork);
+    MKL_INT info = 0;
+    sgels_(&trans, &mm, &nn, &nr, a, &la, b, &lb, work, &lw, &info);
+    return info;
+}
+int64_t lapack_dgels(char trans, int64_t m, int64_t n, int64_t nrhs, double* a,
+                     int64_t lda, double* b, int64_t ldb, double* work,
+                     int64_t lwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  nr = static_cast<MKL_INT>(nrhs), la = static_cast<MKL_INT>(lda),
+                  lb = static_cast<MKL_INT>(ldb), lw = static_cast<MKL_INT>(lwork);
+    MKL_INT info = 0;
+    dgels_(&trans, &mm, &nn, &nr, a, &la, b, &lb, work, &lw, &info);
+    return info;
+}
+int64_t lapack_cgels(char trans, int64_t m, int64_t n, int64_t nrhs,
+                     complex<float>* a, int64_t lda,
+                     complex<float>* b, int64_t ldb,
+                     complex<float>* work, int64_t lwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  nr = static_cast<MKL_INT>(nrhs), la = static_cast<MKL_INT>(lda),
+                  lb = static_cast<MKL_INT>(ldb), lw = static_cast<MKL_INT>(lwork);
+    MKL_INT info = 0;
+    cgels_(&trans, &mm, &nn, &nr, c8(a), &la, c8(b), &lb, c8(work), &lw, &info);
+    return info;
+}
+int64_t lapack_zgels(char trans, int64_t m, int64_t n, int64_t nrhs,
+                     complex<double>* a, int64_t lda,
+                     complex<double>* b, int64_t ldb,
+                     complex<double>* work, int64_t lwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  nr = static_cast<MKL_INT>(nrhs), la = static_cast<MKL_INT>(lda),
+                  lb = static_cast<MKL_INT>(ldb), lw = static_cast<MKL_INT>(lwork);
+    MKL_INT info = 0;
+    zgels_(&trans, &mm, &nn, &nr, c16(a), &la, c16(b), &lb, c16(work), &lw, &info);
+    return info;
+}
+int64_t lapack_sgelsy(int64_t m, int64_t n, int64_t nrhs, float* a,
+                      int64_t lda, float* b, int64_t ldb, int64_t* jpvt,
+                      float rcond, int64_t* rank, float* work, int64_t lwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  nr = static_cast<MKL_INT>(nrhs), la = static_cast<MKL_INT>(lda),
+                  lb = static_cast<MKL_INT>(ldb), lw = static_cast<MKL_INT>(lwork);
+    SmallMklIntBuf jp(std::max<int64_t>(1, n));
+    if (lwork != -1 && jpvt && n > 0) copy_to_mkl_int(jpvt, jp.ptr, n);
+    MKL_INT rk = 0, info = 0;
+    sgelsy_(&mm, &nn, &nr, a, &la, b, &lb, jp.ptr, &rcond, &rk, work, &lw, &info);
+    if (rank) *rank = static_cast<int64_t>(rk);
+    if (lwork != -1 && jpvt && n > 0) copy_from_mkl_int(jp.ptr, jpvt, n);
+    return info;
+}
+int64_t lapack_dgelsy(int64_t m, int64_t n, int64_t nrhs, double* a,
+                      int64_t lda, double* b, int64_t ldb, int64_t* jpvt,
+                      double rcond, int64_t* rank, double* work, int64_t lwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  nr = static_cast<MKL_INT>(nrhs), la = static_cast<MKL_INT>(lda),
+                  lb = static_cast<MKL_INT>(ldb), lw = static_cast<MKL_INT>(lwork);
+    SmallMklIntBuf jp(std::max<int64_t>(1, n));
+    if (lwork != -1 && jpvt && n > 0) copy_to_mkl_int(jpvt, jp.ptr, n);
+    MKL_INT rk = 0, info = 0;
+    dgelsy_(&mm, &nn, &nr, a, &la, b, &lb, jp.ptr, &rcond, &rk, work, &lw, &info);
+    if (rank) *rank = static_cast<int64_t>(rk);
+    if (lwork != -1 && jpvt && n > 0) copy_from_mkl_int(jp.ptr, jpvt, n);
+    return info;
+}
+int64_t lapack_cgelsy(int64_t m, int64_t n, int64_t nrhs,
+                      complex<float>* a, int64_t lda,
+                      complex<float>* b, int64_t ldb, int64_t* jpvt,
+                      float rcond, int64_t* rank, complex<float>* work,
+                      int64_t lwork, float* rwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  nr = static_cast<MKL_INT>(nrhs), la = static_cast<MKL_INT>(lda),
+                  lb = static_cast<MKL_INT>(ldb), lw = static_cast<MKL_INT>(lwork);
+    SmallMklIntBuf jp(std::max<int64_t>(1, n));
+    if (lwork != -1 && jpvt && n > 0) copy_to_mkl_int(jpvt, jp.ptr, n);
+    MKL_INT rk = 0, info = 0;
+    cgelsy_(&mm, &nn, &nr, c8(a), &la, c8(b), &lb, jp.ptr, &rcond, &rk,
+            c8(work), &lw, rwork, &info);
+    if (rank) *rank = static_cast<int64_t>(rk);
+    if (lwork != -1 && jpvt && n > 0) copy_from_mkl_int(jp.ptr, jpvt, n);
+    return info;
+}
+int64_t lapack_zgelsy(int64_t m, int64_t n, int64_t nrhs,
+                      complex<double>* a, int64_t lda,
+                      complex<double>* b, int64_t ldb, int64_t* jpvt,
+                      double rcond, int64_t* rank, complex<double>* work,
+                      int64_t lwork, double* rwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  nr = static_cast<MKL_INT>(nrhs), la = static_cast<MKL_INT>(lda),
+                  lb = static_cast<MKL_INT>(ldb), lw = static_cast<MKL_INT>(lwork);
+    SmallMklIntBuf jp(std::max<int64_t>(1, n));
+    if (lwork != -1 && jpvt && n > 0) copy_to_mkl_int(jpvt, jp.ptr, n);
+    MKL_INT rk = 0, info = 0;
+    zgelsy_(&mm, &nn, &nr, c16(a), &la, c16(b), &lb, jp.ptr, &rcond, &rk,
+            c16(work), &lw, rwork, &info);
+    if (rank) *rank = static_cast<int64_t>(rk);
+    if (lwork != -1 && jpvt && n > 0) copy_from_mkl_int(jp.ptr, jpvt, n);
+    return info;
+}
+int64_t lapack_sgelsd(int64_t m, int64_t n, int64_t nrhs, float* a,
+                      int64_t lda, float* b, int64_t ldb, float* s,
+                      float rcond, int64_t* rank, float* work, int64_t lwork,
+                      int64_t* iwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  nr = static_cast<MKL_INT>(nrhs), la = static_cast<MKL_INT>(lda),
+                  lb = static_cast<MKL_INT>(ldb), lw = static_cast<MKL_INT>(lwork);
+    SmallMklIntBuf iw(lwork == -1 ? 1 : std::max<int64_t>(1, 128 * std::min(m, n) + 64));
+    iw.ptr[0] = 0;
+    MKL_INT rk = 0, info = 0;
+    sgelsd_(&mm, &nn, &nr, a, &la, b, &lb, s, &rcond, &rk, work, &lw, iw.ptr, &info);
+    if (rank) *rank = static_cast<int64_t>(rk);
+    if (lwork == -1 && iwork) iwork[0] = static_cast<int64_t>(iw.ptr[0]);
+    return info;
+}
+int64_t lapack_dgelsd(int64_t m, int64_t n, int64_t nrhs, double* a,
+                      int64_t lda, double* b, int64_t ldb, double* s,
+                      double rcond, int64_t* rank, double* work, int64_t lwork,
+                      int64_t* iwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  nr = static_cast<MKL_INT>(nrhs), la = static_cast<MKL_INT>(lda),
+                  lb = static_cast<MKL_INT>(ldb), lw = static_cast<MKL_INT>(lwork);
+    SmallMklIntBuf iw(lwork == -1 ? 1 : std::max<int64_t>(1, 128 * std::min(m, n) + 64));
+    iw.ptr[0] = 0;
+    MKL_INT rk = 0, info = 0;
+    dgelsd_(&mm, &nn, &nr, a, &la, b, &lb, s, &rcond, &rk, work, &lw, iw.ptr, &info);
+    if (rank) *rank = static_cast<int64_t>(rk);
+    if (lwork == -1 && iwork) iwork[0] = static_cast<int64_t>(iw.ptr[0]);
+    return info;
+}
+int64_t lapack_cgelsd(int64_t m, int64_t n, int64_t nrhs,
+                      complex<float>* a, int64_t lda,
+                      complex<float>* b, int64_t ldb, float* s,
+                      float rcond, int64_t* rank, complex<float>* work,
+                      int64_t lwork, float* rwork, int64_t* iwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  nr = static_cast<MKL_INT>(nrhs), la = static_cast<MKL_INT>(lda),
+                  lb = static_cast<MKL_INT>(ldb), lw = static_cast<MKL_INT>(lwork);
+    SmallMklIntBuf iw(lwork == -1 ? 1 : std::max<int64_t>(1, 128 * std::min(m, n) + 64));
+    iw.ptr[0] = 0;
+    MKL_INT rk = 0, info = 0;
+    cgelsd_(&mm, &nn, &nr, c8(a), &la, c8(b), &lb, s, &rcond, &rk,
+            c8(work), &lw, rwork, iw.ptr, &info);
+    if (rank) *rank = static_cast<int64_t>(rk);
+    if (lwork == -1 && iwork) iwork[0] = static_cast<int64_t>(iw.ptr[0]);
+    return info;
+}
+int64_t lapack_zgelsd(int64_t m, int64_t n, int64_t nrhs,
+                      complex<double>* a, int64_t lda,
+                      complex<double>* b, int64_t ldb, double* s,
+                      double rcond, int64_t* rank, complex<double>* work,
+                      int64_t lwork, double* rwork, int64_t* iwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  nr = static_cast<MKL_INT>(nrhs), la = static_cast<MKL_INT>(lda),
+                  lb = static_cast<MKL_INT>(ldb), lw = static_cast<MKL_INT>(lwork);
+    SmallMklIntBuf iw(lwork == -1 ? 1 : std::max<int64_t>(1, 128 * std::min(m, n) + 64));
+    iw.ptr[0] = 0;
+    MKL_INT rk = 0, info = 0;
+    zgelsd_(&mm, &nn, &nr, c16(a), &la, c16(b), &lb, s, &rcond, &rk,
+            c16(work), &lw, rwork, iw.ptr, &info);
+    if (rank) *rank = static_cast<int64_t>(rk);
+    if (lwork == -1 && iwork) iwork[0] = static_cast<int64_t>(iw.ptr[0]);
+    return info;
+}
+int64_t lapack_sgelss(int64_t m, int64_t n, int64_t nrhs, float* a,
+                      int64_t lda, float* b, int64_t ldb, float* s,
+                      float rcond, int64_t* rank, float* work, int64_t lwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  nr = static_cast<MKL_INT>(nrhs), la = static_cast<MKL_INT>(lda),
+                  lb = static_cast<MKL_INT>(ldb), lw = static_cast<MKL_INT>(lwork);
+    MKL_INT rk = 0, info = 0;
+    sgelss_(&mm, &nn, &nr, a, &la, b, &lb, s, &rcond, &rk, work, &lw, &info);
+    if (rank) *rank = static_cast<int64_t>(rk);
+    return info;
+}
+int64_t lapack_dgelss(int64_t m, int64_t n, int64_t nrhs, double* a,
+                      int64_t lda, double* b, int64_t ldb, double* s,
+                      double rcond, int64_t* rank, double* work, int64_t lwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  nr = static_cast<MKL_INT>(nrhs), la = static_cast<MKL_INT>(lda),
+                  lb = static_cast<MKL_INT>(ldb), lw = static_cast<MKL_INT>(lwork);
+    MKL_INT rk = 0, info = 0;
+    dgelss_(&mm, &nn, &nr, a, &la, b, &lb, s, &rcond, &rk, work, &lw, &info);
+    if (rank) *rank = static_cast<int64_t>(rk);
+    return info;
+}
+int64_t lapack_cgelss(int64_t m, int64_t n, int64_t nrhs,
+                      complex<float>* a, int64_t lda,
+                      complex<float>* b, int64_t ldb, float* s,
+                      float rcond, int64_t* rank, complex<float>* work,
+                      int64_t lwork, float* rwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  nr = static_cast<MKL_INT>(nrhs), la = static_cast<MKL_INT>(lda),
+                  lb = static_cast<MKL_INT>(ldb), lw = static_cast<MKL_INT>(lwork);
+    MKL_INT rk = 0, info = 0;
+    cgelss_(&mm, &nn, &nr, c8(a), &la, c8(b), &lb, s, &rcond, &rk,
+            c8(work), &lw, rwork, &info);
+    if (rank) *rank = static_cast<int64_t>(rk);
+    return info;
+}
+int64_t lapack_zgelss(int64_t m, int64_t n, int64_t nrhs,
+                      complex<double>* a, int64_t lda,
+                      complex<double>* b, int64_t ldb, double* s,
+                      double rcond, int64_t* rank, complex<double>* work,
+                      int64_t lwork, double* rwork) {
+    const MKL_INT mm = static_cast<MKL_INT>(m), nn = static_cast<MKL_INT>(n),
+                  nr = static_cast<MKL_INT>(nrhs), la = static_cast<MKL_INT>(lda),
+                  lb = static_cast<MKL_INT>(ldb), lw = static_cast<MKL_INT>(lwork);
+    MKL_INT rk = 0, info = 0;
+    zgelss_(&mm, &nn, &nr, c16(a), &la, c16(b), &lb, s, &rcond, &rk,
+            c16(work), &lw, rwork, &info);
+    if (rank) *rank = static_cast<int64_t>(rk);
+    return info;
+}
+int64_t lapack_ssytrf(char uplo, int64_t n, float* a, int64_t lda, int64_t* ipiv,
+                      float* work, int64_t lwork) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), la = static_cast<MKL_INT>(lda),
+                  lw = static_cast<MKL_INT>(lwork);
+    SmallMklIntBuf piv(std::max<int64_t>(1, n));
+    MKL_INT info = 0;
+    ssytrf_(&uplo, &nn, a, &la, piv.ptr, work, &lw, &info);
+    if (lwork != -1 && ipiv && n > 0) copy_from_mkl_int(piv.ptr, ipiv, n);
+    return info;
+}
+int64_t lapack_dsytrf(char uplo, int64_t n, double* a, int64_t lda,
+                      int64_t* ipiv, double* work, int64_t lwork) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), la = static_cast<MKL_INT>(lda),
+                  lw = static_cast<MKL_INT>(lwork);
+    SmallMklIntBuf piv(std::max<int64_t>(1, n));
+    MKL_INT info = 0;
+    dsytrf_(&uplo, &nn, a, &la, piv.ptr, work, &lw, &info);
+    if (lwork != -1 && ipiv && n > 0) copy_from_mkl_int(piv.ptr, ipiv, n);
+    return info;
+}
+int64_t lapack_ssytrs(char uplo, int64_t n, int64_t nrhs, const float* a,
+                      int64_t lda, const int64_t* ipiv, float* b, int64_t ldb) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), nr = static_cast<MKL_INT>(nrhs),
+                  la = static_cast<MKL_INT>(lda), lb = static_cast<MKL_INT>(ldb);
+    SmallMklIntBuf piv(std::max<int64_t>(1, n));
+    if (ipiv && n > 0) copy_to_mkl_int(ipiv, piv.ptr, n);
+    MKL_INT info = 0;
+    ssytrs_(&uplo, &nn, &nr, a, &la, piv.ptr, b, &lb, &info);
+    return info;
+}
+int64_t lapack_dsytrs(char uplo, int64_t n, int64_t nrhs, const double* a,
+                      int64_t lda, const int64_t* ipiv, double* b, int64_t ldb) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), nr = static_cast<MKL_INT>(nrhs),
+                  la = static_cast<MKL_INT>(lda), lb = static_cast<MKL_INT>(ldb);
+    SmallMklIntBuf piv(std::max<int64_t>(1, n));
+    if (ipiv && n > 0) copy_to_mkl_int(ipiv, piv.ptr, n);
+    MKL_INT info = 0;
+    dsytrs_(&uplo, &nn, &nr, a, &la, piv.ptr, b, &lb, &info);
+    return info;
+}
+int64_t lapack_csytrf(char uplo, int64_t n, complex<float>* a, int64_t lda,
+                      int64_t* ipiv, complex<float>* work, int64_t lwork) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), la = static_cast<MKL_INT>(lda),
+                  lw = static_cast<MKL_INT>(lwork);
+    SmallMklIntBuf piv(std::max<int64_t>(1, n));
+    MKL_INT info = 0;
+    csytrf_(&uplo, &nn, c8(a), &la, piv.ptr, c8(work), &lw, &info);
+    if (lwork != -1 && ipiv && n > 0) copy_from_mkl_int(piv.ptr, ipiv, n);
+    return info;
+}
+int64_t lapack_zsytrf(char uplo, int64_t n, complex<double>* a,
+                      int64_t lda, int64_t* ipiv, complex<double>* work,
+                      int64_t lwork) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), la = static_cast<MKL_INT>(lda),
+                  lw = static_cast<MKL_INT>(lwork);
+    SmallMklIntBuf piv(std::max<int64_t>(1, n));
+    MKL_INT info = 0;
+    zsytrf_(&uplo, &nn, c16(a), &la, piv.ptr, c16(work), &lw, &info);
+    if (lwork != -1 && ipiv && n > 0) copy_from_mkl_int(piv.ptr, ipiv, n);
+    return info;
+}
+int64_t lapack_chetrf(char uplo, int64_t n, complex<float>* a, int64_t lda,
+                      int64_t* ipiv, complex<float>* work, int64_t lwork) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), la = static_cast<MKL_INT>(lda),
+                  lw = static_cast<MKL_INT>(lwork);
+    SmallMklIntBuf piv(std::max<int64_t>(1, n));
+    MKL_INT info = 0;
+    chetrf_(&uplo, &nn, c8(a), &la, piv.ptr, c8(work), &lw, &info);
+    if (lwork != -1 && ipiv && n > 0) copy_from_mkl_int(piv.ptr, ipiv, n);
+    return info;
+}
+int64_t lapack_zhetrf(char uplo, int64_t n, complex<double>* a,
+                      int64_t lda, int64_t* ipiv, complex<double>* work,
+                      int64_t lwork) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), la = static_cast<MKL_INT>(lda),
+                  lw = static_cast<MKL_INT>(lwork);
+    SmallMklIntBuf piv(std::max<int64_t>(1, n));
+    MKL_INT info = 0;
+    zhetrf_(&uplo, &nn, c16(a), &la, piv.ptr, c16(work), &lw, &info);
+    if (lwork != -1 && ipiv && n > 0) copy_from_mkl_int(piv.ptr, ipiv, n);
+    return info;
+}
+int64_t lapack_csytrs(char uplo, int64_t n, int64_t nrhs,
+                      const complex<float>* a, int64_t lda,
+                      const int64_t* ipiv, complex<float>* b, int64_t ldb) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), nr = static_cast<MKL_INT>(nrhs),
+                  la = static_cast<MKL_INT>(lda), lb = static_cast<MKL_INT>(ldb);
+    SmallMklIntBuf piv(std::max<int64_t>(1, n));
+    if (ipiv && n > 0) copy_to_mkl_int(ipiv, piv.ptr, n);
+    MKL_INT info = 0;
+    csytrs_(&uplo, &nn, &nr, c8(a), &la, piv.ptr, c8(b), &lb, &info);
+    return info;
+}
+int64_t lapack_zsytrs(char uplo, int64_t n, int64_t nrhs,
+                      const complex<double>* a, int64_t lda,
+                      const int64_t* ipiv, complex<double>* b, int64_t ldb) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), nr = static_cast<MKL_INT>(nrhs),
+                  la = static_cast<MKL_INT>(lda), lb = static_cast<MKL_INT>(ldb);
+    SmallMklIntBuf piv(std::max<int64_t>(1, n));
+    if (ipiv && n > 0) copy_to_mkl_int(ipiv, piv.ptr, n);
+    MKL_INT info = 0;
+    zsytrs_(&uplo, &nn, &nr, c16(a), &la, piv.ptr, c16(b), &lb, &info);
+    return info;
+}
+int64_t lapack_chetrs(char uplo, int64_t n, int64_t nrhs,
+                      const complex<float>* a, int64_t lda,
+                      const int64_t* ipiv, complex<float>* b, int64_t ldb) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), nr = static_cast<MKL_INT>(nrhs),
+                  la = static_cast<MKL_INT>(lda), lb = static_cast<MKL_INT>(ldb);
+    SmallMklIntBuf piv(std::max<int64_t>(1, n));
+    if (ipiv && n > 0) copy_to_mkl_int(ipiv, piv.ptr, n);
+    MKL_INT info = 0;
+    chetrs_(&uplo, &nn, &nr, c8(a), &la, piv.ptr, c8(b), &lb, &info);
+    return info;
+}
+int64_t lapack_zhetrs(char uplo, int64_t n, int64_t nrhs,
+                      const complex<double>* a, int64_t lda,
+                      const int64_t* ipiv, complex<double>* b, int64_t ldb) {
+    const MKL_INT nn = static_cast<MKL_INT>(n), nr = static_cast<MKL_INT>(nrhs),
+                  la = static_cast<MKL_INT>(lda), lb = static_cast<MKL_INT>(ldb);
+    SmallMklIntBuf piv(std::max<int64_t>(1, n));
+    if (ipiv && n > 0) copy_to_mkl_int(ipiv, piv.ptr, n);
+    MKL_INT info = 0;
+    zhetrs_(&uplo, &nn, &nr, c16(a), &la, piv.ptr, c16(b), &lb, &info);
+    return info;
+}
+
+}  // namespace cpu
+}  // namespace tensorplay
+
+#else  // !USE_MKL
+
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
@@ -1034,3 +1900,4 @@ int64_t lapack_zhetrs(char uplo, int64_t n, int64_t nrhs,
 
 }  // namespace cpu
 }  // namespace tensorplay
+#endif  // USE_MKL

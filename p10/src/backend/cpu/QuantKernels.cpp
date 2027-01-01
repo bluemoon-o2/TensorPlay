@@ -248,6 +248,320 @@ inline void dequantize_to_f32_neon_chunk(
 }
 #endif
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2"), always_inline))
+inline int64_t hsum8_avx2(__m256i v) {
+    alignas(32) int32_t tmp[8];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), v);
+    return static_cast<int64_t>(tmp[0]) + tmp[1] + tmp[2] + tmp[3] +
+           tmp[4] + tmp[5] + tmp[6] + tmp[7];
+}
+
+__attribute__((target("avx2"), noinline))
+void int8_dot_4rows_avx2(const int8_t* x,
+                         const int8_t* w0, const int8_t* w1,
+                         const int8_t* w2, const int8_t* w3,
+                         int64_t K, int16_t zx,
+                         int16_t zw0, int16_t zw1, int16_t zw2, int16_t zw3,
+                         int64_t out[4]) {
+    const __m256i vzx = _mm256_set1_epi16(zx);
+    const __m256i vzw0 = _mm256_set1_epi16(zw0);
+    const __m256i vzw1 = _mm256_set1_epi16(zw1);
+    const __m256i vzw2 = _mm256_set1_epi16(zw2);
+    const __m256i vzw3 = _mm256_set1_epi16(zw3);
+    int64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+    int64_t k = 0;
+    // Drain every 16384 elements to guarantee zero int32 overflow.
+    while (k + 16 <= K) {
+        const int64_t block_end = std::min<int64_t>(K & ~int64_t(15), k + 16384);
+        __m256i s0 = _mm256_setzero_si256();
+        __m256i s1 = _mm256_setzero_si256();
+        __m256i s2 = _mm256_setzero_si256();
+        __m256i s3 = _mm256_setzero_si256();
+        for (; k < block_end; k += 16) {
+            const __m256i vx = _mm256_sub_epi16(
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x + k))),
+                vzx);
+            const __m256i vw0 = _mm256_sub_epi16(
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w0 + k))),
+                vzw0);
+            const __m256i vw1 = _mm256_sub_epi16(
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w1 + k))),
+                vzw1);
+            const __m256i vw2 = _mm256_sub_epi16(
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w2 + k))),
+                vzw2);
+            const __m256i vw3 = _mm256_sub_epi16(
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w3 + k))),
+                vzw3);
+            s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(vx, vw0));
+            s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(vx, vw1));
+            s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(vx, vw2));
+            s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(vx, vw3));
+        }
+        a0 += hsum8_avx2(s0);
+        a1 += hsum8_avx2(s1);
+        a2 += hsum8_avx2(s2);
+        a3 += hsum8_avx2(s3);
+    }
+    for (; k < K; ++k) {
+        const int64_t xv = static_cast<int64_t>(x[k]) - zx;
+        a0 += xv * (static_cast<int64_t>(w0[k]) - zw0);
+        a1 += xv * (static_cast<int64_t>(w1[k]) - zw1);
+        a2 += xv * (static_cast<int64_t>(w2[k]) - zw2);
+        a3 += xv * (static_cast<int64_t>(w3[k]) - zw3);
+    }
+    out[0] = a0; out[1] = a1; out[2] = a2; out[3] = a3;
+}
+
+__attribute__((target("avx2"), noinline))
+int64_t int8_dot_1row_avx2(const int8_t* x, const int8_t* w,
+                           int64_t K, int16_t zx, int16_t zw) {
+    const __m256i vzx = _mm256_set1_epi16(zx);
+    const __m256i vzw = _mm256_set1_epi16(zw);
+    int64_t acc = 0;
+    int64_t k = 0;
+    while (k + 16 <= K) {
+        const int64_t block_end = std::min<int64_t>(K & ~int64_t(15), k + 16384);
+        __m256i s0 = _mm256_setzero_si256();
+        for (; k < block_end; k += 16) {
+            const __m256i vx = _mm256_sub_epi16(
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x + k))),
+                vzx);
+            const __m256i vw = _mm256_sub_epi16(
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + k))),
+                vzw);
+            s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(vx, vw));
+        }
+        alignas(32) int32_t tmp[8];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), s0);
+        acc += static_cast<int64_t>(tmp[0]) + tmp[1] + tmp[2] + tmp[3] +
+               tmp[4] + tmp[5] + tmp[6] + tmp[7];
+    }
+    for (; k < K; ++k) {
+        acc += (static_cast<int64_t>(x[k]) - zx) * (static_cast<int64_t>(w[k]) - zw);
+    }
+    return acc;
+}
+
+template <bool WriteMask>
+__attribute__((target("avx2"), noinline))
+void fake_quantize_f32_avx2_chunk(const float* in, float* out, bool* mask,
+                                  int64_t n, float scale, float inv_scale,
+                                  float zp_f, float qmin_f, float qmax_f) {
+    const __m256 vscale = _mm256_set1_ps(scale);
+    const __m256 vinv = _mm256_set1_ps(inv_scale);
+    const __m256 vzp = _mm256_set1_ps(zp_f);
+    const __m256 vqmin = _mm256_set1_ps(qmin_f);
+    const __m256 vqmax = _mm256_set1_ps(qmax_f);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m256 r0 = _mm256_add_ps(
+            _mm256_round_ps(_mm256_mul_ps(_mm256_loadu_ps(in + i), vinv),
+                            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
+            vzp);
+        __m256 r1 = _mm256_add_ps(
+            _mm256_round_ps(_mm256_mul_ps(_mm256_loadu_ps(in + i + 8), vinv),
+                            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
+            vzp);
+        __m256 q0 = _mm256_min_ps(_mm256_max_ps(r0, vqmin), vqmax);
+        __m256 q1 = _mm256_min_ps(_mm256_max_ps(r1, vqmin), vqmax);
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_sub_ps(q0, vzp), vscale));
+        _mm256_storeu_ps(out + i + 8, _mm256_mul_ps(_mm256_sub_ps(q1, vzp), vscale));
+        if constexpr (WriteMask) {
+            const int m0 = _mm256_movemask_ps(
+                _mm256_and_ps(_mm256_cmp_ps(r0, vqmin, _CMP_GE_OQ),
+                              _mm256_cmp_ps(r0, vqmax, _CMP_LE_OQ)));
+            const int m1 = _mm256_movemask_ps(
+                _mm256_and_ps(_mm256_cmp_ps(r1, vqmin, _CMP_GE_OQ),
+                              _mm256_cmp_ps(r1, vqmax, _CMP_LE_OQ)));
+            for (int b = 0; b < 8; ++b) mask[i + b] = ((m0 >> b) & 1) != 0;
+            for (int b = 0; b < 8; ++b) mask[i + 8 + b] = ((m1 >> b) & 1) != 0;
+        }
+    }
+    for (; i < n; ++i) {
+        const float raw = std::nearbyint(in[i] * inv_scale) + zp_f;
+        const float q = std::fmin(qmax_f, std::fmax(qmin_f, raw));
+        out[i] = (q - zp_f) * scale;
+        if constexpr (WriteMask) {
+            mask[i] = (raw >= qmin_f && raw <= qmax_f);
+        }
+    }
+}
+#elif defined(__aarch64__)
+inline void int8_dot_4rows_neon(const int8_t* x,
+                                const int8_t* w0, const int8_t* w1,
+                                const int8_t* w2, const int8_t* w3,
+                                int64_t K, int16_t zx,
+                                int16_t zw0, int16_t zw1, int16_t zw2, int16_t zw3,
+                                int64_t out[4]) {
+    const int16x8_t vzx = vdupq_n_s16(zx);
+    const int16x8_t vzw0 = vdupq_n_s16(zw0);
+    const int16x8_t vzw1 = vdupq_n_s16(zw1);
+    const int16x8_t vzw2 = vdupq_n_s16(zw2);
+    const int16x8_t vzw3 = vdupq_n_s16(zw3);
+    int64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+    int64_t k = 0;
+    while (k + 16 <= K) {
+        const int64_t block_end = std::min<int64_t>(K & ~int64_t(15), k + 16384);
+        int32x4_t s0 = vdupq_n_s32(0);
+        int32x4_t s1 = vdupq_n_s32(0);
+        int32x4_t s2 = vdupq_n_s32(0);
+        int32x4_t s3 = vdupq_n_s32(0);
+        for (; k < block_end; k += 16) {
+            const int8x16_t xb = vld1q_s8(x + k);
+            const int16x8_t xlo = vsubq_s16(vmovl_s8(vget_low_s8(xb)), vzx);
+            const int16x8_t xhi = vsubq_s16(vmovl_s8(vget_high_s8(xb)), vzx);
+            auto accum = [&](const int8_t* wr, int16x8_t vzw, int32x4_t& s) {
+                const int8x16_t wb = vld1q_s8(wr + k);
+                const int16x8_t wlo = vsubq_s16(vmovl_s8(vget_low_s8(wb)), vzw);
+                const int16x8_t whi = vsubq_s16(vmovl_s8(vget_high_s8(wb)), vzw);
+                s = vmlal_s16(s, vget_low_s16(xlo), vget_low_s16(wlo));
+                s = vmlal_high_s16(s, xlo, wlo);
+                s = vmlal_s16(s, vget_low_s16(xhi), vget_low_s16(whi));
+                s = vmlal_high_s16(s, xhi, whi);
+            };
+            accum(w0, vzw0, s0);
+            accum(w1, vzw1, s1);
+            accum(w2, vzw2, s2);
+            accum(w3, vzw3, s3);
+        }
+        a0 += vaddvq_s32(s0);
+        a1 += vaddvq_s32(s1);
+        a2 += vaddvq_s32(s2);
+        a3 += vaddvq_s32(s3);
+    }
+    for (; k < K; ++k) {
+        const int64_t xv = static_cast<int64_t>(x[k]) - zx;
+        a0 += xv * (static_cast<int64_t>(w0[k]) - zw0);
+        a1 += xv * (static_cast<int64_t>(w1[k]) - zw1);
+        a2 += xv * (static_cast<int64_t>(w2[k]) - zw2);
+        a3 += xv * (static_cast<int64_t>(w3[k]) - zw3);
+    }
+    out[0] = a0; out[1] = a1; out[2] = a2; out[3] = a3;
+}
+
+inline int64_t int8_dot_1row_neon(const int8_t* x, const int8_t* w,
+                                  int64_t K, int16_t zx, int16_t zw) {
+    const int16x8_t vzx = vdupq_n_s16(zx);
+    const int16x8_t vzw = vdupq_n_s16(zw);
+    int64_t acc = 0;
+    int64_t k = 0;
+    while (k + 16 <= K) {
+        const int64_t block_end = std::min<int64_t>(K & ~int64_t(15), k + 16384);
+        int32x4_t s = vdupq_n_s32(0);
+        for (; k < block_end; k += 16) {
+            const int8x16_t xb = vld1q_s8(x + k);
+            const int8x16_t wb = vld1q_s8(w + k);
+            const int16x8_t xlo = vsubq_s16(vmovl_s8(vget_low_s8(xb)), vzx);
+            const int16x8_t xhi = vsubq_s16(vmovl_s8(vget_high_s8(xb)), vzx);
+            const int16x8_t wlo = vsubq_s16(vmovl_s8(vget_low_s8(wb)), vzw);
+            const int16x8_t whi = vsubq_s16(vmovl_s8(vget_high_s8(wb)), vzw);
+            s = vmlal_s16(s, vget_low_s16(xlo), vget_low_s16(wlo));
+            s = vmlal_high_s16(s, xlo, wlo);
+            s = vmlal_s16(s, vget_low_s16(xhi), vget_low_s16(whi));
+            s = vmlal_high_s16(s, xhi, whi);
+        }
+        acc += vaddvq_s32(s);
+    }
+    for (; k < K; ++k) {
+        acc += (static_cast<int64_t>(x[k]) - zx) * (static_cast<int64_t>(w[k]) - zw);
+    }
+    return acc;
+}
+
+template <bool WriteMask>
+inline void fake_quantize_f32_neon_chunk(const float* in, float* out, bool* mask,
+                                         int64_t n, float scale, float inv_scale,
+                                         float zp_f, float qmin_f, float qmax_f) {
+    const float32x4_t vscale = vdupq_n_f32(scale);
+    const float32x4_t vinv = vdupq_n_f32(inv_scale);
+    const float32x4_t vzp = vdupq_n_f32(zp_f);
+    const float32x4_t vqmin = vdupq_n_f32(qmin_f);
+    const float32x4_t vqmax = vdupq_n_f32(qmax_f);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        float32x4_t r0 = vaddq_f32(vrndnq_f32(vmulq_f32(vld1q_f32(in + i), vinv)), vzp);
+        float32x4_t r1 = vaddq_f32(vrndnq_f32(vmulq_f32(vld1q_f32(in + i + 4), vinv)), vzp);
+        float32x4_t q0 = vminnmq_f32(vmaxnmq_f32(r0, vqmin), vqmax);
+        float32x4_t q1 = vminnmq_f32(vmaxnmq_f32(r1, vqmin), vqmax);
+        vst1q_f32(out + i, vmulq_f32(vsubq_f32(q0, vzp), vscale));
+        vst1q_f32(out + i + 4, vmulq_f32(vsubq_f32(q1, vzp), vscale));
+        if constexpr (WriteMask) {
+            uint32x4_t m0 = vandq_u32(vcgeq_f32(r0, vqmin), vcleq_f32(r0, vqmax));
+            uint32x4_t m1 = vandq_u32(vcgeq_f32(r1, vqmin), vcleq_f32(r1, vqmax));
+            alignas(16) uint32_t mb0[4], mb1[4];
+            vst1q_u32(mb0, m0);
+            vst1q_u32(mb1, m1);
+            for (int b = 0; b < 4; ++b) mask[i + b] = mb0[b] != 0;
+            for (int b = 0; b < 4; ++b) mask[i + 4 + b] = mb1[b] != 0;
+        }
+    }
+    for (; i < n; ++i) {
+        const float raw = std::nearbyint(in[i] * inv_scale) + zp_f;
+        const float q = std::fmin(qmax_f, std::fmax(qmin_f, raw));
+        out[i] = (q - zp_f) * scale;
+        if constexpr (WriteMask) {
+            mask[i] = (raw >= qmin_f && raw <= qmax_f);
+        }
+    }
+}
+#endif
+
+inline void int8_dot_4rows_dispatch(const int8_t* x,
+                                    const int8_t* w0, const int8_t* w1,
+                                    const int8_t* w2, const int8_t* w3,
+                                    int64_t K, int64_t zx,
+                                    int64_t zw0, int64_t zw1, int64_t zw2, int64_t zw3,
+                                    int64_t out[4]) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (quant_cpu_has_avx2() && K >= 16) {
+        int8_dot_4rows_avx2(x, w0, w1, w2, w3, K,
+                            static_cast<int16_t>(zx),
+                            static_cast<int16_t>(zw0), static_cast<int16_t>(zw1),
+                            static_cast<int16_t>(zw2), static_cast<int16_t>(zw3),
+                            out);
+        return;
+    }
+#elif defined(__aarch64__)
+    if (K >= 16) {
+        int8_dot_4rows_neon(x, w0, w1, w2, w3, K,
+                            static_cast<int16_t>(zx),
+                            static_cast<int16_t>(zw0), static_cast<int16_t>(zw1),
+                            static_cast<int16_t>(zw2), static_cast<int16_t>(zw3),
+                            out);
+        return;
+    }
+#endif
+    int64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+    for (int64_t k = 0; k < K; ++k) {
+        const int64_t xv = static_cast<int64_t>(x[k]) - zx;
+        a0 += xv * (static_cast<int64_t>(w0[k]) - zw0);
+        a1 += xv * (static_cast<int64_t>(w1[k]) - zw1);
+        a2 += xv * (static_cast<int64_t>(w2[k]) - zw2);
+        a3 += xv * (static_cast<int64_t>(w3[k]) - zw3);
+    }
+    out[0] = a0; out[1] = a1; out[2] = a2; out[3] = a3;
+}
+
+inline int64_t int8_dot_1row_dispatch(const int8_t* x, const int8_t* w,
+                                      int64_t K, int64_t zx, int64_t zw) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (quant_cpu_has_avx2() && K >= 16) {
+        return int8_dot_1row_avx2(x, w, K, static_cast<int16_t>(zx), static_cast<int16_t>(zw));
+    }
+#elif defined(__aarch64__)
+    if (K >= 16) {
+        return int8_dot_1row_neon(x, w, K, static_cast<int16_t>(zx), static_cast<int16_t>(zw));
+    }
+#endif
+    int64_t acc = 0;
+    for (int64_t k = 0; k < K; ++k) {
+        acc += (static_cast<int64_t>(x[k]) - zx) * (static_cast<int64_t>(w[k]) - zw);
+    }
+    return acc;
+}
+
 template <typename T, typename OutT>
 void quantize_byte_kernel(const T* input, OutT* output, int64_t numel,
                           double scale, int64_t zero_point, int64_t quant_min,
@@ -415,66 +729,158 @@ Tensor quantize_per_channel_cpu_impl(const Tensor& self, const Tensor& scales,
     Tensor input = promote_to_compute_dtype(self);
     Tensor out = Tensor::empty(self.shape(), dtype, self.device());
 
-    int64_t stride_on_axis = 1;
-    for (int64_t d = axis + 1; d < input.dim(); ++d) {
-        stride_on_axis *= input.size(d);
+    const int64_t numel = input.numel();
+    if (numel == 0) {
+        out.impl()->set_quantizer(std::move(quantizer));
+        return out;
     }
+
+    int64_t inner = 1;
+    for (int64_t d = axis + 1; d < input.dim(); ++d) {
+        inner *= input.size(d);
+    }
+    const int64_t channels = scales.size(0);
+    const int64_t outer = numel / (channels * inner);
 
     Tensor sc = scales.to(DType::Float64).contiguous();
     const double* sc_ptr = sc.data_ptr<double>();
-    const int64_t channels = scales.size(0);
-    const int64_t numel = input.numel();
+    std::vector<float> inv_scales(static_cast<size_t>(channels));
+    for (int64_t c = 0; c < channels; ++c) {
+        inv_scales[static_cast<size_t>(c)] = quantize_multiplier(sc_ptr[c]);
+    }
+    const float* inv_ptr = inv_scales.data();
     Storage* outp = out.data_ptr<Storage>();
+
     if (isFloatingType(zero_points.dtype())) {
         Tensor zp = zero_points.to(DType::Float32).contiguous();
         const float* zp_ptr = zp.data_ptr<float>();
+        const int64_t oc_total = outer * channels;
+        const int64_t grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(1, inner));
         if (input.dtype() == DType::Float64) {
             const double* in = input.data_ptr<double>();
-            for (int64_t i = 0; i < numel; ++i) {
-                const int64_t c = channel_of(i, stride_on_axis) % channels;
-                const double rounded = std::nearbyint(
-                    static_cast<float>(in[i]) *
-                        quantize_multiplier(sc_ptr[c]) +
-                    zp_ptr[c]);
-                const double clamped = std::min<double>(
-                    bounds.second, std::max<double>(bounds.first, rounded));
-                outp[i] = static_cast<Storage>(clamped);
-            }
+            parallel_for(0, oc_total, grain, [&](int64_t b, int64_t e) {
+                for (int64_t oc = b; oc < e; ++oc) {
+                    const int64_t c = oc % channels;
+                    const float inv_s = inv_ptr[c];
+                    const float zpf = zp_ptr[c];
+                    const int64_t base = oc * inner;
+                    for (int64_t j = 0; j < inner; ++j) {
+                        const double rounded = std::nearbyint(
+                            static_cast<float>(in[base + j]) * inv_s + zpf);
+                        const double clamped = std::min<double>(
+                            bounds.second, std::max<double>(bounds.first, rounded));
+                        outp[base + j] = static_cast<Storage>(clamped);
+                    }
+                }
+            });
         } else {
             const float* in = input.data_ptr<float>();
-            for (int64_t i = 0; i < numel; ++i) {
-                const int64_t c = channel_of(i, stride_on_axis) % channels;
-                const double rounded = std::nearbyint(
-                    in[i] * quantize_multiplier(sc_ptr[c]) + zp_ptr[c]);
-                const double clamped = std::min<double>(
-                    bounds.second, std::max<double>(bounds.first, rounded));
-                outp[i] = static_cast<Storage>(clamped);
-            }
+            parallel_for(0, oc_total, grain, [&](int64_t b, int64_t e) {
+                for (int64_t oc = b; oc < e; ++oc) {
+                    const int64_t c = oc % channels;
+                    const float inv_s = inv_ptr[c];
+                    const float zpf = zp_ptr[c];
+                    const int64_t base = oc * inner;
+                    for (int64_t j = 0; j < inner; ++j) {
+                        const double rounded = std::nearbyint(in[base + j] * inv_s + zpf);
+                        const double clamped = std::min<double>(
+                            bounds.second, std::max<double>(bounds.first, rounded));
+                        outp[base + j] = static_cast<Storage>(clamped);
+                    }
+                }
+            });
         }
     } else {
         Tensor zp = zero_points.to(DType::Int64).contiguous();
         const int64_t* zp_ptr = zp.data_ptr<int64_t>();
-        if (input.dtype() == DType::Float64) {
-            const double* in = input.data_ptr<double>();
-            for (int64_t i = 0; i < numel; ++i) {
-                const int64_t c = channel_of(i, stride_on_axis) % channels;
-                const int64_t rounded =
-                    zp_ptr[c] +
-                    grid_position(static_cast<float>(in[i]),
-                                  quantize_multiplier(sc_ptr[c]));
-                outp[i] = static_cast<Storage>(std::min<int64_t>(
-                    bounds.second, std::max<int64_t>(bounds.first, rounded)));
-            }
-        } else {
+        const int64_t oc_total = outer * channels;
+        const int64_t grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(1, inner));
+        if (input.dtype() == DType::Float32) {
             const float* in = input.data_ptr<float>();
-            for (int64_t i = 0; i < numel; ++i) {
-                const int64_t c = channel_of(i, stride_on_axis) % channels;
-                const int64_t rounded =
-                    zp_ptr[c] +
-                    grid_position(in[i], quantize_multiplier(sc_ptr[c]));
-                outp[i] = static_cast<Storage>(std::min<int64_t>(
-                    bounds.second, std::max<int64_t>(bounds.first, rounded)));
+            constexpr bool kByteOut =
+                std::is_same_v<Storage, int8_t> || std::is_same_v<Storage, uint8_t>;
+            if constexpr (kByteOut) {
+                constexpr bool kUnsigned = std::is_same_v<Storage, uint8_t>;
+                bool zp_safe = true;
+                for (int64_t c = 0; c < channels; ++c) {
+                    if (zp_ptr[c] < -1000000 || zp_ptr[c] > 1000000) {
+                        zp_safe = false;
+                        break;
+                    }
+                }
+                if (zp_safe && inner >= 16) {
+                    auto run_slice = [&](const float* s, Storage* d, int64_t n, int64_t c) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                        if (quant_cpu_has_avx2() && std::fegetround() == FE_TONEAREST) {
+                            quantize_f32_avx2_chunk<kUnsigned>(
+                                s, d, n, inv_ptr[c],
+                                static_cast<int32_t>(zp_ptr[c]),
+                                static_cast<int32_t>(bounds.first),
+                                static_cast<int32_t>(bounds.second));
+                            return;
+                        }
+#elif defined(__aarch64__)
+                        quantize_f32_neon_chunk<kUnsigned>(
+                            s, d, n, inv_ptr[c],
+                            static_cast<int32_t>(zp_ptr[c]),
+                            static_cast<int32_t>(bounds.first),
+                            static_cast<int32_t>(bounds.second));
+                        return;
+#endif
+                        const float inv_s = inv_ptr[c];
+                        const int64_t zpc = zp_ptr[c];
+                        for (int64_t j = 0; j < n; ++j) {
+                            const int64_t rounded = zpc + grid_position(s[j], inv_s);
+                            d[j] = static_cast<Storage>(std::min<int64_t>(
+                                bounds.second, std::max<int64_t>(bounds.first, rounded)));
+                        }
+                    };
+                    if (oc_total == 1) {
+                        parallel_for(0, inner, 32768, [&](int64_t b, int64_t e) {
+                            run_slice(in + b, outp + b, e - b, 0);
+                        });
+                    } else {
+                        parallel_for(0, oc_total, grain, [&](int64_t b, int64_t e) {
+                            for (int64_t oc = b; oc < e; ++oc) {
+                                const int64_t c = oc % channels;
+                                const int64_t base = oc * inner;
+                                run_slice(in + base, outp + base, inner, c);
+                            }
+                        });
+                    }
+                    out.impl()->set_quantizer(std::move(quantizer));
+                    return out;
+                }
             }
+            parallel_for(0, oc_total, grain, [&](int64_t b, int64_t e) {
+                for (int64_t oc = b; oc < e; ++oc) {
+                    const int64_t c = oc % channels;
+                    const float inv_s = inv_ptr[c];
+                    const int64_t zpc = zp_ptr[c];
+                    const int64_t base = oc * inner;
+                    for (int64_t j = 0; j < inner; ++j) {
+                        const int64_t rounded = zpc + grid_position(in[base + j], inv_s);
+                        outp[base + j] = static_cast<Storage>(std::min<int64_t>(
+                            bounds.second, std::max<int64_t>(bounds.first, rounded)));
+                    }
+                }
+            });
+        } else {
+            const double* in = input.data_ptr<double>();
+            parallel_for(0, oc_total, grain, [&](int64_t b, int64_t e) {
+                for (int64_t oc = b; oc < e; ++oc) {
+                    const int64_t c = oc % channels;
+                    const float inv_s = inv_ptr[c];
+                    const int64_t zpc = zp_ptr[c];
+                    const int64_t base = oc * inner;
+                    for (int64_t j = 0; j < inner; ++j) {
+                        const int64_t rounded =
+                            zpc + grid_position(static_cast<float>(in[base + j]), inv_s);
+                        outp[base + j] = static_cast<Storage>(std::min<int64_t>(
+                            bounds.second, std::max<int64_t>(bounds.first, rounded)));
+                    }
+                }
+            });
         }
     }
     out.impl()->set_quantizer(std::move(quantizer));
@@ -496,35 +902,101 @@ Tensor dequantize_per_channel_cpu_impl(const Tensor& self,
     Tensor input = self.is_contiguous() ? self : self.contiguous();
     Tensor out = Tensor::empty(self.shape(), DType::Float32, self.device());
 
-    int64_t stride_on_axis = 1;
-    for (int64_t d = axis + 1; d < input.dim(); ++d) {
-        stride_on_axis *= input.size(d);
+    const int64_t numel = input.numel();
+    if (numel == 0) {
+        (void)quantizer;
+        return out;
     }
 
+    int64_t inner = 1;
+    for (int64_t d = axis + 1; d < input.dim(); ++d) {
+        inner *= input.size(d);
+    }
     const int64_t channels = scales.size(0);
-    const int64_t numel = input.numel();
+    const int64_t outer = numel / (channels * inner);
+    const int64_t oc_total = outer * channels;
+    const int64_t grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(1, inner));
     const Storage* in = input.data_ptr<Storage>();
     float* outp = out.data_ptr<float>();
+
     if (isFloatingType(zero_points.dtype())) {
         Tensor sc = scales.to(DType::Float32).contiguous();
         Tensor zp = zero_points.to(DType::Float32).contiguous();
         const float* sc_ptr = sc.data_ptr<float>();
         const float* zp_ptr = zp.data_ptr<float>();
-        for (int64_t i = 0; i < numel; ++i) {
-            const int64_t c = channel_of(i, stride_on_axis) % channels;
-            outp[i] = (static_cast<float>(in[i]) - zp_ptr[c]) * sc_ptr[c];
-        }
+        parallel_for(0, oc_total, grain, [&](int64_t b, int64_t e) {
+            for (int64_t oc = b; oc < e; ++oc) {
+                const int64_t c = oc % channels;
+                const float s = sc_ptr[c];
+                const float z = zp_ptr[c];
+                const int64_t base = oc * inner;
+                for (int64_t j = 0; j < inner; ++j) {
+                    outp[base + j] = (static_cast<float>(in[base + j]) - z) * s;
+                }
+            }
+        });
     } else {
         Tensor sc = scales.to(DType::Float64).contiguous();
         Tensor zp = zero_points.to(DType::Int64).contiguous();
         const double* sc_ptr = sc.data_ptr<double>();
         const int64_t* zp_ptr = zp.data_ptr<int64_t>();
-        for (int64_t i = 0; i < numel; ++i) {
-            const int64_t c = channel_of(i, stride_on_axis) % channels;
-            outp[i] = static_cast<float>(
-                (static_cast<double>(in[i]) -
-                 static_cast<double>(zp_ptr[c])) * sc_ptr[c]);
+        constexpr bool kByteIn =
+            std::is_same_v<Storage, int8_t> || std::is_same_v<Storage, uint8_t>;
+        if constexpr (kByteIn) {
+            constexpr bool kUnsigned = std::is_same_v<Storage, uint8_t>;
+            bool zp_safe = true;
+            for (int64_t c = 0; c < channels; ++c) {
+                if (zp_ptr[c] < -1000000 || zp_ptr[c] > 1000000) {
+                    zp_safe = false;
+                    break;
+                }
+            }
+            if (zp_safe && inner >= 16) {
+                auto run_slice = [&](const Storage* s, float* d, int64_t n, int64_t c) {
+                    const float fscale = static_cast<float>(sc_ptr[c]);
+                    const int32_t zp32 = static_cast<int32_t>(zp_ptr[c]);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                    if (quant_cpu_has_avx2()) {
+                        dequantize_to_f32_avx2_chunk<kUnsigned>(s, d, n, fscale, zp32);
+                        return;
+                    }
+#elif defined(__aarch64__)
+                    dequantize_to_f32_neon_chunk<kUnsigned>(s, d, n, fscale, zp32);
+                    return;
+#endif
+                    for (int64_t j = 0; j < n; ++j) {
+                        d[j] = static_cast<float>(static_cast<int32_t>(s[j]) - zp32) * fscale;
+                    }
+                };
+                if (oc_total == 1) {
+                    parallel_for(0, inner, 32768, [&](int64_t b, int64_t e) {
+                        run_slice(in + b, outp + b, e - b, 0);
+                    });
+                } else {
+                    parallel_for(0, oc_total, grain, [&](int64_t b, int64_t e) {
+                        for (int64_t oc = b; oc < e; ++oc) {
+                            const int64_t c = oc % channels;
+                            const int64_t base = oc * inner;
+                            run_slice(in + base, outp + base, inner, c);
+                        }
+                    });
+                }
+                (void)quantizer;
+                return out;
+            }
         }
+        parallel_for(0, oc_total, grain, [&](int64_t b, int64_t e) {
+            for (int64_t oc = b; oc < e; ++oc) {
+                const int64_t c = oc % channels;
+                const double s = sc_ptr[c];
+                const double z = static_cast<double>(zp_ptr[c]);
+                const int64_t base = oc * inner;
+                for (int64_t j = 0; j < inner; ++j) {
+                    outp[base + j] = static_cast<float>(
+                        (static_cast<double>(in[base + j]) - z) * s);
+                }
+            }
+        });
     }
     (void)quantizer;
     return out;
@@ -1874,20 +2346,37 @@ Tensor quantized_linear_cpu(const Tensor& input, const Tensor& weight,
     int8_t* out_ptr = out.data_ptr<int8_t>();
 
     parallel::parallel_for(
-        0, m_size, /*grain_size=*/4,
+        0, m_size, /*grain_size=*/2,
         [&](int64_t begin, int64_t end) {
         for (int64_t m = begin; m < end; ++m) {
             const int8_t* x_row = x_ptr + m * k_size;
             int8_t* out_row = out_ptr + m * out_features;
-            for (int64_t n = 0; n < out_features; ++n) {
-                const int64_t w_zp = zp_ptr[n];
-                const int8_t* w_row = w_ptr + n * k_size;
-                int64_t acc = 0;
-                for (int64_t k = 0; k < k_size; ++k) {
-                    acc += static_cast<int64_t>(x_row[k] - input_zero_point) *
-                           static_cast<int64_t>(w_row[k] - w_zp);
+            int64_t n = 0;
+            for (; n + 4 <= out_features; n += 4) {
+                int64_t acc[4];
+                int8_dot_4rows_dispatch(
+                    x_row,
+                    w_ptr + (n + 0) * k_size,
+                    w_ptr + (n + 1) * k_size,
+                    w_ptr + (n + 2) * k_size,
+                    w_ptr + (n + 3) * k_size,
+                    k_size, input_zero_point,
+                    zp_ptr[n + 0], zp_ptr[n + 1], zp_ptr[n + 2], zp_ptr[n + 3],
+                    acc);
+                for (int r = 0; r < 4; ++r) {
+                    const double y =
+                        static_cast<double>(acc[r]) *
+                            (static_cast<double>(input_scale) *
+                             static_cast<double>(sc_ptr[n + r])) +
+                        static_cast<double>(b_ptr[n + r]);
+                    out_row[n + r] = linear_requantize_value(y, inv_out_scale,
+                                                             out_zero_point);
                 }
-                // exact integer accumulation, requantized only at the output
+            }
+            for (; n < out_features; ++n) {
+                const int64_t acc = int8_dot_1row_dispatch(
+                    x_row, w_ptr + n * k_size, k_size,
+                    input_zero_point, zp_ptr[n]);
                 const double y =
                     static_cast<double>(acc) *
                         (static_cast<double>(input_scale) *
@@ -2031,46 +2520,110 @@ Tensor quantized_conv2d_cpu_native(
         bias_f.defined() ? bias_f.data_ptr<float>() : nullptr;
     int8_t* out_ptr = out.data_ptr<int8_t>();
     const double inv_out = 1.0 / out_scale;
-    const int64_t total = N * M * OH * OW;
+    const double scale_prod = input_scale * weight_scale;
+    const int64_t K = Cg * kH * kW;
+    const int64_t spatial = OH * OW;
+    const int64_t ng_total = N * groups;
+    const int8_t pad_val = static_cast<int8_t>(input_zero_point);
 
+    // Parallelize over (n, g) groups; each task builds a compact [spatial, K]
+    // im2col buffer padded with input_zero_point so (xv - input_zero_point)==0
+    // for out-of-bounds pixels, then runs the SIMD 4-row int8 dot product.
+    // Note: weight layout is already [M, Cg, kH, kW] == [M, K] contiguous!
     parallel::parallel_for(
-        0, total, /*grain_size=*/8,
+        0, ng_total, /*grain_size=*/1,
         [&](int64_t begin, int64_t end) {
-            for (int64_t idx = begin; idx < end; ++idx) {
-                const int64_t ow = idx % OW;
-                const int64_t oh = (idx / OW) % OH;
-                const int64_t m = (idx / (OW * OH)) % M;
-                const int64_t n = idx / (OW * OH * M);
-                const int64_t g = m / per_group_out;
+            std::vector<int8_t> col_buf(static_cast<size_t>(spatial * K));
+            for (int64_t ng = begin; ng < end; ++ng) {
+                const int64_t n = ng / groups;
+                const int64_t g = ng % groups;
                 const int64_t in_c_base = g * Cg;
-                int64_t acc = 0;
-                for (int64_t kh = 0; kh < kH; ++kh) {
-                    const int64_t ih = oh * sH - pH + kh * dH;
-                    if (ih < 0 || ih >= H) continue;
-                    for (int64_t kw = 0; kw < kW; ++kw) {
-                        const int64_t iw = ow * sW - pW + kw * dW;
-                        if (iw < 0 || iw >= W) continue;
-                        for (int64_t c = 0; c < Cg; ++c) {
-                            const int8_t xv = in_ptr[((n * C +
-                                                     in_c_base + c) * H +
-                                                    ih) *
-                                                       W +
-                                                   iw];
-                            const int8_t wv = w_ptr[((m * Cg + c) * kH + kh) *
-                                                    kW +
-                                                    kw];
-                            acc +=
-                                static_cast<int64_t>(xv - input_zero_point) *
-                                static_cast<int64_t>(wv - weight_zero_point);
+                const int64_t m_base = g * per_group_out;
+                const int8_t* in_ng = in_ptr + (n * C + in_c_base) * H * W;
+
+                // Build im2col in [spatial, K] order (K = Cg * kH * kW).
+                for (int64_t oh = 0; oh < OH; ++oh) {
+                    for (int64_t ow = 0; ow < OW; ++ow) {
+                        int8_t* dst_col = col_buf.data() + (oh * OW + ow) * K;
+                        const int64_t ih0 = oh * sH - pH;
+                        const int64_t iw0 = ow * sW - pW;
+                        const bool interior =
+                            (ih0 >= 0 && ih0 + (kH - 1) * dH < H &&
+                             iw0 >= 0 && iw0 + (kW - 1) * dW < W);
+                        if (interior && dH == 1 && dW == 1) {
+                            for (int64_t c = 0; c < Cg; ++c) {
+                                const int8_t* c_plane = in_ng + c * H * W;
+                                for (int64_t kh = 0; kh < kH; ++kh) {
+                                    const int8_t* src_row = c_plane + (ih0 + kh) * W + iw0;
+                                    std::memcpy(dst_col, src_row, static_cast<size_t>(kW));
+                                    dst_col += kW;
+                                }
+                            }
+                        } else {
+                            for (int64_t c = 0; c < Cg; ++c) {
+                                const int8_t* c_plane = in_ng + c * H * W;
+                                for (int64_t kh = 0; kh < kH; ++kh) {
+                                    const int64_t ih = ih0 + kh * dH;
+                                    if (ih < 0 || ih >= H) {
+                                        std::memset(dst_col, pad_val, static_cast<size_t>(kW));
+                                        dst_col += kW;
+                                        continue;
+                                    }
+                                    const int8_t* src_row = c_plane + ih * W;
+                                    for (int64_t kw = 0; kw < kW; ++kw) {
+                                        const int64_t iw = iw0 + kw * dW;
+                                        *dst_col++ = (iw >= 0 && iw < W) ? src_row[iw] : pad_val;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                double y = static_cast<double>(acc) *
-                           (input_scale * weight_scale);
-                if (b_ptr != nullptr) {
-                    y += static_cast<double>(b_ptr[m]);
+
+                // GEMM: out[n, m_base + m, p] = req(dot(col[p], w[m_base + m]) * scale_prod + bias)
+                int8_t* out_ng = out_ptr + (n * M + m_base) * spatial;
+                int64_t m = 0;
+                for (; m + 4 <= per_group_out; m += 4) {
+                    const int64_t m0 = m_base + m;
+                    const int8_t* w0 = w_ptr + (m0 + 0) * K;
+                    const int8_t* w1 = w_ptr + (m0 + 1) * K;
+                    const int8_t* w2 = w_ptr + (m0 + 2) * K;
+                    const int8_t* w3 = w_ptr + (m0 + 3) * K;
+                    const double b0 = b_ptr ? static_cast<double>(b_ptr[m0 + 0]) : 0.0;
+                    const double b1 = b_ptr ? static_cast<double>(b_ptr[m0 + 1]) : 0.0;
+                    const double b2 = b_ptr ? static_cast<double>(b_ptr[m0 + 2]) : 0.0;
+                    const double b3 = b_ptr ? static_cast<double>(b_ptr[m0 + 3]) : 0.0;
+                    int8_t* o0 = out_ng + (m + 0) * spatial;
+                    int8_t* o1 = out_ng + (m + 1) * spatial;
+                    int8_t* o2 = out_ng + (m + 2) * spatial;
+                    int8_t* o3 = out_ng + (m + 3) * spatial;
+                    for (int64_t p = 0; p < spatial; ++p) {
+                        int64_t acc[4];
+                        int8_dot_4rows_dispatch(
+                            col_buf.data() + p * K,
+                            w0, w1, w2, w3, K,
+                            input_zero_point,
+                            weight_zero_point, weight_zero_point,
+                            weight_zero_point, weight_zero_point,
+                            acc);
+                        o0[p] = requantize_value(static_cast<double>(acc[0]) * scale_prod + b0, inv_out, out_zero_point);
+                        o1[p] = requantize_value(static_cast<double>(acc[1]) * scale_prod + b1, inv_out, out_zero_point);
+                        o2[p] = requantize_value(static_cast<double>(acc[2]) * scale_prod + b2, inv_out, out_zero_point);
+                        o3[p] = requantize_value(static_cast<double>(acc[3]) * scale_prod + b3, inv_out, out_zero_point);
+                    }
                 }
-                out_ptr[idx] = requantize_value(y, inv_out, out_zero_point);
+                for (; m < per_group_out; ++m) {
+                    const int64_t m0 = m_base + m;
+                    const int8_t* wm = w_ptr + m0 * K;
+                    const double bm = b_ptr ? static_cast<double>(b_ptr[m0]) : 0.0;
+                    int8_t* om = out_ng + m * spatial;
+                    for (int64_t p = 0; p < spatial; ++p) {
+                        const int64_t acc = int8_dot_1row_dispatch(
+                            col_buf.data() + p * K, wm, K,
+                            input_zero_point, weight_zero_point);
+                        om[p] = requantize_value(static_cast<double>(acc) * scale_prod + bm, inv_out, out_zero_point);
+                    }
+                }
             }
         });
     out.impl()->set_quantizer(make_per_tensor_affine_quantizer(
@@ -2275,17 +2828,21 @@ Tensor quantized_conv2d_cpu(
     const int64_t dW = dilation.size() > 1 ? dilation[1] : dH;
     const int64_t OH = (H + 2 * pH - dH * (kH - 1) - 1) / sH + 1;
     const int64_t OW = (W + 2 * pW - dW * (kW - 1) - 1) / sW + 1;
-    if (OH > 0 && OW > 0) {
+    if (OH > 0 && OW > 0 && weight_zero_point == 0) {
 #ifdef USE_ONEDNN
-        Tensor out = Tensor::empty({input.size(0), M, OH, OW}, DType::QInt8,
-                                   input.device());
-        if (conv2d_onednn_qint8(
-                in, w, bias_f, input_scale, input_zero_point, weight_scale,
-                weight_zero_point, out_scale, out_zero_point, {sH, sW}, pH,
-                pH, pW, pW, {dH, dW}, groups, out)) {
-            out.impl()->set_quantizer(make_per_tensor_affine_quantizer(
-                out_scale, out_zero_point, DType::QInt8));
-            return out;
+        const int64_t total_macs =
+            input.size(0) * M * OH * OW * Cg * kH * kW;
+        if (total_macs >= 32000000) {
+            Tensor out = Tensor::empty({input.size(0), M, OH, OW}, DType::QInt8,
+                                       input.device());
+            if (conv2d_onednn_qint8(
+                    in, w, bias_f, input_scale, input_zero_point, weight_scale,
+                    weight_zero_point, out_scale, out_zero_point, {sH, sW}, pH,
+                    pH, pW, pW, {dH, dW}, groups, out)) {
+                out.impl()->set_quantizer(make_per_tensor_affine_quantizer(
+                    out_scale, out_zero_point, DType::QInt8));
+                return out;
+            }
         }
 #endif
     }
@@ -2435,56 +2992,88 @@ std::tuple<Tensor, Tensor> fake_quantize_per_tensor_affine_cachemask_cpu(
     Tensor out = Tensor::empty(self.shape(), self.dtype(), self.device());
     Tensor mask = Tensor::empty(self.shape(), DType::Bool, self.device());
     const int64_t numel = input.numel();
-    const double inv_scale = 1.0 / scale;
+    const float fscale = static_cast<float>(scale);
+    const float finv_scale = 1.0f / fscale;
     switch (self.dtype()) {
         case DType::Float32: {
             const float* in = input.data_ptr<float>();
             float* op = out.data_ptr<float>();
             bool* mp = mask.data_ptr<bool>();
-            for (int64_t i = 0; i < numel; ++i) {
-                auto r = fake_quant_element<float, float>(
-                    in[i], static_cast<float>(scale), zero_point, quant_min, quant_max);
-                op[i] = r.first;
-                mp[i] = r.second;
+            const bool fast_range =
+                quant_min >= -16777216 && quant_max <= 16777216 &&
+                zero_point >= -16777216 && zero_point <= 16777216;
+            const float zp_f = static_cast<float>(zero_point);
+            const float qmin_f = static_cast<float>(quant_min);
+            const float qmax_f = static_cast<float>(quant_max);
+            if (fast_range && std::fegetround() == FE_TONEAREST) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (quant_cpu_has_avx2()) {
+                    parallel_for(0, numel, 32768, [&](int64_t b, int64_t e) {
+                        fake_quantize_f32_avx2_chunk<true>(
+                            in + b, op + b, mp + b, e - b,
+                            fscale, finv_scale, zp_f, qmin_f, qmax_f);
+                    });
+                    break;
+                }
+#elif defined(__aarch64__)
+                parallel_for(0, numel, 32768, [&](int64_t b, int64_t e) {
+                    fake_quantize_f32_neon_chunk<true>(
+                        in + b, op + b, mp + b, e - b,
+                        fscale, finv_scale, zp_f, qmin_f, qmax_f);
+                });
+                break;
+#endif
             }
+            parallel_for(0, numel, 32768, [&](int64_t b, int64_t e) {
+                for (int64_t i = b; i < e; ++i) {
+                    auto r = fake_quant_element<float, float>(
+                        in[i], fscale, zero_point, quant_min, quant_max);
+                    op[i] = r.first;
+                    mp[i] = r.second;
+                }
+            });
             break;
         }
         case DType::Float64: {
             const double* in = input.data_ptr<double>();
             double* op = out.data_ptr<double>();
             bool* mp = mask.data_ptr<bool>();
-            for (int64_t i = 0; i < numel; ++i) {
-                auto r = fake_quant_element<double, double>(
-                    in[i], static_cast<float>(scale), zero_point, quant_min, quant_max);
-                op[i] = r.first;
-                mp[i] = r.second;
-            }
+            parallel_for(0, numel, 32768, [&](int64_t b, int64_t e) {
+                for (int64_t i = b; i < e; ++i) {
+                    auto r = fake_quant_element<double, double>(
+                        in[i], fscale, zero_point, quant_min, quant_max);
+                    op[i] = r.first;
+                    mp[i] = r.second;
+                }
+            });
             break;
         }
         case DType::Float16: {
             const Half* in = input.data_ptr<Half>();
             Half* op = out.data_ptr<Half>();
             bool* mp = mask.data_ptr<bool>();
-            for (int64_t i = 0; i < numel; ++i) {
-                auto r = fake_quant_element<Half, float>(
-                    in[i], static_cast<float>(scale), zero_point,
-                    quant_min, quant_max);
-                op[i] = r.first;
-                mp[i] = r.second;
-            }
+            parallel_for(0, numel, 32768, [&](int64_t b, int64_t e) {
+                for (int64_t i = b; i < e; ++i) {
+                    auto r = fake_quant_element<Half, float>(
+                        in[i], fscale, zero_point, quant_min, quant_max);
+                    op[i] = r.first;
+                    mp[i] = r.second;
+                }
+            });
             break;
         }
         case DType::BFloat16: {
             const BFloat16* in = input.data_ptr<BFloat16>();
             BFloat16* op = out.data_ptr<BFloat16>();
             bool* mp = mask.data_ptr<bool>();
-            for (int64_t i = 0; i < numel; ++i) {
-                auto r = fake_quant_element<BFloat16, float>(
-                    in[i], static_cast<float>(scale), zero_point,
-                    quant_min, quant_max);
-                op[i] = r.first;
-                mp[i] = r.second;
-            }
+            parallel_for(0, numel, 32768, [&](int64_t b, int64_t e) {
+                for (int64_t i = b; i < e; ++i) {
+                    auto r = fake_quant_element<BFloat16, float>(
+                        in[i], fscale, zero_point, quant_min, quant_max);
+                    op[i] = r.first;
+                    mp[i] = r.second;
+                }
+            });
             break;
         }
         default:
@@ -2498,6 +3087,39 @@ Tensor fake_quantize_per_tensor_affine_cpu(const Tensor& self, double scale,
                                            int64_t zero_point,
                                            int64_t quant_min,
                                            int64_t quant_max) {
+    if (self.dtype() == DType::Float32 &&
+        quant_min >= -16777216 && quant_max <= 16777216 &&
+        zero_point >= -16777216 && zero_point <= 16777216 &&
+        std::fegetround() == FE_TONEAREST) {
+        check_fake_quant_range(zero_point, quant_min, quant_max);
+        const Tensor input = self.is_contiguous() ? self : self.contiguous();
+        Tensor out = Tensor::empty(self.shape(), self.dtype(), self.device());
+        const int64_t numel = input.numel();
+        const float fscale = static_cast<float>(scale);
+        const float finv_scale = 1.0f / fscale;
+        const float zp_f = static_cast<float>(zero_point);
+        const float qmin_f = static_cast<float>(quant_min);
+        const float qmax_f = static_cast<float>(quant_max);
+        const float* in = input.data_ptr<float>();
+        float* op = out.data_ptr<float>();
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (quant_cpu_has_avx2()) {
+            parallel_for(0, numel, 32768, [&](int64_t b, int64_t e) {
+                fake_quantize_f32_avx2_chunk<false>(
+                    in + b, op + b, nullptr, e - b,
+                    fscale, finv_scale, zp_f, qmin_f, qmax_f);
+            });
+            return out;
+        }
+#elif defined(__aarch64__)
+        parallel_for(0, numel, 32768, [&](int64_t b, int64_t e) {
+            fake_quantize_f32_neon_chunk<false>(
+                in + b, op + b, nullptr, e - b,
+                fscale, finv_scale, zp_f, qmin_f, qmax_f);
+        });
+        return out;
+#endif
+    }
     return std::get<0>(fake_quantize_per_tensor_affine_cachemask_cpu(
         self, scale, zero_point, quant_min, quant_max));
 }

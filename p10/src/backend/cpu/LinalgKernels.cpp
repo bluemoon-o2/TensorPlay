@@ -820,13 +820,13 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> linalg_solve_ex_internal_kernel(
 
     Tensor result;
     if (rhs_transposed) {
-        result = work_cm.contiguous().conj().transpose(-2, -1).contiguous();
+        result = work_cm.conj().transpose(-2, -1);
     } else {
-        result = work_cm.contiguous();
+        result = work_cm;
     }
     if (vector_case) result = result.squeeze(-1);
     if (check_errors) linalg_check_errors(info, api, A.dim() == 2 && B.dim() == 2);
-    return {result, LU_work.contiguous(), pivots.contiguous(), info.contiguous()};
+    return {result, LU_work, pivots, info};
 }
 
 std::tuple<Tensor, Tensor> linalg_solve_ex_kernel(
@@ -909,7 +909,7 @@ std::tuple<Tensor, Tensor> linalg_cholesky_ex_kernel(const Tensor& A, bool upper
         apply_cholesky<T>(L, info, upper);
     });
     if (check_errors) linalg_check_errors(info, api, A.dim() == 2);
-    return {L.contiguous(), info};
+    return {L, info};
 }
 
 // --------------------------------------------------------- triangular solve
@@ -1145,7 +1145,7 @@ std::tuple<Tensor, Tensor> eigh_impl(const Tensor& A, bool upper, bool compute_e
         apply_syevd<T>(vectors, values, info, upper, compute_eigenvectors);
     });
     linalg_check_errors(info, "linalg.eigh", A.dim() == 2);
-    return {values.contiguous(), vectors.contiguous()};
+    return {values, vectors};
 }
 
 std::tuple<Tensor, Tensor> linalg_eigh_internal_kernel(const Tensor& A,
@@ -1508,7 +1508,7 @@ std::tuple<Tensor, Tensor, Tensor> svd_impl(const Tensor& A, bool full_matrices,
         U = Tensor::empty(cat_batch(batch, std::vector<int64_t>{m, 0}), A.dtype(), A.device());
         Vh = Tensor::empty(cat_batch(batch, std::vector<int64_t>{0, n}), A.dtype(), A.device());
     }
-    return {U.contiguous(), S.contiguous(), Vh.contiguous()};
+    return {U, S, Vh};
 }
 
 void check_cpu_svd_driver(const std::optional<std::string>& driver_arg) {
@@ -1657,26 +1657,6 @@ std::tuple<Tensor, Tensor> linalg_qr_kernel(const Tensor& A, const std::string& 
         apply_geqrf<T>(QR, tau);
     });
 
-    Tensor Q_in = Tensor::empty({0}, A.dtype(), A.device());
-    if (compute_q) {
-        const int64_t qcols = reduced ? k : m;
-        // Pack the first qcols columns of the reflector buffer into an
-        // (m x qcols) column-major buffer for orgqr.
-        Q_in = empty_column_major(cat_batch(batch, std::vector<int64_t>{m, qcols}),
-                                  A.dtype(), A.device());
-        run_linalg(A.dtype(), [&](auto tag) {
-            using T = std::remove_pointer_t<decltype(tag)>;
-            const auto* src = QR.data_ptr<T>();
-            auto* dst = Q_in.data_ptr<T>();
-            const int64_t bs = linear_batch_size(batch);
-            for (int64_t b = 0; b < bs; ++b)
-                for (int64_t col = 0; col < qcols; ++col)
-                    std::memcpy(dst + (b * m * qcols) + col * m,
-                                src + (b * m * n) + col * m, sizeof(T) * m);
-            apply_orgqr<T>(Q_in, tau);
-        });
-    }
-
     // R: upper triangle of the geqrf buffer.
     const int64_t rrows = reduced || !compute_q ? k : m;
     Tensor R = empty_column_major(cat_batch(batch, std::vector<int64_t>{rrows, n}),
@@ -1686,14 +1666,50 @@ std::tuple<Tensor, Tensor> linalg_qr_kernel(const Tensor& A, const std::string& 
         const auto* src = QR.data_ptr<T>();
         auto* dst = R.data_ptr<T>();
         const int64_t bs = linear_batch_size(batch);
-        for (int64_t b = 0; b < bs; ++b)
-            for (int64_t row = 0; row < rrows; ++row)
-                for (int64_t col = 0; col < n; ++col)
-                    dst[b * rrows * n + col * rrows + row] =
-                        col >= row ? src[b * m * n + col * m + row] : T(0);
+        for (int64_t b = 0; b < bs; ++b) {
+            const T* s = src + b * m * n;
+            T* d = dst + b * rrows * n;
+            for (int64_t col = 0; col < n; ++col) {
+                const int64_t copy_rows = std::min(rrows, col + 1);
+                std::memcpy(d + col * rrows, s + col * m, sizeof(T) * static_cast<size_t>(copy_rows));
+                for (int64_t row = copy_rows; row < rrows; ++row) {
+                    d[col * rrows + row] = T(0);
+                }
+            }
+        }
     });
-    return {compute_q ? Q_in.contiguous() : Tensor::empty({0}, A.dtype(), A.device()),
-            R.contiguous()};
+
+    Tensor Q_in = Tensor::empty({0}, A.dtype(), A.device());
+    if (compute_q) {
+        const int64_t qcols = reduced ? k : m;
+        if (qcols == n) {
+            // Square / wide reduced case: reuse QR in-place for orgqr.
+            Q_in = std::move(QR);
+            run_linalg(A.dtype(), [&](auto tag) {
+                using T = std::remove_pointer_t<decltype(tag)>;
+                apply_orgqr<T>(Q_in, tau);
+            });
+        } else {
+            // Pack the first qcols columns of the reflector buffer into an
+            // (m x qcols) column-major buffer for orgqr.
+            Q_in = empty_column_major(cat_batch(batch, std::vector<int64_t>{m, qcols}),
+                                      A.dtype(), A.device());
+            run_linalg(A.dtype(), [&](auto tag) {
+                using T = std::remove_pointer_t<decltype(tag)>;
+                const auto* src = QR.data_ptr<T>();
+                auto* dst = Q_in.data_ptr<T>();
+                const int64_t bs = linear_batch_size(batch);
+                const int64_t copy_cols = std::min(qcols, n);
+                for (int64_t b = 0; b < bs; ++b)
+                    for (int64_t col = 0; col < copy_cols; ++col)
+                        std::memcpy(dst + (b * m * qcols) + col * m,
+                                    src + (b * m * n) + col * m, sizeof(T) * m);
+                apply_orgqr<T>(Q_in, tau);
+            });
+        }
+    }
+
+    return {Q_in, R};
 }
 
 std::tuple<Tensor, Tensor> linalg_qr_out_kernel(const Tensor& A, const std::string& mode,

@@ -2383,6 +2383,17 @@ def cosine_similarity(x1: Tensor, x2: Tensor, dim: int = 1, eps: float = 1e-8) -
     float64 for float32), so that squaring large values cannot overflow the
     accumulator and turn the result into NaN.
     """
+    if (
+        x1.device.type == "cpu"
+        and x2.device.type == "cpu"
+        and x1.dtype == x2.dtype
+        and x1.dtype in (tensorplay.float32, tensorplay.float64)
+        and x1.shape == x2.shape
+        and not (x1.requires_grad or x2.requires_grad)
+        and x1.is_contiguous()
+        and x2.is_contiguous()
+    ):
+        return tensorplay._C.cosine_similarity(x1, x2, dim, eps)
     common = tensorplay.promote_types(x1.dtype, x2.dtype)
     if common not in _COSINE_FLOATING_DTYPES:
         raise RuntimeError(

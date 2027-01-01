@@ -494,14 +494,37 @@ Tensor roll_cpu(const Tensor& self, const std::vector<int64_t>& shifts, const st
         element_bytes;
     const char* src = static_cast<const char*>(sc.data_ptr());
     char* dst = static_cast<char*>(out.data_ptr());
-    parallel_for(0, outer, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
-        for (int64_t row = begin; row < end; ++row) {
-            const char* row_src = src + row * row_bytes;
-            char* row_dst = dst + row * row_bytes;
-            std::memcpy(row_dst, row_src + second_bytes, first_bytes);
-            std::memcpy(row_dst + first_bytes, row_src, second_bytes);
+    if (outer == 1 && row_bytes >= 65536) {
+        // Parallel flat-roll copy across the two contiguous byte ranges.
+        constexpr size_t kByteGrain = 32768;
+        if (first_bytes > 0) {
+            parallel_for(0, static_cast<int64_t>(first_bytes),
+                         static_cast<int64_t>(kByteGrain),
+                         [&](int64_t b, int64_t e) {
+                std::memcpy(dst + b, src + second_bytes + b,
+                            static_cast<size_t>(e - b));
+            });
         }
-    });
+        if (second_bytes > 0) {
+            parallel_for(0, static_cast<int64_t>(second_bytes),
+                         static_cast<int64_t>(kByteGrain),
+                         [&](int64_t b, int64_t e) {
+                std::memcpy(dst + first_bytes + b, src + b,
+                            static_cast<size_t>(e - b));
+            });
+        }
+    } else {
+        const int64_t row_elems = std::max<int64_t>(1, size * inner);
+        const int64_t row_grain = std::max<int64_t>(1, GRAIN_SIZE / row_elems);
+        parallel_for(0, outer, row_grain, [&](int64_t begin, int64_t end) {
+            for (int64_t row = begin; row < end; ++row) {
+                const char* row_src = src + row * row_bytes;
+                char* row_dst = dst + row * row_bytes;
+                std::memcpy(row_dst, row_src + second_bytes, first_bytes);
+                std::memcpy(row_dst + first_bytes, row_src, second_bytes);
+            }
+        });
+    }
     return out;
 }
 
@@ -832,16 +855,17 @@ Tensor channel_shuffle_cpu(const Tensor& self, int64_t groups) {
     char* out_base = static_cast<char*>(out.data_ptr());
     const int64_t esize = self.itemsize();
     const int64_t row_bytes = inner * esize;
-    auto wk = [&](int64_t b, int64_t e) {
-        for (int64_t li = b; li < e; ++li) {
-            for (int64_t c = 0; c < C; ++c) {
-                std::memcpy(out_base + (li * C + c) * row_bytes,
-                            in_base + (li * C + src_of_out[c]) * row_bytes,
-                            row_bytes);
-            }
+    const int64_t total_rows = outer * C;
+    const int64_t row_grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(inner, 1));
+    parallel_for(0, total_rows, row_grain, [&](int64_t b, int64_t e) {
+        for (int64_t row = b; row < e; ++row) {
+            const int64_t li = row / C;
+            const int64_t c = row % C;
+            std::memcpy(out_base + row * row_bytes,
+                        in_base + (li * C + src_of_out[c]) * row_bytes,
+                        row_bytes);
         }
-    };
-    parallel_for(0, outer, GRAIN_SIZE, wk);
+    });
     return out;
 }
 

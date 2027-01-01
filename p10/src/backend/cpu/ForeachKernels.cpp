@@ -4,11 +4,18 @@
 #include "Parallel.h"
 #include "cpu/VecUnary.h"
 
+#include <cmath>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace tensorplay {
 namespace cpu {
@@ -29,6 +36,105 @@ using namespace tensorplay::parallel;
 // ------------------------------------------------------------------
 
 constexpr int64_t kForeachGrain = 32768;
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2,fma"), noinline))
+void foreach_binop_f32_avx2(int op_kind, float* o, const float* x, const float* y,
+                            float alpha, int64_t b, int64_t e) {
+    int64_t i = b;
+    const __m256 va = _mm256_set1_ps(alpha);
+    if (op_kind == 0) {  // add (alpha == 1)
+        for (; i + 32 <= e; i += 32) {
+            _mm256_storeu_ps(o + i,      _mm256_add_ps(_mm256_loadu_ps(x + i),      _mm256_loadu_ps(y + i)));
+            _mm256_storeu_ps(o + i + 8,  _mm256_add_ps(_mm256_loadu_ps(x + i + 8),  _mm256_loadu_ps(y + i + 8)));
+            _mm256_storeu_ps(o + i + 16, _mm256_add_ps(_mm256_loadu_ps(x + i + 16), _mm256_loadu_ps(y + i + 16)));
+            _mm256_storeu_ps(o + i + 24, _mm256_add_ps(_mm256_loadu_ps(x + i + 24), _mm256_loadu_ps(y + i + 24)));
+        }
+        for (; i + 8 <= e; i += 8) _mm256_storeu_ps(o + i, _mm256_add_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+        for (; i < e; ++i) o[i] = x[i] + y[i];
+    } else if (op_kind == 1) {  // add scaled
+        for (; i + 32 <= e; i += 32) {
+            _mm256_storeu_ps(o + i,      _mm256_fmadd_ps(va, _mm256_loadu_ps(y + i),      _mm256_loadu_ps(x + i)));
+            _mm256_storeu_ps(o + i + 8,  _mm256_fmadd_ps(va, _mm256_loadu_ps(y + i + 8),  _mm256_loadu_ps(x + i + 8)));
+            _mm256_storeu_ps(o + i + 16, _mm256_fmadd_ps(va, _mm256_loadu_ps(y + i + 16), _mm256_loadu_ps(x + i + 16)));
+            _mm256_storeu_ps(o + i + 24, _mm256_fmadd_ps(va, _mm256_loadu_ps(y + i + 24), _mm256_loadu_ps(x + i + 24)));
+        }
+        for (; i + 8 <= e; i += 8) _mm256_storeu_ps(o + i, _mm256_fmadd_ps(va, _mm256_loadu_ps(y + i), _mm256_loadu_ps(x + i)));
+        for (; i < e; ++i) o[i] = x[i] + alpha * y[i];
+    } else if (op_kind == 2) {  // mul
+        for (; i + 32 <= e; i += 32) {
+            _mm256_storeu_ps(o + i,      _mm256_mul_ps(_mm256_loadu_ps(x + i),      _mm256_loadu_ps(y + i)));
+            _mm256_storeu_ps(o + i + 8,  _mm256_mul_ps(_mm256_loadu_ps(x + i + 8),  _mm256_loadu_ps(y + i + 8)));
+            _mm256_storeu_ps(o + i + 16, _mm256_mul_ps(_mm256_loadu_ps(x + i + 16), _mm256_loadu_ps(y + i + 16)));
+            _mm256_storeu_ps(o + i + 24, _mm256_mul_ps(_mm256_loadu_ps(x + i + 24), _mm256_loadu_ps(y + i + 24)));
+        }
+        for (; i + 8 <= e; i += 8) _mm256_storeu_ps(o + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+        for (; i < e; ++i) o[i] = x[i] * y[i];
+    } else {  // div
+        for (; i + 32 <= e; i += 32) {
+            _mm256_storeu_ps(o + i,      _mm256_div_ps(_mm256_loadu_ps(x + i),      _mm256_loadu_ps(y + i)));
+            _mm256_storeu_ps(o + i + 8,  _mm256_div_ps(_mm256_loadu_ps(x + i + 8),  _mm256_loadu_ps(y + i + 8)));
+            _mm256_storeu_ps(o + i + 16, _mm256_div_ps(_mm256_loadu_ps(x + i + 16), _mm256_loadu_ps(y + i + 16)));
+            _mm256_storeu_ps(o + i + 24, _mm256_div_ps(_mm256_loadu_ps(x + i + 24), _mm256_loadu_ps(y + i + 24)));
+        }
+        for (; i + 8 <= e; i += 8) _mm256_storeu_ps(o + i, _mm256_div_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+        for (; i < e; ++i) o[i] = x[i] / y[i];
+    }
+}
+
+__attribute__((target("avx2,fma"), noinline))
+double foreach_norm2_sq_f32_avx2(const float* x, int64_t b, int64_t e) {
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps();
+    int64_t i = b;
+    for (; i + 32 <= e; i += 32) {
+        const __m256 v0 = _mm256_loadu_ps(x + i);
+        const __m256 v1 = _mm256_loadu_ps(x + i + 8);
+        const __m256 v2 = _mm256_loadu_ps(x + i + 16);
+        const __m256 v3 = _mm256_loadu_ps(x + i + 24);
+        a0 = _mm256_fmadd_ps(v0, v0, a0);
+        a1 = _mm256_fmadd_ps(v1, v1, a1);
+        a2 = _mm256_fmadd_ps(v2, v2, a2);
+        a3 = _mm256_fmadd_ps(v3, v3, a3);
+    }
+    for (; i + 8 <= e; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+        a0 = _mm256_fmadd_ps(v, v, a0);
+    }
+    const __m256 sum = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+    alignas(32) float lanes[8];
+    _mm256_store_ps(lanes, sum);
+    double acc = static_cast<double>(lanes[0]) + lanes[1] + lanes[2] + lanes[3] +
+                 lanes[4] + lanes[5] + lanes[6] + lanes[7];
+    for (; i < e; ++i) acc += static_cast<double>(x[i]) * x[i];
+    return acc;
+}
+#elif defined(__aarch64__)
+inline double foreach_norm2_sq_f32_neon(const float* x, int64_t b, int64_t e) {
+    float32x4_t a0 = vdupq_n_f32(0.0f);
+    float32x4_t a1 = a0, a2 = a0, a3 = a0;
+    int64_t i = b;
+    for (; i + 16 <= e; i += 16) {
+        const float32x4_t v0 = vld1q_f32(x + i);
+        const float32x4_t v1 = vld1q_f32(x + i + 4);
+        const float32x4_t v2 = vld1q_f32(x + i + 8);
+        const float32x4_t v3 = vld1q_f32(x + i + 12);
+        a0 = vfmaq_f32(a0, v0, v0);
+        a1 = vfmaq_f32(a1, v1, v1);
+        a2 = vfmaq_f32(a2, v2, v2);
+        a3 = vfmaq_f32(a3, v3, v3);
+    }
+    for (; i + 4 <= e; i += 4) {
+        const float32x4_t v = vld1q_f32(x + i);
+        a0 = vfmaq_f32(a0, v, v);
+    }
+    double acc = static_cast<double>(vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3))));
+    for (; i < e; ++i) acc += static_cast<double>(x[i]) * x[i];
+    return acc;
+}
+#endif
 
 struct FlatChunk {
     int64_t list_index;
@@ -194,6 +300,96 @@ bool try_flat2_scalar_inplace(std::vector<Tensor>& xs,
         }
     });
     flat_bump(xs);
+    return true;
+}
+
+template <typename F32, typename F64>
+bool try_flat2_out(const std::vector<Tensor>& xs, const std::vector<Tensor>& ys,
+                   std::vector<Tensor>& out, F32&& f32, F64&& f64) {
+    if (!flat_group_ok({&xs, &ys})) return false;
+    const size_t n = xs.size();
+    const DType dtype = xs[0].dtype();
+    const Device device = xs[0].device();
+    for (size_t i = 0; i < n; ++i) {
+        if (xs[i].shape() != ys[i].shape()) return false;
+    }
+    out.clear();
+    out.reserve(n);
+    std::vector<void*> op(n);
+    std::vector<const void*> xp(n), yp(n);
+    std::vector<int64_t> numels(n);
+    for (size_t i = 0; i < n; ++i) {
+        out.push_back(Tensor::empty(
+            static_cast<std::vector<int64_t>>(xs[i].shape()), dtype, device));
+        op[i] = out[i].data_ptr();
+        xp[i] = xs[i].data_ptr();
+        yp[i] = ys[i].data_ptr();
+        numels[i] = xs[i].numel();
+    }
+    const auto work = flat_chunks(n, numels);
+    const bool is32 = (dtype == DType::Float32);
+    parallel_for(0, static_cast<int64_t>(work.size()), 1,
+                 [&](int64_t wb, int64_t we) {
+        for (int64_t k = wb; k < we; ++k) {
+            const FlatChunk c = work[static_cast<size_t>(k)];
+            const size_t li = static_cast<size_t>(c.list_index);
+            if (is32) {
+                f32(static_cast<float*>(op[li]),
+                    static_cast<const float*>(xp[li]),
+                    static_cast<const float*>(yp[li]), c.begin, c.end);
+            } else {
+                f64(static_cast<double*>(op[li]),
+                    static_cast<const double*>(xp[li]),
+                    static_cast<const double*>(yp[li]), c.begin, c.end);
+            }
+        }
+    });
+    return true;
+}
+
+template <typename F32, typename F64>
+bool try_flat_scalar_out(const std::vector<Tensor>& xs, const Scalar& sc,
+                         std::vector<Tensor>& out, F32&& f32, F64&& f64) {
+    if (!flat_group_ok({&xs})) return false;
+    const size_t n = xs.size();
+    const DType dtype = xs[0].dtype();
+    const Device device = xs[0].device();
+    out.clear();
+    out.reserve(n);
+    std::vector<void*> op(n);
+    std::vector<const void*> xp(n);
+    std::vector<int64_t> numels(n);
+    for (size_t i = 0; i < n; ++i) {
+        out.push_back(Tensor::empty(
+            static_cast<std::vector<int64_t>>(xs[i].shape()), dtype, device));
+        op[i] = out[i].data_ptr();
+        xp[i] = xs[i].data_ptr();
+        numels[i] = xs[i].numel();
+    }
+    const auto work = flat_chunks(n, numels);
+    if (dtype == DType::Float32) {
+        const float v = sc.to<float>();
+        parallel_for(0, static_cast<int64_t>(work.size()), 1,
+                     [&](int64_t wb, int64_t we) {
+            for (int64_t k = wb; k < we; ++k) {
+                const FlatChunk c = work[static_cast<size_t>(k)];
+                const size_t li = static_cast<size_t>(c.list_index);
+                f32(static_cast<float*>(op[li]),
+                    static_cast<const float*>(xp[li]), v, c.begin, c.end);
+            }
+        });
+    } else {
+        const double v = sc.to<double>();
+        parallel_for(0, static_cast<int64_t>(work.size()), 1,
+                     [&](int64_t wb, int64_t we) {
+            for (int64_t k = wb; k < we; ++k) {
+                const FlatChunk c = work[static_cast<size_t>(k)];
+                const size_t li = static_cast<size_t>(c.list_index);
+                f64(static_cast<double*>(op[li]),
+                    static_cast<const double*>(xp[li]), v, c.begin, c.end);
+            }
+        });
+    }
     return true;
 }
 
@@ -451,9 +647,51 @@ std::vector<Tensor> map_pair_scalar_lists_inplace(std::vector<Tensor> self,
 }
 
 std::vector<Tensor> foreach_add_scalar_cpu(const std::vector<Tensor>& self, Scalar scalar) {
+    std::vector<Tensor> out;
+    if (try_flat_scalar_out(self, scalar, out,
+            [](float* o, const float* x, float v, int64_t b, int64_t e) {
+                for (int64_t i = b; i < e; ++i) o[i] = x[i] + v;
+            },
+            [](double* o, const double* x, double v, int64_t b, int64_t e) {
+                for (int64_t i = b; i < e; ++i) o[i] = x[i] + v;
+            })) return out;
     return map_tensors(self, [&](const Tensor& value) { return value.add(scalar); });
 }
 std::vector<Tensor> foreach_add_list_cpu(const std::vector<Tensor>& self, const std::vector<Tensor>& other, const Scalar& alpha) {
+    if (self.size() == other.size()) {
+        std::vector<Tensor> out;
+        const double a = alpha.to<double>();
+        if (a == 1.0) {
+            if (try_flat2_out(self, other, out,
+                    [](float* o, const float* x, const float* y, int64_t b, int64_t e) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                        if (vecunary::avx2_available() && vecunary::fma_available()) {
+                            foreach_binop_f32_avx2(0, o, x, y, 1.0f, b, e);
+                            return;
+                        }
+#endif
+                        for (int64_t i = b; i < e; ++i) o[i] = x[i] + y[i];
+                    },
+                    [](double* o, const double* x, const double* y, int64_t b, int64_t e) {
+                        for (int64_t i = b; i < e; ++i) o[i] = x[i] + y[i];
+                    })) return out;
+        } else {
+            const float af = static_cast<float>(a);
+            if (try_flat2_out(self, other, out,
+                    [af](float* o, const float* x, const float* y, int64_t b, int64_t e) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                        if (vecunary::avx2_available() && vecunary::fma_available()) {
+                            foreach_binop_f32_avx2(1, o, x, y, af, b, e);
+                            return;
+                        }
+#endif
+                        for (int64_t i = b; i < e; ++i) o[i] = x[i] + af * y[i];
+                    },
+                    [a](double* o, const double* x, const double* y, int64_t b, int64_t e) {
+                        for (int64_t i = b; i < e; ++i) o[i] = x[i] + a * y[i];
+                    })) return out;
+        }
+    }
     return map_tensor_lists(self, other, [&](const Tensor& value, const Tensor& rhs) { return value.add(rhs, alpha); });
 }
 std::vector<Tensor> foreach_add_scalar_list_cpu(const std::vector<Tensor>& self, const std::vector<Scalar>& scalars) {
@@ -493,11 +731,32 @@ void foreach_add_tensor_inplace_cpu(std::vector<Tensor> self, const Tensor& othe
     map_tensors_inplace(std::move(self), [&](Tensor& value) { value.add_(other, alpha); });
 }
 
-#define DEFINE_FOREACH_OP(NAME, METHOD) \
+#define DEFINE_FOREACH_OP(NAME, METHOD, OP_SYM, AVX_KIND) \
 std::vector<Tensor> foreach_##NAME##_scalar_cpu(const std::vector<Tensor>& self, const Scalar& scalar) { \
+    std::vector<Tensor> out; \
+    if (try_flat_scalar_out(self, scalar, out, \
+            [](float* o, const float* x, float v, int64_t b, int64_t e) { \
+                for (int64_t i = b; i < e; ++i) o[i] = x[i] OP_SYM v; \
+            }, \
+            [](double* o, const double* x, double v, int64_t b, int64_t e) { \
+                for (int64_t i = b; i < e; ++i) o[i] = x[i] OP_SYM v; \
+            })) return out; \
     return map_tensors(self, [&](const Tensor& value) { return value.METHOD(scalar); }); \
 } \
 std::vector<Tensor> foreach_##NAME##_list_cpu(const std::vector<Tensor>& self, const std::vector<Tensor>& other) { \
+    if (self.size() == other.size()) { \
+        std::vector<Tensor> out; \
+        if (try_flat2_out(self, other, out, \
+                [](float* o, const float* x, const float* y, int64_t b, int64_t e) { \
+                    if (false) {} \
+                    else { \
+                        _foreach_dispatch_binop_f32(AVX_KIND, o, x, y, b, e); \
+                    } \
+                }, \
+                [](double* o, const double* x, const double* y, int64_t b, int64_t e) { \
+                    for (int64_t i = b; i < e; ++i) o[i] = x[i] OP_SYM y[i]; \
+                })) return out; \
+    } \
     return map_tensor_lists(self, other, [&](const Tensor& value, const Tensor& rhs) { return value.METHOD(rhs); }); \
 } \
 std::vector<Tensor> foreach_##NAME##_scalar_list_cpu(const std::vector<Tensor>& self, const std::vector<Scalar>& scalars) { \
@@ -521,8 +780,22 @@ void foreach_##NAME##_scalar_list_inplace_cpu(std::vector<Tensor> self, const st
     map_scalar_lists_inplace(std::move(self), scalars, [&](Tensor& value, const Scalar& scalar) { value.copy_(value.METHOD(scalar)); }); \
 }
 
-DEFINE_FOREACH_OP(mul, mul)
-DEFINE_FOREACH_OP(div, div)
+inline void _foreach_dispatch_binop_f32(int kind, float* o, const float* x, const float* y, int64_t b, int64_t e) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (vecunary::avx2_available() && vecunary::fma_available()) {
+        foreach_binop_f32_avx2(kind, o, x, y, 1.0f, b, e);
+        return;
+    }
+#endif
+    if (kind == 2) {
+        for (int64_t i = b; i < e; ++i) o[i] = x[i] * y[i];
+    } else {
+        for (int64_t i = b; i < e; ++i) o[i] = x[i] / y[i];
+    }
+}
+
+DEFINE_FOREACH_OP(mul, mul, *, 2)
+DEFINE_FOREACH_OP(div, div, /, 3)
 #undef DEFINE_FOREACH_OP
 
 // sub's out variants call the base kernels with an alpha, following the
@@ -613,9 +886,125 @@ std::vector<Tensor> foreach_max_cpu(const std::vector<Tensor>& self) {
 std::vector<Tensor> foreach_norm_cpu(const std::vector<Tensor>& self,
                                      const Scalar& ord,
                                      std::optional<DType> dtype) {
+    const double p = ord.toDouble();
+    const bool supported_p = (p == 2.0 || p == 1.0 || (std::isinf(p) && p > 0.0));
+    if (supported_p && flat_group_ok({&self})) {
+        const DType src_dt = self[0].dtype();
+        const DType out_dt = dtype.value_or(src_dt);
+        if (out_dt == src_dt) {
+            const size_t n = self.size();
+            const Device device = self[0].device();
+            std::vector<const void*> ptrs(n);
+            std::vector<int64_t> numels(n);
+            for (size_t i = 0; i < n; ++i) {
+                ptrs[i] = self[i].data_ptr();
+                numels[i] = self[i].numel();
+            }
+            const auto work = flat_chunks(n, numels);
+            std::vector<double> chunk_res(work.size(), 0.0);
+            const bool is32 = (src_dt == DType::Float32);
+            parallel_for(0, static_cast<int64_t>(work.size()), 1,
+                         [&](int64_t wb, int64_t we) {
+                for (int64_t k = wb; k < we; ++k) {
+                    const FlatChunk c = work[static_cast<size_t>(k)];
+                    const size_t li = static_cast<size_t>(c.list_index);
+                    if (is32) {
+                        const float* x = static_cast<const float*>(ptrs[li]);
+                        if (p == 2.0) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                            if (vecunary::avx2_available() && vecunary::fma_available()) {
+                                chunk_res[static_cast<size_t>(k)] = foreach_norm2_sq_f32_avx2(x, c.begin, c.end);
+                                continue;
+                            }
+#elif defined(__aarch64__)
+                            chunk_res[static_cast<size_t>(k)] = foreach_norm2_sq_f32_neon(x, c.begin, c.end);
+                            continue;
+#endif
+                            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                            int64_t i = c.begin;
+                            for (; i + 4 <= c.end; i += 4) {
+                                const double a = x[i], b = x[i + 1], d = x[i + 2], e = x[i + 3];
+                                s0 += a * a; s1 += b * b; s2 += d * d; s3 += e * e;
+                            }
+                            double s = (s0 + s1) + (s2 + s3);
+                            for (; i < c.end; ++i) s += static_cast<double>(x[i]) * x[i];
+                            chunk_res[static_cast<size_t>(k)] = s;
+                        } else if (p == 1.0) {
+                            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                            int64_t i = c.begin;
+                            for (; i + 4 <= c.end; i += 4) {
+                                s0 += std::abs(static_cast<double>(x[i]));
+                                s1 += std::abs(static_cast<double>(x[i + 1]));
+                                s2 += std::abs(static_cast<double>(x[i + 2]));
+                                s3 += std::abs(static_cast<double>(x[i + 3]));
+                            }
+                            double s = (s0 + s1) + (s2 + s3);
+                            for (; i < c.end; ++i) s += std::abs(static_cast<double>(x[i]));
+                            chunk_res[static_cast<size_t>(k)] = s;
+                        } else {
+                            double m = 0.0;
+                            for (int64_t i = c.begin; i < c.end; ++i) {
+                                const double v = std::abs(static_cast<double>(x[i]));
+                                if (std::isnan(v) || v > m) m = v;
+                            }
+                            chunk_res[static_cast<size_t>(k)] = m;
+                        }
+                    } else {
+                        const double* x = static_cast<const double*>(ptrs[li]);
+                        if (p == 2.0) {
+                            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                            int64_t i = c.begin;
+                            for (; i + 4 <= c.end; i += 4) {
+                                s0 += x[i] * x[i];
+                                s1 += x[i + 1] * x[i + 1];
+                                s2 += x[i + 2] * x[i + 2];
+                                s3 += x[i + 3] * x[i + 3];
+                            }
+                            double s = (s0 + s1) + (s2 + s3);
+                            for (; i < c.end; ++i) s += x[i] * x[i];
+                            chunk_res[static_cast<size_t>(k)] = s;
+                        } else if (p == 1.0) {
+                            double s = 0.0;
+                            for (int64_t i = c.begin; i < c.end; ++i) s += std::abs(x[i]);
+                            chunk_res[static_cast<size_t>(k)] = s;
+                        } else {
+                            double m = 0.0;
+                            for (int64_t i = c.begin; i < c.end; ++i) {
+                                const double v = std::abs(x[i]);
+                                if (std::isnan(v) || v > m) m = v;
+                            }
+                            chunk_res[static_cast<size_t>(k)] = m;
+                        }
+                    }
+                }
+            });
+            std::vector<double> totals(n, 0.0);
+            for (size_t k = 0; k < work.size(); ++k) {
+                const size_t li = static_cast<size_t>(work[k].list_index);
+                if (std::isinf(p)) {
+                    const double v = chunk_res[k];
+                    if (std::isnan(v) || (!std::isnan(totals[li]) && v > totals[li])) {
+                        totals[li] = v;
+                    }
+                } else {
+                    totals[li] += chunk_res[k];
+                }
+            }
+            std::vector<Tensor> result;
+            result.reserve(n);
+            for (size_t i = 0; i < n; ++i) {
+                const double val = (p == 2.0) ? std::sqrt(totals[i]) : totals[i];
+                Tensor t = Tensor::empty({}, out_dt, device);
+                if (is32) *t.data_ptr<float>() = static_cast<float>(val);
+                else *t.data_ptr<double>() = val;
+                result.push_back(std::move(t));
+            }
+            return result;
+        }
+    }
     return map_tensors(self, [&](const Tensor& value) {
         Tensor input = dtype.has_value() ? value.to(*dtype) : value;
-        return input.norm(ord.toDouble());
+        return input.norm(p);
     });
 }
 

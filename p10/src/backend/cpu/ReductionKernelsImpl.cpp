@@ -4578,10 +4578,13 @@ static bool try_sum_real(const void* xv, int64_t n, DType dt, double* out) {
 }
 
 #if defined(__x86_64__)
-__attribute__((target("avx512f")))
-float max_f32_chunk_avx512(const float* x, int64_t b, int64_t e,
-                           bool* has_nan) {
-    __m512 a0 = _mm512_set1_ps(-std::numeric_limits<float>::infinity());
+template <bool IsMax>
+__attribute__((target("avx512f"), noinline))
+float extrema_f32_chunk_avx512(const float* x, int64_t b, int64_t e,
+                               bool* has_nan) {
+    const float init = IsMax ? -std::numeric_limits<float>::infinity()
+                             : std::numeric_limits<float>::infinity();
+    __m512 a0 = _mm512_set1_ps(init);
     __m512 a1 = a0;
     __m512 a2 = a0;
     __m512 a3 = a0;
@@ -4596,216 +4599,437 @@ float max_f32_chunk_avx512(const float* x, int64_t b, int64_t e,
         nan_mask |= _mm512_cmp_ps_mask(v1, v1, _CMP_UNORD_Q);
         nan_mask |= _mm512_cmp_ps_mask(v2, v2, _CMP_UNORD_Q);
         nan_mask |= _mm512_cmp_ps_mask(v3, v3, _CMP_UNORD_Q);
-        a0 = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(v0, a0, _CMP_GT_OQ), a0, v0);
-        a1 = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(v1, a1, _CMP_GT_OQ), a1, v1);
-        a2 = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(v2, a2, _CMP_GT_OQ), a2, v2);
-        a3 = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(v3, a3, _CMP_GT_OQ), a3, v3);
+        // Second operand (accumulator) is guaranteed non-NaN, so x86
+        // VMAXPS/VMINPS(v, acc) keeps acc whenever v is NaN.
+        if constexpr (IsMax) {
+            a0 = _mm512_max_ps(v0, a0);
+            a1 = _mm512_max_ps(v1, a1);
+            a2 = _mm512_max_ps(v2, a2);
+            a3 = _mm512_max_ps(v3, a3);
+        } else {
+            a0 = _mm512_min_ps(v0, a0);
+            a1 = _mm512_min_ps(v1, a1);
+            a2 = _mm512_min_ps(v2, a2);
+            a3 = _mm512_min_ps(v3, a3);
+        }
     }
     for (; i + 16 <= e; i += 16) {
         const __m512 v = _mm512_loadu_ps(x + i);
         nan_mask |= _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
-        a0 = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(v, a0, _CMP_GT_OQ), a0, v);
+        a0 = IsMax ? _mm512_max_ps(v, a0) : _mm512_min_ps(v, a0);
     }
     alignas(64) float lanes[16];
-    _mm512_storeu_ps(lanes, _mm512_max_ps(_mm512_max_ps(a0, a1),
-                                          _mm512_max_ps(a2, a3)));
+    const __m512 m01 = IsMax ? _mm512_max_ps(a0, a1) : _mm512_min_ps(a0, a1);
+    const __m512 m23 = IsMax ? _mm512_max_ps(a2, a3) : _mm512_min_ps(a2, a3);
+    _mm512_storeu_ps(lanes, IsMax ? _mm512_max_ps(m01, m23)
+                                  : _mm512_min_ps(m01, m23));
     float best = lanes[0];
     for (int j = 1; j < 16; ++j) {
-        if (lanes[j] > best) best = lanes[j];
+        if constexpr (IsMax) {
+            if (lanes[j] > best) best = lanes[j];
+        } else {
+            if (lanes[j] < best) best = lanes[j];
+        }
     }
     for (; i < e; ++i) {
         if (std::isnan(x[i])) {
             nan_mask = 1;
-        } else if (x[i] > best) {
-            best = x[i];
+        } else if constexpr (IsMax) {
+            if (x[i] > best) best = x[i];
+        } else {
+            if (x[i] < best) best = x[i];
         }
     }
     *has_nan = nan_mask != 0;
     return best;
 }
 
-__attribute__((target("avx512f")))
-double max_f64_chunk_avx512(const double* x, int64_t b, int64_t e,
-                            bool* has_nan) {
-    __m512d a0 = _mm512_set1_pd(-std::numeric_limits<double>::infinity());
+template <bool IsMax>
+__attribute__((target("avx512f"), noinline))
+double extrema_f64_chunk_avx512(const double* x, int64_t b, int64_t e,
+                                bool* has_nan) {
+    const double init = IsMax ? -std::numeric_limits<double>::infinity()
+                              : std::numeric_limits<double>::infinity();
+    __m512d a0 = _mm512_set1_pd(init);
     __m512d a1 = a0;
+    __m512d a2 = a0;
+    __m512d a3 = a0;
     __mmask8 nan_mask = 0;
     int64_t i = b;
-    for (; i + 16 <= e; i += 16) {
+    for (; i + 32 <= e; i += 32) {
         const __m512d v0 = _mm512_loadu_pd(x + i);
         const __m512d v1 = _mm512_loadu_pd(x + i + 8);
+        const __m512d v2 = _mm512_loadu_pd(x + i + 16);
+        const __m512d v3 = _mm512_loadu_pd(x + i + 24);
         nan_mask |= _mm512_cmp_pd_mask(v0, v0, _CMP_UNORD_Q);
         nan_mask |= _mm512_cmp_pd_mask(v1, v1, _CMP_UNORD_Q);
-        a0 = _mm512_mask_blend_pd(_mm512_cmp_pd_mask(v0, a0, _CMP_GT_OQ), a0, v0);
-        a1 = _mm512_mask_blend_pd(_mm512_cmp_pd_mask(v1, a1, _CMP_GT_OQ), a1, v1);
+        nan_mask |= _mm512_cmp_pd_mask(v2, v2, _CMP_UNORD_Q);
+        nan_mask |= _mm512_cmp_pd_mask(v3, v3, _CMP_UNORD_Q);
+        if constexpr (IsMax) {
+            a0 = _mm512_max_pd(v0, a0);
+            a1 = _mm512_max_pd(v1, a1);
+            a2 = _mm512_max_pd(v2, a2);
+            a3 = _mm512_max_pd(v3, a3);
+        } else {
+            a0 = _mm512_min_pd(v0, a0);
+            a1 = _mm512_min_pd(v1, a1);
+            a2 = _mm512_min_pd(v2, a2);
+            a3 = _mm512_min_pd(v3, a3);
+        }
     }
     for (; i + 8 <= e; i += 8) {
         const __m512d v = _mm512_loadu_pd(x + i);
         nan_mask |= _mm512_cmp_pd_mask(v, v, _CMP_UNORD_Q);
-        a0 = _mm512_mask_blend_pd(_mm512_cmp_pd_mask(v, a0, _CMP_GT_OQ), a0, v);
+        a0 = IsMax ? _mm512_max_pd(v, a0) : _mm512_min_pd(v, a0);
     }
     alignas(64) double lanes[8];
-    _mm512_storeu_pd(lanes, _mm512_max_pd(a0, a1));
+    const __m512d m01 = IsMax ? _mm512_max_pd(a0, a1) : _mm512_min_pd(a0, a1);
+    const __m512d m23 = IsMax ? _mm512_max_pd(a2, a3) : _mm512_min_pd(a2, a3);
+    _mm512_storeu_pd(lanes, IsMax ? _mm512_max_pd(m01, m23)
+                                  : _mm512_min_pd(m01, m23));
     double best = lanes[0];
     for (int j = 1; j < 8; ++j) {
-        if (lanes[j] > best) best = lanes[j];
+        if constexpr (IsMax) {
+            if (lanes[j] > best) best = lanes[j];
+        } else {
+            if (lanes[j] < best) best = lanes[j];
+        }
     }
     for (; i < e; ++i) {
         if (std::isnan(x[i])) {
             nan_mask = 1;
-        } else if (x[i] > best) {
-            best = x[i];
+        } else if constexpr (IsMax) {
+            if (x[i] > best) best = x[i];
+        } else {
+            if (x[i] < best) best = x[i];
         }
     }
     *has_nan = nan_mask != 0;
     return best;
 }
 
-__attribute__((target("avx2")))
-float max_f32_chunk_avx2(const float* x, int64_t b, int64_t e, bool* has_nan) {
-    __m256 a0 = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
+template <bool IsMax>
+__attribute__((target("avx2"), noinline))
+float extrema_f32_chunk_avx2(const float* x, int64_t b, int64_t e,
+                             bool* has_nan) {
+    const float init = IsMax ? -std::numeric_limits<float>::infinity()
+                             : std::numeric_limits<float>::infinity();
+    __m256 a0 = _mm256_set1_ps(init);
     __m256 a1 = a0;
-    int nan_mask = 0;
+    __m256 a2 = a0;
+    __m256 a3 = a0;
+    __m256 nan_v0 = _mm256_setzero_ps();
+    __m256 nan_v1 = _mm256_setzero_ps();
     int64_t i = b;
-    for (; i + 16 <= e; i += 16) {
+    for (; i + 32 <= e; i += 32) {
         const __m256 v0 = _mm256_loadu_ps(x + i);
         const __m256 v1 = _mm256_loadu_ps(x + i + 8);
-        nan_mask |= _mm256_movemask_ps(_mm256_cmp_ps(v0, v0, _CMP_UNORD_Q));
-        nan_mask |= _mm256_movemask_ps(_mm256_cmp_ps(v1, v1, _CMP_UNORD_Q));
-        // NaN lanes keep the accumulator: an Inf can never beat a seen max.
-        a0 = _mm256_max_ps(a0, _mm256_blendv_ps(
-            _mm256_set1_ps(-std::numeric_limits<float>::infinity()), v0,
-            _mm256_cmp_ps(v0, v0, _CMP_ORD_Q)));
-        a1 = _mm256_max_ps(a1, _mm256_blendv_ps(
-            _mm256_set1_ps(-std::numeric_limits<float>::infinity()), v1,
-            _mm256_cmp_ps(v1, v1, _CMP_ORD_Q)));
+        const __m256 v2 = _mm256_loadu_ps(x + i + 16);
+        const __m256 v3 = _mm256_loadu_ps(x + i + 24);
+        nan_v0 = _mm256_or_ps(nan_v0, _mm256_cmp_ps(v0, v0, _CMP_UNORD_Q));
+        nan_v1 = _mm256_or_ps(nan_v1, _mm256_cmp_ps(v1, v1, _CMP_UNORD_Q));
+        nan_v0 = _mm256_or_ps(nan_v0, _mm256_cmp_ps(v2, v2, _CMP_UNORD_Q));
+        nan_v1 = _mm256_or_ps(nan_v1, _mm256_cmp_ps(v3, v3, _CMP_UNORD_Q));
+        // Second operand (accumulator) is non-NaN, so x86 VMAXPS/VMINPS(v, acc)
+        // preserves acc if v is NaN without blendv or movemask inside the loop.
+        if constexpr (IsMax) {
+            a0 = _mm256_max_ps(v0, a0);
+            a1 = _mm256_max_ps(v1, a1);
+            a2 = _mm256_max_ps(v2, a2);
+            a3 = _mm256_max_ps(v3, a3);
+        } else {
+            a0 = _mm256_min_ps(v0, a0);
+            a1 = _mm256_min_ps(v1, a1);
+            a2 = _mm256_min_ps(v2, a2);
+            a3 = _mm256_min_ps(v3, a3);
+        }
     }
+    for (; i + 8 <= e; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+        nan_v0 = _mm256_or_ps(nan_v0, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
+        a0 = IsMax ? _mm256_max_ps(v, a0) : _mm256_min_ps(v, a0);
+    }
+    int nan_mask = _mm256_movemask_ps(_mm256_or_ps(nan_v0, nan_v1));
     alignas(32) float lanes[8];
-    _mm256_storeu_ps(lanes, _mm256_max_ps(a0, a1));
+    const __m256 m01 = IsMax ? _mm256_max_ps(a0, a1) : _mm256_min_ps(a0, a1);
+    const __m256 m23 = IsMax ? _mm256_max_ps(a2, a3) : _mm256_min_ps(a2, a3);
+    _mm256_storeu_ps(lanes, IsMax ? _mm256_max_ps(m01, m23)
+                                  : _mm256_min_ps(m01, m23));
     float best = lanes[0];
     for (int j = 1; j < 8; ++j) {
-        if (lanes[j] > best) best = lanes[j];
+        if constexpr (IsMax) {
+            if (lanes[j] > best) best = lanes[j];
+        } else {
+            if (lanes[j] < best) best = lanes[j];
+        }
     }
     for (; i < e; ++i) {
         if (std::isnan(x[i])) {
             nan_mask = 1;
-        } else if (x[i] > best) {
-            best = x[i];
+        } else if constexpr (IsMax) {
+            if (x[i] > best) best = x[i];
+        } else {
+            if (x[i] < best) best = x[i];
         }
     }
     *has_nan = nan_mask != 0;
     return best;
 }
 
-__attribute__((target("avx2")))
-double max_f64_chunk_avx2(const double* x, int64_t b, int64_t e, bool* has_nan) {
-    __m256d a0 = _mm256_set1_pd(-std::numeric_limits<double>::infinity());
+template <bool IsMax>
+__attribute__((target("avx2"), noinline))
+double extrema_f64_chunk_avx2(const double* x, int64_t b, int64_t e,
+                              bool* has_nan) {
+    const double init = IsMax ? -std::numeric_limits<double>::infinity()
+                              : std::numeric_limits<double>::infinity();
+    __m256d a0 = _mm256_set1_pd(init);
     __m256d a1 = a0;
-    int64_t nan_mask = 0;
+    __m256d a2 = a0;
+    __m256d a3 = a0;
+    __m256d nan_v0 = _mm256_setzero_pd();
+    __m256d nan_v1 = _mm256_setzero_pd();
     int64_t i = b;
-    for (; i + 8 <= e; i += 8) {
+    for (; i + 16 <= e; i += 16) {
         const __m256d v0 = _mm256_loadu_pd(x + i);
         const __m256d v1 = _mm256_loadu_pd(x + i + 4);
-        nan_mask |= _mm256_movemask_pd(_mm256_cmp_pd(v0, v0, _CMP_UNORD_Q));
-        nan_mask |= _mm256_movemask_pd(_mm256_cmp_pd(v1, v1, _CMP_UNORD_Q));
-        a0 = _mm256_max_pd(a0, _mm256_blendv_pd(
-            _mm256_set1_pd(-std::numeric_limits<double>::infinity()), v0,
-            _mm256_cmp_pd(v0, v0, _CMP_ORD_Q)));
-        a1 = _mm256_max_pd(a1, _mm256_blendv_pd(
-            _mm256_set1_pd(-std::numeric_limits<double>::infinity()), v1,
-            _mm256_cmp_pd(v1, v1, _CMP_ORD_Q)));
+        const __m256d v2 = _mm256_loadu_pd(x + i + 8);
+        const __m256d v3 = _mm256_loadu_pd(x + i + 12);
+        nan_v0 = _mm256_or_pd(nan_v0, _mm256_cmp_pd(v0, v0, _CMP_UNORD_Q));
+        nan_v1 = _mm256_or_pd(nan_v1, _mm256_cmp_pd(v1, v1, _CMP_UNORD_Q));
+        nan_v0 = _mm256_or_pd(nan_v0, _mm256_cmp_pd(v2, v2, _CMP_UNORD_Q));
+        nan_v1 = _mm256_or_pd(nan_v1, _mm256_cmp_pd(v3, v3, _CMP_UNORD_Q));
+        if constexpr (IsMax) {
+            a0 = _mm256_max_pd(v0, a0);
+            a1 = _mm256_max_pd(v1, a1);
+            a2 = _mm256_max_pd(v2, a2);
+            a3 = _mm256_max_pd(v3, a3);
+        } else {
+            a0 = _mm256_min_pd(v0, a0);
+            a1 = _mm256_min_pd(v1, a1);
+            a2 = _mm256_min_pd(v2, a2);
+            a3 = _mm256_min_pd(v3, a3);
+        }
     }
+    for (; i + 4 <= e; i += 4) {
+        const __m256d v = _mm256_loadu_pd(x + i);
+        nan_v0 = _mm256_or_pd(nan_v0, _mm256_cmp_pd(v, v, _CMP_UNORD_Q));
+        a0 = IsMax ? _mm256_max_pd(v, a0) : _mm256_min_pd(v, a0);
+    }
+    int nan_mask = _mm256_movemask_pd(_mm256_or_pd(nan_v0, nan_v1));
     alignas(32) double lanes[4];
-    _mm256_storeu_pd(lanes, _mm256_max_pd(a0, a1));
+    const __m256d m01 = IsMax ? _mm256_max_pd(a0, a1) : _mm256_min_pd(a0, a1);
+    const __m256d m23 = IsMax ? _mm256_max_pd(a2, a3) : _mm256_min_pd(a2, a3);
+    _mm256_storeu_pd(lanes, IsMax ? _mm256_max_pd(m01, m23)
+                                  : _mm256_min_pd(m01, m23));
     double best = lanes[0];
     for (int j = 1; j < 4; ++j) {
-        if (lanes[j] > best) best = lanes[j];
+        if constexpr (IsMax) {
+            if (lanes[j] > best) best = lanes[j];
+        } else {
+            if (lanes[j] < best) best = lanes[j];
+        }
     }
     for (; i < e; ++i) {
         if (std::isnan(x[i])) {
             nan_mask = 1;
-        } else if (x[i] > best) {
-            best = x[i];
+        } else if constexpr (IsMax) {
+            if (x[i] > best) best = x[i];
+        } else {
+            if (x[i] < best) best = x[i];
         }
     }
     *has_nan = nan_mask != 0;
     return best;
 }
-
-template <typename T, typename ChunkFn>
-static T max_real_parallel(const T* x, int64_t n, int64_t grain,
-                           ChunkFn chunk_fn, bool* has_nan) {
-    const int64_t nthreads =
-        std::max<int64_t>(1, tensorplay::parallel::get_num_threads());
-    if (n <= grain || nthreads == 1 || tensorplay::parallel::in_parallel_region()) {
-        return chunk_fn(x, 0, n, has_nan);
-    }
-    struct alignas(64) ThreadPartial {
-        T value = -std::numeric_limits<T>::infinity();
-        bool has_nan = false;
-    };
-    std::vector<ThreadPartial> partials(static_cast<size_t>(nthreads));
-    tensorplay::parallel::parallel_for(0, n, grain, [&](int64_t b, int64_t e) {
-        bool local_nan = false;
-        const T local_max = chunk_fn(x, b, e, &local_nan);
-        const size_t tid =
-            static_cast<size_t>(tensorplay::parallel::get_thread_num());
-        partials[tid].has_nan = partials[tid].has_nan || local_nan;
-        if (local_max > partials[tid].value) {
-            partials[tid].value = local_max;
+#elif defined(__aarch64__)
+template <bool IsMax>
+float extrema_f32_chunk_neon(const float* x, int64_t b, int64_t e,
+                             bool* has_nan) {
+    const float init = IsMax ? -std::numeric_limits<float>::infinity()
+                             : std::numeric_limits<float>::infinity();
+    float32x4_t a0 = vdupq_n_f32(init);
+    float32x4_t a1 = a0;
+    float32x4_t a2 = a0;
+    float32x4_t a3 = a0;
+    uint32x4_t ord0 = vdupq_n_u32(0xFFFFFFFFu);
+    uint32x4_t ord1 = ord0;
+    int64_t i = b;
+    for (; i + 16 <= e; i += 16) {
+        const float32x4_t v0 = vld1q_f32(x + i);
+        const float32x4_t v1 = vld1q_f32(x + i + 4);
+        const float32x4_t v2 = vld1q_f32(x + i + 8);
+        const float32x4_t v3 = vld1q_f32(x + i + 12);
+        ord0 = vandq_u32(ord0, vceqq_f32(v0, v0));
+        ord1 = vandq_u32(ord1, vceqq_f32(v1, v1));
+        ord0 = vandq_u32(ord0, vceqq_f32(v2, v2));
+        ord1 = vandq_u32(ord1, vceqq_f32(v3, v3));
+        if constexpr (IsMax) {
+            a0 = vmaxnmq_f32(a0, v0);
+            a1 = vmaxnmq_f32(a1, v1);
+            a2 = vmaxnmq_f32(a2, v2);
+            a3 = vmaxnmq_f32(a3, v3);
+        } else {
+            a0 = vminnmq_f32(a0, v0);
+            a1 = vminnmq_f32(a1, v1);
+            a2 = vminnmq_f32(a2, v2);
+            a3 = vminnmq_f32(a3, v3);
         }
-    });
-    T best = -std::numeric_limits<T>::infinity();
-    bool any_nan = false;
-    for (const auto& p : partials) {
-        any_nan = any_nan || p.has_nan;
-        if (p.value > best) {
-            best = p.value;
+    }
+    for (; i + 4 <= e; i += 4) {
+        const float32x4_t v = vld1q_f32(x + i);
+        ord0 = vandq_u32(ord0, vceqq_f32(v, v));
+        a0 = IsMax ? vmaxnmq_f32(a0, v) : vminnmq_f32(a0, v);
+    }
+    bool any_nan = vminvq_u32(vandq_u32(ord0, ord1)) == 0;
+    const float32x4_t m01 = IsMax ? vmaxnmq_f32(a0, a1) : vminnmq_f32(a0, a1);
+    const float32x4_t m23 = IsMax ? vmaxnmq_f32(a2, a3) : vminnmq_f32(a2, a3);
+    const float32x4_t m = IsMax ? vmaxnmq_f32(m01, m23) : vminnmq_f32(m01, m23);
+    float best = IsMax ? vmaxnmvq_f32(m) : vminnmvq_f32(m);
+    for (; i < e; ++i) {
+        if (std::isnan(x[i])) {
+            any_nan = true;
+        } else if constexpr (IsMax) {
+            if (x[i] > best) best = x[i];
+        } else {
+            if (x[i] < best) best = x[i];
         }
     }
     *has_nan = any_nan;
     return best;
 }
 
-// The AVX2 tier of the max reduction: same shape and NaN semantics as the
-// AVX512 one, for hosts whose lanes stop at 256 bits.  Small sizes answer
-// serially — the partials plumbing costs more than the walk itself.
-static bool try_max_real_avx2(const void* xv, int64_t n, DType dt,
-                              double* out, bool* has_nan) {
-    if (!reduce_avx2_available() || n < 512) return false;
-    constexpr int64_t kGrain = 32768;
-    if (dt == DType::Float32) {
-        const float* x = static_cast<const float*>(xv);
-        *out = static_cast<double>(
-            max_real_parallel(x, n, kGrain, max_f32_chunk_avx2, has_nan));
-        return true;
+template <bool IsMax>
+double extrema_f64_chunk_neon(const double* x, int64_t b, int64_t e,
+                              bool* has_nan) {
+    const double init = IsMax ? -std::numeric_limits<double>::infinity()
+                              : std::numeric_limits<double>::infinity();
+    float64x2_t a0 = vdupq_n_f64(init);
+    float64x2_t a1 = a0;
+    uint64x2_t ord0 = vdupq_n_u64(0xFFFFFFFFFFFFFFFFULL);
+    int64_t i = b;
+    for (; i + 4 <= e; i += 4) {
+        const float64x2_t v0 = vld1q_f64(x + i);
+        const float64x2_t v1 = vld1q_f64(x + i + 2);
+        ord0 = vandq_u64(ord0, vandq_u64(vceqq_f64(v0, v0), vceqq_f64(v1, v1)));
+        if constexpr (IsMax) {
+            a0 = vmaxnmq_f64(a0, v0);
+            a1 = vmaxnmq_f64(a1, v1);
+        } else {
+            a0 = vminnmq_f64(a0, v0);
+            a1 = vminnmq_f64(a1, v1);
+        }
     }
-    if (dt == DType::Float64) {
-        const double* x = static_cast<const double*>(xv);
-        *out = max_real_parallel(x, n, kGrain, max_f64_chunk_avx2, has_nan);
-        return true;
+    bool any_nan = (vgetq_lane_u64(ord0, 0) == 0) || (vgetq_lane_u64(ord0, 1) == 0);
+    const float64x2_t m = IsMax ? vmaxnmq_f64(a0, a1) : vminnmq_f64(a0, a1);
+    double best = IsMax ? vmaxnmvq_f64(m) : vminnmvq_f64(m);
+    for (; i < e; ++i) {
+        if (std::isnan(x[i])) {
+            any_nan = true;
+        } else if constexpr (IsMax) {
+            if (x[i] > best) best = x[i];
+        } else {
+            if (x[i] < best) best = x[i];
+        }
     }
-    return false;
+    *has_nan = any_nan;
+    return best;
+}
+#endif
+
+#if defined(__x86_64__) || defined(__aarch64__)
+template <bool IsMax, typename T, typename ChunkFn>
+static T extrema_real_parallel(const T* x, int64_t n, int64_t grain,
+                               ChunkFn chunk_fn, bool* has_nan) {
+    const int64_t nthreads =
+        std::max<int64_t>(1, tensorplay::parallel::get_num_threads());
+    if (n <= grain || nthreads == 1 || tensorplay::parallel::in_parallel_region()) {
+        return chunk_fn(x, 0, n, has_nan);
+    }
+    const T init = IsMax ? -std::numeric_limits<T>::infinity()
+                         : std::numeric_limits<T>::infinity();
+    struct alignas(64) ThreadPartial {
+        T value;
+        bool has_nan = false;
+    };
+    std::vector<ThreadPartial> partials(static_cast<size_t>(nthreads));
+    for (auto& p : partials) p.value = init;
+    tensorplay::parallel::parallel_for(0, n, grain, [&](int64_t b, int64_t e) {
+        bool local_nan = false;
+        const T local_val = chunk_fn(x, b, e, &local_nan);
+        const size_t tid =
+            static_cast<size_t>(tensorplay::parallel::get_thread_num());
+        partials[tid].has_nan = partials[tid].has_nan || local_nan;
+        if constexpr (IsMax) {
+            if (local_val > partials[tid].value) partials[tid].value = local_val;
+        } else {
+            if (local_val < partials[tid].value) partials[tid].value = local_val;
+        }
+    });
+    T best = init;
+    bool any_nan = false;
+    for (const auto& p : partials) {
+        any_nan = any_nan || p.has_nan;
+        if constexpr (IsMax) {
+            if (p.value > best) best = p.value;
+        } else {
+            if (p.value < best) best = p.value;
+        }
+    }
+    *has_nan = any_nan;
+    return best;
 }
 
-static bool try_max_real_avx512(const void* xv, int64_t n, DType dt,
-                                double* out, bool* has_nan) {
-    if (!reduce_avx512_available() || n < 4096) return false;
+template <bool IsMax>
+static bool try_extrema_real_fast(const void* xv, int64_t n, DType dt,
+                                  double* out, bool* has_nan) {
+    if (n < 512) return false;
     constexpr int64_t kGrain = 32768;
+#if defined(__x86_64__)
+    if (reduce_avx512_available() && n >= 4096) {
+        if (dt == DType::Float32) {
+            *out = static_cast<double>(extrema_real_parallel<IsMax>(
+                static_cast<const float*>(xv), n, kGrain,
+                extrema_f32_chunk_avx512<IsMax>, has_nan));
+            return true;
+        }
+        if (dt == DType::Float64) {
+            *out = extrema_real_parallel<IsMax>(
+                static_cast<const double*>(xv), n, kGrain,
+                extrema_f64_chunk_avx512<IsMax>, has_nan);
+            return true;
+        }
+    }
+    if (reduce_avx2_available()) {
+        if (dt == DType::Float32) {
+            *out = static_cast<double>(extrema_real_parallel<IsMax>(
+                static_cast<const float*>(xv), n, kGrain,
+                extrema_f32_chunk_avx2<IsMax>, has_nan));
+            return true;
+        }
+        if (dt == DType::Float64) {
+            *out = extrema_real_parallel<IsMax>(
+                static_cast<const double*>(xv), n, kGrain,
+                extrema_f64_chunk_avx2<IsMax>, has_nan);
+            return true;
+        }
+    }
+#elif defined(__aarch64__)
     if (dt == DType::Float32) {
-        const float* x = static_cast<const float*>(xv);
-        *out = static_cast<double>(
-            max_real_parallel(x, n, kGrain, max_f32_chunk_avx512, has_nan));
+        *out = static_cast<double>(extrema_real_parallel<IsMax>(
+            static_cast<const float*>(xv), n, kGrain,
+            extrema_f32_chunk_neon<IsMax>, has_nan));
         return true;
     }
     if (dt == DType::Float64) {
-        const double* x = static_cast<const double*>(xv);
-        *out = max_real_parallel(x, n, kGrain, max_f64_chunk_avx512, has_nan);
+        *out = extrema_real_parallel<IsMax>(
+            static_cast<const double*>(xv), n, kGrain,
+            extrema_f64_chunk_neon<IsMax>, has_nan);
         return true;
     }
+#endif
     return false;
 }
-#endif  // __x86_64__
+#endif  // __x86_64__ || __aarch64__
 
 // TensorIterator-based reduction kernel: adds one input element into the
 // output elementwise (out = out + in), vectorized over 4 accumulators.
@@ -9243,15 +9467,13 @@ Tensor max_kernel_impl(const Tensor& self) {
     }
 #endif
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
     if (input.is_contiguous() &&
         (input.dtype() == DType::Float32 || input.dtype() == DType::Float64)) {
         double value = 0.0;
         bool has_nan = false;
-        if (try_max_real_avx512(input.data_ptr(), input.numel(), input.dtype(),
-                                &value, &has_nan) ||
-            try_max_real_avx2(input.data_ptr(), input.numel(), input.dtype(),
-                              &value, &has_nan)) {
+        if (try_extrema_real_fast<true>(input.data_ptr(), input.numel(),
+                                        input.dtype(), &value, &has_nan)) {
             if (has_nan) {
                 out.fill_(input.dtype() == DType::Float32
                     ? Scalar(std::numeric_limits<float>::quiet_NaN())
@@ -9485,6 +9707,27 @@ Tensor min_kernel_impl(const Tensor& self) {
     if (input.numel() > kMaxDirectFoldElements &&
         fold_whole_extrema_dispatch(input, out, /*maximum_value=*/false)) {
         return out;
+    }
+#endif
+
+#if defined(__x86_64__) || defined(__aarch64__)
+    if (input.is_contiguous() &&
+        (input.dtype() == DType::Float32 || input.dtype() == DType::Float64)) {
+        double value = 0.0;
+        bool has_nan = false;
+        if (try_extrema_real_fast<false>(input.data_ptr(), input.numel(),
+                                         input.dtype(), &value, &has_nan)) {
+            if (has_nan) {
+                out.fill_(input.dtype() == DType::Float32
+                    ? Scalar(std::numeric_limits<float>::quiet_NaN())
+                    : Scalar(std::numeric_limits<double>::quiet_NaN()));
+            } else if (input.dtype() == DType::Float32) {
+                out.fill_(Scalar(static_cast<float>(value)));
+            } else {
+                out.fill_(Scalar(value));
+            }
+            return out;
+        }
     }
 #endif
 

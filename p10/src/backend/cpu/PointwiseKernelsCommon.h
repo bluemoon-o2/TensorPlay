@@ -628,8 +628,8 @@ Tensor unary_float_op_kernel(const Tensor& self, Func func,
                  }
 #endif
                  if (vec_ok) {
-                     parallel_for_balanced(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) { \
-                     vecunary::run_f32(vec_op, vec_prm, src, dst, begin, end);
+                     parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+                         vecunary::run_f32(vec_op, vec_prm, src, dst, begin, end);
                      });
                      break;
                  }

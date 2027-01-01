@@ -15,6 +15,9 @@
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #define TP_OPT_X86_SIMD 1
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#define TP_OPT_NEON_SIMD 1
 #endif
 
 namespace tensorplay {
@@ -1019,6 +1022,248 @@ void fused_adadelta_chunk_dispatch(
         fused_adadelta_range_scalar<T, M>(
             grad, param, square_avg, acc_delta, wd, maximize, sc, begin, end);
     }
+}
+#elif defined(TP_OPT_NEON_SIMD)
+inline void adam_f32_neon_chunk(const float* grad, float* param, float* m,
+                                float* v, float* maxv, bool amsgrad, bool wd,
+                                const float sc[8], int64_t begin, int64_t end) {
+    const float32x4_t b1 = vdupq_n_f32(sc[0]);
+    const float32x4_t omb1 = vdupq_n_f32(sc[1]);
+    const float32x4_t b2 = vdupq_n_f32(sc[2]);
+    const float32x4_t omb2 = vdupq_n_f32(sc[3]);
+    const float32x4_t step = vdupq_n_f32(sc[4]);
+    const float32x4_t inv_c2 = vdupq_n_f32(1.0f / sc[5]);
+    const float32x4_t eps = vdupq_n_f32(sc[6]);
+    const float32x4_t decay = vdupq_n_f32(sc[7]);
+    int64_t i = begin;
+    for (; i + 4 <= end; i += 4) {
+        float32x4_t g = vld1q_f32(grad + i);
+        float32x4_t p = vld1q_f32(param + i);
+        if (wd) g = vfmaq_f32(g, decay, p);
+        float32x4_t mv = vfmaq_f32(vmulq_f32(b1, vld1q_f32(m + i)), omb1, g);
+        vst1q_f32(m + i, mv);
+        float32x4_t vv = vfmaq_f32(vmulq_f32(b2, vld1q_f32(v + i)), omb2, vmulq_f32(g, g));
+        vst1q_f32(v + i, vv);
+        float32x4_t s = vv;
+        if (amsgrad) {
+            s = vmaxq_f32(vld1q_f32(maxv + i), vv);
+            vst1q_f32(maxv + i, s);
+        }
+        float32x4_t denom = vfmaq_f32(eps, vsqrtq_f32(s), inv_c2);
+        vst1q_f32(param + i, vsubq_f32(p, vdivq_f32(vmulq_f32(step, mv), denom)));
+    }
+    adam_range_scalar(grad, param, m, v, maxv, amsgrad, wd, sc, i, end);
+}
+
+inline void sgd_f32_neon_chunk(const float* grad, float* param, float* buf,
+                               bool has_buf, bool first_step, bool nesterov,
+                               bool wd, const float sc[4],
+                               int64_t begin, int64_t end) {
+    const float32x4_t lr = vdupq_n_f32(sc[0]);
+    const float32x4_t mom = vdupq_n_f32(sc[1]);
+    const float32x4_t damp = vdupq_n_f32(sc[2]);
+    const float32x4_t decay = vdupq_n_f32(sc[3]);
+    int64_t i = begin;
+    for (; i + 8 <= end; i += 8) {
+        float32x4_t g0 = vld1q_f32(grad + i);
+        float32x4_t g1 = vld1q_f32(grad + i + 4);
+        float32x4_t p0 = vld1q_f32(param + i);
+        float32x4_t p1 = vld1q_f32(param + i + 4);
+        if (wd) {
+            g0 = vfmaq_f32(g0, decay, p0);
+            g1 = vfmaq_f32(g1, decay, p1);
+        }
+        if (has_buf) {
+            float32x4_t b0 = first_step ? g0 : vfmaq_f32(vmulq_f32(mom, vld1q_f32(buf + i)), damp, g0);
+            float32x4_t b1 = first_step ? g1 : vfmaq_f32(vmulq_f32(mom, vld1q_f32(buf + i + 4)), damp, g1);
+            vst1q_f32(buf + i, b0);
+            vst1q_f32(buf + i + 4, b1);
+            g0 = nesterov ? vfmaq_f32(g0, mom, b0) : b0;
+            g1 = nesterov ? vfmaq_f32(g1, mom, b1) : b1;
+        }
+        vst1q_f32(param + i, vfmsq_f32(p0, lr, g0));
+        vst1q_f32(param + i + 4, vfmsq_f32(p1, lr, g1));
+    }
+    sgd_range_scalar(grad, param, buf, has_buf, first_step, nesterov, wd, sc, i, end);
+}
+
+inline void fused_sgd_f32_neon_chunk(float* grad, float* param, float* buf,
+                                     bool has_buf, bool first_step, bool nesterov,
+                                     bool has_scale, bool maximize, bool wd,
+                                     const float sc[5], int64_t begin, int64_t end) {
+    const float32x4_t lr = vdupq_n_f32(sc[0]);
+    const float32x4_t mom = vdupq_n_f32(sc[1]);
+    const float32x4_t damp = vdupq_n_f32(sc[2]);
+    const float32x4_t decay = vdupq_n_f32(sc[3]);
+    const float32x4_t inv_scale = has_scale ? vdupq_n_f32(1.0f / sc[4]) : vdupq_n_f32(1.0f);
+    int64_t i = begin;
+    for (; i + 8 <= end; i += 8) {
+        float32x4_t g0 = vld1q_f32(grad + i);
+        float32x4_t g1 = vld1q_f32(grad + i + 4);
+        if (has_scale) {
+            g0 = vmulq_f32(g0, inv_scale);
+            g1 = vmulq_f32(g1, inv_scale);
+            vst1q_f32(grad + i, g0);
+            vst1q_f32(grad + i + 4, g1);
+        }
+        if (maximize) {
+            g0 = vnegq_f32(g0);
+            g1 = vnegq_f32(g1);
+        }
+        float32x4_t p0 = vld1q_f32(param + i);
+        float32x4_t p1 = vld1q_f32(param + i + 4);
+        if (wd) {
+            g0 = vfmaq_f32(g0, decay, p0);
+            g1 = vfmaq_f32(g1, decay, p1);
+        }
+        if (has_buf) {
+            float32x4_t b0 = first_step ? g0 : vfmaq_f32(vmulq_f32(mom, vld1q_f32(buf + i)), damp, g0);
+            float32x4_t b1 = first_step ? g1 : vfmaq_f32(vmulq_f32(mom, vld1q_f32(buf + i + 4)), damp, g1);
+            vst1q_f32(buf + i, b0);
+            vst1q_f32(buf + i + 4, b1);
+            g0 = nesterov ? vfmaq_f32(g0, mom, b0) : b0;
+            g1 = nesterov ? vfmaq_f32(g1, mom, b1) : b1;
+        }
+        vst1q_f32(param + i, vfmsq_f32(p0, lr, g0));
+        vst1q_f32(param + i + 4, vfmsq_f32(p1, lr, g1));
+    }
+    fused_sgd_range_scalar(grad, param, buf, has_buf, first_step, nesterov,
+                           has_scale, maximize, wd, sc, i, end);
+}
+
+inline void fused_adam_f32_neon_chunk(float* grad, float* param, float* m,
+                                      float* v, float* maxv, bool amsgrad,
+                                      bool adamw, bool coupled_wd,
+                                      bool has_scale, bool maximize,
+                                      const float sc[10], int64_t begin,
+                                      int64_t end) {
+    const float32x4_t lw = vdupq_n_f32(sc[1]);
+    const float32x4_t omlw = vdupq_n_f32(1.0f - sc[1]);
+    const float32x4_t b2 = vdupq_n_f32(sc[2]);
+    const float32x4_t omb2 = vdupq_n_f32(sc[3]);
+    const float32x4_t step = vdupq_n_f32(sc[4]);
+    const float32x4_t inv_c2 = vdupq_n_f32(1.0f / sc[5]);
+    const float32x4_t eps = vdupq_n_f32(sc[6]);
+    const float32x4_t decay = vdupq_n_f32(sc[7]);
+    const float32x4_t wd_fac = vdupq_n_f32(sc[8]);
+    const float32x4_t inv_scale = has_scale ? vdupq_n_f32(1.0f / sc[9]) : vdupq_n_f32(1.0f);
+    const bool small_lerp = std::abs(static_cast<double>(sc[1])) < 0.5;
+    int64_t i = begin;
+    for (; i + 4 <= end; i += 4) {
+        float32x4_t g = vld1q_f32(grad + i);
+        if (has_scale) {
+            g = vmulq_f32(g, inv_scale);
+            vst1q_f32(grad + i, g);
+        }
+        if (maximize) g = vnegq_f32(g);
+        float32x4_t p = vld1q_f32(param + i);
+        if (adamw) p = vmulq_f32(p, wd_fac);
+        else if (coupled_wd) g = vfmaq_f32(g, decay, p);
+        float32x4_t old_m = vld1q_f32(m + i);
+        float32x4_t mv = small_lerp
+            ? vfmaq_f32(old_m, lw, vsubq_f32(g, old_m))
+            : vfmsq_f32(g, omlw, vsubq_f32(g, old_m));
+        vst1q_f32(m + i, mv);
+        float32x4_t vv = vfmaq_f32(vmulq_f32(b2, vld1q_f32(v + i)), omb2, vmulq_f32(g, g));
+        vst1q_f32(v + i, vv);
+        float32x4_t s = vv;
+        if (amsgrad) {
+            s = vmaxq_f32(vld1q_f32(maxv + i), vv);
+            vst1q_f32(maxv + i, s);
+        }
+        float32x4_t denom = vfmaq_f32(eps, vsqrtq_f32(s), inv_c2);
+        vst1q_f32(param + i, vsubq_f32(p, vdivq_f32(vmulq_f32(step, mv), denom)));
+    }
+    fused_adam_range_scalar(grad, param, m, v, maxv, amsgrad, adamw,
+                            coupled_wd, has_scale, maximize, sc, i, end);
+}
+
+template <typename T>
+void adam_chunk_dispatch(const T* grad, T* param, T* m, T* v, T* maxv,
+                         bool amsgrad, bool wd, const T sc[8],
+                         int64_t begin, int64_t end) {
+    if constexpr (std::is_same_v<T, float>) {
+        adam_f32_neon_chunk(grad, param, m, v, maxv, amsgrad, wd, sc, begin, end);
+    } else {
+        adam_range_scalar(grad, param, m, v, maxv, amsgrad, wd, sc, begin, end);
+    }
+}
+
+template <typename T>
+void sgd_chunk_dispatch(const T* grad, T* param, T* buf, bool has_buf,
+                        bool first_step, bool nesterov, bool wd,
+                        const T sc[4], int64_t begin, int64_t end) {
+    if constexpr (std::is_same_v<T, float>) {
+        sgd_f32_neon_chunk(grad, param, buf, has_buf, first_step, nesterov, wd, sc,
+                           begin, end);
+    } else {
+        sgd_range_scalar(grad, param, buf, has_buf, first_step, nesterov, wd, sc,
+                         begin, end);
+    }
+}
+
+template <typename T>
+void fused_sgd_chunk_dispatch(T* grad, T* param, T* buf, bool has_buf,
+                              bool first_step, bool nesterov, bool has_scale,
+                              bool maximize, bool wd, const T sc[5],
+                              int64_t begin, int64_t end) {
+    if constexpr (std::is_same_v<T, float>) {
+        fused_sgd_f32_neon_chunk(grad, param, buf, has_buf, first_step, nesterov,
+                                 has_scale, maximize, wd, sc, begin, end);
+    } else {
+        fused_sgd_range_scalar(grad, param, buf, has_buf, first_step, nesterov,
+                               has_scale, maximize, wd, sc, begin, end);
+    }
+}
+
+template <typename T>
+void fused_adam_chunk_dispatch(T* grad, T* param, T* m, T* v, T* maxv,
+                               bool amsgrad, bool adamw, bool coupled_wd,
+                               bool has_scale, bool maximize, const T sc[10],
+                               int64_t begin, int64_t end) {
+    if constexpr (std::is_same_v<T, float>) {
+        fused_adam_f32_neon_chunk(grad, param, m, v, maxv, amsgrad, adamw,
+                                  coupled_wd, has_scale, maximize, sc, begin, end);
+    } else {
+        fused_adam_range_scalar(grad, param, m, v, maxv, amsgrad, adamw,
+                                coupled_wd, has_scale, maximize, sc, begin, end);
+    }
+}
+
+template <typename T, typename M>
+void fused_adagrad_chunk_dispatch(T* grad, T* param, T* state_sum,
+                                  bool has_scale, bool maximize, bool wd,
+                                  const M sc[4], int64_t begin, int64_t end) {
+    fused_adagrad_range_scalar<T, M>(
+        grad, param, state_sum, has_scale, maximize, wd, sc, begin, end);
+}
+
+template <typename T, typename M>
+void fused_nadam_chunk_dispatch(
+        const T* grad, T* param, T* exp_avg, T* exp_avg_sq, bool wd,
+        bool decoupled_wd, bool maximize, const M sc[10], int64_t begin,
+        int64_t end) {
+    fused_nadam_range_scalar<T, M>(
+        grad, param, exp_avg, exp_avg_sq, wd, decoupled_wd, maximize, sc,
+        begin, end);
+}
+
+template <typename T, typename M>
+void fused_rmsprop_chunk_dispatch(
+        const T* grad, T* param, T* square_avg, T* grad_avg,
+        T* momentum_buffer, bool centered, bool has_momentum, bool wd,
+        bool maximize, const M sc[6], int64_t begin, int64_t end) {
+    fused_rmsprop_range_scalar<T, M>(
+        grad, param, square_avg, grad_avg, momentum_buffer, centered,
+        has_momentum, wd, maximize, sc, begin, end);
+}
+
+template <typename T, typename M>
+void fused_adadelta_chunk_dispatch(
+        const T* grad, T* param, T* square_avg, T* acc_delta, bool wd,
+        bool maximize, const M sc[5], int64_t begin, int64_t end) {
+    fused_adadelta_range_scalar<T, M>(
+        grad, param, square_avg, acc_delta, wd, maximize, sc, begin, end);
 }
 #else
 template <typename T>

@@ -9,6 +9,8 @@
 #include <algorithm>
 #if defined(__x86_64__)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 #include <limits>
 #include <optional>
@@ -424,7 +426,44 @@ static void nan_to_num_f32_sweep(float* dp, int64_t n, float nan_c,
         dp[i] = (r == -std::numeric_limits<float>::infinity()) ? nv : r;
     }
 }
-#endif  // __x86_64__ && (__GNUC__ || __clang__)
+#elif defined(__aarch64__)
+static void nan_to_num_f32_sweep_neon(float* dp, int64_t n, float nan_c,
+                                      float pv, float nv) {
+    int64_t i = 0;
+    const float32x4_t vnan = vdupq_n_f32(nan_c);
+    const float32x4_t vpos = vdupq_n_f32(std::numeric_limits<float>::infinity());
+    const float32x4_t vneg = vdupq_n_f32(-std::numeric_limits<float>::infinity());
+    const float32x4_t vpv = vdupq_n_f32(pv);
+    const float32x4_t vnv = vdupq_n_f32(nv);
+    for (; i + 16 <= n; i += 16) {
+        auto fix = [&](float32x4_t v) {
+            uint32x4_t is_nan = vmvnq_u32(vceqq_f32(v, v));
+            float32x4_t r = vbslq_f32(is_nan, vnan, v);
+            r = vbslq_f32(vceqq_f32(r, vpos), vpv, r);
+            r = vbslq_f32(vceqq_f32(r, vneg), vnv, r);
+            return r;
+        };
+        vst1q_f32(dp + i,      fix(vld1q_f32(dp + i)));
+        vst1q_f32(dp + i + 4,  fix(vld1q_f32(dp + i + 4)));
+        vst1q_f32(dp + i + 8,  fix(vld1q_f32(dp + i + 8)));
+        vst1q_f32(dp + i + 12, fix(vld1q_f32(dp + i + 12)));
+    }
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t v = vld1q_f32(dp + i);
+        uint32x4_t is_nan = vmvnq_u32(vceqq_f32(v, v));
+        float32x4_t r = vbslq_f32(is_nan, vnan, v);
+        r = vbslq_f32(vceqq_f32(r, vpos), vpv, r);
+        r = vbslq_f32(vceqq_f32(r, vneg), vnv, r);
+        vst1q_f32(dp + i, r);
+    }
+    for (; i < n; ++i) {
+        float v = dp[i];
+        float r = (v != v) ? nan_c : v;
+        r = (r == std::numeric_limits<float>::infinity()) ? pv : r;
+        dp[i] = (r == -std::numeric_limits<float>::infinity()) ? nv : r;
+    }
+}
+#endif  // __x86_64__ / __aarch64__
 
 Tensor& nan_to_num_inplace_kernel(Tensor& self, const Scalar& nan, const std::optional<Scalar>& posinf, const std::optional<Scalar>& neginf) {
     NoGradGuard __tp_nograd;
@@ -448,7 +487,31 @@ Tensor& nan_to_num_inplace_kernel(Tensor& self, const Scalar& nan, const std::op
         float pv = has_pos ? static_cast<float>(pos_v) : std::numeric_limits<float>::max();
         float nv = has_neg ? static_cast<float>(neg_v) : std::numeric_limits<float>::lowest();
         float nan_c = static_cast<float>(nan_v);
-        nan_to_num_f32_sweep(dp, n, nan_c, pv, nv);
+        if (__builtin_cpu_supports("avx2")) {
+            parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) {
+                nan_to_num_f32_sweep(dp + b, e - b, nan_c, pv, nv);
+            });
+        } else {
+            parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) {
+                for (int64_t i = b; i < e; ++i) {
+                    float v = dp[i];
+                    if (v != v) dp[i] = nan_c;
+                    else if (v == std::numeric_limits<float>::infinity()) dp[i] = pv;
+                    else if (v == -std::numeric_limits<float>::infinity()) dp[i] = nv;
+                }
+            });
+        }
+        break;
+    }
+#elif defined(__aarch64__)
+    case DType::Float32: {
+        float* __restrict dp = self.data_ptr<float>();
+        float pv = has_pos ? static_cast<float>(pos_v) : std::numeric_limits<float>::max();
+        float nv = has_neg ? static_cast<float>(neg_v) : std::numeric_limits<float>::lowest();
+        float nan_c = static_cast<float>(nan_v);
+        parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) {
+            nan_to_num_f32_sweep_neon(dp + b, e - b, nan_c, pv, nv);
+        });
         break;
     }
 #endif

@@ -9,8 +9,12 @@
 #include "tensorplay/ops/TPXOpsGenerated.h"
 #include "Autograd.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
+#include <vector>
+#include "Parallel.h"
 
 namespace tensorplay {
 namespace composite {
@@ -28,12 +32,89 @@ Tensor cosine_similarity_native(const Tensor& x1, const Tensor& x2,
     if (!(eps >= 0)) {
         TP_THROW(RuntimeError, "eps must be non-negative, got: ", eps);
     }
+    // Fast fused 1-pass CPU path for contiguous same-shape non-grad inputs:
+    // accumulates dot, ||x1||^2, ||x2||^2 in double so large float32 values
+    // (e.g. 1e25) never overflow while avoiding 6 intermediate tensor allocs.
+    if (x1.device().type() == DeviceType::CPU &&
+        x2.device().type() == DeviceType::CPU &&
+        !x1.requires_grad() && !x2.requires_grad() &&
+        x1.dtype() == common && x2.dtype() == common &&
+        x1.shape() == x2.shape() && x1.dim() >= 1 &&
+        x1.is_contiguous() && x2.is_contiguous() &&
+        (common == DType::Float32 || common == DType::Float64)) {
+        const int64_t ndim = x1.dim();
+        const int64_t d = dim < 0 ? dim + ndim : dim;
+        if (d >= 0 && d < ndim) {
+            int64_t outer = 1, inner = 1;
+            const int64_t reduce_size = x1.size(d);
+            std::vector<int64_t> out_shape;
+            out_shape.reserve(static_cast<size_t>(ndim - 1));
+            for (int64_t i = 0; i < ndim; ++i) {
+                if (i < d) { outer *= x1.size(i); out_shape.push_back(x1.size(i)); }
+                else if (i > d) { inner *= x1.size(i); out_shape.push_back(x1.size(i)); }
+            }
+            Tensor out = Tensor::empty(out_shape, common, x1.device());
+            auto run_fused = [&](auto tag) {
+                using T = std::remove_pointer_t<decltype(tag)>;
+                const T* p1 = x1.data_ptr<T>();
+                const T* p2 = x2.data_ptr<T>();
+                T* po = out.data_ptr<T>();
+                const int64_t total_out = outer * inner;
+                const int64_t grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(1, reduce_size));
+                if (inner == 1) {
+                    tensorplay::parallel::parallel_for(0, outer, grain, [&](int64_t b, int64_t e) {
+                        for (int64_t o = b; o < e; ++o) {
+                            const T* r1 = p1 + o * reduce_size;
+                            const T* r2 = p2 + o * reduce_size;
+                            double s1 = 0.0, s2 = 0.0, dot = 0.0;
+                            for (int64_t k = 0; k < reduce_size; ++k) {
+                                const double v1 = static_cast<double>(r1[k]);
+                                const double v2 = static_cast<double>(r2[k]);
+                                s1 += v1 * v1;
+                                s2 += v2 * v2;
+                                dot += v1 * v2;
+                            }
+                            const double n1 = std::max(std::sqrt(s1), eps);
+                            const double n2 = std::max(std::sqrt(s2), eps);
+                            po[o] = static_cast<T>(dot / (n1 * n2));
+                        }
+                    });
+                } else {
+                    tensorplay::parallel::parallel_for(0, total_out, grain, [&](int64_t b, int64_t e) {
+                        for (int64_t idx = b; idx < e; ++idx) {
+                            const int64_t o = idx / inner;
+                            const int64_t in_idx = idx - o * inner;
+                            const int64_t base = o * reduce_size * inner + in_idx;
+                            double s1 = 0.0, s2 = 0.0, dot = 0.0;
+                            for (int64_t k = 0; k < reduce_size; ++k) {
+                                const double v1 = static_cast<double>(p1[base + k * inner]);
+                                const double v2 = static_cast<double>(p2[base + k * inner]);
+                                s1 += v1 * v1;
+                                s2 += v2 * v2;
+                                dot += v1 * v2;
+                            }
+                            const double n1 = std::max(std::sqrt(s1), eps);
+                            const double n2 = std::max(std::sqrt(s2), eps);
+                            po[idx] = static_cast<T>(dot / (n1 * n2));
+                        }
+                    });
+                }
+            };
+            if (common == DType::Float32) run_fused(static_cast<float*>(nullptr));
+            else run_fused(static_cast<double*>(nullptr));
+            return out;
+        }
+    }
     // The conversions record themselves, so a gradient reaches each operand
     // in its own type.
     Tensor a = tpx::to(x1, common);
     Tensor b = tpx::to(x2, common);
-    const Tensor n1 = ops::clamp_min(ops::norm(a, {dim}, 2.0, true), Scalar(eps));
-    const Tensor n2 = ops::clamp_min(ops::norm(b, {dim}, 2.0, true), Scalar(eps));
+    const bool double_acc =
+        (a.device().type() == DeviceType::CPU || a.device().type() == DeviceType::CUDA) &&
+        common != DType::Float16 && common != DType::BFloat16;
+    const DType acc = double_acc ? DType::Float64 : DType::Float32;
+    const Tensor n1 = tpx::to(ops::clamp_min(ops::norm(tpx::to(a, acc), {dim}, 2.0, true), Scalar(eps)), common);
+    const Tensor n2 = tpx::to(ops::clamp_min(ops::norm(tpx::to(b, acc), {dim}, 2.0, true), Scalar(eps)), common);
     return ops::sum(ops::mul(ops::div(a, n1), ops::div(b, n2)), {dim}, false);
 }
 

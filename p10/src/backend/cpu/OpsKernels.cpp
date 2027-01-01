@@ -29,6 +29,8 @@
 #include <utility>
 #if defined(__x86_64__)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 #include <type_traits>
 #include <optional>
@@ -1463,6 +1465,11 @@ Tensor sgn_cpu(const Tensor& self) {
             return z / std::hypot(z.real(), z.imag());
         });
     }
+    const DType dt = self.dtype();
+    if (dt == DType::Float32 || dt == DType::Float64 ||
+        dt == DType::Float16 || dt == DType::BFloat16) {
+        return float_math_vec_kernel(self, SgnScalar{}, "sgn", vecunary::VOp::Sign);
+    }
     return dtype_unary_kernel(self, SgnScalar{}, "sgn");
 }
 Tensor& sgn_out_cpu(const Tensor& self, Tensor& out) {
@@ -1498,13 +1505,81 @@ Tensor& sinc_out_cpu(const Tensor& self, Tensor& out) {
     }
     return float_math_out_kernel(self, out, sinc_cpu, SincScalar{}, "sinc");
 }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2"), noinline))
+static void scale_f32_avx2(float* dp, const float* sp, int64_t n, float k) {
+    const __m256 vk = _mm256_set1_ps(k);
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        _mm256_storeu_ps(dp + i,      _mm256_mul_ps(_mm256_loadu_ps(sp + i), vk));
+        _mm256_storeu_ps(dp + i + 8,  _mm256_mul_ps(_mm256_loadu_ps(sp + i + 8), vk));
+        _mm256_storeu_ps(dp + i + 16, _mm256_mul_ps(_mm256_loadu_ps(sp + i + 16), vk));
+        _mm256_storeu_ps(dp + i + 24, _mm256_mul_ps(_mm256_loadu_ps(sp + i + 24), vk));
+    }
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(dp + i, _mm256_mul_ps(_mm256_loadu_ps(sp + i), vk));
+    }
+    for (; i < n; ++i) dp[i] = sp[i] * k;
+}
+#elif defined(__aarch64__)
+static void scale_f32_neon(float* dp, const float* sp, int64_t n, float k) {
+    const float32x4_t vk = vdupq_n_f32(k);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        vst1q_f32(dp + i,      vmulq_f32(vld1q_f32(sp + i), vk));
+        vst1q_f32(dp + i + 4,  vmulq_f32(vld1q_f32(sp + i + 4), vk));
+        vst1q_f32(dp + i + 8,  vmulq_f32(vld1q_f32(sp + i + 8), vk));
+        vst1q_f32(dp + i + 12, vmulq_f32(vld1q_f32(sp + i + 12), vk));
+    }
+    for (; i + 4 <= n; i += 4) {
+        vst1q_f32(dp + i, vmulq_f32(vld1q_f32(sp + i), vk));
+    }
+    for (; i < n; ++i) dp[i] = sp[i] * k;
+}
+#endif
+
+static bool try_scale_f32_fast(const Tensor& self, float k, Tensor& out) {
+    if (self.dtype() != DType::Float32) return false;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (!vecunary::avx2_available()) return false;
+    Tensor sc = self.contiguous();
+    out = Tensor::empty(static_cast<std::vector<int64_t>>(sc.shape()),
+                        DType::Float32, sc.device());
+    const int64_t n = sc.numel();
+    const float* sp = sc.data_ptr<float>();
+    float* dp = out.data_ptr<float>();
+    parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) {
+        scale_f32_avx2(dp + b, sp + b, e - b, k);
+    });
+    return true;
+#elif defined(__aarch64__)
+    Tensor sc = self.contiguous();
+    out = Tensor::empty(static_cast<std::vector<int64_t>>(sc.shape()),
+                        DType::Float32, sc.device());
+    const int64_t n = sc.numel();
+    const float* sp = sc.data_ptr<float>();
+    float* dp = out.data_ptr<float>();
+    parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) {
+        scale_f32_neon(dp + b, sp + b, e - b, k);
+    });
+    return true;
+#else
+    (void)self; (void)k; (void)out;
+    return false;
+#endif
+}
+
 Tensor deg2rad_cpu(const Tensor& self) {
+    Tensor out;
+    if (try_scale_f32_fast(self, static_cast<float>(M_PI / 180.0), out)) return out;
     return float_math_kernel(self, Deg2RadScalar{}, "deg2rad");
 }
 Tensor& deg2rad_out_cpu(const Tensor& self, Tensor& out) {
     return float_math_out_kernel(self, out, deg2rad_cpu, Deg2RadScalar{}, "deg2rad");
 }
 Tensor rad2deg_cpu(const Tensor& self) {
+    Tensor out;
+    if (try_scale_f32_fast(self, static_cast<float>(180.0 / M_PI), out)) return out;
     return float_math_kernel(self, Rad2DegScalar{}, "rad2deg");
 }
 Tensor& rad2deg_out_cpu(const Tensor& self, Tensor& out) {
@@ -1604,7 +1679,44 @@ static void nan_to_num_f32_sweep(float* dp, const float* sp, int64_t n,
         dp[i] = (r == -std::numeric_limits<float>::infinity()) ? nv : r;
     }
 }
-#endif  // __x86_64__ && (__GNUC__ || __clang__)
+#elif defined(__aarch64__)
+static void nan_to_num_f32_sweep_neon(float* dp, const float* sp, int64_t n,
+                                      float nan_c, float pv, float nv) {
+    int64_t i = 0;
+    const float32x4_t vnan = vdupq_n_f32(nan_c);
+    const float32x4_t vpos = vdupq_n_f32(std::numeric_limits<float>::infinity());
+    const float32x4_t vneg = vdupq_n_f32(-std::numeric_limits<float>::infinity());
+    const float32x4_t vpv = vdupq_n_f32(pv);
+    const float32x4_t vnv = vdupq_n_f32(nv);
+    for (; i + 16 <= n; i += 16) {
+        auto fix = [&](float32x4_t v) {
+            uint32x4_t is_nan = vmvnq_u32(vceqq_f32(v, v));
+            float32x4_t r = vbslq_f32(is_nan, vnan, v);
+            r = vbslq_f32(vceqq_f32(r, vpos), vpv, r);
+            r = vbslq_f32(vceqq_f32(r, vneg), vnv, r);
+            return r;
+        };
+        vst1q_f32(dp + i,      fix(vld1q_f32(sp + i)));
+        vst1q_f32(dp + i + 4,  fix(vld1q_f32(sp + i + 4)));
+        vst1q_f32(dp + i + 8,  fix(vld1q_f32(sp + i + 8)));
+        vst1q_f32(dp + i + 12, fix(vld1q_f32(sp + i + 12)));
+    }
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t v = vld1q_f32(sp + i);
+        uint32x4_t is_nan = vmvnq_u32(vceqq_f32(v, v));
+        float32x4_t r = vbslq_f32(is_nan, vnan, v);
+        r = vbslq_f32(vceqq_f32(r, vpos), vpv, r);
+        r = vbslq_f32(vceqq_f32(r, vneg), vnv, r);
+        vst1q_f32(dp + i, r);
+    }
+    for (; i < n; ++i) {
+        float v = sp[i];
+        float r = (v != v) ? nan_c : v;
+        r = (r == std::numeric_limits<float>::infinity()) ? pv : r;
+        dp[i] = (r == -std::numeric_limits<float>::infinity()) ? nv : r;
+    }
+}
+#endif  // __x86_64__ / __aarch64__
 
 Tensor nan_to_num_cpu(const Tensor& self, const Scalar& nan,
                       const std::optional<Scalar>& posinf, const std::optional<Scalar>& neginf) {
@@ -1616,14 +1728,31 @@ Tensor nan_to_num_cpu(const Tensor& self, const Scalar& nan,
     double pos_v = has_pos ? posinf->toDouble() : std::numeric_limits<double>::infinity();
     double neg_v = has_neg ? neginf->toDouble() : -std::numeric_limits<double>::infinity();
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    if (self.dtype() == DType::Float32 && self.is_contiguous()) {
-        nan_to_num_f32_sweep(
-            out.data_ptr<float>(), sc.data_ptr<float>(), n,
-            static_cast<float>(nan_v),
-            has_pos ? static_cast<float>(pos_v)
-                    : std::numeric_limits<float>::max(),
-            has_neg ? static_cast<float>(neg_v)
-                    : std::numeric_limits<float>::lowest());
+    if (self.dtype() == DType::Float32 && vecunary::avx2_available()) {
+        float* dp = out.data_ptr<float>();
+        const float* sp = sc.data_ptr<float>();
+        const float nan_c = static_cast<float>(nan_v);
+        const float pv = has_pos ? static_cast<float>(pos_v)
+                                 : std::numeric_limits<float>::max();
+        const float nv = has_neg ? static_cast<float>(neg_v)
+                                 : std::numeric_limits<float>::lowest();
+        parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) {
+            nan_to_num_f32_sweep(dp + b, sp + b, e - b, nan_c, pv, nv);
+        });
+        return out;
+    }
+#elif defined(__aarch64__)
+    if (self.dtype() == DType::Float32) {
+        float* dp = out.data_ptr<float>();
+        const float* sp = sc.data_ptr<float>();
+        const float nan_c = static_cast<float>(nan_v);
+        const float pv = has_pos ? static_cast<float>(pos_v)
+                                 : std::numeric_limits<float>::max();
+        const float nv = has_neg ? static_cast<float>(neg_v)
+                                 : std::numeric_limits<float>::lowest();
+        parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) {
+            nan_to_num_f32_sweep_neon(dp + b, sp + b, e - b, nan_c, pv, nv);
+        });
         return out;
     }
 #endif

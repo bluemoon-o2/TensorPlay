@@ -15,6 +15,11 @@
 #include <cstring>
 #include <algorithm>
 #include <vector>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include "OutWrite.h"
 #include "cpu/UpsampleKernels.h"
 
@@ -587,7 +592,108 @@ Tensor upsample_trilinear3d_cpu(const Tensor& self, const std::vector<int64_t>& 
 }
 
 // ---------------------------------------------------------------------------
+// Separable bicubic 2d helpers (vertical 4-row blend vectorized for f32).
 // ---------------------------------------------------------------------------
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+inline bool bicubic_cpu_has_avx2_fma() {
+    static const bool supported =
+        __builtin_cpu_supports("avx2") != 0 &&
+        __builtin_cpu_supports("fma") != 0;
+    return supported;
+}
+
+__attribute__((target("avx2,fma"), noinline))
+void bicubic_vert_f32_avx2(const float* r0, const float* r1,
+                           const float* r2, const float* r3,
+                           float w0, float w1, float w2, float w3,
+                           float* dst, int64_t n) {
+    const __m256 vw0 = _mm256_set1_ps(w0);
+    const __m256 vw1 = _mm256_set1_ps(w1);
+    const __m256 vw2 = _mm256_set1_ps(w2);
+    const __m256 vw3 = _mm256_set1_ps(w3);
+    int64_t x = 0;
+    for (; x + 16 <= n; x += 16) {
+        __m256 a0 = _mm256_mul_ps(_mm256_loadu_ps(r0 + x), vw0);
+        __m256 a1 = _mm256_mul_ps(_mm256_loadu_ps(r0 + x + 8), vw0);
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r1 + x), vw1, a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(r1 + x + 8), vw1, a1);
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r2 + x), vw2, a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(r2 + x + 8), vw2, a1);
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r3 + x), vw3, a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(r3 + x + 8), vw3, a1);
+        _mm256_storeu_ps(dst + x, a0);
+        _mm256_storeu_ps(dst + x + 8, a1);
+    }
+    for (; x + 8 <= n; x += 8) {
+        __m256 a0 = _mm256_mul_ps(_mm256_loadu_ps(r0 + x), vw0);
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r1 + x), vw1, a0);
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r2 + x), vw2, a0);
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r3 + x), vw3, a0);
+        _mm256_storeu_ps(dst + x, a0);
+    }
+    for (; x < n; ++x) {
+        dst[x] = r0[x] * w0 + r1[x] * w1 + r2[x] * w2 + r3[x] * w3;
+    }
+}
+#elif defined(__aarch64__)
+inline void bicubic_vert_f32_neon(const float* r0, const float* r1,
+                                  const float* r2, const float* r3,
+                                  float w0, float w1, float w2, float w3,
+                                  float* dst, int64_t n) {
+    const float32x4_t vw0 = vdupq_n_f32(w0);
+    const float32x4_t vw1 = vdupq_n_f32(w1);
+    const float32x4_t vw2 = vdupq_n_f32(w2);
+    const float32x4_t vw3 = vdupq_n_f32(w3);
+    int64_t x = 0;
+    for (; x + 8 <= n; x += 8) {
+        float32x4_t a0 = vmulq_f32(vld1q_f32(r0 + x), vw0);
+        float32x4_t a1 = vmulq_f32(vld1q_f32(r0 + x + 4), vw0);
+        a0 = vfmaq_f32(a0, vld1q_f32(r1 + x), vw1);
+        a1 = vfmaq_f32(a1, vld1q_f32(r1 + x + 4), vw1);
+        a0 = vfmaq_f32(a0, vld1q_f32(r2 + x), vw2);
+        a1 = vfmaq_f32(a1, vld1q_f32(r2 + x + 4), vw2);
+        a0 = vfmaq_f32(a0, vld1q_f32(r3 + x), vw3);
+        a1 = vfmaq_f32(a1, vld1q_f32(r3 + x + 4), vw3);
+        vst1q_f32(dst + x, a0);
+        vst1q_f32(dst + x + 4, a1);
+    }
+    for (; x + 4 <= n; x += 4) {
+        float32x4_t a0 = vmulq_f32(vld1q_f32(r0 + x), vw0);
+        a0 = vfmaq_f32(a0, vld1q_f32(r1 + x), vw1);
+        a0 = vfmaq_f32(a0, vld1q_f32(r2 + x), vw2);
+        a0 = vfmaq_f32(a0, vld1q_f32(r3 + x), vw3);
+        vst1q_f32(dst + x, a0);
+    }
+    for (; x < n; ++x) {
+        dst[x] = r0[x] * w0 + r1[x] * w1 + r2[x] * w2 + r3[x] * w3;
+    }
+}
+#endif
+
+template <typename scalar_t, typename accscalar_t>
+inline void bicubic_vert_row(const accscalar_t* r0, const accscalar_t* r1,
+                             const accscalar_t* r2, const accscalar_t* r3,
+                             accscalar_t w0, accscalar_t w1,
+                             accscalar_t w2, accscalar_t w3,
+                             scalar_t* dst, int64_t n) {
+    if constexpr (std::is_same_v<scalar_t, float> &&
+                  std::is_same_v<accscalar_t, float>) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (bicubic_cpu_has_avx2_fma()) {
+            bicubic_vert_f32_avx2(r0, r1, r2, r3, w0, w1, w2, w3, dst, n);
+            return;
+        }
+#elif defined(__aarch64__)
+        bicubic_vert_f32_neon(r0, r1, r2, r3, w0, w1, w2, w3, dst, n);
+        return;
+#endif
+    }
+    for (int64_t x = 0; x < n; ++x) {
+        dst[x] = static_cast<scalar_t>(
+            r0[x] * w0 + r1[x] * w1 + r2[x] * w2 + r3[x] * w3);
+    }
+}
 
 Tensor upsample_bicubic2d_cpu(const Tensor& self, const std::vector<int64_t>& output_size,
                               bool align_corners, std::optional<double> scales_h, std::optional<double> scales_w) {
@@ -596,7 +702,17 @@ Tensor upsample_bicubic2d_cpu(const Tensor& self, const std::vector<int64_t>& ou
     const int64_t batchsize = in.size(0), channels = in.size(1);
     const int64_t input_height = in.size(2), input_width = in.size(3);
     const int64_t output_height = output_size[0], output_width = output_size[1];
-    if (in.numel() == 0) return result;
+    if (in.numel() == 0 || result.numel() == 0) return result;
+
+    if (input_height == output_height && input_width == output_width) {
+        const size_t nbytes = static_cast<size_t>(in.numel()) * elementSize(in.dtype());
+        const char* src = static_cast<const char*>(in.data_ptr());
+        char* dst = static_cast<char*>(result.data_ptr());
+        parallel_for(0, static_cast<int64_t>(nbytes), 131072, [&](int64_t b, int64_t e) {
+            std::memcpy(dst + b, src + b, static_cast<size_t>(e - b));
+        });
+        return result;
+    }
 
     UP_DISPATCH(in, {
         const scalar_t* idata = in.data_ptr<scalar_t>();
@@ -604,49 +720,159 @@ Tensor upsample_bicubic2d_cpu(const Tensor& self, const std::vector<int64_t>& ou
         const accscalar_t height_scale = area_pixel_compute_scale_f(input_height, output_height, align_corners, scales_h);
         const accscalar_t width_scale = area_pixel_compute_scale_f(input_width, output_width, align_corners, scales_w);
 
-        // Parallel over (n, c, output_y) rows.
-        parallel_for(0, batchsize * channels * output_height, 1, [&](int64_t begin, int64_t end) {
-            for (int64_t idx = begin; idx < end; ++idx) {
-                const int64_t output_y = idx % output_height;
-                const int64_t nc = idx / output_height;
-                const scalar_t* plane = idata + nc * input_height * input_width;
-                scalar_t* orow = odata + idx * output_width;
-
-                if (input_height == output_height && input_width == output_width) {
-                    const scalar_t* irow = plane + output_y * input_width;
-                    for (int64_t x = 0; x < output_width; ++x) orow[x] = irow[x];
-                    continue;
-                }
-
-                auto get_value_bounded = [&](int64_t y, int64_t x) -> scalar_t {
-                    const int64_t access_y = std::clamp(y, static_cast<int64_t>(0), input_height - 1);
-                    const int64_t access_x = std::clamp(x, static_cast<int64_t>(0), input_width - 1);
-                    return plane[access_y * input_width + access_x];
-                };
-
-                const accscalar_t real_y = area_pixel_compute_source_index_f(height_scale, output_y, align_corners, /*cubic=*/true);
-                const int64_t in_y = static_cast<int64_t>(std::floor(real_y));
-                const accscalar_t t_y = real_y - static_cast<accscalar_t>(in_y);
-
-                for (int64_t output_x = 0; output_x < output_width; ++output_x) {
-                    const accscalar_t real_x = area_pixel_compute_source_index_f(width_scale, output_x, align_corners, /*cubic=*/true);
-                    const int64_t in_x = static_cast<int64_t>(std::floor(real_x));
-                    const accscalar_t t_x = real_x - static_cast<accscalar_t>(in_x);
-
-                    accscalar_t coefficients[4];
-                    for (int k = 0; k < 4; ++k) {
-                        coefficients[k] = cubic_interp1d(
-                            get_value_bounded(in_y - 1 + k, in_x - 1),
-                            get_value_bounded(in_y - 1 + k, in_x + 0),
-                            get_value_bounded(in_y - 1 + k, in_x + 1),
-                            get_value_bounded(in_y - 1 + k, in_x + 2),
-                            t_x);
-                    }
-                    orow[output_x] = static_cast<scalar_t>(cubic_interp1d(
-                        coefficients[0], coefficients[1], coefficients[2], coefficients[3], t_y));
+        // Precompute horizontal and vertical 4-tap indices & cubic weights once.
+        std::vector<int64_t> x_idx(static_cast<size_t>(output_width) * 4);
+        std::vector<accscalar_t> x_w(static_cast<size_t>(output_width) * 4);
+        int64_t interior_x_begin = output_width;
+        int64_t interior_x_end = 0;
+        std::vector<int64_t> x_base(static_cast<size_t>(output_width));
+        for (int64_t ox = 0; ox < output_width; ++ox) {
+            const accscalar_t real_x = area_pixel_compute_source_index_f(width_scale, ox, align_corners, /*cubic=*/true);
+            const int64_t in_x = static_cast<int64_t>(std::floor(real_x));
+            const accscalar_t t_x = real_x - static_cast<accscalar_t>(in_x);
+            accscalar_t c[4];
+            get_cubic_upsample_coefficients<accscalar_t>(c, t_x);
+            const size_t o4 = static_cast<size_t>(ox) * 4;
+            x_idx[o4 + 0] = std::clamp<int64_t>(in_x - 1, 0, input_width - 1);
+            x_idx[o4 + 1] = std::clamp<int64_t>(in_x + 0, 0, input_width - 1);
+            x_idx[o4 + 2] = std::clamp<int64_t>(in_x + 1, 0, input_width - 1);
+            x_idx[o4 + 3] = std::clamp<int64_t>(in_x + 2, 0, input_width - 1);
+            x_w[o4 + 0] = c[0];
+            x_w[o4 + 1] = c[1];
+            x_w[o4 + 2] = c[2];
+            x_w[o4 + 3] = c[3];
+            x_base[static_cast<size_t>(ox)] = in_x - 1;
+            if (in_x >= 1 && in_x + 2 < input_width) {
+                if (ox < interior_x_begin) interior_x_begin = ox;
+                if (ox + 1 > interior_x_end) interior_x_end = ox + 1;
+            }
+        }
+        // Ensure interior range is contiguous without any out-of-bounds points.
+        bool interior_contiguous = interior_x_begin < interior_x_end;
+        if (interior_contiguous) {
+            for (int64_t ox = interior_x_begin; ox < interior_x_end; ++ox) {
+                const int64_t b = x_base[static_cast<size_t>(ox)];
+                if (b < 0 || b + 3 >= input_width) {
+                    interior_contiguous = false;
+                    break;
                 }
             }
-        });
+        }
+        if (!interior_contiguous) {
+            interior_x_begin = output_width;
+            interior_x_end = output_width;
+        }
+
+        std::vector<int64_t> y_idx(static_cast<size_t>(output_height) * 4);
+        std::vector<accscalar_t> y_w(static_cast<size_t>(output_height) * 4);
+        for (int64_t oy = 0; oy < output_height; ++oy) {
+            const accscalar_t real_y = area_pixel_compute_source_index_f(height_scale, oy, align_corners, /*cubic=*/true);
+            const int64_t in_y = static_cast<int64_t>(std::floor(real_y));
+            const accscalar_t t_y = real_y - static_cast<accscalar_t>(in_y);
+            accscalar_t c[4];
+            get_cubic_upsample_coefficients<accscalar_t>(c, t_y);
+            const size_t o4 = static_cast<size_t>(oy) * 4;
+            y_idx[o4 + 0] = std::clamp<int64_t>(in_y - 1, 0, input_height - 1);
+            y_idx[o4 + 1] = std::clamp<int64_t>(in_y + 0, 0, input_height - 1);
+            y_idx[o4 + 2] = std::clamp<int64_t>(in_y + 1, 0, input_height - 1);
+            y_idx[o4 + 3] = std::clamp<int64_t>(in_y + 2, 0, input_height - 1);
+            y_w[o4 + 0] = c[0];
+            y_w[o4 + 1] = c[1];
+            y_w[o4 + 2] = c[2];
+            y_w[o4 + 3] = c[3];
+        }
+
+        const int64_t* xi = x_idx.data();
+        const accscalar_t* xw = x_w.data();
+        const int64_t* xb = x_base.data();
+        const int64_t* yi = y_idx.data();
+        const accscalar_t* yw = y_w.data();
+
+        auto horiz_row = [&](const scalar_t* irow, accscalar_t* dst) {
+            for (int64_t ox = 0; ox < interior_x_begin; ++ox) {
+                const size_t o4 = static_cast<size_t>(ox) * 4;
+                dst[ox] =
+                    static_cast<accscalar_t>(irow[xi[o4 + 0]]) * xw[o4 + 0] +
+                    static_cast<accscalar_t>(irow[xi[o4 + 1]]) * xw[o4 + 1] +
+                    static_cast<accscalar_t>(irow[xi[o4 + 2]]) * xw[o4 + 2] +
+                    static_cast<accscalar_t>(irow[xi[o4 + 3]]) * xw[o4 + 3];
+            }
+            for (int64_t ox = interior_x_begin; ox < interior_x_end; ++ox) {
+                const scalar_t* p = irow + xb[ox];
+                const accscalar_t* w = xw + static_cast<size_t>(ox) * 4;
+                dst[ox] =
+                    static_cast<accscalar_t>(p[0]) * w[0] +
+                    static_cast<accscalar_t>(p[1]) * w[1] +
+                    static_cast<accscalar_t>(p[2]) * w[2] +
+                    static_cast<accscalar_t>(p[3]) * w[3];
+            }
+            for (int64_t ox = interior_x_end; ox < output_width; ++ox) {
+                const size_t o4 = static_cast<size_t>(ox) * 4;
+                dst[ox] =
+                    static_cast<accscalar_t>(irow[xi[o4 + 0]]) * xw[o4 + 0] +
+                    static_cast<accscalar_t>(irow[xi[o4 + 1]]) * xw[o4 + 1] +
+                    static_cast<accscalar_t>(irow[xi[o4 + 2]]) * xw[o4 + 2] +
+                    static_cast<accscalar_t>(irow[xi[o4 + 3]]) * xw[o4 + 3];
+            }
+        };
+
+        const int64_t total_planes = batchsize * channels;
+        const int64_t plane_tmp_elems = input_height * output_width;
+        const int64_t nthreads = std::max<int64_t>(1, get_num_threads());
+        // Separable 2-pass per plane avoids 4x redundant horizontal work when
+        // upsampling and keeps the intermediate buffer cache-resident.
+        if (total_planes >= nthreads && plane_tmp_elems <= 262144 &&
+            output_height * 2 >= input_height) {
+            const int64_t in_plane_stride = input_height * input_width;
+            const int64_t out_plane_stride = output_height * output_width;
+            parallel_for(0, total_planes, 1, [&](int64_t begin, int64_t end) {
+                std::vector<accscalar_t> tmp(static_cast<size_t>(plane_tmp_elems));
+                accscalar_t* tdata = tmp.data();
+                for (int64_t nc = begin; nc < end; ++nc) {
+                    const scalar_t* plane = idata + nc * in_plane_stride;
+                    scalar_t* oplane = odata + nc * out_plane_stride;
+                    for (int64_t iy = 0; iy < input_height; ++iy) {
+                        horiz_row(plane + iy * input_width, tdata + iy * output_width);
+                    }
+                    for (int64_t oy = 0; oy < output_height; ++oy) {
+                        const size_t o4 = static_cast<size_t>(oy) * 4;
+                        bicubic_vert_row<scalar_t, accscalar_t>(
+                            tdata + yi[o4 + 0] * output_width,
+                            tdata + yi[o4 + 1] * output_width,
+                            tdata + yi[o4 + 2] * output_width,
+                            tdata + yi[o4 + 3] * output_width,
+                            yw[o4 + 0], yw[o4 + 1], yw[o4 + 2], yw[o4 + 3],
+                            oplane + oy * output_width, output_width);
+                    }
+                }
+            });
+        } else {
+            // Parallel over (n, c, output_y) rows with precomputed tables and
+            // 4-row cache inside each chunk.
+            const int64_t in_plane_stride = input_height * input_width;
+            parallel_for(0, total_planes * output_height, 1, [&](int64_t begin, int64_t end) {
+                std::vector<accscalar_t> rbuf(static_cast<size_t>(output_width) * 4);
+                accscalar_t* r0 = rbuf.data();
+                accscalar_t* r1 = r0 + output_width;
+                accscalar_t* r2 = r1 + output_width;
+                accscalar_t* r3 = r2 + output_width;
+                for (int64_t idx = begin; idx < end; ++idx) {
+                    const int64_t oy = idx % output_height;
+                    const int64_t nc = idx / output_height;
+                    const scalar_t* plane = idata + nc * in_plane_stride;
+                    scalar_t* orow = odata + idx * output_width;
+                    const size_t o4 = static_cast<size_t>(oy) * 4;
+                    horiz_row(plane + yi[o4 + 0] * input_width, r0);
+                    horiz_row(plane + yi[o4 + 1] * input_width, r1);
+                    horiz_row(plane + yi[o4 + 2] * input_width, r2);
+                    horiz_row(plane + yi[o4 + 3] * input_width, r3);
+                    bicubic_vert_row<scalar_t, accscalar_t>(
+                        r0, r1, r2, r3,
+                        yw[o4 + 0], yw[o4 + 1], yw[o4 + 2], yw[o4 + 3],
+                        orow, output_width);
+                }
+            });
+        }
     });
     return result;
 }

@@ -170,12 +170,13 @@ public:
 
 #if defined(__GLIBC__)
 void tune_glibc_allocator() {
-    // Keep medium temporary tensor buffers (128 KiB .. 64 MiB) in the
+    // Keep medium-to-large temporary tensor buffers (128 KiB .. 128 MiB,
+    // including 64 MiB tensors like 4096x4096 f32 plus allocator header) in the
     // reusable process heap instead of cycling mmap/munmap and zero-page
     // faults on every step, while still trimming large contiguous free tails
     // and honoring explicit MALLOC_* environment overrides.
-    constexpr int kMmapThresholdBytes = 64 * 1024 * 1024;
-    constexpr int kTrimThresholdBytes = 64 * 1024 * 1024;
+    constexpr int kMmapThresholdBytes = 128 * 1024 * 1024;
+    constexpr int kTrimThresholdBytes = 128 * 1024 * 1024;
     if (std::getenv("MALLOC_MMAP_THRESHOLD_") == nullptr) {
         (void)mallopt(M_MMAP_THRESHOLD, kMmapThresholdBytes);
     }

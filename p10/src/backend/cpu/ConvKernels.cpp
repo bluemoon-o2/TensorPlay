@@ -1409,6 +1409,11 @@ bool conv2d_onednn_qint8(
     if (input.dtype() != DType::QInt8 || weight.dtype() != DType::QInt8) {
         return false;
     }
+    // oneDNN CPU int8 convolution does not support non-zero weight zero points
+    // and throws unimplemented if DNNL_ARG_WEIGHTS zero_points mask is set.
+    if (weight_zero_point != 0) {
+        return false;
+    }
     try {
         auto& eng = OneDNNContext::get_engine();
         auto& s = OneDNNContext::get_stream();
@@ -1455,7 +1460,6 @@ bool conv2d_onednn_qint8(
         attr.set_scales_mask(DNNL_ARG_WEIGHTS, 0);
         attr.set_scales_mask(DNNL_ARG_DST, 0);
         attr.set_zero_points_mask(DNNL_ARG_SRC, 0);
-        attr.set_zero_points_mask(DNNL_ARG_WEIGHTS, 0);
         attr.set_zero_points_mask(DNNL_ARG_DST, 0);
 
         struct CachedQConv {
@@ -1591,19 +1595,16 @@ bool conv2d_onednn_qint8(
         float sc_wei = static_cast<float>(weight_scale);
         float sc_dst = static_cast<float>(1.0 / out_scale);
         int32_t zp_src = static_cast<int32_t>(input_zero_point);
-        int32_t zp_wei = static_cast<int32_t>(weight_zero_point);
         int32_t zp_dst = static_cast<int32_t>(out_zero_point);
         memory sc_src_mem({{1}, memory::data_type::f32, {1}}, eng, &sc_src);
         memory sc_wei_mem({{1}, memory::data_type::f32, {1}}, eng, &sc_wei);
         memory sc_dst_mem({{1}, memory::data_type::f32, {1}}, eng, &sc_dst);
         memory zp_src_mem({{1}, memory::data_type::s32, {1}}, eng, &zp_src);
-        memory zp_wei_mem({{1}, memory::data_type::s32, {1}}, eng, &zp_wei);
         memory zp_dst_mem({{1}, memory::data_type::s32, {1}}, eng, &zp_dst);
         args.insert({DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC, sc_src_mem});
         args.insert({DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, sc_wei_mem});
         args.insert({DNNL_ARG_ATTR_SCALES | DNNL_ARG_DST, sc_dst_mem});
         args.insert({DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_SRC, zp_src_mem});
-        args.insert({DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS, zp_wei_mem});
         args.insert({DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_DST, zp_dst_mem});
 
         if (entry.has_scratchpad) {
