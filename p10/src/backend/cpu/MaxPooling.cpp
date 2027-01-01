@@ -110,31 +110,71 @@ void max_pool1d_kernel(
     using acc_t = typename max_pool_accum<scalar_t>::type;
     const acc_t fill = -std::numeric_limits<acc_t>::infinity();
     const int64_t total_planes = nb * nc;
+    const bool interior_only =
+        (pj == 0) && (ow > 0) && ((ow - 1) * sj + (kw - 1) * dj < iw);
 
-    tensorplay::parallel::parallel_for(0, total_planes, 1,
-        [&](int64_t begin, int64_t end) {
+    auto run_range = [&](int64_t begin, int64_t end) {
+        if (interior_only && kw == 2 && dj == 1) {
             for (int64_t plane = begin; plane < end; ++plane) {
                 scalar_t* op = output + plane * ow;
                 const scalar_t* ip = input + plane * iw;
-                std::fill_n(op, ow, static_cast<scalar_t>(fill));
+                int64_t ij = 0;
+                for (int64_t oj = 0; oj < ow; ++oj, ij += sj) {
+                    const acc_t a = static_cast<acc_t>(ip[ij]);
+                    const acc_t b = static_cast<acc_t>(ip[ij + 1]);
+                    const acc_t best =
+                        (std::isnan(b) || a < b) ? b : a;
+                    op[oj] = static_cast<scalar_t>(best);
+                }
+            }
+            return;
+        }
+        if (interior_only) {
+            for (int64_t plane = begin; plane < end; ++plane) {
+                scalar_t* op = output + plane * ow;
+                const scalar_t* ip = input + plane * iw;
+                int64_t base = 0;
+                for (int64_t oj = 0; oj < ow; ++oj, base += sj) {
+                    acc_t best = static_cast<acc_t>(ip[base]);
+                    for (int64_t kj = 1; kj < kw; ++kj) {
+                        const acc_t v = static_cast<acc_t>(ip[base + kj * dj]);
+                        if (std::isnan(v) || best < v) best = v;
+                    }
+                    op[oj] = static_cast<scalar_t>(best);
+                }
+            }
+            return;
+        }
+        for (int64_t plane = begin; plane < end; ++plane) {
+            scalar_t* op = output + plane * ow;
+            const scalar_t* ip = input + plane * iw;
+            std::fill_n(op, ow, static_cast<scalar_t>(fill));
 
-                // position updates only the output interval it can reach.
-                for (int64_t kj = 0; kj < kw; ++kj) {
-                    int64_t oj = std::max<int64_t>(0, (pj - kj * dj + sj - 1) / sj);
-                    int64_t oe = ow;
-                    const int64_t last = (ow - 1) * sj + kj * dj - pj;
-                    if (last >= iw) oe -= (last - (iw - 1) + sj - 1) / sj;
-                    int64_t ij = oj * sj + kj * dj - pj;
-                    for (; oj < oe; ++oj, ij += sj) {
-                        const acc_t value = static_cast<acc_t>(ip[ij]);
-                        const acc_t current = static_cast<acc_t>(op[oj]);
-                        if (std::isnan(value) || current < value) {
-                            op[oj] = static_cast<scalar_t>(value);
-                        }
+            // position updates only the output interval it can reach.
+            for (int64_t kj = 0; kj < kw; ++kj) {
+                int64_t oj = std::max<int64_t>(0, (pj - kj * dj + sj - 1) / sj);
+                int64_t oe = ow;
+                const int64_t last = (ow - 1) * sj + kj * dj - pj;
+                if (last >= iw) oe -= (last - (iw - 1) + sj - 1) / sj;
+                int64_t ij = oj * sj + kj * dj - pj;
+                for (; oj < oe; ++oj, ij += sj) {
+                    const acc_t value = static_cast<acc_t>(ip[ij]);
+                    const acc_t current = static_cast<acc_t>(op[oj]);
+                    if (std::isnan(value) || current < value) {
+                        op[oj] = static_cast<scalar_t>(value);
                     }
                 }
             }
-        });
+        }
+    };
+
+    const int64_t work_per_plane = std::max<int64_t>(ow * kw, 1);
+    if (total_planes * work_per_plane <= 65536) {
+        run_range(0, total_planes);
+        return;
+    }
+    const int64_t plane_grain = std::max<int64_t>(1, 32768 / work_per_plane);
+    tensorplay::parallel::parallel_for(0, total_planes, plane_grain, run_range);
 }
 
 Tensor max_pool1d_impl(const Tensor& self,

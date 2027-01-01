@@ -341,6 +341,87 @@ Tensor clamp_write(const Tensor& self, const std::optional<Scalar>& min,
         }
         return result;
     }
+#elif defined(__aarch64__)
+    if (self.dtype() == DType::Float32 || self.dtype() == DType::Float64) {
+        const double lo_d = min.has_value()
+            ? min->toDouble() : -std::numeric_limits<double>::infinity();
+        const double hi_d = max.has_value()
+            ? max->toDouble() : std::numeric_limits<double>::infinity();
+        if (!std::isnan(lo_d) && !std::isnan(hi_d)) {
+            if (self.dtype() == DType::Float32) {
+                const float* src = self_contig.data_ptr<float>();
+                float* dst = result.data_ptr<float>();
+                const float lo_f = static_cast<float>(lo_d);
+                const float hi_f = static_cast<float>(hi_d);
+                const float32x4_t vlo = vdupq_n_f32(lo_f);
+                const float32x4_t vhi = vdupq_n_f32(hi_f);
+                parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+                    const float* s = src + begin;
+                    float* d = dst + begin;
+                    const int64_t len = end - begin;
+                    int64_t i = 0;
+                    for (; i + 16 <= len; i += 16) {
+                        const float32x4_t x0 = vld1q_f32(s + i);
+                        const float32x4_t x1 = vld1q_f32(s + i + 4);
+                        const float32x4_t x2 = vld1q_f32(s + i + 8);
+                        const float32x4_t x3 = vld1q_f32(s + i + 12);
+                        const float32x4_t y0 = vminq_f32(vmaxq_f32(x0, vlo), vhi);
+                        const float32x4_t y1 = vminq_f32(vmaxq_f32(x1, vlo), vhi);
+                        const float32x4_t y2 = vminq_f32(vmaxq_f32(x2, vlo), vhi);
+                        const float32x4_t y3 = vminq_f32(vmaxq_f32(x3, vlo), vhi);
+                        vst1q_f32(d + i, y0);
+                        vst1q_f32(d + i + 4, y1);
+                        vst1q_f32(d + i + 8, y2);
+                        vst1q_f32(d + i + 12, y3);
+                    }
+                    for (; i + 4 <= len; i += 4) {
+                        vst1q_f32(d + i, vminq_f32(vmaxq_f32(vld1q_f32(s + i), vlo), vhi));
+                    }
+                    for (; i < len; ++i) {
+                        float v = s[i];
+                        if (v < lo_f) v = lo_f;
+                        if (v > hi_f) v = hi_f;
+                        d[i] = v;
+                    }
+                });
+            } else {
+                const double* src = self_contig.data_ptr<double>();
+                double* dst = result.data_ptr<double>();
+                const float64x2_t vlo = vdupq_n_f64(lo_d);
+                const float64x2_t vhi = vdupq_n_f64(hi_d);
+                parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+                    const double* s = src + begin;
+                    double* d = dst + begin;
+                    const int64_t len = end - begin;
+                    int64_t i = 0;
+                    for (; i + 8 <= len; i += 8) {
+                        const float64x2_t x0 = vld1q_f64(s + i);
+                        const float64x2_t x1 = vld1q_f64(s + i + 2);
+                        const float64x2_t x2 = vld1q_f64(s + i + 4);
+                        const float64x2_t x3 = vld1q_f64(s + i + 6);
+                        const float64x2_t y0 = vminq_f64(vmaxq_f64(x0, vlo), vhi);
+                        const float64x2_t y1 = vminq_f64(vmaxq_f64(x1, vlo), vhi);
+                        const float64x2_t y2 = vminq_f64(vmaxq_f64(x2, vlo), vhi);
+                        const float64x2_t y3 = vminq_f64(vmaxq_f64(x3, vlo), vhi);
+                        vst1q_f64(d + i, y0);
+                        vst1q_f64(d + i + 2, y1);
+                        vst1q_f64(d + i + 4, y2);
+                        vst1q_f64(d + i + 6, y3);
+                    }
+                    for (; i + 2 <= len; i += 2) {
+                        vst1q_f64(d + i, vminq_f64(vmaxq_f64(vld1q_f64(s + i), vlo), vhi));
+                    }
+                    for (; i < len; ++i) {
+                        double v = s[i];
+                        if (v < lo_d) v = lo_d;
+                        if (v > hi_d) v = hi_d;
+                        d[i] = v;
+                    }
+                });
+            }
+            return result;
+        }
+    }
 #endif
 
     // A reduced storage chooses between three values that all live in its own
@@ -1066,18 +1147,51 @@ inline bool pointwise_cpu_has_avx512dq() {
 }
 
 __attribute__((target("avx512f,fma")))
-void lerp_f32_avx512(const float* self, const float* end, float* result,
-                     int64_t n, float weight) {
-    const __m512 w = _mm512_set1_ps(weight);
-    const __m512 coeff = std::abs(weight) < 0.5f
-        ? w : _mm512_sub_ps(w, _mm512_set1_ps(1.0f));
+void lerp_f32_avx512(const float* __restrict self, const float* __restrict end,
+                     float* __restrict result, int64_t n, float weight) {
+    const bool small = std::abs(weight) < 0.5f;
+    const __m512 coeff = _mm512_set1_ps(small ? weight : (weight - 1.0f));
     int64_t i = 0;
-    for (; i + 16 <= n; i += 16) {
-        const __m512 s = _mm512_loadu_ps(self + i);
-        const __m512 e = _mm512_loadu_ps(end + i);
-        const __m512 b = std::abs(weight) < 0.5f ? s : e;
-        _mm512_storeu_ps(result + i,
-                         _mm512_fmadd_ps(coeff, _mm512_sub_ps(e, s), b));
+    if (small) {
+        for (; i + 64 <= n; i += 64) {
+            const __m512 s0 = _mm512_loadu_ps(self + i);
+            const __m512 e0 = _mm512_loadu_ps(end + i);
+            const __m512 s1 = _mm512_loadu_ps(self + i + 16);
+            const __m512 e1 = _mm512_loadu_ps(end + i + 16);
+            const __m512 s2 = _mm512_loadu_ps(self + i + 32);
+            const __m512 e2 = _mm512_loadu_ps(end + i + 32);
+            const __m512 s3 = _mm512_loadu_ps(self + i + 48);
+            const __m512 e3 = _mm512_loadu_ps(end + i + 48);
+            _mm512_storeu_ps(result + i,      _mm512_fmadd_ps(coeff, _mm512_sub_ps(e0, s0), s0));
+            _mm512_storeu_ps(result + i + 16, _mm512_fmadd_ps(coeff, _mm512_sub_ps(e1, s1), s1));
+            _mm512_storeu_ps(result + i + 32, _mm512_fmadd_ps(coeff, _mm512_sub_ps(e2, s2), s2));
+            _mm512_storeu_ps(result + i + 48, _mm512_fmadd_ps(coeff, _mm512_sub_ps(e3, s3), s3));
+        }
+        for (; i + 16 <= n; i += 16) {
+            const __m512 s = _mm512_loadu_ps(self + i);
+            const __m512 e = _mm512_loadu_ps(end + i);
+            _mm512_storeu_ps(result + i, _mm512_fmadd_ps(coeff, _mm512_sub_ps(e, s), s));
+        }
+    } else {
+        for (; i + 64 <= n; i += 64) {
+            const __m512 s0 = _mm512_loadu_ps(self + i);
+            const __m512 e0 = _mm512_loadu_ps(end + i);
+            const __m512 s1 = _mm512_loadu_ps(self + i + 16);
+            const __m512 e1 = _mm512_loadu_ps(end + i + 16);
+            const __m512 s2 = _mm512_loadu_ps(self + i + 32);
+            const __m512 e2 = _mm512_loadu_ps(end + i + 32);
+            const __m512 s3 = _mm512_loadu_ps(self + i + 48);
+            const __m512 e3 = _mm512_loadu_ps(end + i + 48);
+            _mm512_storeu_ps(result + i,      _mm512_fmadd_ps(coeff, _mm512_sub_ps(e0, s0), e0));
+            _mm512_storeu_ps(result + i + 16, _mm512_fmadd_ps(coeff, _mm512_sub_ps(e1, s1), e1));
+            _mm512_storeu_ps(result + i + 32, _mm512_fmadd_ps(coeff, _mm512_sub_ps(e2, s2), e2));
+            _mm512_storeu_ps(result + i + 48, _mm512_fmadd_ps(coeff, _mm512_sub_ps(e3, s3), e3));
+        }
+        for (; i + 16 <= n; i += 16) {
+            const __m512 s = _mm512_loadu_ps(self + i);
+            const __m512 e = _mm512_loadu_ps(end + i);
+            _mm512_storeu_ps(result + i, _mm512_fmadd_ps(coeff, _mm512_sub_ps(e, s), e));
+        }
     }
     for (; i < n; ++i) {
         result[i] = lerp_scalar_value(self[i], end[i], weight);
@@ -1085,18 +1199,51 @@ void lerp_f32_avx512(const float* self, const float* end, float* result,
 }
 
 __attribute__((target("avx512f,fma")))
-void lerp_f64_avx512(const double* self, const double* end, double* result,
-                     int64_t n, double weight) {
-    const __m512d w = _mm512_set1_pd(weight);
-    const __m512d coeff = std::abs(weight) < 0.5
-        ? w : _mm512_sub_pd(w, _mm512_set1_pd(1.0));
+void lerp_f64_avx512(const double* __restrict self, const double* __restrict end,
+                     double* __restrict result, int64_t n, double weight) {
+    const bool small = std::abs(weight) < 0.5;
+    const __m512d coeff = _mm512_set1_pd(small ? weight : (weight - 1.0));
     int64_t i = 0;
-    for (; i + 8 <= n; i += 8) {
-        const __m512d s = _mm512_loadu_pd(self + i);
-        const __m512d e = _mm512_loadu_pd(end + i);
-        const __m512d b = std::abs(weight) < 0.5 ? s : e;
-        _mm512_storeu_pd(result + i,
-                         _mm512_fmadd_pd(coeff, _mm512_sub_pd(e, s), b));
+    if (small) {
+        for (; i + 32 <= n; i += 32) {
+            const __m512d s0 = _mm512_loadu_pd(self + i);
+            const __m512d e0 = _mm512_loadu_pd(end + i);
+            const __m512d s1 = _mm512_loadu_pd(self + i + 8);
+            const __m512d e1 = _mm512_loadu_pd(end + i + 8);
+            const __m512d s2 = _mm512_loadu_pd(self + i + 16);
+            const __m512d e2 = _mm512_loadu_pd(end + i + 16);
+            const __m512d s3 = _mm512_loadu_pd(self + i + 24);
+            const __m512d e3 = _mm512_loadu_pd(end + i + 24);
+            _mm512_storeu_pd(result + i,      _mm512_fmadd_pd(coeff, _mm512_sub_pd(e0, s0), s0));
+            _mm512_storeu_pd(result + i + 8,  _mm512_fmadd_pd(coeff, _mm512_sub_pd(e1, s1), s1));
+            _mm512_storeu_pd(result + i + 16, _mm512_fmadd_pd(coeff, _mm512_sub_pd(e2, s2), s2));
+            _mm512_storeu_pd(result + i + 24, _mm512_fmadd_pd(coeff, _mm512_sub_pd(e3, s3), s3));
+        }
+        for (; i + 8 <= n; i += 8) {
+            const __m512d s = _mm512_loadu_pd(self + i);
+            const __m512d e = _mm512_loadu_pd(end + i);
+            _mm512_storeu_pd(result + i, _mm512_fmadd_pd(coeff, _mm512_sub_pd(e, s), s));
+        }
+    } else {
+        for (; i + 32 <= n; i += 32) {
+            const __m512d s0 = _mm512_loadu_pd(self + i);
+            const __m512d e0 = _mm512_loadu_pd(end + i);
+            const __m512d s1 = _mm512_loadu_pd(self + i + 8);
+            const __m512d e1 = _mm512_loadu_pd(end + i + 8);
+            const __m512d s2 = _mm512_loadu_pd(self + i + 16);
+            const __m512d e2 = _mm512_loadu_pd(end + i + 16);
+            const __m512d s3 = _mm512_loadu_pd(self + i + 24);
+            const __m512d e3 = _mm512_loadu_pd(end + i + 24);
+            _mm512_storeu_pd(result + i,      _mm512_fmadd_pd(coeff, _mm512_sub_pd(e0, s0), e0));
+            _mm512_storeu_pd(result + i + 8,  _mm512_fmadd_pd(coeff, _mm512_sub_pd(e1, s1), e1));
+            _mm512_storeu_pd(result + i + 16, _mm512_fmadd_pd(coeff, _mm512_sub_pd(e2, s2), e2));
+            _mm512_storeu_pd(result + i + 24, _mm512_fmadd_pd(coeff, _mm512_sub_pd(e3, s3), e3));
+        }
+        for (; i + 8 <= n; i += 8) {
+            const __m512d s = _mm512_loadu_pd(self + i);
+            const __m512d e = _mm512_loadu_pd(end + i);
+            _mm512_storeu_pd(result + i, _mm512_fmadd_pd(coeff, _mm512_sub_pd(e, s), e));
+        }
     }
     for (; i < n; ++i) {
         result[i] = lerp_scalar_value(self[i], end[i], weight);
@@ -1135,18 +1282,51 @@ void lerp_bf16_avx512(const uint16_t* self, const uint16_t* end,
 #endif  // !defined(TP_NO_AVX512BF16_ASM)
 
 __attribute__((target("avx2,fma")))
-void lerp_f32_avx2(const float* self, const float* end, float* result,
-                   int64_t n, float weight) {
-    const __m256 w = _mm256_set1_ps(weight);
-    const __m256 coeff = std::abs(weight) < 0.5f
-        ? w : _mm256_sub_ps(w, _mm256_set1_ps(1.0f));
+void lerp_f32_avx2(const float* __restrict self, const float* __restrict end,
+                   float* __restrict result, int64_t n, float weight) {
+    const bool small = std::abs(weight) < 0.5f;
+    const __m256 coeff = _mm256_set1_ps(small ? weight : (weight - 1.0f));
     int64_t i = 0;
-    for (; i + 8 <= n; i += 8) {
-        const __m256 s = _mm256_loadu_ps(self + i);
-        const __m256 e = _mm256_loadu_ps(end + i);
-        const __m256 b = std::abs(weight) < 0.5f ? s : e;
-        _mm256_storeu_ps(result + i,
-                         _mm256_fmadd_ps(coeff, _mm256_sub_ps(e, s), b));
+    if (small) {
+        for (; i + 32 <= n; i += 32) {
+            const __m256 s0 = _mm256_loadu_ps(self + i);
+            const __m256 e0 = _mm256_loadu_ps(end + i);
+            const __m256 s1 = _mm256_loadu_ps(self + i + 8);
+            const __m256 e1 = _mm256_loadu_ps(end + i + 8);
+            const __m256 s2 = _mm256_loadu_ps(self + i + 16);
+            const __m256 e2 = _mm256_loadu_ps(end + i + 16);
+            const __m256 s3 = _mm256_loadu_ps(self + i + 24);
+            const __m256 e3 = _mm256_loadu_ps(end + i + 24);
+            _mm256_storeu_ps(result + i,      _mm256_fmadd_ps(coeff, _mm256_sub_ps(e0, s0), s0));
+            _mm256_storeu_ps(result + i + 8,  _mm256_fmadd_ps(coeff, _mm256_sub_ps(e1, s1), s1));
+            _mm256_storeu_ps(result + i + 16, _mm256_fmadd_ps(coeff, _mm256_sub_ps(e2, s2), s2));
+            _mm256_storeu_ps(result + i + 24, _mm256_fmadd_ps(coeff, _mm256_sub_ps(e3, s3), s3));
+        }
+        for (; i + 8 <= n; i += 8) {
+            const __m256 s = _mm256_loadu_ps(self + i);
+            const __m256 e = _mm256_loadu_ps(end + i);
+            _mm256_storeu_ps(result + i, _mm256_fmadd_ps(coeff, _mm256_sub_ps(e, s), s));
+        }
+    } else {
+        for (; i + 32 <= n; i += 32) {
+            const __m256 s0 = _mm256_loadu_ps(self + i);
+            const __m256 e0 = _mm256_loadu_ps(end + i);
+            const __m256 s1 = _mm256_loadu_ps(self + i + 8);
+            const __m256 e1 = _mm256_loadu_ps(end + i + 8);
+            const __m256 s2 = _mm256_loadu_ps(self + i + 16);
+            const __m256 e2 = _mm256_loadu_ps(end + i + 16);
+            const __m256 s3 = _mm256_loadu_ps(self + i + 24);
+            const __m256 e3 = _mm256_loadu_ps(end + i + 24);
+            _mm256_storeu_ps(result + i,      _mm256_fmadd_ps(coeff, _mm256_sub_ps(e0, s0), e0));
+            _mm256_storeu_ps(result + i + 8,  _mm256_fmadd_ps(coeff, _mm256_sub_ps(e1, s1), e1));
+            _mm256_storeu_ps(result + i + 16, _mm256_fmadd_ps(coeff, _mm256_sub_ps(e2, s2), e2));
+            _mm256_storeu_ps(result + i + 24, _mm256_fmadd_ps(coeff, _mm256_sub_ps(e3, s3), e3));
+        }
+        for (; i + 8 <= n; i += 8) {
+            const __m256 s = _mm256_loadu_ps(self + i);
+            const __m256 e = _mm256_loadu_ps(end + i);
+            _mm256_storeu_ps(result + i, _mm256_fmadd_ps(coeff, _mm256_sub_ps(e, s), e));
+        }
     }
     for (; i < n; ++i) {
         result[i] = lerp_scalar_value(self[i], end[i], weight);
@@ -1154,18 +1334,51 @@ void lerp_f32_avx2(const float* self, const float* end, float* result,
 }
 
 __attribute__((target("avx2,fma")))
-void lerp_f64_avx2(const double* self, const double* end, double* result,
-                   int64_t n, double weight) {
-    const __m256d w = _mm256_set1_pd(weight);
-    const __m256d coeff = std::abs(weight) < 0.5
-        ? w : _mm256_sub_pd(w, _mm256_set1_pd(1.0));
+void lerp_f64_avx2(const double* __restrict self, const double* __restrict end,
+                   double* __restrict result, int64_t n, double weight) {
+    const bool small = std::abs(weight) < 0.5;
+    const __m256d coeff = _mm256_set1_pd(small ? weight : (weight - 1.0));
     int64_t i = 0;
-    for (; i + 4 <= n; i += 4) {
-        const __m256d s = _mm256_loadu_pd(self + i);
-        const __m256d e = _mm256_loadu_pd(end + i);
-        const __m256d b = std::abs(weight) < 0.5 ? s : e;
-        _mm256_storeu_pd(result + i,
-                         _mm256_fmadd_pd(coeff, _mm256_sub_pd(e, s), b));
+    if (small) {
+        for (; i + 16 <= n; i += 16) {
+            const __m256d s0 = _mm256_loadu_pd(self + i);
+            const __m256d e0 = _mm256_loadu_pd(end + i);
+            const __m256d s1 = _mm256_loadu_pd(self + i + 4);
+            const __m256d e1 = _mm256_loadu_pd(end + i + 4);
+            const __m256d s2 = _mm256_loadu_pd(self + i + 8);
+            const __m256d e2 = _mm256_loadu_pd(end + i + 8);
+            const __m256d s3 = _mm256_loadu_pd(self + i + 12);
+            const __m256d e3 = _mm256_loadu_pd(end + i + 12);
+            _mm256_storeu_pd(result + i,      _mm256_fmadd_pd(coeff, _mm256_sub_pd(e0, s0), s0));
+            _mm256_storeu_pd(result + i + 4,  _mm256_fmadd_pd(coeff, _mm256_sub_pd(e1, s1), s1));
+            _mm256_storeu_pd(result + i + 8,  _mm256_fmadd_pd(coeff, _mm256_sub_pd(e2, s2), s2));
+            _mm256_storeu_pd(result + i + 12, _mm256_fmadd_pd(coeff, _mm256_sub_pd(e3, s3), s3));
+        }
+        for (; i + 4 <= n; i += 4) {
+            const __m256d s = _mm256_loadu_pd(self + i);
+            const __m256d e = _mm256_loadu_pd(end + i);
+            _mm256_storeu_pd(result + i, _mm256_fmadd_pd(coeff, _mm256_sub_pd(e, s), s));
+        }
+    } else {
+        for (; i + 16 <= n; i += 16) {
+            const __m256d s0 = _mm256_loadu_pd(self + i);
+            const __m256d e0 = _mm256_loadu_pd(end + i);
+            const __m256d s1 = _mm256_loadu_pd(self + i + 4);
+            const __m256d e1 = _mm256_loadu_pd(end + i + 4);
+            const __m256d s2 = _mm256_loadu_pd(self + i + 8);
+            const __m256d e2 = _mm256_loadu_pd(end + i + 8);
+            const __m256d s3 = _mm256_loadu_pd(self + i + 12);
+            const __m256d e3 = _mm256_loadu_pd(end + i + 12);
+            _mm256_storeu_pd(result + i,      _mm256_fmadd_pd(coeff, _mm256_sub_pd(e0, s0), e0));
+            _mm256_storeu_pd(result + i + 4,  _mm256_fmadd_pd(coeff, _mm256_sub_pd(e1, s1), e1));
+            _mm256_storeu_pd(result + i + 8,  _mm256_fmadd_pd(coeff, _mm256_sub_pd(e2, s2), e2));
+            _mm256_storeu_pd(result + i + 12, _mm256_fmadd_pd(coeff, _mm256_sub_pd(e3, s3), e3));
+        }
+        for (; i + 4 <= n; i += 4) {
+            const __m256d s = _mm256_loadu_pd(self + i);
+            const __m256d e = _mm256_loadu_pd(end + i);
+            _mm256_storeu_pd(result + i, _mm256_fmadd_pd(coeff, _mm256_sub_pd(e, s), e));
+        }
     }
     for (; i < n; ++i) {
         result[i] = lerp_scalar_value(self[i], end[i], weight);

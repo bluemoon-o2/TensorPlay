@@ -159,44 +159,6 @@ void zero_fill(void* data, size_t nbytes) {
 }  // namespace
 
 Tensor zeros_kernel(const std::vector<int64_t>& size, DType dtype, Device device, bool pin_memory) {
-#if defined(__linux__) && !defined(__ANDROID__)
-    // Large anonymous allocations via calloc() come from OS zero-filled
-    // pages (mmap), avoiding eager page faults and memset bandwidth when the
-    // caller only touches a sparse subset of elements (e.g. diag_embed/eye).
-    if (!pin_memory) {
-        int64_t numel = 1;
-        bool valid = true;
-        for (int64_t s : size) {
-            if (s < 0) { valid = false; break; }
-            if (s > 0 && numel > std::numeric_limits<int64_t>::max() / s) {
-                valid = false;
-                break;
-            }
-            numel *= s;
-        }
-        const size_t itemsize = elementSize(dtype);
-        if (valid && numel > 0 && itemsize > 0 &&
-            static_cast<uint64_t>(numel) <=
-                std::numeric_limits<size_t>::max() / itemsize) {
-            const size_t nbytes = static_cast<size_t>(numel) * itemsize;
-            if (nbytes >= static_cast<size_t>(4) * 1024 * 1024 &&
-                static_cast<size_t>(subByteStorageSize(size, dtype)) == nbytes) {
-                void* p = std::calloc(1, nbytes);
-                if (p != nullptr) {
-                    if ((reinterpret_cast<uintptr_t>(p) & 63u) == 0u) {
-                        DataPtr dp(
-                            p, [](void* ptr) { std::free(ptr); },
-                            Device(DeviceType::CPU));
-                        Storage storage(std::move(dp), nbytes,
-                                        getCPUAllocator(), true);
-                        return Tensor(storage, size, dtype);
-                    }
-                    std::free(p);
-                }
-            }
-        }
-    }
-#endif
     Tensor t = allocate_cpu_tensor(size, dtype, pin_memory);
     size_t nbytes = t.numel() * t.itemsize();
     if (t.data_ptr()) {

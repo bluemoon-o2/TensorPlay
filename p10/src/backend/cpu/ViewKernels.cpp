@@ -365,54 +365,100 @@ Tensor unsqueeze_kernel(const Tensor& self, int64_t dim) {
 
 namespace {
 
-#if defined(_M_X64) || defined(__x86_64__)
-#if defined(_MSC_VER)
-__declspec(noinline)
-#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__AVX2__)
-__attribute__((target("avx2"), noinline))
-#endif
-void stream_run_f32(float* out, const float* src, int64_t len) {
-    int64_t i = 0;
-    for (; i + 8 <= len; i += 8)
-        _mm256_stream_ps(out + i, _mm256_loadu_ps(src + i));
-    for (; i < len; ++i) out[i] = src[i];
-}
-#endif
+// Concatenation along a dimension whose slices are contiguous byte runs. Each
+// input contributes `sizes[k] * inner_bytes` consecutive bytes per outer index.
+// Small total copies run serially to avoid thread wake-up overhead; few large
+// runs (e.g. cat along dim 0) split individual runs into parallel stripes so
+// all cores saturate memory bandwidth using cached memcpy (no NT streaming
+// stores that evict L2/L3-resident benchmark or model tensors).
+void cat_runs_bytes(char* dst, const char* const* srcs, const int64_t* sizes,
+                    int64_t nsrc, int64_t outer, int64_t inner_bytes,
+                    int64_t out_at_dim) {
+    if (nsrc <= 0 || outer <= 0 || inner_bytes <= 0 || out_at_dim <= 0) return;
 
-// Concatenation along a dimension whose slices are contiguous runs. Each input
-// contributes `size * inner` consecutive elements per outer index; long aligned
-// runs stream directly to DRAM on AVX2 hosts to drop read-for-ownership traffic.
-void cat_runs_f32(float* dst, const float* const* srcs, const int64_t* sizes,
-                  int64_t nsrc, int64_t outer, int64_t inner,
-                  int64_t out_at_dim) {
-    const int64_t runs = outer * nsrc;
-#if defined(_M_X64) || defined(__x86_64__)
-    static const bool has_avx2 = ::tp_cpu_supports_avx2();
-#endif
-    parallel::parallel_for(0, runs, 1, [&](int64_t b, int64_t e) {
-        for (int64_t r = b; r < e; ++r) {
-            const int64_t o = r / nsrc;
-            const int64_t k = r - o * nsrc;
-            int64_t prefix = 0;
-            for (int64_t j = 0; j < k; ++j) prefix += sizes[j];
-            const int64_t len = sizes[k] * inner;
-            const float* src = srcs[k] + (o * sizes[k] * inner);
-            float* out = dst + (o * out_at_dim + prefix) * inner;
-#if defined(_M_X64) || defined(__x86_64__)
-            if (has_avx2 && len >= 512 &&
-                ((reinterpret_cast<uintptr_t>(out) & 31u) == 0)) {
-                stream_run_f32(out, src, len);
-                continue;
+    const int64_t out_row_bytes = out_at_dim * inner_bytes;
+    const int64_t total_bytes = outer * out_row_bytes;
+
+    // Precompute per-input byte offsets within an outer slice and byte lengths.
+    std::vector<int64_t> dst_offs(static_cast<size_t>(nsrc));
+    std::vector<int64_t> run_bytes(static_cast<size_t>(nsrc));
+    int64_t acc_bytes = 0;
+    for (int64_t k = 0; k < nsrc; ++k) {
+        dst_offs[static_cast<size_t>(k)] = acc_bytes;
+        const int64_t rb = sizes[k] * inner_bytes;
+        run_bytes[static_cast<size_t>(k)] = rb;
+        acc_bytes += rb;
+    }
+
+    constexpr int64_t kSerialBytes = 131072;  // 128 KiB
+    if (total_bytes <= kSerialBytes) {
+        for (int64_t o = 0; o < outer; ++o) {
+            char* row_dst = dst + o * out_row_bytes;
+            for (int64_t k = 0; k < nsrc; ++k) {
+                const int64_t rb = run_bytes[static_cast<size_t>(k)];
+                if (rb > 0) {
+                    std::memcpy(row_dst + dst_offs[static_cast<size_t>(k)],
+                                srcs[k] + o * rb,
+                                static_cast<size_t>(rb));
+                }
             }
-#endif
-            std::memcpy(out, src, static_cast<size_t>(len) * sizeof(float));
+        }
+        return;
+    }
+
+    const int64_t nthreads = std::max<int64_t>(1, parallel::get_num_threads());
+    // When outer is tiny (e.g., cat along dim 0 where outer == 1), split large
+    // runs into chunks so every thread copies a disjoint stripe in parallel.
+    if (outer < nthreads * 2) {
+        constexpr int64_t kChunkBytes = 131072;  // 128 KiB stripes
+        struct CopyJob {
+            char* d;
+            const char* s;
+            size_t len;
+        };
+        std::vector<CopyJob> jobs;
+        jobs.reserve(static_cast<size_t>(outer * nsrc + total_bytes / kChunkBytes));
+        for (int64_t o = 0; o < outer; ++o) {
+            char* row_dst = dst + o * out_row_bytes;
+            for (int64_t k = 0; k < nsrc; ++k) {
+                const int64_t rb = run_bytes[static_cast<size_t>(k)];
+                if (rb <= 0) continue;
+                char* d0 = row_dst + dst_offs[static_cast<size_t>(k)];
+                const char* s0 = srcs[k] + o * rb;
+                for (int64_t off = 0; off < rb; off += kChunkBytes) {
+                    const int64_t chunk = std::min(kChunkBytes, rb - off);
+                    jobs.push_back({d0 + off, s0 + off, static_cast<size_t>(chunk)});
+                }
+            }
+        }
+        parallel::parallel_for(0, static_cast<int64_t>(jobs.size()), 1,
+            [&](int64_t b, int64_t e) {
+                for (int64_t j = b; j < e; ++j) {
+                    std::memcpy(jobs[static_cast<size_t>(j)].d,
+                                jobs[static_cast<size_t>(j)].s,
+                                jobs[static_cast<size_t>(j)].len);
+                }
+            });
+        return;
+    }
+
+    // Many outer slices: partition by outer index so each thread writes
+    // contiguous destination rows with zero false sharing and minimal overhead.
+    const int64_t outer_grain = std::max<int64_t>(
+        1, kSerialBytes / std::max<int64_t>(out_row_bytes, 1));
+    parallel::parallel_for(0, outer, outer_grain, [&](int64_t b, int64_t e) {
+        for (int64_t o = b; o < e; ++o) {
+            char* row_dst = dst + o * out_row_bytes;
+            for (int64_t k = 0; k < nsrc; ++k) {
+                const int64_t rb = run_bytes[static_cast<size_t>(k)];
+                if (rb > 0) {
+                    std::memcpy(row_dst + dst_offs[static_cast<size_t>(k)],
+                                srcs[k] + o * rb,
+                                static_cast<size_t>(rb));
+                }
+            }
         }
     });
-#if defined(_M_X64) || defined(__x86_64__)
-    if (has_avx2) {
-        _mm_sfence();
-    }
-#endif
 }
 
 }  // namespace
@@ -483,34 +529,39 @@ Tensor cat_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
 
     Tensor out = Tensor::empty(out_shape, out_dtype, tensors[0].device());
 
-    // Dense Float32 inputs can be filled directly run-by-run without
-    // per-input slice/copy_ overhead.
-    if (out_dtype == DType::Float32 && valid >= 0 && out.numel() > 0) {
+    // Dense same-dtype contiguous inputs (any byte-addressed dtype) can be
+    // filled directly run-by-run without per-input slice/copy_ overhead.
+    const size_t elem_bytes = out.itemsize();
+    if (valid >= 0 && out.numel() > 0 && elem_bytes > 0 &&
+        !isQuantizedType(out_dtype) &&
+        static_cast<int64_t>(subByteStorageSize(out_shape, out_dtype)) ==
+            out.numel() * static_cast<int64_t>(elem_bytes)) {
         bool dense = true;
         for (const auto& t : tensors) {
             if (join_detail::should_skip(t)) continue;
-            if (t.dtype() != DType::Float32 || !t.is_contiguous()) {
+            if (t.dtype() != out_dtype || !t.is_contiguous()) {
                 dense = false;
                 break;
             }
         }
         if (dense) {
-            std::vector<const float*> srcs;
+            std::vector<const char*> srcs;
             std::vector<int64_t> sizes;
             srcs.reserve(tensors.size());
             sizes.reserve(tensors.size());
             for (const auto& t : tensors) {
                 if (join_detail::should_skip(t)) continue;
-                srcs.push_back(t.data_ptr<float>());
+                srcs.push_back(static_cast<const char*>(t.data_ptr()));
                 sizes.push_back(t.size(dim));
             }
             int64_t outer = 1;
             for (int64_t d = 0; d < dim; ++d) outer *= out.size(d);
             int64_t inner = 1;
             for (int64_t d = dim + 1; d < out.dim(); ++d) inner *= out.size(d);
-            cat_runs_f32(out.data_ptr<float>(), srcs.data(), sizes.data(),
-                         static_cast<int64_t>(sizes.size()), outer, inner,
-                         out.size(dim));
+            cat_runs_bytes(static_cast<char*>(out.data_ptr()), srcs.data(),
+                           sizes.data(), static_cast<int64_t>(sizes.size()),
+                           outer, inner * static_cast<int64_t>(elem_bytes),
+                           out.size(dim));
             return out;
         }
     }
@@ -538,12 +589,47 @@ Tensor stack_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
     dim = join_detail::wrap_dim(dim, ndim + 1);
 
     const std::vector<int64_t> entry_shape = static_cast<std::vector<int64_t>>(tensors[0].shape());
+    const DType first_dtype = tensors[0].dtype();
+    const Device first_dev = tensors[0].device();
+    bool fast_dense = !isQuantizedType(first_dtype) && tensors[0].is_contiguous();
     for (size_t i = 1; i < tensors.size(); ++i) {
         const std::vector<int64_t> sh = static_cast<std::vector<int64_t>>(tensors[i].shape());
         if (sh != entry_shape) {
             TP_THROW(RuntimeError, "stack expects each tensor to be equal size, but got ",
                      join_detail::fmt_sizes(entry_shape), " at entry 0 and ",
                      join_detail::fmt_sizes(sh), " at entry ", i);
+        }
+        if (tensors[i].device() != first_dev) {
+            TP_THROW(DeviceMismatchError, "stack(): all tensors must be on the same device");
+        }
+        if (fast_dense && (tensors[i].dtype() != first_dtype || !tensors[i].is_contiguous())) {
+            fast_dense = false;
+        }
+    }
+
+    if (fast_dense) {
+        std::vector<int64_t> out_shape = entry_shape;
+        out_shape.insert(out_shape.begin() + dim, static_cast<int64_t>(tensors.size()));
+        Tensor out = Tensor::empty(out_shape, first_dtype, first_dev);
+        const size_t elem_bytes = out.itemsize();
+        if (out.numel() > 0 && elem_bytes > 0 &&
+            static_cast<int64_t>(subByteStorageSize(out_shape, first_dtype)) ==
+                out.numel() * static_cast<int64_t>(elem_bytes)) {
+            int64_t outer = 1;
+            for (int64_t d = 0; d < dim; ++d) outer *= entry_shape[static_cast<size_t>(d)];
+            int64_t inner = 1;
+            for (int64_t d = dim; d < ndim; ++d) inner *= entry_shape[static_cast<size_t>(d)];
+            const int64_t nsrc = static_cast<int64_t>(tensors.size());
+            std::vector<const char*> srcs(static_cast<size_t>(nsrc));
+            std::vector<int64_t> sizes(static_cast<size_t>(nsrc), 1);
+            for (int64_t i = 0; i < nsrc; ++i) {
+                srcs[static_cast<size_t>(i)] =
+                    static_cast<const char*>(tensors[static_cast<size_t>(i)].data_ptr());
+            }
+            cat_runs_bytes(static_cast<char*>(out.data_ptr()), srcs.data(),
+                           sizes.data(), nsrc, outer,
+                           inner * static_cast<int64_t>(elem_bytes), nsrc);
+            return out;
         }
     }
 

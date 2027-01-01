@@ -3015,17 +3015,60 @@ Tensor outer_kernel(const Tensor& self, const Tensor& vec2) {
                     const float* a = self.data_ptr<float>();
                     const float* b = vec2.data_ptr<float>();
                     float* o = out.data_ptr<float>();
-                    const int64_t row_grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(cols, 1));
+                    const int64_t row_grain = std::max<int64_t>(4, 32768 / std::max<int64_t>(cols, 1));
                     parallel_for(0, rows, row_grain, [&](int64_t r0, int64_t r1) {
-                        for (int64_t r = r0; r < r1; ++r) {
+                        int64_t r = r0;
+                        // 4-row tiling reuses each vector load of b across 4 output rows.
+                        for (; r + 4 <= r1; r += 4) {
+                            const float32x4_t av0 = vdupq_n_f32(a[r]);
+                            const float32x4_t av1 = vdupq_n_f32(a[r + 1]);
+                            const float32x4_t av2 = vdupq_n_f32(a[r + 2]);
+                            const float32x4_t av3 = vdupq_n_f32(a[r + 3]);
+                            float* d0 = o + r * cols;
+                            float* d1 = d0 + cols;
+                            float* d2 = d1 + cols;
+                            float* d3 = d2 + cols;
+                            int64_t c = 0;
+                            for (; c + 8 <= cols; c += 8) {
+                                const float32x4_t b0 = vld1q_f32(b + c);
+                                const float32x4_t b1 = vld1q_f32(b + c + 4);
+                                vst1q_f32(d0 + c,     vmulq_f32(av0, b0));
+                                vst1q_f32(d0 + c + 4, vmulq_f32(av0, b1));
+                                vst1q_f32(d1 + c,     vmulq_f32(av1, b0));
+                                vst1q_f32(d1 + c + 4, vmulq_f32(av1, b1));
+                                vst1q_f32(d2 + c,     vmulq_f32(av2, b0));
+                                vst1q_f32(d2 + c + 4, vmulq_f32(av2, b1));
+                                vst1q_f32(d3 + c,     vmulq_f32(av3, b0));
+                                vst1q_f32(d3 + c + 4, vmulq_f32(av3, b1));
+                            }
+                            for (; c + 4 <= cols; c += 4) {
+                                const float32x4_t bv = vld1q_f32(b + c);
+                                vst1q_f32(d0 + c, vmulq_f32(av0, bv));
+                                vst1q_f32(d1 + c, vmulq_f32(av1, bv));
+                                vst1q_f32(d2 + c, vmulq_f32(av2, bv));
+                                vst1q_f32(d3 + c, vmulq_f32(av3, bv));
+                            }
+                            for (; c < cols; ++c) {
+                                const float bc = b[c];
+                                d0[c] = a[r] * bc;
+                                d1[c] = a[r + 1] * bc;
+                                d2[c] = a[r + 2] * bc;
+                                d3[c] = a[r + 3] * bc;
+                            }
+                        }
+                        for (; r < r1; ++r) {
                             const float32x4_t av = vdupq_n_f32(a[r]);
                             float* dst = o + r * cols;
                             int64_t c = 0;
                             for (; c + 16 <= cols; c += 16) {
-                                vst1q_f32(dst + c,      vmulq_f32(av, vld1q_f32(b + c)));
-                                vst1q_f32(dst + c + 4,  vmulq_f32(av, vld1q_f32(b + c + 4)));
-                                vst1q_f32(dst + c + 8,  vmulq_f32(av, vld1q_f32(b + c + 8)));
-                                vst1q_f32(dst + c + 12, vmulq_f32(av, vld1q_f32(b + c + 12)));
+                                const float32x4_t b0 = vld1q_f32(b + c);
+                                const float32x4_t b1 = vld1q_f32(b + c + 4);
+                                const float32x4_t b2 = vld1q_f32(b + c + 8);
+                                const float32x4_t b3 = vld1q_f32(b + c + 12);
+                                vst1q_f32(dst + c,      vmulq_f32(av, b0));
+                                vst1q_f32(dst + c + 4,  vmulq_f32(av, b1));
+                                vst1q_f32(dst + c + 8,  vmulq_f32(av, b2));
+                                vst1q_f32(dst + c + 12, vmulq_f32(av, b3));
                             }
                             for (; c + 4 <= cols; c += 4) {
                                 vst1q_f32(dst + c, vmulq_f32(av, vld1q_f32(b + c)));

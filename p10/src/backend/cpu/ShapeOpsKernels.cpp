@@ -349,12 +349,24 @@ Tensor flip_cpu(const Tensor& self, const std::vector<int64_t>& dims) {
         }
         const size_t block_bytes =
             static_cast<size_t>(inner) * self.itemsize();
-        // One work item is a whole block, so the grain has to be expressed in
-        // blocks: passing the element grain unchanged leaves every block
-        // reduction below the parallel threshold.
+        const int64_t total_blocks = outer * dim_size;
+        constexpr int64_t kFlipSerialBytes = 131072;  // 128 KiB
+        if (total_blocks * static_cast<int64_t>(block_bytes) <= kFlipSerialBytes) {
+            for (int64_t block = 0; block < total_blocks; ++block) {
+                const int64_t outer_index = block / dim_size;
+                const int64_t dim_index = block % dim_size;
+                const int64_t source_block =
+                    outer_index * dim_size + dim_size - 1 - dim_index;
+                std::memcpy(dst + block * block_bytes,
+                            src + source_block * block_bytes, block_bytes);
+            }
+            return out;
+        }
+        // One work item is a whole block, so express grain in blocks using a
+        // 128 KiB threshold to avoid thread wake-up overhead on small flips.
         const int64_t block_grain = std::max<int64_t>(
-            1, GRAIN_SIZE / static_cast<int64_t>(block_bytes));
-        parallel_for(0, outer * dim_size, block_grain,
+            1, kFlipSerialBytes / static_cast<int64_t>(block_bytes));
+        parallel_for(0, total_blocks, block_grain,
                      [&](int64_t begin, int64_t end) {
             for (int64_t block = begin; block < end; ++block) {
                 const int64_t outer_index = block / dim_size;

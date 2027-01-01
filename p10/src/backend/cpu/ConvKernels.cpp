@@ -1593,7 +1593,7 @@ bool conv2d_onednn_qint8(
 
         float sc_src = static_cast<float>(input_scale);
         float sc_wei = static_cast<float>(weight_scale);
-        float sc_dst = static_cast<float>(1.0 / out_scale);
+        float sc_dst = static_cast<float>(out_scale);
         int32_t zp_src = static_cast<int32_t>(input_zero_point);
         int32_t zp_dst = static_cast<int32_t>(out_zero_point);
         memory sc_src_mem({{1}, memory::data_type::f32, {1}}, eng, &sc_src);

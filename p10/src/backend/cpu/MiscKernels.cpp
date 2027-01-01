@@ -147,28 +147,42 @@ Tensor one_hot_cpu(const Tensor& self, int64_t num_classes) {
         return Tensor::empty(shape, self.dtype(), self.device());
     }
 
-    auto [self_min, self_max] = [&]() -> std::pair<Scalar, Scalar> {
-        Tensor mn = self.min();
-        Tensor mx = self.max();
-        return {mn.item(), mx.item()};
-    }();
-    if (self_min.to<int64_t>() < 0) {
+    const Tensor idx_contig = self.is_contiguous() ? self : self.contiguous();
+    const int64_t n = idx_contig.numel();
+    const int64_t* idx = idx_contig.data_ptr<int64_t>();
+    int64_t self_min = idx[0];
+    int64_t self_max = idx[0];
+    for (int64_t i = 1; i < n; ++i) {
+        const int64_t v = idx[i];
+        if (v < self_min) self_min = v;
+        if (v > self_max) self_max = v;
+    }
+    if (self_min < 0) {
         TP_THROW(RuntimeError, "Class values must be non-negative.");
     }
     if (num_classes == -1) {
-        num_classes = self_max.to<int64_t>() + 1;
-    } else if (num_classes <= self_max.to<int64_t>()) {
+        num_classes = self_max + 1;
+    } else if (num_classes <= self_max) {
         TP_THROW(RuntimeError, "Class values must be smaller than num_classes.");
     }
 
-    // A zero canvas with one set position per row.  Building it as a comparison
-    // against a class range costs two passes over the answer (the comparison
-    // canvas, then its widened copy); a zeroed buffer costs one pass, and each
-    // class position lands in the row that was just streamed through cache.
+    // Zero-initialized output followed by direct indexed writes avoids
+    // min()/max() reduction dispatches and generic scatter_ overhead.
     auto sizes = static_cast<std::vector<int64_t>>(self.shape());
     sizes.push_back(num_classes);
     Tensor result = Tensor::zeros(sizes, DType::Int64, self.device());
-    result.scatter_(-1, self.unsqueeze(-1), Scalar(static_cast<int64_t>(1)));
+    int64_t* dst = result.data_ptr<int64_t>();
+    if (n <= 16384) {
+        for (int64_t i = 0; i < n; ++i) {
+            dst[i * num_classes + idx[i]] = 1;
+        }
+    } else {
+        tensorplay::parallel::parallel_for(0, n, 4096, [&](int64_t begin, int64_t end) {
+            for (int64_t i = begin; i < end; ++i) {
+                dst[i * num_classes + idx[i]] = 1;
+            }
+        });
+    }
     return result;
 }
 

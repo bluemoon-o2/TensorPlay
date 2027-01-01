@@ -166,13 +166,76 @@ std::tuple<Tensor, Tensor> nll_loss_kernel(const Tensor& input, const Tensor& ta
         const int64_t rows = no_batch ? 1 : input.size(0);
         const int64_t cols = no_batch ? input.numel() : input.size(1);
         const int64_t* tgt = target.data_ptr<int64_t>();
+        const DType dt = input.dtype();
+        const Device& dev = input.device();
+
+        // Fast single-pass serial path for small/medium batch sizes (e.g. <= 4096):
+        // combines bounds check, gather, and reduction without dispatch or
+        // parallel region overhead, and writes scalar outputs directly.
+        if (rows <= 4096) {
+            auto run_serial = [&]<typename T>() -> std::tuple<Tensor, Tensor> {
+                const T* in_ptr = input.data_ptr<T>();
+                const T* w_ptr = has_w ? weight->data_ptr<T>() : nullptr;
+                double sum = 0.0;
+                double tw = 0.0;
+                if (reduction == 0) {
+                    Tensor per_row = Tensor::empty({rows}, dt, dev);
+                    T* out_ptr = per_row.data_ptr<T>();
+                    for (int64_t i = 0; i < rows; ++i) {
+                        const int64_t t = tgt[i];
+                        if (t == ignore_index) {
+                            out_ptr[i] = static_cast<T>(0);
+                            continue;
+                        }
+                        if (t < 0 || t >= cols)
+                            TP_THROW(IndexError, "Target ", t, " is out of bounds.");
+                        const double w = w_ptr ? static_cast<double>(w_ptr[t]) : 1.0;
+                        out_ptr[i] = static_cast<T>(-static_cast<double>(in_ptr[i * cols + t]) * w);
+                        tw += w;
+                    }
+                    Tensor result = no_batch ? per_row.reshape({}) : per_row;
+                    Tensor tw_t = Tensor::empty({}, dt, dev);
+                    *tw_t.data_ptr<T>() = static_cast<T>(no_batch ? tw : 0.0);
+                    return std::make_tuple(std::move(result), std::move(tw_t));
+                }
+                if (!w_ptr) {
+                    int64_t count = 0;
+                    for (int64_t i = 0; i < rows; ++i) {
+                        const int64_t t = tgt[i];
+                        if (t == ignore_index) continue;
+                        if (t < 0 || t >= cols)
+                            TP_THROW(IndexError, "Target ", t, " is out of bounds.");
+                        sum -= static_cast<double>(in_ptr[i * cols + t]);
+                        ++count;
+                    }
+                    tw = static_cast<double>(count);
+                } else {
+                    for (int64_t i = 0; i < rows; ++i) {
+                        const int64_t t = tgt[i];
+                        if (t == ignore_index) continue;
+                        if (t < 0 || t >= cols)
+                            TP_THROW(IndexError, "Target ", t, " is out of bounds.");
+                        const double w = static_cast<double>(w_ptr[t]);
+                        sum -= static_cast<double>(in_ptr[i * cols + t]) * w;
+                        tw += w;
+                    }
+                }
+                const double value = (reduction == 1) ? (sum / tw) : sum;
+                Tensor loss_t = Tensor::empty({}, dt, dev);
+                Tensor tw_t = Tensor::empty({}, dt, dev);
+                *loss_t.data_ptr<T>() = static_cast<T>(value);
+                *tw_t.data_ptr<T>() = static_cast<T>(tw);
+                return std::make_tuple(std::move(loss_t), std::move(tw_t));
+            };
+            if (dt == DType::Float32) return run_serial.template operator()<float>();
+            return run_serial.template operator()<double>();
+        }
+
         for (int64_t i = 0; i < rows; ++i) {
             const int64_t t = tgt[i];
             if (t != ignore_index && (t < 0 || t >= cols))
                 TP_THROW(IndexError, "Target ", t, " is out of bounds.");
         }
-        const DType dt = input.dtype();
-        const Device& dev = input.device();
         const int dtype = static_cast<int>(dt);
         const void* wptr = has_w ? weight->data_ptr() : nullptr;
         const int has_weight = has_w ? 1 : 0;

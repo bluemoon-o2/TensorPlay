@@ -262,6 +262,225 @@ bool linear_integer_product(const X* x, const Tensor& packed, const int64_t* off
     });
     return true;
 }
+
+struct PackedConvOneDNN {
+    dnnl::memory::desc user_src_md, expected_src_md;
+    dnnl::memory::desc logical_weight_md, expected_weight_md;
+    dnnl::memory::desc user_dst_md, expected_dst_md;
+    dnnl::memory::desc bias_md;
+    dnnl::memory::desc scratch_desc;
+    dnnl::convolution_forward conv;
+    dnnl::reorder src_reorder, dst_reorder;
+    bool need_src_reorder = false;
+    bool need_dst_reorder = false;
+    bool has_bias = false;
+    bool per_channel = false;
+    bool has_src_zp = false;
+    bool has_dst_zp = false;
+    dnnl::memory weight_memory;
+    Tensor weight_source;
+    uint32_t weight_version = 0;
+    std::vector<uint8_t> src_buf;
+    std::vector<uint8_t> dst_buf;
+    std::vector<uint8_t> scratch;
+
+    PackedConvOneDNN(const std::array<int64_t, 22>& key) {
+        using DT = dnnl::memory::data_type;
+        using Tag = dnnl::memory::format_tag;
+        auto& eng = OneDNNContext::get_engine();
+        const int64_t N = key[0], IC = key[1], IH = key[2], IW = key[3];
+        const int64_t OC = key[4], KH = key[5], KW = key[6];
+        const int64_t sH = key[7], sW = key[8];
+        const int64_t pH = key[9], pW = key[10];
+        const int64_t dH = key[11], dW = key[12];
+        const int64_t groups = key[13];
+        has_bias = key[14] != 0;
+        const DT x_dt = key[15] ? DT::u8 : DT::s8;
+        const bool relu = key[16] != 0;
+        per_channel = key[17] != 0;
+        const int64_t padded_K = key[18];
+        has_src_zp = key[20] != 0;
+        has_dst_zp = key[21] != 0;
+
+        const int64_t OH = (IH + 2 * pH - dH * (KH - 1) - 1) / sH + 1;
+        const int64_t OW = (IW + 2 * pW - dW * (KW - 1) - 1) / sW + 1;
+
+        dnnl::memory::dims src_dims = {N, IC, IH, IW};
+        dnnl::memory::dims dst_dims = {N, OC, OH, OW};
+        dnnl::memory::dims wei_dims = groups > 1
+            ? dnnl::memory::dims{groups, OC / groups, IC / groups, KH, KW}
+            : dnnl::memory::dims{OC, IC, KH, KW};
+
+        user_src_md = dnnl::memory::desc(src_dims, x_dt, Tag::nchw);
+        user_dst_md = dnnl::memory::desc(dst_dims, x_dt, Tag::nchw);
+        if (groups > 1) {
+            logical_weight_md = dnnl::memory::desc(
+                wei_dims, DT::s8,
+                {(OC / groups) * padded_K, padded_K, KH * KW, KW, 1});
+        } else {
+            logical_weight_md = dnnl::memory::desc(
+                wei_dims, DT::s8, {padded_K, KH * KW, KW, 1});
+        }
+
+        dnnl::memory::desc any_src(src_dims, x_dt, Tag::any);
+        dnnl::memory::desc any_wei(wei_dims, DT::s8, Tag::any);
+        dnnl::memory::desc any_dst(dst_dims, x_dt, Tag::any);
+        if (has_bias) {
+            bias_md = dnnl::memory::desc({OC}, DT::f32, Tag::x);
+        }
+
+        dnnl::primitive_attr attr;
+        attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+        attr.set_scales_mask(DNNL_ARG_SRC, 0);
+        attr.set_scales_mask(DNNL_ARG_WEIGHTS,
+                             per_channel ? (groups > 1 ? 3 : 1) : 0);
+        attr.set_scales_mask(DNNL_ARG_DST, 0);
+        if (has_src_zp) attr.set_zero_points_mask(DNNL_ARG_SRC, 0);
+        if (has_dst_zp) attr.set_zero_points_mask(DNNL_ARG_DST, 0);
+        if (relu) {
+            dnnl::post_ops ops;
+            ops.append_eltwise(dnnl::algorithm::eltwise_relu, 0.f, 0.f);
+            attr.set_post_ops(ops);
+        }
+
+        auto pd = dnnl::convolution_forward::primitive_desc(
+            eng, dnnl::prop_kind::forward_inference,
+            dnnl::algorithm::convolution_direct,
+            any_src, any_wei, bias_md, any_dst,
+            {sH, sW}, {dH - 1, dW - 1}, {pH, pW}, {pH, pW}, attr);
+        conv = dnnl::convolution_forward(pd);
+
+        expected_src_md = pd.src_desc();
+        expected_weight_md = pd.weights_desc();
+        expected_dst_md = pd.dst_desc();
+        weight_memory = dnnl::memory(expected_weight_md, eng);
+
+        need_src_reorder = (expected_src_md != user_src_md);
+        if (need_src_reorder) {
+            src_buf.resize(expected_src_md.get_size());
+            src_reorder = dnnl::reorder(
+                dnnl::reorder::primitive_desc(eng, user_src_md, eng, expected_src_md));
+        }
+        need_dst_reorder = (expected_dst_md != user_dst_md);
+        if (need_dst_reorder) {
+            dst_buf.resize(expected_dst_md.get_size());
+            dst_reorder = dnnl::reorder(
+                dnnl::reorder::primitive_desc(eng, expected_dst_md, eng, user_dst_md));
+        }
+        scratch_desc = pd.scratchpad_desc();
+        scratch.resize(scratch_desc.get_size());
+    }
+};
+
+template<class X>
+bool conv2d_onednn_packed(const X* x, const Tensor& packed,
+        const float* scales, const int64_t* zps, const float* bias,
+        const quant::PackedGeometry& g, Tensor& out, double xs, int64_t xz,
+        double ys, int64_t yz, bool relu, bool output_float) {
+    if (!OneDNNContext::is_enabled() || g.linear || g.rank != 2 ||
+        output_float || g.activation != 0 || g.residual != nullptr ||
+        g.rows <= 0 || g.outputs <= 0 || g.K <= 0 ||
+        std::fegetround() != FE_TONEAREST) {
+        return false;
+    }
+    for (int64_t n = 0; n < g.outputs; ++n) {
+        if (zps[n] != 0) return false;
+    }
+    bool per_channel = false;
+    for (int64_t n = 1; n < g.outputs; ++n) {
+        if (scales[n] != scales[0]) { per_channel = true; break; }
+    }
+    const int64_t batch = g.rows / g.spatial;
+    const std::array<int64_t, 22> key{
+        batch, g.channels, g.in[0], g.in[1], g.outputs,
+        g.kernel[0], g.kernel[1], g.stride[0], g.stride[1],
+        g.padding[0], g.padding[1], g.dilation[0], g.dilation[1],
+        g.groups, bias ? 1 : 0, std::is_same_v<X, uint8_t> ? 1 : 0,
+        relu ? 1 : 0, per_channel ? 1 : 0, g.padded_K,
+        parallel::get_num_threads(),
+        xz != 0 ? 1 : 0, yz != 0 ? 1 : 0
+    };
+    thread_local std::map<std::array<int64_t, 22>, std::unique_ptr<PackedConvOneDNN>> cache;
+    auto it = cache.find(key);
+    if (it == cache.end()) {
+        if (cache.size() >= 32) cache.clear();
+        try {
+            it = cache.emplace(key, std::make_unique<PackedConvOneDNN>(key)).first;
+        } catch (const dnnl::error&) {
+            return false;
+        }
+    }
+    auto& kernel = *it->second;
+    auto& eng = OneDNNContext::get_engine();
+    auto& stream = OneDNNContext::get_stream();
+
+    const bool cacheable = packed.impl()->version_counter().is_enabled();
+    const uint32_t version = cacheable ? packed._version() : 0;
+    if (!cacheable || !kernel.weight_source.defined() ||
+        kernel.weight_source.impl() != packed.impl() ||
+        kernel.weight_version != version) {
+        auto original = dnnl::memory(
+            kernel.logical_weight_md, eng,
+            const_cast<int8_t*>(packed.data_ptr<int8_t>()));
+        dnnl::reorder(original, kernel.weight_memory)
+            .execute(stream, original, kernel.weight_memory);
+        kernel.weight_source = packed;
+        kernel.weight_version = version;
+    }
+
+    dnnl::memory user_src(kernel.user_src_md, eng, const_cast<X*>(x));
+    dnnl::memory src_mem = user_src;
+    if (kernel.need_src_reorder) {
+        src_mem = dnnl::memory(kernel.expected_src_md, eng, kernel.src_buf.data());
+        kernel.src_reorder.execute(stream, user_src, src_mem);
+    }
+
+    dnnl::memory user_dst(kernel.user_dst_md, eng, out.data_ptr<X>());
+    dnnl::memory dst_mem = kernel.need_dst_reorder
+        ? dnnl::memory(kernel.expected_dst_md, eng, kernel.dst_buf.data())
+        : user_dst;
+
+    float sc_src = static_cast<float>(xs);
+    float sc_dst = static_cast<float>(ys);
+    int32_t zp_src = static_cast<int32_t>(xz);
+    int32_t zp_dst = static_cast<int32_t>(yz);
+    dnnl::memory sc_src_mem({{1}, dnnl::memory::data_type::f32, {1}}, eng, &sc_src);
+    dnnl::memory sc_wei_mem(
+        {{per_channel ? g.outputs : 1}, dnnl::memory::data_type::f32, {1}},
+        eng, const_cast<float*>(scales));
+    dnnl::memory sc_dst_mem({{1}, dnnl::memory::data_type::f32, {1}}, eng, &sc_dst);
+    dnnl::memory zp_src_mem({{1}, dnnl::memory::data_type::s32, {1}}, eng, &zp_src);
+    dnnl::memory zp_dst_mem({{1}, dnnl::memory::data_type::s32, {1}}, eng, &zp_dst);
+
+    std::unordered_map<int, dnnl::memory> args{
+        {DNNL_ARG_SRC, src_mem},
+        {DNNL_ARG_WEIGHTS, kernel.weight_memory},
+        {DNNL_ARG_DST, dst_mem},
+        {DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC, sc_src_mem},
+        {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, sc_wei_mem},
+        {DNNL_ARG_ATTR_SCALES | DNNL_ARG_DST, sc_dst_mem},
+    };
+    if (kernel.has_src_zp) {
+        args.emplace(DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_SRC, zp_src_mem);
+    }
+    if (kernel.has_dst_zp) {
+        args.emplace(DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_DST, zp_dst_mem);
+    }
+    if (kernel.has_bias) {
+        args.emplace(DNNL_ARG_BIAS,
+                     dnnl::memory(kernel.bias_md, eng, const_cast<float*>(bias)));
+    }
+    if (!kernel.scratch.empty()) {
+        args.emplace(DNNL_ARG_SCRATCHPAD,
+                     dnnl::memory(kernel.scratch_desc, eng, kernel.scratch.data()));
+    }
+    kernel.conv.execute(stream, args);
+    if (kernel.need_dst_reorder) {
+        kernel.dst_reorder.execute(stream, dst_mem, user_dst);
+    }
+    stream.wait();
+    return true;
+}
 #endif
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -580,7 +799,7 @@ void store_tile_sse41(const int64_t* totals_flat, int64_t rb, int64_t cb,
             const int64_t acc = raw - (xz + shift) * col[n] - wz[n] * rsum + K * xz * wz[n];
             double value = quant::packed_real_value(acc, xs, sc[n], bp ? bp[n] : 0.f, OutputFloat);
             const int64_t index = base_idx + c * idx_step;
-            if (g.activation != 0) value = quant::packed_activation(value, index, g);
+            if (g.activation != 0 || g.residual != nullptr) value = quant::packed_activation(value, index, g);
             if (relu && value < 0.0) value = 0.0;
             if constexpr (OutputFloat) {
                 dst_float[index] = static_cast<float>(value);
@@ -614,6 +833,7 @@ void run(const Tensor& input, const Tensor& packed, const Tensor& offsets,
     }
 #ifdef USE_ONEDNN
     if (!saturating && linear_integer_product(xp, packed, col, sc, wz, bp, g, out, xs, xz, ys, yz, relu, output_float)) return;
+    if (!saturating && conv2d_onednn_packed(xp, packed, sc, wz, bp, g, out, xs, xz, ys, yz, relu, output_float)) return;
 #endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #if defined(TP_NO_AVXVNNI_ASM)

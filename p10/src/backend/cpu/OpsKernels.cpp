@@ -1736,10 +1736,14 @@ static void scale_f32_neon(float* dp, const float* sp, int64_t n, float k) {
     const float32x4_t vk = vdupq_n_f32(k);
     int64_t i = 0;
     for (; i + 16 <= n; i += 16) {
-        vst1q_f32(dp + i,      vmulq_f32(vld1q_f32(sp + i), vk));
-        vst1q_f32(dp + i + 4,  vmulq_f32(vld1q_f32(sp + i + 4), vk));
-        vst1q_f32(dp + i + 8,  vmulq_f32(vld1q_f32(sp + i + 8), vk));
-        vst1q_f32(dp + i + 12, vmulq_f32(vld1q_f32(sp + i + 12), vk));
+        const float32x4_t x0 = vld1q_f32(sp + i);
+        const float32x4_t x1 = vld1q_f32(sp + i + 4);
+        const float32x4_t x2 = vld1q_f32(sp + i + 8);
+        const float32x4_t x3 = vld1q_f32(sp + i + 12);
+        vst1q_f32(dp + i,      vmulq_f32(x0, vk));
+        vst1q_f32(dp + i + 4,  vmulq_f32(x1, vk));
+        vst1q_f32(dp + i + 8,  vmulq_f32(x2, vk));
+        vst1q_f32(dp + i + 12, vmulq_f32(x3, vk));
     }
     for (; i + 4 <= n; i += 4) {
         vst1q_f32(dp + i, vmulq_f32(vld1q_f32(sp + i), vk));
@@ -1748,26 +1752,32 @@ static void scale_f32_neon(float* dp, const float* sp, int64_t n, float k) {
 }
 #endif
 
-static bool try_scale_f32_fast(const Tensor& self, float k, Tensor& out) {
-    if (self.dtype() != DType::Float32) return false;
+static bool try_scale_f32_into(const Tensor& self, float k, Tensor& out) {
+    if (self.dtype() != DType::Float32 || out.dtype() != DType::Float32 ||
+        !self.is_contiguous() || !out.is_contiguous() ||
+        self.shape() != out.shape() || self.device() != out.device()) {
+        return false;
+    }
+    const auto& self_impl = self.unsafeGetTensorImpl();
+    const auto& out_impl = out.unsafeGetTensorImpl();
+    const bool same_storage = self_impl && out_impl &&
+        self_impl->storage().defined() && out_impl->storage().defined() &&
+        self_impl->storage().data() == out_impl->storage().data();
+    if (same_storage && self.data_ptr() != out.data_ptr()) {
+        return false;
+    }
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     if (!vecunary::avx2_available()) return false;
-    Tensor sc = self.contiguous();
-    out = Tensor::empty(static_cast<std::vector<int64_t>>(sc.shape()),
-                        DType::Float32, sc.device());
-    const int64_t n = sc.numel();
-    const float* sp = sc.data_ptr<float>();
+    const int64_t n = self.numel();
+    const float* sp = self.data_ptr<float>();
     float* dp = out.data_ptr<float>();
     parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) {
         scale_f32_avx2(dp + b, sp + b, e - b, k);
     });
     return true;
 #elif defined(__aarch64__)
-    Tensor sc = self.contiguous();
-    out = Tensor::empty(static_cast<std::vector<int64_t>>(sc.shape()),
-                        DType::Float32, sc.device());
-    const int64_t n = sc.numel();
-    const float* sp = sc.data_ptr<float>();
+    const int64_t n = self.numel();
+    const float* sp = self.data_ptr<float>();
     float* dp = out.data_ptr<float>();
     parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) {
         scale_f32_neon(dp + b, sp + b, e - b, k);
@@ -1779,12 +1789,23 @@ static bool try_scale_f32_fast(const Tensor& self, float k, Tensor& out) {
 #endif
 }
 
+static bool try_scale_f32_fast(const Tensor& self, float k, Tensor& out) {
+    if (self.dtype() != DType::Float32) return false;
+    Tensor sc = self.contiguous();
+    out = Tensor::empty(static_cast<std::vector<int64_t>>(sc.shape()),
+                        DType::Float32, sc.device());
+    if (try_scale_f32_into(sc, k, out)) return true;
+    out = Tensor();
+    return false;
+}
+
 Tensor deg2rad_cpu(const Tensor& self) {
     Tensor out;
     if (try_scale_f32_fast(self, static_cast<float>(M_PI / 180.0), out)) return out;
     return float_math_kernel(self, Deg2RadScalar{}, "deg2rad");
 }
 Tensor& deg2rad_out_cpu(const Tensor& self, Tensor& out) {
+    if (out.defined() && try_scale_f32_into(self, static_cast<float>(M_PI / 180.0), out)) return out;
     return float_math_out_kernel(self, out, deg2rad_cpu, Deg2RadScalar{}, "deg2rad");
 }
 Tensor rad2deg_cpu(const Tensor& self) {
@@ -1793,6 +1814,7 @@ Tensor rad2deg_cpu(const Tensor& self) {
     return float_math_kernel(self, Rad2DegScalar{}, "rad2deg");
 }
 Tensor& rad2deg_out_cpu(const Tensor& self, Tensor& out) {
+    if (out.defined() && try_scale_f32_into(self, static_cast<float>(180.0 / M_PI), out)) return out;
     return float_math_out_kernel(self, out, rad2deg_cpu, Rad2DegScalar{}, "rad2deg");
 }
 Tensor erfinv_cpu(const Tensor& self) {

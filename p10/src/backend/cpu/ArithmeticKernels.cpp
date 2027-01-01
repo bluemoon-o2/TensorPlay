@@ -7021,6 +7021,423 @@ bool addcmul_dense_into(const Tensor& self, const Tensor& tensor1,
     return true;
 }
 
+// General N-D SIMD broadcast ternary kernel for addcmul (IsDiv=false) and
+// addcdiv (IsDiv=true). Covers contiguous outputs where each operand has
+// innermost stride 0 (broadcast scalar) or 1 (contiguous vector), avoiding
+// serial recursive apply_ternary_op_recursive on broadcasted shapes.
+namespace {
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+template <bool IsDiv>
+__attribute__((target("avx2,fma"), noinline))
+void ternary_bcast_rows_f32_avx2(float* __restrict dst_base,
+                                 const float* a_base, const int64_t* as,
+                                 const float* b_base, const int64_t* bs,
+                                 const float* c_base, const int64_t* cs,
+                                 const int64_t* dims, int64_t n_outer,
+                                 int64_t inner, int64_t r0, int64_t r1,
+                                 float alpha) {
+    const int64_t a_in = as[n_outer];
+    const int64_t b_in = bs[n_outer];
+    const int64_t c_in = cs[n_outer];
+    const __m256 valpha = _mm256_set1_ps(alpha);
+
+    // Track N-D outer coordinates incrementally to avoid per-row integer div/mod.
+    int64_t coords[16] = {};
+    int64_t ao = 0, bo = 0, co = 0;
+    {
+        int64_t rem = r0;
+        for (int64_t d = n_outer - 1; d >= 0; --d) {
+            const int64_t idx = rem % dims[d];
+            rem /= dims[d];
+            coords[d] = idx;
+            ao += idx * as[d];
+            bo += idx * bs[d];
+            co += idx * cs[d];
+        }
+    }
+
+    for (int64_t row = r0; row < r1; ++row) {
+        float* __restrict dst = dst_base + row * inner;
+        const float* a = a_base + ao;
+        const float* b = b_base + bo;
+        const float* c = c_base + co;
+        const __m256 va_s = (a_in == 0) ? _mm256_set1_ps(a[0]) : _mm256_setzero_ps();
+        const __m256 vb_s = (b_in == 0) ? _mm256_set1_ps(b[0]) : _mm256_setzero_ps();
+        const __m256 vc_s = (c_in == 0) ? _mm256_set1_ps(c[0]) : _mm256_setzero_ps();
+        int64_t i = 0;
+        for (; i + 16 <= inner; i += 16) {
+            const __m256 a0 = (a_in == 0) ? va_s : _mm256_loadu_ps(a + i);
+            const __m256 a1 = (a_in == 0) ? va_s : _mm256_loadu_ps(a + i + 8);
+            const __m256 b0 = (b_in == 0) ? vb_s : _mm256_loadu_ps(b + i);
+            const __m256 b1 = (b_in == 0) ? vb_s : _mm256_loadu_ps(b + i + 8);
+            const __m256 c0 = (c_in == 0) ? vc_s : _mm256_loadu_ps(c + i);
+            const __m256 c1 = (c_in == 0) ? vc_s : _mm256_loadu_ps(c + i + 8);
+            if constexpr (IsDiv) {
+                _mm256_storeu_ps(dst + i,     _mm256_fmadd_ps(valpha, _mm256_div_ps(b0, c0), a0));
+                _mm256_storeu_ps(dst + i + 8, _mm256_fmadd_ps(valpha, _mm256_div_ps(b1, c1), a1));
+            } else {
+                _mm256_storeu_ps(dst + i,     _mm256_fmadd_ps(_mm256_mul_ps(valpha, b0), c0, a0));
+                _mm256_storeu_ps(dst + i + 8, _mm256_fmadd_ps(_mm256_mul_ps(valpha, b1), c1, a1));
+            }
+        }
+        for (; i + 8 <= inner; i += 8) {
+            const __m256 av = (a_in == 0) ? va_s : _mm256_loadu_ps(a + i);
+            const __m256 bv = (b_in == 0) ? vb_s : _mm256_loadu_ps(b + i);
+            const __m256 cv = (c_in == 0) ? vc_s : _mm256_loadu_ps(c + i);
+            if constexpr (IsDiv) {
+                _mm256_storeu_ps(dst + i, _mm256_fmadd_ps(valpha, _mm256_div_ps(bv, cv), av));
+            } else {
+                _mm256_storeu_ps(dst + i, _mm256_fmadd_ps(_mm256_mul_ps(valpha, bv), cv, av));
+            }
+        }
+        for (; i < inner; ++i) {
+            const float av = a[i * a_in];
+            const float bv = b[i * b_in];
+            const float cv = c[i * c_in];
+            dst[i] = IsDiv ? (av + alpha * (bv / cv)) : (av + alpha * bv * cv);
+        }
+        for (int64_t d = n_outer - 1; d >= 0; --d) {
+            ++coords[d];
+            ao += as[d];
+            bo += bs[d];
+            co += cs[d];
+            if (coords[d] < dims[d]) break;
+            ao -= coords[d] * as[d];
+            bo -= coords[d] * bs[d];
+            co -= coords[d] * cs[d];
+            coords[d] = 0;
+        }
+    }
+}
+
+template <bool IsDiv>
+__attribute__((target("avx2,fma"), noinline))
+void ternary_bcast_rows_f64_avx2(double* __restrict dst_base,
+                                 const double* a_base, const int64_t* as,
+                                 const double* b_base, const int64_t* bs,
+                                 const double* c_base, const int64_t* cs,
+                                 const int64_t* dims, int64_t n_outer,
+                                 int64_t inner, int64_t r0, int64_t r1,
+                                 double alpha) {
+    const int64_t a_in = as[n_outer];
+    const int64_t b_in = bs[n_outer];
+    const int64_t c_in = cs[n_outer];
+    const __m256d valpha = _mm256_set1_pd(alpha);
+
+    int64_t coords[16] = {};
+    int64_t ao = 0, bo = 0, co = 0;
+    {
+        int64_t rem = r0;
+        for (int64_t d = n_outer - 1; d >= 0; --d) {
+            const int64_t idx = rem % dims[d];
+            rem /= dims[d];
+            coords[d] = idx;
+            ao += idx * as[d];
+            bo += idx * bs[d];
+            co += idx * cs[d];
+        }
+    }
+
+    for (int64_t row = r0; row < r1; ++row) {
+        double* __restrict dst = dst_base + row * inner;
+        const double* a = a_base + ao;
+        const double* b = b_base + bo;
+        const double* c = c_base + co;
+        const __m256d va_s = (a_in == 0) ? _mm256_set1_pd(a[0]) : _mm256_setzero_pd();
+        const __m256d vb_s = (b_in == 0) ? _mm256_set1_pd(b[0]) : _mm256_setzero_pd();
+        const __m256d vc_s = (c_in == 0) ? _mm256_set1_pd(c[0]) : _mm256_setzero_pd();
+        int64_t i = 0;
+        for (; i + 8 <= inner; i += 8) {
+            const __m256d a0 = (a_in == 0) ? va_s : _mm256_loadu_pd(a + i);
+            const __m256d a1 = (a_in == 0) ? va_s : _mm256_loadu_pd(a + i + 4);
+            const __m256d b0 = (b_in == 0) ? vb_s : _mm256_loadu_pd(b + i);
+            const __m256d b1 = (b_in == 0) ? vb_s : _mm256_loadu_pd(b + i + 4);
+            const __m256d c0 = (c_in == 0) ? vc_s : _mm256_loadu_pd(c + i);
+            const __m256d c1 = (c_in == 0) ? vc_s : _mm256_loadu_pd(c + i + 4);
+            if constexpr (IsDiv) {
+                _mm256_storeu_pd(dst + i,     _mm256_fmadd_pd(valpha, _mm256_div_pd(b0, c0), a0));
+                _mm256_storeu_pd(dst + i + 4, _mm256_fmadd_pd(valpha, _mm256_div_pd(b1, c1), a1));
+            } else {
+                _mm256_storeu_pd(dst + i,     _mm256_fmadd_pd(_mm256_mul_pd(valpha, b0), c0, a0));
+                _mm256_storeu_pd(dst + i + 4, _mm256_fmadd_pd(_mm256_mul_pd(valpha, b1), c1, a1));
+            }
+        }
+        for (; i + 4 <= inner; i += 4) {
+            const __m256d av = (a_in == 0) ? va_s : _mm256_loadu_pd(a + i);
+            const __m256d bv = (b_in == 0) ? vb_s : _mm256_loadu_pd(b + i);
+            const __m256d cv = (c_in == 0) ? vc_s : _mm256_loadu_pd(c + i);
+            if constexpr (IsDiv) {
+                _mm256_storeu_pd(dst + i, _mm256_fmadd_pd(valpha, _mm256_div_pd(bv, cv), av));
+            } else {
+                _mm256_storeu_pd(dst + i, _mm256_fmadd_pd(_mm256_mul_pd(valpha, bv), cv, av));
+            }
+        }
+        for (; i < inner; ++i) {
+            const double av = a[i * a_in];
+            const double bv = b[i * b_in];
+            const double cv = c[i * c_in];
+            dst[i] = IsDiv ? (av + alpha * (bv / cv)) : (av + alpha * bv * cv);
+        }
+        for (int64_t d = n_outer - 1; d >= 0; --d) {
+            ++coords[d];
+            ao += as[d];
+            bo += bs[d];
+            co += cs[d];
+            if (coords[d] < dims[d]) break;
+            ao -= coords[d] * as[d];
+            bo -= coords[d] * bs[d];
+            co -= coords[d] * cs[d];
+            coords[d] = 0;
+        }
+    }
+}
+#elif defined(__aarch64__)
+template <bool IsDiv>
+inline void ternary_bcast_rows_f32_neon(float* __restrict dst_base,
+                                        const float* a_base, const int64_t* as,
+                                        const float* b_base, const int64_t* bs,
+                                        const float* c_base, const int64_t* cs,
+                                        const int64_t* dims, int64_t n_outer,
+                                        int64_t inner, int64_t r0, int64_t r1,
+                                        float alpha) {
+    const int64_t a_in = as[n_outer];
+    const int64_t b_in = bs[n_outer];
+    const int64_t c_in = cs[n_outer];
+    const float32x4_t valpha = vdupq_n_f32(alpha);
+
+    int64_t coords[16] = {};
+    int64_t ao = 0, bo = 0, co = 0;
+    {
+        int64_t rem = r0;
+        for (int64_t d = n_outer - 1; d >= 0; --d) {
+            const int64_t idx = rem % dims[d];
+            rem /= dims[d];
+            coords[d] = idx;
+            ao += idx * as[d];
+            bo += idx * bs[d];
+            co += idx * cs[d];
+        }
+    }
+
+    for (int64_t row = r0; row < r1; ++row) {
+        float* __restrict dst = dst_base + row * inner;
+        const float* a = a_base + ao;
+        const float* b = b_base + bo;
+        const float* c = c_base + co;
+        const float32x4_t va_s = (a_in == 0) ? vdupq_n_f32(a[0]) : vdupq_n_f32(0.0f);
+        const float32x4_t vb_s = (b_in == 0) ? vdupq_n_f32(b[0]) : vdupq_n_f32(0.0f);
+        const float32x4_t vc_s = (c_in == 0) ? vdupq_n_f32(c[0]) : vdupq_n_f32(0.0f);
+        int64_t i = 0;
+        for (; i + 8 <= inner; i += 8) {
+            const float32x4_t a0 = (a_in == 0) ? va_s : vld1q_f32(a + i);
+            const float32x4_t a1 = (a_in == 0) ? va_s : vld1q_f32(a + i + 4);
+            const float32x4_t b0 = (b_in == 0) ? vb_s : vld1q_f32(b + i);
+            const float32x4_t b1 = (b_in == 0) ? vb_s : vld1q_f32(b + i + 4);
+            const float32x4_t c0 = (c_in == 0) ? vc_s : vld1q_f32(c + i);
+            const float32x4_t c1 = (c_in == 0) ? vc_s : vld1q_f32(c + i + 4);
+            if constexpr (IsDiv) {
+                vst1q_f32(dst + i,     vfmaq_f32(a0, valpha, vdivq_f32(b0, c0)));
+                vst1q_f32(dst + i + 4, vfmaq_f32(a1, valpha, vdivq_f32(b1, c1)));
+            } else {
+                vst1q_f32(dst + i,     vfmaq_f32(a0, vmulq_f32(valpha, b0), c0));
+                vst1q_f32(dst + i + 4, vfmaq_f32(a1, vmulq_f32(valpha, b1), c1));
+            }
+        }
+        for (; i + 4 <= inner; i += 4) {
+            const float32x4_t av = (a_in == 0) ? va_s : vld1q_f32(a + i);
+            const float32x4_t bv = (b_in == 0) ? vb_s : vld1q_f32(b + i);
+            const float32x4_t cv = (c_in == 0) ? vc_s : vld1q_f32(c + i);
+            if constexpr (IsDiv) {
+                vst1q_f32(dst + i, vfmaq_f32(av, valpha, vdivq_f32(bv, cv)));
+            } else {
+                vst1q_f32(dst + i, vfmaq_f32(av, vmulq_f32(valpha, bv), cv));
+            }
+        }
+        for (; i < inner; ++i) {
+            const float av = a[i * a_in];
+            const float bv = b[i * b_in];
+            const float cv = c[i * c_in];
+            dst[i] = IsDiv ? (av + alpha * (bv / cv)) : (av + alpha * bv * cv);
+        }
+        for (int64_t d = n_outer - 1; d >= 0; --d) {
+            ++coords[d];
+            ao += as[d];
+            bo += bs[d];
+            co += cs[d];
+            if (coords[d] < dims[d]) break;
+            ao -= coords[d] * as[d];
+            bo -= coords[d] * bs[d];
+            co -= coords[d] * cs[d];
+            coords[d] = 0;
+        }
+    }
+}
+
+template <bool IsDiv>
+inline void ternary_bcast_rows_f64_neon(double* __restrict dst_base,
+                                        const double* a_base, const int64_t* as,
+                                        const double* b_base, const int64_t* bs,
+                                        const double* c_base, const int64_t* cs,
+                                        const int64_t* dims, int64_t n_outer,
+                                        int64_t inner, int64_t r0, int64_t r1,
+                                        double alpha) {
+    const int64_t a_in = as[n_outer];
+    const int64_t b_in = bs[n_outer];
+    const int64_t c_in = cs[n_outer];
+    const float64x2_t valpha = vdupq_n_f64(alpha);
+
+    int64_t coords[16] = {};
+    int64_t ao = 0, bo = 0, co = 0;
+    {
+        int64_t rem = r0;
+        for (int64_t d = n_outer - 1; d >= 0; --d) {
+            const int64_t idx = rem % dims[d];
+            rem /= dims[d];
+            coords[d] = idx;
+            ao += idx * as[d];
+            bo += idx * bs[d];
+            co += idx * cs[d];
+        }
+    }
+
+    for (int64_t row = r0; row < r1; ++row) {
+        double* __restrict dst = dst_base + row * inner;
+        const double* a = a_base + ao;
+        const double* b = b_base + bo;
+        const double* c = c_base + co;
+        const float64x2_t va_s = (a_in == 0) ? vdupq_n_f64(a[0]) : vdupq_n_f64(0.0);
+        const float64x2_t vb_s = (b_in == 0) ? vdupq_n_f64(b[0]) : vdupq_n_f64(0.0);
+        const float64x2_t vc_s = (c_in == 0) ? vdupq_n_f64(c[0]) : vdupq_n_f64(0.0);
+        int64_t i = 0;
+        for (; i + 4 <= inner; i += 4) {
+            const float64x2_t a0 = (a_in == 0) ? va_s : vld1q_f64(a + i);
+            const float64x2_t a1 = (a_in == 0) ? va_s : vld1q_f64(a + i + 2);
+            const float64x2_t b0 = (b_in == 0) ? vb_s : vld1q_f64(b + i);
+            const float64x2_t b1 = (b_in == 0) ? vb_s : vld1q_f64(b + i + 2);
+            const float64x2_t c0 = (c_in == 0) ? vc_s : vld1q_f64(c + i);
+            const float64x2_t c1 = (c_in == 0) ? vc_s : vld1q_f64(c + i + 2);
+            if constexpr (IsDiv) {
+                vst1q_f64(dst + i,     vfmaq_f64(a0, valpha, vdivq_f64(b0, c0)));
+                vst1q_f64(dst + i + 2, vfmaq_f64(a1, valpha, vdivq_f64(b1, c1)));
+            } else {
+                vst1q_f64(dst + i,     vfmaq_f64(a0, vmulq_f64(valpha, b0), c0));
+                vst1q_f64(dst + i + 2, vfmaq_f64(a1, vmulq_f64(valpha, b1), c1));
+            }
+        }
+        for (; i + 2 <= inner; i += 2) {
+            const float64x2_t av = (a_in == 0) ? va_s : vld1q_f64(a + i);
+            const float64x2_t bv = (b_in == 0) ? vb_s : vld1q_f64(b + i);
+            const float64x2_t cv = (c_in == 0) ? vc_s : vld1q_f64(c + i);
+            if constexpr (IsDiv) {
+                vst1q_f64(dst + i, vfmaq_f64(av, valpha, vdivq_f64(bv, cv)));
+            } else {
+                vst1q_f64(dst + i, vfmaq_f64(av, vmulq_f64(valpha, bv), cv));
+            }
+        }
+        for (; i < inner; ++i) {
+            const double av = a[i * a_in];
+            const double bv = b[i * b_in];
+            const double cv = c[i * c_in];
+            dst[i] = IsDiv ? (av + alpha * (bv / cv)) : (av + alpha * bv * cv);
+        }
+        for (int64_t d = n_outer - 1; d >= 0; --d) {
+            ++coords[d];
+            ao += as[d];
+            bo += bs[d];
+            co += cs[d];
+            if (coords[d] < dims[d]) break;
+            ao -= coords[d] * as[d];
+            bo -= coords[d] * bs[d];
+            co -= coords[d] * cs[d];
+            coords[d] = 0;
+        }
+    }
+}
+#endif
+
+template <bool IsDiv>
+bool try_ternary_broadcast_real(Tensor& result,
+                                const Tensor& a, const std::vector<int64_t>& a_strides,
+                                const Tensor& b, const std::vector<int64_t>& b_strides,
+                                const Tensor& c, const std::vector<int64_t>& c_strides,
+                                const std::vector<int64_t>& out_shape,
+                                const Scalar& value) {
+    const DType dt = result.dtype();
+    if ((dt != DType::Float32 && dt != DType::Float64) || !result.is_contiguous()) {
+        return false;
+    }
+    const int64_t numel = result.numel();
+    if (numel == 0) return true;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (!tensorplay::cpu::vecbinary::avx2_available()) return false;
+#elif !defined(__aarch64__)
+    return false;
+#endif
+    // Strip size-1 dimensions on the stack (avoid heap allocations).
+    if (out_shape.size() > 16) return false;
+    int64_t dims[16], as[16], bs[16], cs[16];
+    int64_t nd = 0;
+    for (size_t d = 0; d < out_shape.size(); ++d) {
+        if (out_shape[d] == 1) continue;
+        dims[nd] = out_shape[d];
+        as[nd] = a_strides[d];
+        bs[nd] = b_strides[d];
+        cs[nd] = c_strides[d];
+        ++nd;
+    }
+    if (nd == 0) return false;
+    const int64_t a_in = as[nd - 1], b_in = bs[nd - 1], c_in = cs[nd - 1];
+    if ((a_in != 0 && a_in != 1) || (b_in != 0 && b_in != 1) || (c_in != 0 && c_in != 1)) {
+        return false;
+    }
+    const int64_t inner = dims[nd - 1];
+    const int64_t outer = numel / inner;
+    const int64_t n_outer = nd - 1;
+
+    auto dispatch = [&]<typename T>() {
+        T* dst_base = result.data_ptr<T>();
+        const T* a_base = a.data_ptr<T>();
+        const T* b_base = b.data_ptr<T>();
+        const T* c_base = c.data_ptr<T>();
+        const T alpha = value.to<T>();
+        auto run_rows = [&](int64_t r0, int64_t r1) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if constexpr (std::is_same_v<T, float>) {
+                ternary_bcast_rows_f32_avx2<IsDiv>(
+                    dst_base, a_base, as, b_base, bs, c_base, cs,
+                    dims, n_outer, inner, r0, r1, alpha);
+            } else {
+                ternary_bcast_rows_f64_avx2<IsDiv>(
+                    dst_base, a_base, as, b_base, bs, c_base, cs,
+                    dims, n_outer, inner, r0, r1, alpha);
+            }
+#elif defined(__aarch64__)
+            if constexpr (std::is_same_v<T, float>) {
+                ternary_bcast_rows_f32_neon<IsDiv>(
+                    dst_base, a_base, as, b_base, bs, c_base, cs,
+                    dims, n_outer, inner, r0, r1, alpha);
+            } else {
+                ternary_bcast_rows_f64_neon<IsDiv>(
+                    dst_base, a_base, as, b_base, bs, c_base, cs,
+                    dims, n_outer, inner, r0, r1, alpha);
+            }
+#endif
+        };
+        if (numel <= 65536 || outer <= 1) {
+            run_rows(0, outer);
+        } else {
+            const int64_t row_grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(inner, 1));
+            parallel_for(0, outer, row_grain, run_rows);
+        }
+    };
+    if (dt == DType::Float32) dispatch.template operator()<float>();
+    else dispatch.template operator()<double>();
+    return true;
+}
+
+}  // namespace
+
 // The composition for operands that need a promotion or a broadcast.  The
 // answer is laid down in `result`, which the caller either hands over as the
 // destination it wants filled or creates for itself.
@@ -7036,6 +7453,10 @@ static void addcmul_composition(const Tensor& self, const Tensor& tensor1,
     auto a_strides = broadcast_strides(a, out_shape);
     auto b_strides = broadcast_strides(b, out_shape);
     auto c_strides = broadcast_strides(c, out_shape);
+    if (try_ternary_broadcast_real<false>(
+            result, a, a_strides, b, b_strides, c, c_strides, out_shape, value)) {
+        return;
+    }
 
     #define ADDCMUL_CASE(ctype, name) \
         case DType::name: { \
@@ -7156,6 +7577,11 @@ Tensor& addcmul_inplace_cpu(Tensor& self, const Tensor& tensor1,
     auto self_strides = self.strides();
     auto b_strides = broadcast_strides(b, out_shape);
     auto c_strides = broadcast_strides(c, out_shape);
+    if (read_while_write_is_safe(b, self) && read_while_write_is_safe(c, self) &&
+        try_ternary_broadcast_real<false>(
+            self, self, self_strides, b, b_strides, c, c_strides, out_shape, value)) {
+        return self;
+    }
     #define ADDCMUL_INPLACE_CASE(ctype, name) \
         case DType::name: { \
             const ctype alpha = value.to<ctype>(); \
@@ -7341,6 +7767,10 @@ static void addcdiv_composition(const Tensor& self, const Tensor& tensor1,
     auto a_strides = broadcast_strides(a, out_shape);
     auto b_strides = broadcast_strides(b, out_shape);
     auto c_strides = broadcast_strides(c, out_shape);
+    if (try_ternary_broadcast_real<true>(
+            result, a, a_strides, b, b_strides, c, c_strides, out_shape, value)) {
+        return;
+    }
     #define ADDCDIV_CASE(ctype, name) \
         case DType::name: { \
             using addcdiv_compute_t = typename OpMathType<ctype>::type; \
@@ -7488,6 +7918,11 @@ Tensor& addcdiv_inplace_cpu(Tensor& self, const Tensor& tensor1,
     auto self_strides = self.strides();
     auto b_strides = broadcast_strides(b, out_shape);
     auto c_strides = broadcast_strides(c, out_shape);
+    if (read_while_write_is_safe(b, self) && read_while_write_is_safe(c, self) &&
+        try_ternary_broadcast_real<true>(
+            self, self, self_strides, b, b_strides, c, c_strides, out_shape, value)) {
+        return self;
+    }
     #define ADDCDIV_INPLACE_CASE(ctype, name) \
         case DType::name: { \
             const ctype alpha = value.to<ctype>(); \

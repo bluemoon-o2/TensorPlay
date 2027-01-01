@@ -2832,7 +2832,7 @@ Tensor quantized_conv2d_cpu(
 #ifdef USE_ONEDNN
         const int64_t total_macs =
             input.size(0) * M * OH * OW * Cg * kH * kW;
-        if (total_macs >= 32000000) {
+        if (total_macs >= 262144) {
             Tensor out = Tensor::empty({input.size(0), M, OH, OW}, DType::QInt8,
                                        input.device());
             if (conv2d_onednn_qint8(

@@ -6093,6 +6093,442 @@ inline std::optional<Tensor> try_prod_middle_int(
 
 #endif  // TP_VECREDUCED_X86
 
+#if defined(__aarch64__)
+template <bool IsMax>
+static inline std::pair<float, int64_t> extremum_f32_row_neon(
+    const float* input, int64_t n) {
+    if (n < 8 || n > std::numeric_limits<int32_t>::max()) {
+        float best = input[0];
+        int64_t best_idx = 0;
+        for (int64_t i = 1; i < n; ++i) {
+            const float v = input[i];
+            if (!std::isnan(best) &&
+                (std::isnan(v) || (IsMax ? (v > best) : (v < best)))) {
+                best = v;
+                best_idx = i;
+            }
+        }
+        return {best, best_idx};
+    }
+    const int32_t init0[4] = {0, 1, 2, 3};
+    const int32_t init1[4] = {4, 5, 6, 7};
+    float32x4_t best0 = vld1q_f32(input);
+    float32x4_t best1 = vld1q_f32(input + 4);
+    int32x4_t idx0 = vld1q_s32(init0);
+    int32x4_t idx1 = vld1q_s32(init1);
+    const int32x4_t step8 = vdupq_n_s32(8);
+    int32x4_t cur0 = vaddq_s32(idx0, step8);
+    int32x4_t cur1 = vaddq_s32(idx1, step8);
+    int64_t i = 8;
+    for (; i + 8 <= n; i += 8) {
+        const float32x4_t v0 = vld1q_f32(input + i);
+        const float32x4_t v1 = vld1q_f32(input + i + 4);
+        const uint32x4_t b0_ok = vceqq_f32(best0, best0);
+        const uint32x4_t b1_ok = vceqq_f32(best1, best1);
+        const uint32x4_t v0_nan = vmvnq_u32(vceqq_f32(v0, v0));
+        const uint32x4_t v1_nan = vmvnq_u32(vceqq_f32(v1, v1));
+        const uint32x4_t cmp0 = IsMax ? vcgtq_f32(v0, best0) : vcltq_f32(v0, best0);
+        const uint32x4_t cmp1 = IsMax ? vcgtq_f32(v1, best1) : vcltq_f32(v1, best1);
+        const uint32x4_t take0 = vandq_u32(b0_ok, vorrq_u32(cmp0, v0_nan));
+        const uint32x4_t take1 = vandq_u32(b1_ok, vorrq_u32(cmp1, v1_nan));
+        best0 = vbslq_f32(take0, v0, best0);
+        best1 = vbslq_f32(take1, v1, best1);
+        idx0 = vbslq_s32(take0, cur0, idx0);
+        idx1 = vbslq_s32(take1, cur1, idx1);
+        cur0 = vaddq_s32(cur0, step8);
+        cur1 = vaddq_s32(cur1, step8);
+    }
+    alignas(16) float vals[8];
+    alignas(16) int32_t idxs[8];
+    vst1q_f32(vals, best0);
+    vst1q_f32(vals + 4, best1);
+    vst1q_s32(idxs, idx0);
+    vst1q_s32(idxs + 4, idx1);
+    float best = vals[0];
+    int64_t best_idx = idxs[0];
+    for (int lane = 1; lane < 8; ++lane) {
+        const float v = vals[lane];
+        const int64_t li = idxs[lane];
+        if (std::isnan(best)) {
+            if (std::isnan(v) && li < best_idx) {
+                best = v;
+                best_idx = li;
+            }
+        } else if (std::isnan(v)) {
+            best = v;
+            best_idx = li;
+        } else {
+            const bool better = IsMax ? (v > best) : (v < best);
+            if (better || (v == best && li < best_idx)) {
+                best = v;
+                best_idx = li;
+            }
+        }
+    }
+    for (; i < n; ++i) {
+        const float v = input[i];
+        if (!std::isnan(best) &&
+            (std::isnan(v) || (IsMax ? (v > best) : (v < best)))) {
+            best = v;
+            best_idx = i;
+        }
+    }
+    return {best, best_idx};
+}
+
+template <bool IsMax>
+static inline std::pair<double, int64_t> extremum_f64_row_neon(
+    const double* input, int64_t n) {
+    if (n < 4) {
+        double best = input[0];
+        int64_t best_idx = 0;
+        for (int64_t i = 1; i < n; ++i) {
+            const double v = input[i];
+            if (!std::isnan(best) &&
+                (std::isnan(v) || (IsMax ? (v > best) : (v < best)))) {
+                best = v;
+                best_idx = i;
+            }
+        }
+        return {best, best_idx};
+    }
+    const int64_t init0[2] = {0, 1};
+    const int64_t init1[2] = {2, 3};
+    float64x2_t best0 = vld1q_f64(input);
+    float64x2_t best1 = vld1q_f64(input + 2);
+    int64x2_t idx0 = vld1q_s64(init0);
+    int64x2_t idx1 = vld1q_s64(init1);
+    const int64x2_t step4 = vdupq_n_s64(4);
+    int64x2_t cur0 = vaddq_s64(idx0, step4);
+    int64x2_t cur1 = vaddq_s64(idx1, step4);
+    int64_t i = 4;
+    for (; i + 4 <= n; i += 4) {
+        const float64x2_t v0 = vld1q_f64(input + i);
+        const float64x2_t v1 = vld1q_f64(input + i + 2);
+        const uint64x2_t b0_ok = vceqq_f64(best0, best0);
+        const uint64x2_t b1_ok = vceqq_f64(best1, best1);
+        const uint64x2_t v0_nan = vreinterpretq_u64_u32(
+            vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(v0, v0))));
+        const uint64x2_t v1_nan = vreinterpretq_u64_u32(
+            vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(v1, v1))));
+        const uint64x2_t cmp0 = IsMax ? vcgtq_f64(v0, best0) : vcltq_f64(v0, best0);
+        const uint64x2_t cmp1 = IsMax ? vcgtq_f64(v1, best1) : vcltq_f64(v1, best1);
+        const uint64x2_t take0 = vandq_u64(b0_ok, vorrq_u64(cmp0, v0_nan));
+        const uint64x2_t take1 = vandq_u64(b1_ok, vorrq_u64(cmp1, v1_nan));
+        best0 = vbslq_f64(take0, v0, best0);
+        best1 = vbslq_f64(take1, v1, best1);
+        idx0 = vbslq_s64(take0, cur0, idx0);
+        idx1 = vbslq_s64(take1, cur1, idx1);
+        cur0 = vaddq_s64(cur0, step4);
+        cur1 = vaddq_s64(cur1, step4);
+    }
+    alignas(16) double vals[4];
+    alignas(16) int64_t idxs[4];
+    vst1q_f64(vals, best0);
+    vst1q_f64(vals + 2, best1);
+    vst1q_s64(idxs, idx0);
+    vst1q_s64(idxs + 2, idx1);
+    double best = vals[0];
+    int64_t best_idx = idxs[0];
+    for (int lane = 1; lane < 4; ++lane) {
+        const double v = vals[lane];
+        const int64_t li = idxs[lane];
+        if (std::isnan(best)) {
+            if (std::isnan(v) && li < best_idx) {
+                best = v;
+                best_idx = li;
+            }
+        } else if (std::isnan(v)) {
+            best = v;
+            best_idx = li;
+        } else {
+            const bool better = IsMax ? (v > best) : (v < best);
+            if (better || (v == best && li < best_idx)) {
+                best = v;
+                best_idx = li;
+            }
+        }
+    }
+    for (; i < n; ++i) {
+        const double v = input[i];
+        if (!std::isnan(best) &&
+            (std::isnan(v) || (IsMax ? (v > best) : (v < best)))) {
+            best = v;
+            best_idx = i;
+        }
+    }
+    return {best, best_idx};
+}
+
+template <bool IsMax>
+static bool try_extremum_lastdim_neon(
+    const void* xv, void* vv, int64_t* indices, int64_t outer,
+    int64_t d_size, DType dt) {
+    if (d_size < 8 || outer <= 0) return false;
+    const int64_t row_grain = std::max<int64_t>(
+        1, GRAIN_SIZE / std::max<int64_t>(d_size, 1));
+    if (dt == DType::Float32) {
+        const float* input = static_cast<const float*>(xv);
+        float* values = static_cast<float*>(vv);
+        tensorplay::parallel::parallel_for(0, outer, row_grain,
+            [&](int64_t begin, int64_t end) {
+                for (int64_t row = begin; row < end; ++row) {
+                    const auto res = extremum_f32_row_neon<IsMax>(
+                        input + row * d_size, d_size);
+                    values[row] = res.first;
+                    indices[row] = res.second;
+                }
+            });
+        return true;
+    }
+    if (dt == DType::Float64) {
+        const double* input = static_cast<const double*>(xv);
+        double* values = static_cast<double*>(vv);
+        tensorplay::parallel::parallel_for(0, outer, row_grain,
+            [&](int64_t begin, int64_t end) {
+                for (int64_t row = begin; row < end; ++row) {
+                    const auto res = extremum_f64_row_neon<IsMax>(
+                        input + row * d_size, d_size);
+                    values[row] = res.first;
+                    indices[row] = res.second;
+                }
+            });
+        return true;
+    }
+    return false;
+}
+
+static std::optional<Tensor> try_sum_leading_rows_neon(
+    const Tensor& input, const std::vector<int64_t>& out_shape) {
+    if (!input.is_contiguous() || input.dim() < 2 || input.numel() == 0) {
+        return std::nullopt;
+    }
+    const DType dt = input.dtype();
+    if (dt != DType::Float32 && dt != DType::Float64) {
+        return std::nullopt;
+    }
+    const int64_t rows = input.size(0);
+    const int64_t cols = input.numel() / rows;
+    if (rows < 2 || cols < 16 || cols > 65536) {
+        return std::nullopt;
+    }
+    Tensor out = Tensor::empty(out_shape, dt, input.device());
+    const int64_t nthreads = std::max<int64_t>(1, get_num_threads());
+    const bool use_parallel =
+        (rows * cols >= 65536) && (nthreads > 1) && !in_parallel_region();
+    const int64_t parts = use_parallel ? std::min<int64_t>(nthreads, rows) : 1;
+
+    if (dt == DType::Float32) {
+        const float* src = input.data_ptr<float>();
+        float* dst = out.data_ptr<float>();
+        if (parts == 1) {
+            std::memcpy(dst, src, static_cast<size_t>(cols) * sizeof(float));
+            for (int64_t r = 1; r < rows; ++r) {
+                const float* rowp = src + r * cols;
+                int64_t c = 0;
+                for (; c + 16 <= cols; c += 16) {
+                    vst1q_f32(dst + c,      vaddq_f32(vld1q_f32(dst + c),      vld1q_f32(rowp + c)));
+                    vst1q_f32(dst + c + 4,  vaddq_f32(vld1q_f32(dst + c + 4),  vld1q_f32(rowp + c + 4)));
+                    vst1q_f32(dst + c + 8,  vaddq_f32(vld1q_f32(dst + c + 8),  vld1q_f32(rowp + c + 8)));
+                    vst1q_f32(dst + c + 12, vaddq_f32(vld1q_f32(dst + c + 12), vld1q_f32(rowp + c + 12)));
+                }
+                for (; c + 4 <= cols; c += 4) {
+                    vst1q_f32(dst + c, vaddq_f32(vld1q_f32(dst + c), vld1q_f32(rowp + c)));
+                }
+                for (; c < cols; ++c) dst[c] += rowp[c];
+            }
+            return out;
+        }
+        std::vector<float> buf(static_cast<size_t>(parts * cols), 0.0f);
+        parallel_for(0, parts, 1, [&](int64_t p0, int64_t p1) {
+            for (int64_t p = p0; p < p1; ++p) {
+                const int64_t r_begin = (rows * p) / parts;
+                const int64_t r_end = (rows * (p + 1)) / parts;
+                float* acc = buf.data() + p * cols;
+                if (r_begin >= r_end) continue;
+                std::memcpy(acc, src + r_begin * cols, static_cast<size_t>(cols) * sizeof(float));
+                for (int64_t r = r_begin + 1; r < r_end; ++r) {
+                    const float* rowp = src + r * cols;
+                    int64_t c = 0;
+                    for (; c + 16 <= cols; c += 16) {
+                        vst1q_f32(acc + c,      vaddq_f32(vld1q_f32(acc + c),      vld1q_f32(rowp + c)));
+                        vst1q_f32(acc + c + 4,  vaddq_f32(vld1q_f32(acc + c + 4),  vld1q_f32(rowp + c + 4)));
+                        vst1q_f32(acc + c + 8,  vaddq_f32(vld1q_f32(acc + c + 8),  vld1q_f32(rowp + c + 8)));
+                        vst1q_f32(acc + c + 12, vaddq_f32(vld1q_f32(acc + c + 12), vld1q_f32(rowp + c + 12)));
+                    }
+                    for (; c + 4 <= cols; c += 4) {
+                        vst1q_f32(acc + c, vaddq_f32(vld1q_f32(acc + c), vld1q_f32(rowp + c)));
+                    }
+                    for (; c < cols; ++c) acc[c] += rowp[c];
+                }
+            }
+        });
+        std::memcpy(dst, buf.data(), static_cast<size_t>(cols) * sizeof(float));
+        for (int64_t p = 1; p < parts; ++p) {
+            const float* acc = buf.data() + p * cols;
+            int64_t c = 0;
+            for (; c + 16 <= cols; c += 16) {
+                vst1q_f32(dst + c,      vaddq_f32(vld1q_f32(dst + c),      vld1q_f32(acc + c)));
+                vst1q_f32(dst + c + 4,  vaddq_f32(vld1q_f32(dst + c + 4),  vld1q_f32(acc + c + 4)));
+                vst1q_f32(dst + c + 8,  vaddq_f32(vld1q_f32(dst + c + 8),  vld1q_f32(acc + c + 8)));
+                vst1q_f32(dst + c + 12, vaddq_f32(vld1q_f32(dst + c + 12), vld1q_f32(acc + c + 12)));
+            }
+            for (; c + 4 <= cols; c += 4) {
+                vst1q_f32(dst + c, vaddq_f32(vld1q_f32(dst + c), vld1q_f32(acc + c)));
+            }
+            for (; c < cols; ++c) dst[c] += acc[c];
+        }
+        return out;
+    }
+
+    const double* src = input.data_ptr<double>();
+    double* dst = out.data_ptr<double>();
+    if (parts == 1) {
+        std::memcpy(dst, src, static_cast<size_t>(cols) * sizeof(double));
+        for (int64_t r = 1; r < rows; ++r) {
+            const double* rowp = src + r * cols;
+            int64_t c = 0;
+            for (; c + 8 <= cols; c += 8) {
+                vst1q_f64(dst + c,     vaddq_f64(vld1q_f64(dst + c),     vld1q_f64(rowp + c)));
+                vst1q_f64(dst + c + 2, vaddq_f64(vld1q_f64(dst + c + 2), vld1q_f64(rowp + c + 2)));
+                vst1q_f64(dst + c + 4, vaddq_f64(vld1q_f64(dst + c + 4), vld1q_f64(rowp + c + 4)));
+                vst1q_f64(dst + c + 6, vaddq_f64(vld1q_f64(dst + c + 6), vld1q_f64(rowp + c + 6)));
+            }
+            for (; c + 2 <= cols; c += 2) {
+                vst1q_f64(dst + c, vaddq_f64(vld1q_f64(dst + c), vld1q_f64(rowp + c)));
+            }
+            for (; c < cols; ++c) dst[c] += rowp[c];
+        }
+        return out;
+    }
+    std::vector<double> buf(static_cast<size_t>(parts * cols), 0.0);
+    parallel_for(0, parts, 1, [&](int64_t p0, int64_t p1) {
+        for (int64_t p = p0; p < p1; ++p) {
+            const int64_t r_begin = (rows * p) / parts;
+            const int64_t r_end = (rows * (p + 1)) / parts;
+            double* acc = buf.data() + p * cols;
+            if (r_begin >= r_end) continue;
+            std::memcpy(acc, src + r_begin * cols, static_cast<size_t>(cols) * sizeof(double));
+            for (int64_t r = r_begin + 1; r < r_end; ++r) {
+                const double* rowp = src + r * cols;
+                int64_t c = 0;
+                for (; c + 8 <= cols; c += 8) {
+                    vst1q_f64(acc + c,     vaddq_f64(vld1q_f64(acc + c),     vld1q_f64(rowp + c)));
+                    vst1q_f64(acc + c + 2, vaddq_f64(vld1q_f64(acc + c + 2), vld1q_f64(rowp + c + 2)));
+                    vst1q_f64(acc + c + 4, vaddq_f64(vld1q_f64(acc + c + 4), vld1q_f64(rowp + c + 4)));
+                    vst1q_f64(acc + c + 6, vaddq_f64(vld1q_f64(acc + c + 6), vld1q_f64(rowp + c + 6)));
+                }
+                for (; c + 2 <= cols; c += 2) {
+                    vst1q_f64(acc + c, vaddq_f64(vld1q_f64(acc + c), vld1q_f64(rowp + c)));
+                }
+                for (; c < cols; ++c) acc[c] += rowp[c];
+            }
+        }
+    });
+    std::memcpy(dst, buf.data(), static_cast<size_t>(cols) * sizeof(double));
+    for (int64_t p = 1; p < parts; ++p) {
+        const double* acc = buf.data() + p * cols;
+        int64_t c = 0;
+        for (; c + 8 <= cols; c += 8) {
+            vst1q_f64(dst + c,     vaddq_f64(vld1q_f64(dst + c),     vld1q_f64(acc + c)));
+            vst1q_f64(dst + c + 2, vaddq_f64(vld1q_f64(dst + c + 2), vld1q_f64(acc + c + 2)));
+            vst1q_f64(dst + c + 4, vaddq_f64(vld1q_f64(dst + c + 4), vld1q_f64(acc + c + 4)));
+            vst1q_f64(dst + c + 6, vaddq_f64(vld1q_f64(dst + c + 6), vld1q_f64(acc + c + 6)));
+        }
+        for (; c + 2 <= cols; c += 2) {
+            vst1q_f64(dst + c, vaddq_f64(vld1q_f64(dst + c), vld1q_f64(acc + c)));
+        }
+        for (; c < cols; ++c) dst[c] += acc[c];
+    }
+    return out;
+}
+
+static bool try_product_real_neon(const void* xv, int64_t n, DType dt,
+                                  double* out_val) {
+    if (n <= 0 || (dt != DType::Float32 && dt != DType::Float64)) return false;
+    if (dt == DType::Float32) {
+        const float* x = static_cast<const float*>(xv);
+        auto chunk_prod = [x](int64_t b, int64_t e) -> float {
+            float32x4_t p0 = vdupq_n_f32(1.0f);
+            float32x4_t p1 = vdupq_n_f32(1.0f);
+            float32x4_t p2 = vdupq_n_f32(1.0f);
+            float32x4_t p3 = vdupq_n_f32(1.0f);
+            int64_t i = b;
+            for (; i + 16 <= e; i += 16) {
+                p0 = vmulq_f32(p0, vld1q_f32(x + i));
+                p1 = vmulq_f32(p1, vld1q_f32(x + i + 4));
+                p2 = vmulq_f32(p2, vld1q_f32(x + i + 8));
+                p3 = vmulq_f32(p3, vld1q_f32(x + i + 12));
+            }
+            float32x4_t acc = vmulq_f32(vmulq_f32(p0, p1), vmulq_f32(p2, p3));
+            for (; i + 4 <= e; i += 4) acc = vmulq_f32(acc, vld1q_f32(x + i));
+            alignas(16) float lanes[4];
+            vst1q_f32(lanes, acc);
+            float prod = (lanes[0] * lanes[1]) * (lanes[2] * lanes[3]);
+            for (; i < e; ++i) prod *= x[i];
+            return prod;
+        };
+        if (n <= 65536) {
+            *out_val = static_cast<double>(chunk_prod(0, n));
+            return true;
+        }
+        const int64_t nthreads = std::max<int64_t>(1, get_num_threads());
+        const int64_t parts = std::min<int64_t>(nthreads, (n + 32767) / 32768);
+        std::vector<float> partials(static_cast<size_t>(parts), 1.0f);
+        parallel_for(0, parts, 1, [&](int64_t p0, int64_t p1) {
+            for (int64_t p = p0; p < p1; ++p) {
+                const int64_t b = (n * p) / parts;
+                const int64_t e = (n * (p + 1)) / parts;
+                partials[static_cast<size_t>(p)] = chunk_prod(b, e);
+            }
+        });
+        float total = 1.0f;
+        for (float v : partials) total *= v;
+        *out_val = static_cast<double>(total);
+        return true;
+    }
+    const double* x = static_cast<const double*>(xv);
+    auto chunk_prod = [x](int64_t b, int64_t e) -> double {
+        float64x2_t p0 = vdupq_n_f64(1.0);
+        float64x2_t p1 = vdupq_n_f64(1.0);
+        float64x2_t p2 = vdupq_n_f64(1.0);
+        float64x2_t p3 = vdupq_n_f64(1.0);
+        int64_t i = b;
+        for (; i + 8 <= e; i += 8) {
+            p0 = vmulq_f64(p0, vld1q_f64(x + i));
+            p1 = vmulq_f64(p1, vld1q_f64(x + i + 2));
+            p2 = vmulq_f64(p2, vld1q_f64(x + i + 4));
+            p3 = vmulq_f64(p3, vld1q_f64(x + i + 6));
+        }
+        float64x2_t acc = vmulq_f64(vmulq_f64(p0, p1), vmulq_f64(p2, p3));
+        for (; i + 2 <= e; i += 2) acc = vmulq_f64(acc, vld1q_f64(x + i));
+        alignas(16) double lanes[2];
+        vst1q_f64(lanes, acc);
+        double prod = lanes[0] * lanes[1];
+        for (; i < e; ++i) prod *= x[i];
+        return prod;
+    };
+    if (n <= 32768) {
+        *out_val = chunk_prod(0, n);
+        return true;
+    }
+    const int64_t nthreads = std::max<int64_t>(1, get_num_threads());
+    const int64_t parts = std::min<int64_t>(nthreads, (n + 16383) / 16384);
+    std::vector<double> partials(static_cast<size_t>(parts), 1.0);
+    parallel_for(0, parts, 1, [&](int64_t p0, int64_t p1) {
+        for (int64_t p = p0; p < p1; ++p) {
+            const int64_t b = (n * p) / parts;
+            const int64_t e = (n * (p + 1)) / parts;
+            partials[static_cast<size_t>(p)] = chunk_prod(b, e);
+        }
+    });
+    double total = 1.0;
+    for (double v : partials) total *= v;
+    *out_val = total;
+    return true;
+}
+#endif
+
 Tensor sum_dim_kernel_impl(const Tensor& self, const std::vector<int64_t>& dims, bool keepdim, DType dtype) {
     DType out_dtype = dtype;
     if (out_dtype == DType::Undefined) {
@@ -6220,6 +6656,16 @@ Tensor sum_dim_kernel_impl(const Tensor& self, const std::vector<int64_t>& dims,
                 if (std::optional<Tensor> split =
                         try_sum_leading_rows_split(input, out_shape)) {
                     return std::move(*split);
+                }
+            }
+        }
+#elif defined(__aarch64__)
+        if (dims.size() == 1 && input.dtype() == out_dtype) {
+            const int64_t dim = dims[0] < 0 ? dims[0] + ndim : dims[0];
+            if (dim == 0) {
+                if (std::optional<Tensor> leading =
+                        try_sum_leading_rows_neon(input, out_shape)) {
+                    return std::move(*leading);
                 }
             }
         }
@@ -9554,6 +10000,12 @@ std::tuple<Tensor, Tensor> max_dim_kernel_impl(const Tensor& self, int64_t dim0,
             sc, vals, idxs.data_ptr<int64_t>(), outer, d_size)) {
         return {vals, idxs};
     }
+#elif defined(__aarch64__)
+    if (inner == 1 && try_extremum_lastdim_neon<true>(
+            sc.data_ptr(), vals.data_ptr(), idxs.data_ptr<int64_t>(), outer,
+            d_size, sc.dtype())) {
+        return {vals, idxs};
+    }
 #endif
 
     // With the reduced dim removed (or sized 1 under keepdim), the output is
@@ -9818,6 +10270,12 @@ std::tuple<Tensor, Tensor> min_dim_kernel_impl(const Tensor& self, int64_t dim0,
             sc, vals, idxs.data_ptr<int64_t>(), outer, d_size)) {
         return {vals, idxs};
     }
+#elif defined(__aarch64__)
+    if (inner == 1 && try_extremum_lastdim_neon<false>(
+            sc.data_ptr(), vals.data_ptr(), idxs.data_ptr<int64_t>(), outer,
+            d_size, sc.dtype())) {
+        return {vals, idxs};
+    }
 #endif
 
     // A NaN candidate wins once, then a NaN running best is never
@@ -9902,6 +10360,19 @@ Tensor prod_kernel_impl(const Tensor& self, DType dtype) {
             return out;
         }
         if (try_product_real_avx2(self_contig.data_ptr(), self_contig.numel(),
+                                  self_contig.dtype(), &product)) {
+            if (self_contig.dtype() == DType::Float32) {
+                out.fill_(Scalar(static_cast<float>(product)));
+            } else {
+                out.fill_(Scalar(product));
+            }
+            return out;
+        }
+    }
+#elif defined(__aarch64__)
+    if (self_contig.is_contiguous() && self_contig.numel() > 0) {
+        double product = 1.0;
+        if (try_product_real_neon(self_contig.data_ptr(), self_contig.numel(),
                                   self_contig.dtype(), &product)) {
             if (self_contig.dtype() == DType::Float32) {
                 out.fill_(Scalar(static_cast<float>(product)));
