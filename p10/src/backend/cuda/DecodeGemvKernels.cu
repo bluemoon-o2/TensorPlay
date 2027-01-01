@@ -162,7 +162,15 @@ __device__ __forceinline__ uint4 scale_u4(uint4 xv, float inv_rms, const uint4* 
     return out;
 }
 
-__device__ __forceinline__ uint4 ldg_u4(const uint4* p) {
+#if defined(USE_ROCM)
+constexpr unsigned long long kDecodeWarpMask = 0xffffffffffffffffull;
+#else
+constexpr unsigned int kDecodeWarpMask = 0xffffffffu;
+#endif
+constexpr int kDecodeSubWarpWidth = 32;
+
+template <typename P>
+__device__ __forceinline__ P ldg_val(const P* p) {
 #if defined(USE_ROCM)
     return *p;
 #else
@@ -170,10 +178,14 @@ __device__ __forceinline__ uint4 ldg_u4(const uint4* p) {
 #endif
 }
 
+__device__ __forceinline__ uint4 ldg_u4(const uint4* p) {
+    return ldg_val(p);
+}
+
 __device__ __forceinline__ float warp_reduce_sum(float v) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_down_sync(0xffffffffu, v, offset);
+        v += __shfl_down_sync(kDecodeWarpMask, v, offset, kDecodeSubWarpWidth);
     }
     return v;
 }
@@ -185,9 +197,9 @@ __device__ __forceinline__ float block_reduce_sum_4warps(float v, float* smem_re
     if (lane == 0) smem_red[wid] = v;
     __syncthreads();
     float sum = (lane < kDecodeWarps) ? smem_red[lane] : 0.0f;
-    sum += __shfl_down_sync(0xffffffffu, sum, 2);
-    sum += __shfl_down_sync(0xffffffffu, sum, 1);
-    return __shfl_sync(0xffffffffu, sum, 0);
+    sum += __shfl_down_sync(kDecodeWarpMask, sum, 2, kDecodeSubWarpWidth);
+    sum += __shfl_down_sync(kDecodeWarpMask, sum, 1, kDecodeSubWarpWidth);
+    return __shfl_sync(kDecodeWarpMask, sum, 0, kDecodeSubWarpWidth);
 }
 
 __device__ __forceinline__ float fast_silu(float x) {
@@ -755,7 +767,7 @@ __device__ __forceinline__ void load_pairs_f2(const T* ptr, float2 dst[Pairs]) {
     const P* p = reinterpret_cast<const P*>(ptr);
     #pragma unroll
     for (int i = 0; i < Pairs; ++i) {
-        dst[i] = pair_to_f2(__ldg(p + i));
+        dst[i] = pair_to_f2(ldg_val(p + i));
     }
 }
 
@@ -833,10 +845,10 @@ __global__ __launch_bounds__(kAttnThreads) void gqa_decode_attention_kernel(
             d2 = fmaf(q_reg[i].x, k2[i].x, fmaf(q_reg[i].y, k2[i].y, d2));
             d3 = fmaf(q_reg[i].x, k3[i].x, fmaf(q_reg[i].y, k3[i].y, d3));
         }
-        const float s0 = __shfl_sync(0xffffffffu, warp_reduce_sum(d0), 0);
-        const float s1 = __shfl_sync(0xffffffffu, warp_reduce_sum(d1), 0);
-        const float s2 = __shfl_sync(0xffffffffu, warp_reduce_sum(d2), 0);
-        const float s3 = __shfl_sync(0xffffffffu, warp_reduce_sum(d3), 0);
+        const float s0 = __shfl_sync(kDecodeWarpMask, warp_reduce_sum(d0), 0, kDecodeSubWarpWidth);
+        const float s1 = __shfl_sync(kDecodeWarpMask, warp_reduce_sum(d1), 0, kDecodeSubWarpWidth);
+        const float s2 = __shfl_sync(kDecodeWarpMask, warp_reduce_sum(d2), 0, kDecodeSubWarpWidth);
+        const float s3 = __shfl_sync(kDecodeWarpMask, warp_reduce_sum(d3), 0, kDecodeSubWarpWidth);
 
         const float m_tile = fmaxf(fmaxf(s0, s1), fmaxf(s2, s3));
         const float m_new = fmaxf(m_w, m_tile);
@@ -872,7 +884,7 @@ __global__ __launch_bounds__(kAttnThreads) void gqa_decode_attention_kernel(
         for (int i = 0; i < Pairs; ++i) {
             dot = fmaf(q_reg[i].x, kv[i].x, fmaf(q_reg[i].y, kv[i].y, dot));
         }
-        const float score = __shfl_sync(0xffffffffu, warp_reduce_sum(dot), 0);
+        const float score = __shfl_sync(kDecodeWarpMask, warp_reduce_sum(dot), 0, kDecodeSubWarpWidth);
         const float m_new = fmaxf(m_w, score);
         const float alpha = (m_w == -FLT_MAX) ? 0.0f : __expf(m_w - m_new);
         const float p = __expf(score - m_new);

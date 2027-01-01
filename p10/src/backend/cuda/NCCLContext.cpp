@@ -990,7 +990,7 @@ void allToAllSingleEqualSplit(const void* sendbuff, void* recvbuff,
                  "evenly divisible by world size");
     }
     const size_t count = count_total / static_cast<size_t>(num_ranks);
-#if defined(USE_RCCL) || defined(TP_METAX_IS_HPCC)
+#if defined(USE_RCCL) || defined(USE_METAX)
     checkNccl(ncclAllToAll(sendbuff, recvbuff, count, toNcclDType(dtype),
                            static_cast<ncclComm_t>(comm),
                            reinterpret_cast<CommStream>(stream)),
@@ -1028,7 +1028,7 @@ void allToAllSingleUnequalSplit(
     const void* sendbuff, const size_t* sendcounts, const size_t* senddispls,
     void* recvbuff, const size_t* recvcounts, const size_t* recvdispls,
     size_t element_size, DType dtype, Comm comm, void* stream) {
-#if defined(USE_RCCL) || defined(TP_METAX_IS_HPCC)
+#if defined(USE_RCCL) || defined(USE_METAX)
     (void)element_size;
     checkNccl(ncclAllToAllv(
                   sendbuff, sendcounts, senddispls, recvbuff, recvcounts,
