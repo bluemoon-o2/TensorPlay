@@ -1055,11 +1055,9 @@ static void int4_neon_sdot_gemv_col16(
             if constexpr (!ContigParams) {
                 if (b + 2 < g8) __builtin_prefetch(pb + 128, 0, 1);
             }
-            int32_t a0, a1;
-            std::memcpy(&a0, a + b * 8, 4);
-            std::memcpy(&a1, a + b * 8 + 4, 4);
-            const int8x16_t va0 = vreinterpretq_s8_s32(vdupq_n_s32(a0));
-            const int8x16_t va1 = vreinterpretq_s8_s32(vdupq_n_s32(a1));
+            const int32x2_t a32 = vreinterpret_s32_s8(vld1_s8(a + b * 8));
+            const int8x16_t va0 = vreinterpretq_s8_s32(vdupq_lane_s32(a32, 0));
+            const int8x16_t va1 = vreinterpretq_s8_s32(vdupq_lane_s32(a32, 1));
 
             const uint8x16_t r0 = vld1q_u8(pb + 0);
             const uint8x16_t r1 = vld1q_u8(pb + 16);

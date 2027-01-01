@@ -17,6 +17,11 @@
 #include <optional>
 #include <tuple>
 #include <string>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 // Dispatcher-level *_with_indices entry points for the pooling composites
 // (defined in TPXOpsGenerated.cpp; declared locally -- same pattern as
@@ -463,6 +468,50 @@ Tensor avg_pool2d_cpu(const Tensor& input, const std::vector<int64_t>& kernel_si
     return out;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2"), noinline))
+static float gap_sum_f32_avx2(const float* p, int64_t n) {
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        a0 = _mm256_add_ps(a0, _mm256_loadu_ps(p + i));
+        a1 = _mm256_add_ps(a1, _mm256_loadu_ps(p + i + 8));
+        a2 = _mm256_add_ps(a2, _mm256_loadu_ps(p + i + 16));
+        a3 = _mm256_add_ps(a3, _mm256_loadu_ps(p + i + 24));
+    }
+    __m256 acc = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+    for (; i + 8 <= n; i += 8) acc = _mm256_add_ps(acc, _mm256_loadu_ps(p + i));
+    __m128 hi = _mm256_extractf128_ps(acc, 1);
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc), hi);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    float total = _mm_cvtss_f32(s);
+    for (; i < n; ++i) total += p[i];
+    return total;
+}
+
+__attribute__((target("avx2"), noinline))
+static double gap_sum_f64_avx2(const double* p, int64_t n) {
+    __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
+    __m256d a2 = _mm256_setzero_pd(), a3 = _mm256_setzero_pd();
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        a0 = _mm256_add_pd(a0, _mm256_loadu_pd(p + i));
+        a1 = _mm256_add_pd(a1, _mm256_loadu_pd(p + i + 4));
+        a2 = _mm256_add_pd(a2, _mm256_loadu_pd(p + i + 8));
+        a3 = _mm256_add_pd(a3, _mm256_loadu_pd(p + i + 12));
+    }
+    __m256d acc = _mm256_add_pd(_mm256_add_pd(a0, a1), _mm256_add_pd(a2, a3));
+    for (; i + 4 <= n; i += 4) acc = _mm256_add_pd(acc, _mm256_loadu_pd(p + i));
+    __m128d s = _mm_add_pd(_mm256_castpd256_pd128(acc), _mm256_extractf128_pd(acc, 1));
+    s = _mm_add_sd(s, _mm_unpackhi_pd(s, s));
+    double total = _mm_cvtsd_f64(s);
+    for (; i < n; ++i) total += p[i];
+    return total;
+}
+#endif
+
 Tensor adaptive_avg_pool2d_cpu(const Tensor& input, const std::vector<int64_t>& output_size) {
     if (isQuantizedType(input.dtype())) return quant::pool_cpu(input, output_size, {}, {}, {}, false, false, {}, 1);
 
@@ -499,11 +548,97 @@ Tensor adaptive_avg_pool2d_cpu(const Tensor& input, const std::vector<int64_t>& 
     const Tensor input_c = input.contiguous();
     Tensor out = Tensor::empty({N, C, H_out, W_out}, input.dtype(), input.device());
 
+    // Fast vectorized Global Average Pooling (H_out == 1, W_out == 1):
+    // reduces each contiguous H_in * W_in plane with 4-way SIMD accumulators.
+    if (H_out == 1 && W_out == 1 &&
+        (input.dtype() == DType::Float32 || input.dtype() == DType::Float64)) {
+        const int64_t spatial = H_in * W_in;
+        const int64_t planes = N * C;
+        const int64_t plane_grain =
+            std::max<int64_t>(1, 32768 / std::max<int64_t>(spatial, 1));
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        static const bool has_avx2 = __builtin_cpu_supports("avx2");
+        if (has_avx2 && input.dtype() == DType::Float32) {
+            const float* in_ptr = input_c.data_ptr<float>();
+            float* out_ptr = out.data_ptr<float>();
+            const float inv = 1.0f / static_cast<float>(spatial);
+            parallel_for(0, planes, plane_grain, [&](int64_t b, int64_t e) {
+                for (int64_t nc = b; nc < e; ++nc) {
+                    out_ptr[nc] = gap_sum_f32_avx2(in_ptr + nc * spatial, spatial) * inv;
+                }
+            });
+            return out;
+        }
+        if (has_avx2 && input.dtype() == DType::Float64) {
+            const double* in_ptr = input_c.data_ptr<double>();
+            double* out_ptr = out.data_ptr<double>();
+            const double inv = 1.0 / static_cast<double>(spatial);
+            parallel_for(0, planes, plane_grain, [&](int64_t b, int64_t e) {
+                for (int64_t nc = b; nc < e; ++nc) {
+                    out_ptr[nc] = gap_sum_f64_avx2(in_ptr + nc * spatial, spatial) * inv;
+                }
+            });
+            return out;
+        }
+#elif defined(__aarch64__)
+        if (input.dtype() == DType::Float32) {
+            const float* in_ptr = input_c.data_ptr<float>();
+            float* out_ptr = out.data_ptr<float>();
+            const float inv = 1.0f / static_cast<float>(spatial);
+            parallel_for(0, planes, plane_grain, [&](int64_t b, int64_t e) {
+                for (int64_t nc = b; nc < e; ++nc) {
+                    const float* p = in_ptr + nc * spatial;
+                    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
+                    int64_t i = 0;
+                    for (; i + 16 <= spatial; i += 16) {
+                        a0 = vaddq_f32(a0, vld1q_f32(p + i));
+                        a1 = vaddq_f32(a1, vld1q_f32(p + i + 4));
+                        a2 = vaddq_f32(a2, vld1q_f32(p + i + 8));
+                        a3 = vaddq_f32(a3, vld1q_f32(p + i + 12));
+                    }
+                    float32x4_t acc = vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3));
+                    for (; i + 4 <= spatial; i += 4) acc = vaddq_f32(acc, vld1q_f32(p + i));
+                    float total = vaddvq_f32(acc);
+                    for (; i < spatial; ++i) total += p[i];
+                    out_ptr[nc] = total * inv;
+                }
+            });
+            return out;
+        }
+        if (input.dtype() == DType::Float64) {
+            const double* in_ptr = input_c.data_ptr<double>();
+            double* out_ptr = out.data_ptr<double>();
+            const double inv = 1.0 / static_cast<double>(spatial);
+            parallel_for(0, planes, plane_grain, [&](int64_t b, int64_t e) {
+                for (int64_t nc = b; nc < e; ++nc) {
+                    const double* p = in_ptr + nc * spatial;
+                    float64x2_t a0 = vdupq_n_f64(0.0), a1 = a0, a2 = a0, a3 = a0;
+                    int64_t i = 0;
+                    for (; i + 8 <= spatial; i += 8) {
+                        a0 = vaddq_f64(a0, vld1q_f64(p + i));
+                        a1 = vaddq_f64(a1, vld1q_f64(p + i + 2));
+                        a2 = vaddq_f64(a2, vld1q_f64(p + i + 4));
+                        a3 = vaddq_f64(a3, vld1q_f64(p + i + 6));
+                    }
+                    float64x2_t acc = vaddq_f64(vaddq_f64(a0, a1), vaddq_f64(a2, a3));
+                    for (; i + 2 <= spatial; i += 2) acc = vaddq_f64(acc, vld1q_f64(p + i));
+                    double total = vaddvq_f64(acc);
+                    for (; i < spatial; ++i) total += p[i];
+                    out_ptr[nc] = total * inv;
+                }
+            });
+            return out;
+        }
+#endif
+    }
+
     TP_DISPATCH_FLOATING_TYPES_AND_LONG(input.dtype(), "adaptive_avg_pool2d", [&]() {
         scalar_t* out_ptr = out.data_ptr<scalar_t>();
         const scalar_t* in_ptr = input_c.data_ptr<scalar_t>();
+        const int64_t work_per_row = std::max<int64_t>(1, W_in * ((H_in + H_out - 1) / H_out));
+        const int64_t row_grain = std::max<int64_t>(1, 32768 / work_per_row);
 
-        parallel_for(0, N * C * H_out, 1, [&](int64_t begin, int64_t end) {
+        parallel_for(0, N * C * H_out, row_grain, [&](int64_t begin, int64_t end) {
             for (int64_t idx = begin; idx < end; ++idx) {
                 const int64_t h = idx % H_out;
                 const int64_t nc = idx / H_out;

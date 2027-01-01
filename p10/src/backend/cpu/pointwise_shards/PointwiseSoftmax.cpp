@@ -325,6 +325,32 @@ TP_SOFTMAX_ROW_F64(f64_256, "avx2,fma", __m256d, 4, TP_SOFTMAX_EXP_F64_256,
 // the layout the elements came in and the shifted answer is narrowed on the
 // way out.  Nothing intermediate is written, which is the whole of the row's
 // traffic.
+// Fast inline AVX2+FMA exp(z) for non-positive z <= 0 (used by softmax rows,
+// where z = x - max <= 0). Clamps underflow to -88.722839f so exp(-inf) == 0.
+__attribute__((target("avx2,fma"), always_inline))
+inline __m256 fast_exp_nonpos_f32_256(__m256 z) {
+    const __m256 lo = _mm256_set1_ps(-88.3762626647949f);
+    const __m256 x = _mm256_max_ps(z, lo);
+    const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, log2e),
+                                     _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256 r = _mm256_fmadd_ps(n, _mm256_set1_ps(-0.693145751953125f), x);
+    const __m256 r2 = _mm256_fmadd_ps(n, _mm256_set1_ps(-1.428606765330187e-6f), r);
+    __m256 p = _mm256_set1_ps(1.9875691500e-4f);
+    p = _mm256_fmadd_ps(p, r2, _mm256_set1_ps(1.3981999507e-3f));
+    p = _mm256_fmadd_ps(p, r2, _mm256_set1_ps(8.3334519073e-3f));
+    p = _mm256_fmadd_ps(p, r2, _mm256_set1_ps(4.1665795894e-2f));
+    p = _mm256_fmadd_ps(p, r2, _mm256_set1_ps(1.6666665459e-1f));
+    p = _mm256_fmadd_ps(p, r2, _mm256_set1_ps(5.0000001201e-1f));
+    p = _mm256_fmadd_ps(p, _mm256_mul_ps(r2, r2), _mm256_add_ps(r2, _mm256_set1_ps(1.0f)));
+    const __m256i ni = _mm256_cvtps_epi32(n);
+    const __m256 pow2n = _mm256_castsi256_ps(
+        _mm256_slli_epi32(_mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23));
+    const __m256 res = _mm256_mul_ps(p, pow2n);
+    const __m256 underflow = _mm256_cmp_ps(z, _mm256_set1_ps(-88.722839f), _CMP_LT_OQ);
+    return _mm256_andnot_ps(underflow, res);
+}
+
 #define TP_LOG_SOFTMAX_ROW_REDUCED(fn, tgt, load8, store8, widen1, narrow1)    \
 __attribute__((target(tgt)))                                                   \
 inline void row_log_reduced_##fn(const uint16_t* x, uint16_t* out,             \
@@ -343,13 +369,13 @@ inline void row_log_reduced_##fn(const uint16_t* x, uint16_t* out,             \
     __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();                 \
     int64_t j = 0;                                                             \
     for (; j + 32 <= n; j += 32) {                                             \
-        const __m256 e0 = tensorplay::tpsleef::exp(                            \
+        const __m256 e0 = fast_exp_nonpos_f32_256(                             \
             _mm256_sub_ps(load8(x + j), vm));                                  \
-        const __m256 e1 = tensorplay::tpsleef::exp(                            \
+        const __m256 e1 = fast_exp_nonpos_f32_256(                             \
             _mm256_sub_ps(load8(x + j + 8), vm));                              \
-        const __m256 e2 = tensorplay::tpsleef::exp(                            \
+        const __m256 e2 = fast_exp_nonpos_f32_256(                             \
             _mm256_sub_ps(load8(x + j + 16), vm));                             \
-        const __m256 e3 = tensorplay::tpsleef::exp(                            \
+        const __m256 e3 = fast_exp_nonpos_f32_256(                             \
             _mm256_sub_ps(load8(x + j + 24), vm));                             \
         a0 = _mm256_add_ps(a0, e0);                                            \
         a1 = _mm256_add_ps(a1, e1);                                            \
@@ -359,7 +385,7 @@ inline void row_log_reduced_##fn(const uint16_t* x, uint16_t* out,             \
     __m256 acc = _mm256_add_ps(_mm256_add_ps(a0, a1),                          \
                                _mm256_add_ps(a2, a3));                         \
     for (; j + 8 <= n; j += 8)                                                 \
-        acc = _mm256_add_ps(acc, tensorplay::tpsleef::exp(                     \
+        acc = _mm256_add_ps(acc, fast_exp_nonpos_f32_256(                      \
             _mm256_sub_ps(load8(x + j), vm)));                                 \
     _mm256_store_ps(lanes, acc);                                               \
     float s = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) +                \
@@ -412,13 +438,13 @@ inline void row_softmax_reduced_##fn(const uint16_t* x, uint16_t* out,          
     __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();                  \
     int64_t j = 0;                                                              \
     for (; j + 32 <= n; j += 32) {                                              \
-        const __m256 e0 = tensorplay::tpsleef::exp(                             \
+        const __m256 e0 = fast_exp_nonpos_f32_256(                              \
             _mm256_sub_ps(load8(x + j), vm));                                   \
-        const __m256 e1 = tensorplay::tpsleef::exp(                             \
+        const __m256 e1 = fast_exp_nonpos_f32_256(                              \
             _mm256_sub_ps(load8(x + j + 8), vm));                               \
-        const __m256 e2 = tensorplay::tpsleef::exp(                             \
+        const __m256 e2 = fast_exp_nonpos_f32_256(                              \
             _mm256_sub_ps(load8(x + j + 16), vm));                              \
-        const __m256 e3 = tensorplay::tpsleef::exp(                             \
+        const __m256 e3 = fast_exp_nonpos_f32_256(                              \
             _mm256_sub_ps(load8(x + j + 24), vm));                              \
         _mm256_storeu_ps(held + j, e0);                                         \
         _mm256_storeu_ps(held + j + 8, e1);                                     \
@@ -432,7 +458,7 @@ inline void row_softmax_reduced_##fn(const uint16_t* x, uint16_t* out,          
     __m256 acc = _mm256_add_ps(_mm256_add_ps(a0, a1),                           \
                                _mm256_add_ps(a2, a3));                          \
     for (; j + 8 <= n; j += 8) {                                                \
-        const __m256 v = tensorplay::tpsleef::exp(                              \
+        const __m256 v = fast_exp_nonpos_f32_256(                               \
             _mm256_sub_ps(load8(x + j), vm));                                   \
         _mm256_storeu_ps(held + j, v);                                          \
         acc = _mm256_add_ps(acc, v);                                            \
@@ -986,7 +1012,8 @@ static Tensor softmax_reduced_impl(const Tensor& self, int64_t dim,
         : reinterpret_cast<uint16_t*>(
               result.data_ptr<tensorplay::BFloat16>());
     if (d == nd - 1) {
-        parallel_for(0, outer, 1, [&](int64_t b, int64_t e) {
+        const int64_t row_grain = std::max<int64_t>(1, 16384 / std::max<int64_t>(size, 1));
+        parallel_for(0, outer, row_grain, [&](int64_t b, int64_t e) {
             for (int64_t r = b; r < e; ++r) {
                 if constexpr (LogMode) {
                     if (half_width) {

@@ -3257,7 +3257,243 @@ static bool flat_binary_pair(const Tensor& self, const Tensor& other,
 }
 #endif
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+// Load 8 floats at stride 2 (indices 0,2,4,6,8,10,12,14) via two 256-bit
+// unaligned loads + shuffle + 64-bit lane permute.
+__attribute__((target("avx2"), always_inline))
+static inline __m256 load8_stride2_f32_avx2(const float* p) {
+    const __m256 a = _mm256_loadu_ps(p);      // [0,1,2,3 | 4,5,6,7]
+    const __m256 b = _mm256_loadu_ps(p + 8);  // [8,9,10,11 | 12,13,14,15]
+    // [0,2,8,10 | 4,6,12,14]
+    const __m256 shuf = _mm256_shuffle_ps(a, b, 0x88);
+    // Permute 64-bit pairs: [0,2, 4,6, 8,10, 12,14] -> control 0xD8 (3,1,2,0)
+    return _mm256_castpd_ps(
+        _mm256_permute4x64_pd(_mm256_castps_pd(shuf), 0xD8));
+}
+
+// Op: 0 = add(alpha), 1 = mul, 2 = div
+template <int Op>
+__attribute__((target("avx2,fma"), noinline))
+static void binary_stride2_rows_f32_avx2(
+    float* __restrict dst_base,
+    const float* a_base, const int64_t* as,
+    const float* b_base, const int64_t* bs,
+    const int64_t* dims, int64_t n_outer,
+    int64_t inner, int64_t r0, int64_t r1, float alpha) {
+    const __m256 valpha = _mm256_set1_ps(alpha);
+    const bool unit_alpha = (alpha == 1.0f);
+    const bool neg_alpha = (alpha == -1.0f);
+    int64_t coords[16] = {};
+    int64_t ao = 0, bo = 0;
+    {
+        int64_t rem = r0;
+        for (int64_t d = n_outer - 1; d >= 0; --d) {
+            const int64_t idx = rem % dims[d];
+            rem /= dims[d];
+            coords[d] = idx;
+            ao += idx * as[d];
+            bo += idx * bs[d];
+        }
+    }
+    for (int64_t row = r0; row < r1; ++row) {
+        float* __restrict dst = dst_base + row * inner;
+        const float* a = a_base + ao;
+        const float* b = b_base + bo;
+        int64_t i = 0;
+        // Strict `< inner` ensures the second half of the paired load never
+        // reads the odd element past the last valid element a[2*(inner-1)].
+        for (; i + 16 < inner; i += 16) {
+            const __m256 a0 = load8_stride2_f32_avx2(a + 2 * i);
+            const __m256 a1 = load8_stride2_f32_avx2(a + 2 * i + 16);
+            const __m256 b0 = load8_stride2_f32_avx2(b + 2 * i);
+            const __m256 b1 = load8_stride2_f32_avx2(b + 2 * i + 16);
+            if constexpr (Op == 0) {
+                if (unit_alpha) {
+                    _mm256_storeu_ps(dst + i,     _mm256_add_ps(a0, b0));
+                    _mm256_storeu_ps(dst + i + 8, _mm256_add_ps(a1, b1));
+                } else if (neg_alpha) {
+                    _mm256_storeu_ps(dst + i,     _mm256_sub_ps(a0, b0));
+                    _mm256_storeu_ps(dst + i + 8, _mm256_sub_ps(a1, b1));
+                } else {
+                    _mm256_storeu_ps(dst + i,     _mm256_fmadd_ps(valpha, b0, a0));
+                    _mm256_storeu_ps(dst + i + 8, _mm256_fmadd_ps(valpha, b1, a1));
+                }
+            } else if constexpr (Op == 1) {
+                _mm256_storeu_ps(dst + i,     _mm256_mul_ps(a0, b0));
+                _mm256_storeu_ps(dst + i + 8, _mm256_mul_ps(a1, b1));
+            } else {
+                _mm256_storeu_ps(dst + i,     _mm256_div_ps(a0, b0));
+                _mm256_storeu_ps(dst + i + 8, _mm256_div_ps(a1, b1));
+            }
+        }
+        for (; i + 8 < inner; i += 8) {
+            const __m256 av = load8_stride2_f32_avx2(a + 2 * i);
+            const __m256 bv = load8_stride2_f32_avx2(b + 2 * i);
+            if constexpr (Op == 0) {
+                if (unit_alpha) _mm256_storeu_ps(dst + i, _mm256_add_ps(av, bv));
+                else if (neg_alpha) _mm256_storeu_ps(dst + i, _mm256_sub_ps(av, bv));
+                else _mm256_storeu_ps(dst + i, _mm256_fmadd_ps(valpha, bv, av));
+            } else if constexpr (Op == 1) {
+                _mm256_storeu_ps(dst + i, _mm256_mul_ps(av, bv));
+            } else {
+                _mm256_storeu_ps(dst + i, _mm256_div_ps(av, bv));
+            }
+        }
+        for (; i < inner; ++i) {
+            if constexpr (Op == 0) dst[i] = a[2 * i] + alpha * b[2 * i];
+            else if constexpr (Op == 1) dst[i] = a[2 * i] * b[2 * i];
+            else dst[i] = a[2 * i] / b[2 * i];
+        }
+        for (int64_t d = n_outer - 1; d >= 0; --d) {
+            ++coords[d];
+            ao += as[d];
+            bo += bs[d];
+            if (coords[d] < dims[d]) break;
+            ao -= coords[d] * as[d];
+            bo -= coords[d] * bs[d];
+            coords[d] = 0;
+        }
+    }
+}
+#elif defined(__aarch64__)
+template <int Op>
+static void binary_stride2_rows_f32_neon(
+    float* __restrict dst_base,
+    const float* a_base, const int64_t* as,
+    const float* b_base, const int64_t* bs,
+    const int64_t* dims, int64_t n_outer,
+    int64_t inner, int64_t r0, int64_t r1, float alpha) {
+    const float32x4_t valpha = vdupq_n_f32(alpha);
+    const bool unit_alpha = (alpha == 1.0f);
+    const bool neg_alpha = (alpha == -1.0f);
+    int64_t coords[16] = {};
+    int64_t ao = 0, bo = 0;
+    {
+        int64_t rem = r0;
+        for (int64_t d = n_outer - 1; d >= 0; --d) {
+            const int64_t idx = rem % dims[d];
+            rem /= dims[d];
+            coords[d] = idx;
+            ao += idx * as[d];
+            bo += idx * bs[d];
+        }
+    }
+    for (int64_t row = r0; row < r1; ++row) {
+        float* __restrict dst = dst_base + row * inner;
+        const float* a = a_base + ao;
+        const float* b = b_base + bo;
+        int64_t i = 0;
+        for (; i + 8 < inner; i += 8) {
+            const float32x4_t a0 = vld2q_f32(a + 2 * i).val[0];
+            const float32x4_t a1 = vld2q_f32(a + 2 * i + 8).val[0];
+            const float32x4_t b0 = vld2q_f32(b + 2 * i).val[0];
+            const float32x4_t b1 = vld2q_f32(b + 2 * i + 8).val[0];
+            if constexpr (Op == 0) {
+                if (unit_alpha) {
+                    vst1q_f32(dst + i,     vaddq_f32(a0, b0));
+                    vst1q_f32(dst + i + 4, vaddq_f32(a1, b1));
+                } else if (neg_alpha) {
+                    vst1q_f32(dst + i,     vsubq_f32(a0, b0));
+                    vst1q_f32(dst + i + 4, vsubq_f32(a1, b1));
+                } else {
+                    vst1q_f32(dst + i,     vfmaq_f32(a0, valpha, b0));
+                    vst1q_f32(dst + i + 4, vfmaq_f32(a1, valpha, b1));
+                }
+            } else if constexpr (Op == 1) {
+                vst1q_f32(dst + i,     vmulq_f32(a0, b0));
+                vst1q_f32(dst + i + 4, vmulq_f32(a1, b1));
+            } else {
+                vst1q_f32(dst + i,     vdivq_f32(a0, b0));
+                vst1q_f32(dst + i + 4, vdivq_f32(a1, b1));
+            }
+        }
+        for (; i + 4 < inner; i += 4) {
+            const float32x4_t av = vld2q_f32(a + 2 * i).val[0];
+            const float32x4_t bv = vld2q_f32(b + 2 * i).val[0];
+            if constexpr (Op == 0) {
+                if (unit_alpha) vst1q_f32(dst + i, vaddq_f32(av, bv));
+                else if (neg_alpha) vst1q_f32(dst + i, vsubq_f32(av, bv));
+                else vst1q_f32(dst + i, vfmaq_f32(av, valpha, bv));
+            } else if constexpr (Op == 1) {
+                vst1q_f32(dst + i, vmulq_f32(av, bv));
+            } else {
+                vst1q_f32(dst + i, vdivq_f32(av, bv));
+            }
+        }
+        for (; i < inner; ++i) {
+            if constexpr (Op == 0) dst[i] = a[2 * i] + alpha * b[2 * i];
+            else if constexpr (Op == 1) dst[i] = a[2 * i] * b[2 * i];
+            else dst[i] = a[2 * i] / b[2 * i];
+        }
+        for (int64_t d = n_outer - 1; d >= 0; --d) {
+            ++coords[d];
+            ao += as[d];
+            bo += bs[d];
+            if (coords[d] < dims[d]) break;
+            ao -= coords[d] * as[d];
+            bo -= coords[d] * bs[d];
+            coords[d] = 0;
+        }
+    }
+}
+#endif
+
+template <int Op>
+static bool try_binary_stride2_f32(const Tensor& self, const Tensor& other,
+                                   float alpha, Tensor& out) {
+    if (self.dtype() != DType::Float32 || other.dtype() != DType::Float32 ||
+        self.dim() < 1 || self.dim() > 16 || self.shape() != other.shape()) {
+        return false;
+    }
+    const int64_t nd = self.dim();
+    if (self.stride(nd - 1) != 2 || other.stride(nd - 1) != 2) return false;
+    const int64_t inner = self.size(nd - 1);
+    if (inner < 8) return false;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (!cpu_has_avx2f()) return false;
+#elif !defined(__aarch64__)
+    return false;
+#endif
+    const int64_t numel = self.numel();
+    if (numel == 0) return false;
+    int64_t dims[16], as[16], bs[16];
+    for (int64_t d = 0; d < nd; ++d) {
+        dims[d] = self.size(d);
+        as[d] = self.stride(d);
+        bs[d] = other.stride(d);
+    }
+    out = Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()),
+                        DType::Float32, self.device());
+    const int64_t outer = numel / inner;
+    const int64_t n_outer = nd - 1;
+    float* dst_base = out.data_ptr<float>();
+    const float* a_base = self.data_ptr<float>();
+    const float* b_base = other.data_ptr<float>();
+    auto run = [&](int64_t r0, int64_t r1) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        binary_stride2_rows_f32_avx2<Op>(
+            dst_base, a_base, as, b_base, bs, dims, n_outer, inner, r0, r1, alpha);
+#elif defined(__aarch64__)
+        binary_stride2_rows_f32_neon<Op>(
+            dst_base, a_base, as, b_base, bs, dims, n_outer, inner, r0, r1, alpha);
+#endif
+    };
+    if (numel <= 32768 || outer <= 1) {
+        run(0, outer);
+    } else {
+        const int64_t row_grain = std::max<int64_t>(1, 16384 / std::max<int64_t>(inner, 1));
+        parallel_for(0, outer, row_grain, run);
+    }
+    return true;
+}
+
 Tensor add_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) {
+    {
+        Tensor s2_out;
+        if (try_binary_stride2_f32<0>(self, other, alpha.to<float>(), s2_out)) {
+            return s2_out;
+        }
+    }
 #if defined(__x86_64__)
     bool plain_layout = true;
 #ifdef USE_ONEDNN
@@ -4005,6 +4241,12 @@ Tensor sub_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) 
 }
 
 Tensor mul_kernel(const Tensor& self, const Tensor& other) {
+    {
+        Tensor s2_out;
+        if (try_binary_stride2_f32<1>(self, other, 1.0f, s2_out)) {
+            return s2_out;
+        }
+    }
 #if defined(__x86_64__)
     // Operands that share one dense layout stream flat in storage order:
     // allocate the result with the same strides so a permuted pair (e.g.
@@ -4328,6 +4570,12 @@ Tensor mul_kernel(const Tensor& self, const Tensor& other) {
 }
 
 Tensor div_kernel(const Tensor& self, const Tensor& other) {
+    {
+        Tensor s2_out;
+        if (try_binary_stride2_f32<2>(self, other, 1.0f, s2_out)) {
+            return s2_out;
+        }
+    }
 #if defined(__x86_64__)
     // Operands that share one dense layout stream flat in storage order:
     // allocate the result with the same strides so a permuted pair (e.g.

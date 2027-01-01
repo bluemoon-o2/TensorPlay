@@ -6542,6 +6542,19 @@ Tensor sum_dim_kernel_impl(const Tensor& self, const std::vector<int64_t>& dims,
         return sum_kernel_impl(self, dtype);
     }
 
+    // 2D transposed contiguous view (stride(0) == 1, stride(1) == size(0)):
+    // x.T.sum(dim=d) == x.sum(dim=1-d), avoiding a full transpose copy.
+    if (self.dim() == 2 && dims.size() == 1 && !self.is_contiguous() &&
+        self.numel() > 0 && self.stride(0) == 1 && self.stride(1) == self.size(0)) {
+        const int64_t d = dims[0] < 0 ? dims[0] + 2 : dims[0];
+        if (d == 0 || d == 1) {
+            Tensor res = sum_dim_kernel_impl(self.t(), {1 - d}, false, out_dtype);
+            if (!keepdim) return res;
+            return res.reshape(d == 0 ? std::vector<int64_t>{1, self.size(1)}
+                                      : std::vector<int64_t>{self.size(0), 1});
+        }
+    }
+
     // Dimensions that name every axis still ask for one number: the flat walk
     // answers that without the per-element iterator, and keepdim only re-cuts
     // the answer to a shape of ones.
