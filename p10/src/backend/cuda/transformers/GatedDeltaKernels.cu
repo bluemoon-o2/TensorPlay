@@ -1151,6 +1151,889 @@ Tensor gdn_decode_step_cuda(
   return out;
 }
 
+
+namespace {
+// ---------------------------------------------------------------------------
+// Fused Single-Token GQA Decode SDPA (masked & unmasked, D <= 256, CUDA/DCU/MetaX)
+// and Zero-Allocation Accelerator-Graph-Safe Static KV-Cache Update
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ float sdpa_dec_subwarp32_sum(float val) {
+#if defined(USE_ROCM) || defined(USE_METAX)
+  constexpr unsigned long long kMask = 0xffffffffffffffffull;
+#else
+  constexpr unsigned int kMask = 0xffffffffu;
+#endif
+  val += __shfl_xor_sync(kMask, val, 16, 32);
+  val += __shfl_xor_sync(kMask, val, 8, 32);
+  val += __shfl_xor_sync(kMask, val, 4, 32);
+  val += __shfl_xor_sync(kMask, val, 2, 32);
+  val += __shfl_xor_sync(kMask, val, 1, 32);
+  return val;
+}
+
+__device__ __forceinline__ bool sdpa_dec_read_mask(
+    const void* mask_ptr,
+    int mask_kind,
+    int64_t offset,
+    float& bias_out) {
+  if (mask_kind == 0 || mask_ptr == nullptr) {
+    bias_out = 0.0f;
+    return true;
+  }
+  if (mask_kind == 1) {
+    if (!static_cast<const bool*>(mask_ptr)[offset]) return false;
+    bias_out = 0.0f;
+    return true;
+  }
+  float mv = 0.0f;
+  if (mask_kind == 2) {
+    mv = static_cast<const float*>(mask_ptr)[offset];
+  } else if (mask_kind == 3) {
+    mv = static_cast<float>(static_cast<const tensorplay::BFloat16*>(mask_ptr)[offset]);
+  } else {
+    mv = static_cast<float>(static_cast<const tensorplay::Half*>(mask_ptr)[offset]);
+  }
+  if (mv <= -1e30f) return false;
+  bias_out = mv;
+  return true;
+}
+
+// Vectorized 128-bit/64-bit/32-bit K/V load & register unpack helpers.
+template <typename T, int kElems>
+struct SdpaVecTraits;
+
+template <>
+struct SdpaVecTraits<tensorplay::BFloat16, 8> {
+  using Pack = uint4;
+  static constexpr size_t kAlign = 16;
+  __device__ __forceinline__ static Pack load(const tensorplay::BFloat16* p) {
+    return *reinterpret_cast<const uint4*>(p);
+  }
+  __device__ __forceinline__ static void unpack(Pack v, float out[8]) {
+    out[0] = __uint_as_float((v.x & 0xFFFFu) << 16);
+    out[1] = __uint_as_float(v.x & 0xFFFF0000u);
+    out[2] = __uint_as_float((v.y & 0xFFFFu) << 16);
+    out[3] = __uint_as_float(v.y & 0xFFFF0000u);
+    out[4] = __uint_as_float((v.z & 0xFFFFu) << 16);
+    out[5] = __uint_as_float(v.z & 0xFFFF0000u);
+    out[6] = __uint_as_float((v.w & 0xFFFFu) << 16);
+    out[7] = __uint_as_float(v.w & 0xFFFF0000u);
+  }
+};
+
+template <>
+struct SdpaVecTraits<tensorplay::BFloat16, 4> {
+  using Pack = uint2;
+  static constexpr size_t kAlign = 8;
+  __device__ __forceinline__ static Pack load(const tensorplay::BFloat16* p) {
+    return *reinterpret_cast<const uint2*>(p);
+  }
+  __device__ __forceinline__ static void unpack(Pack v, float out[4]) {
+    out[0] = __uint_as_float((v.x & 0xFFFFu) << 16);
+    out[1] = __uint_as_float(v.x & 0xFFFF0000u);
+    out[2] = __uint_as_float((v.y & 0xFFFFu) << 16);
+    out[3] = __uint_as_float(v.y & 0xFFFF0000u);
+  }
+};
+
+template <>
+struct SdpaVecTraits<tensorplay::BFloat16, 2> {
+  using Pack = unsigned int;
+  static constexpr size_t kAlign = 4;
+  __device__ __forceinline__ static Pack load(const tensorplay::BFloat16* p) {
+    return *reinterpret_cast<const unsigned int*>(p);
+  }
+  __device__ __forceinline__ static void unpack(Pack v, float out[2]) {
+    out[0] = __uint_as_float((v & 0xFFFFu) << 16);
+    out[1] = __uint_as_float(v & 0xFFFF0000u);
+  }
+};
+
+template <>
+struct SdpaVecTraits<tensorplay::Half, 8> {
+  using Pack = uint4;
+  static constexpr size_t kAlign = 16;
+  __device__ __forceinline__ static Pack load(const tensorplay::Half* p) {
+    return *reinterpret_cast<const uint4*>(p);
+  }
+  __device__ __forceinline__ static void unpack(Pack v, float out[8]) {
+    const auto* h = reinterpret_cast<const tensorplay::Half*>(&v);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) out[i] = static_cast<float>(h[i]);
+  }
+};
+
+template <>
+struct SdpaVecTraits<tensorplay::Half, 4> {
+  using Pack = uint2;
+  static constexpr size_t kAlign = 8;
+  __device__ __forceinline__ static Pack load(const tensorplay::Half* p) {
+    return *reinterpret_cast<const uint2*>(p);
+  }
+  __device__ __forceinline__ static void unpack(Pack v, float out[4]) {
+    const auto* h = reinterpret_cast<const tensorplay::Half*>(&v);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) out[i] = static_cast<float>(h[i]);
+  }
+};
+
+template <>
+struct SdpaVecTraits<tensorplay::Half, 2> {
+  using Pack = unsigned int;
+  static constexpr size_t kAlign = 4;
+  __device__ __forceinline__ static Pack load(const tensorplay::Half* p) {
+    return *reinterpret_cast<const unsigned int*>(p);
+  }
+  __device__ __forceinline__ static void unpack(Pack v, float out[2]) {
+    const auto* h = reinterpret_cast<const tensorplay::Half*>(&v);
+    out[0] = static_cast<float>(h[0]);
+    out[1] = static_cast<float>(h[1]);
+  }
+};
+
+struct SdpaFloat8 {
+  float4 lo;
+  float4 hi;
+};
+
+template <>
+struct SdpaVecTraits<float, 8> {
+  using Pack = SdpaFloat8;
+  static constexpr size_t kAlign = 16;
+  __device__ __forceinline__ static Pack load(const float* p) {
+    Pack res;
+    res.lo = *reinterpret_cast<const float4*>(p);
+    res.hi = *reinterpret_cast<const float4*>(p + 4);
+    return res;
+  }
+  __device__ __forceinline__ static void unpack(Pack v, float out[8]) {
+    out[0] = v.lo.x;
+    out[1] = v.lo.y;
+    out[2] = v.lo.z;
+    out[3] = v.lo.w;
+    out[4] = v.hi.x;
+    out[5] = v.hi.y;
+    out[6] = v.hi.z;
+    out[7] = v.hi.w;
+  }
+};
+
+template <>
+struct SdpaVecTraits<float, 4> {
+  using Pack = float4;
+  static constexpr size_t kAlign = 16;
+  __device__ __forceinline__ static Pack load(const float* p) {
+    return *reinterpret_cast<const float4*>(p);
+  }
+  __device__ __forceinline__ static void unpack(Pack v, float out[4]) {
+    out[0] = v.x;
+    out[1] = v.y;
+    out[2] = v.z;
+    out[3] = v.w;
+  }
+};
+
+template <>
+struct SdpaVecTraits<float, 2> {
+  using Pack = float2;
+  static constexpr size_t kAlign = 8;
+  __device__ __forceinline__ static Pack load(const float* p) {
+    return *reinterpret_cast<const float2*>(p);
+  }
+  __device__ __forceinline__ static void unpack(Pack v, float out[2]) {
+    out[0] = v.x;
+    out[1] = v.y;
+  }
+};
+
+// 8 sub-warps of 32 lanes (256 threads/block, wave64 & wave32 safe).
+// Groups up to kGChunk (2/4/6/8) query heads per KV head in a single block so
+// K/V are read ONCE from HBM2e, stores Q in bank-conflict-free SoA LDS
+// (reused for the epilogue accumulator merge, 8 KB total LDS), uses 128-bit
+// vectorized K/V loads with overlapped K+V HBM requests, and Split-KV across
+// blocks for full CU/SM saturation.
+template <typename T, int kElems, int kGChunk, bool kVec>
+__global__ void __launch_bounds__(256)
+sdpa_decode_gqa_kernel(const T* __restrict__ q_ptr,
+                       const T* __restrict__ k_ptr,
+                       const T* __restrict__ v_ptr,
+                       const void* __restrict__ mask_ptr,
+                       int mask_kind,
+                       int64_t mask_bs,
+                       int64_t mask_hs,
+                       int64_t mask_ts,
+                       T* __restrict__ out_ptr,
+                       float* __restrict__ partial_out,
+                       float* __restrict__ partial_m,
+                       float* __restrict__ partial_l,
+                       int64_t B,
+                       int64_t Hq,
+                       int64_t Hkv,
+                       int64_t G,
+                       int64_t num_g_chunks,
+                       int64_t Tk,
+                       int64_t D,
+                       int64_t q_bs,
+                       int64_t q_hs,
+                       int64_t k_bs,
+                       int64_t k_hs,
+                       int64_t k_ts,
+                       int64_t v_bs,
+                       int64_t v_hs,
+                       int64_t v_ts,
+                       float scale,
+                       int num_splits) {
+  constexpr int kSubWarps = 8;
+  using Vec = SdpaVecTraits<T, kElems>;
+  using PackT = typename Vec::Pack;
+
+  const int64_t block_idx = static_cast<int64_t>(blockIdx.x);
+  const int split = static_cast<int>(block_idx % num_splits);
+  const int64_t bh_g = block_idx / num_splits;
+  const int64_t g_chunk = bh_g % num_g_chunks;
+  const int64_t bhkv = bh_g / num_g_chunks;
+  const int64_t b = bhkv / Hkv;
+  const int64_t hkv = bhkv - b * Hkv;
+
+  const int64_t g_base = g_chunk * kGChunk;
+  const int g_cnt = static_cast<int>(
+      (g_base + kGChunk <= G) ? kGChunk : (G - g_base));
+  const int64_t hq_base = hkv * G + g_base;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int sub = tid >> 5;   // 0..7
+  const int lane = tid & 31;  // 0..31
+
+  // 8 KB shared union: bank-conflict-free SoA Q during KV scan,
+  // then epilogue sub-warp accumulator merge after KV scan.
+  __shared__ union {
+    float q[kGChunk][kElems][32];
+    float acc[kSubWarps][256];
+  } smem_buf;
+  __shared__ float smem_m[kSubWarps];
+  __shared__ float smem_l[kSubWarps];
+
+  // Parallel Q load: each sub-warp sub < g_cnt loads one query head into SoA LDS.
+  if (sub < g_cnt) {
+    const T* qh = q_ptr + b * q_bs + (hq_base + sub) * q_hs;
+#pragma unroll
+    for (int r = 0; r < kElems; ++r) {
+      const int d = lane * kElems + r;
+      smem_buf.q[sub][r][lane] =
+          (d < D) ? (static_cast<float>(qh[d]) * scale) : 0.0f;
+    }
+  }
+  __syncthreads();
+
+  float acc[kGChunk][kElems];
+  float m_loc[kGChunk];
+  float l_loc[kGChunk];
+
+#pragma unroll
+  for (int g = 0; g < kGChunk; ++g) {
+    m_loc[g] = -INFINITY;
+    l_loc[g] = 0.0f;
+#pragma unroll
+    for (int r = 0; r < kElems; ++r) {
+      acc[g][r] = 0.0f;
+    }
+  }
+
+  const int64_t tokens_per_split = (Tk + num_splits - 1) / num_splits;
+  const int64_t t_start = static_cast<int64_t>(split) * tokens_per_split;
+  const int64_t t_end = (t_start + tokens_per_split < Tk)
+                            ? (t_start + tokens_per_split)
+                            : Tk;
+
+  const T* k_head = k_ptr + b * k_bs + hkv * k_hs;
+  const T* v_head = v_ptr + b * v_bs + hkv * v_hs;
+  const bool shared_head_mask = (mask_kind == 0 || mask_hs == 0);
+  const int64_t mask_b_base = b * mask_bs;
+  const int lane_d = lane * kElems;
+
+  for (int64_t t = t_start + sub; t < t_end; t += kSubWarps) {
+    float shared_bias = 0.0f;
+    if (shared_head_mask && mask_kind != 0) {
+      if (!sdpa_dec_read_mask(mask_ptr, mask_kind, mask_b_base + t * mask_ts,
+                              shared_bias)) {
+        continue;
+      }
+    }
+
+    const T* kt = k_head + t * k_ts;
+    const T* vt = v_head + t * v_ts;
+
+    float kv_reg[kElems];
+    PackT v_pack;
+    if constexpr (kVec) {
+      const PackT k_pack = Vec::load(kt + lane_d);
+      // Issue V vector load immediately while K dot/shfl/exp executes -> overlaps HBM latency.
+      if (shared_head_mask) {
+        v_pack = Vec::load(vt + lane_d);
+      }
+      Vec::unpack(k_pack, kv_reg);
+    } else {
+#pragma unroll
+      for (int r = 0; r < kElems; ++r) {
+        const int d = lane_d + r;
+        kv_reg[r] = (d < D) ? static_cast<float>(kt[d]) : 0.0f;
+      }
+    }
+
+    float p_val[kGChunk];
+    bool any_active = false;
+#pragma unroll
+    for (int g = 0; g < kGChunk; ++g) {
+      p_val[g] = 0.0f;
+      if (g >= g_cnt) continue;
+      float bias = shared_bias;
+      if (!shared_head_mask) {
+        const int64_t m_off =
+            mask_b_base + (hq_base + g) * mask_hs + t * mask_ts;
+        if (!sdpa_dec_read_mask(mask_ptr, mask_kind, m_off, bias)) continue;
+      }
+      float dot = 0.0f;
+#pragma unroll
+      for (int r = 0; r < kElems; ++r) {
+        dot = fmaf(smem_buf.q[g][r][lane], kv_reg[r], dot);
+      }
+      const float score = sdpa_dec_subwarp32_sum(dot) + bias;
+      const float m_old = m_loc[g];
+      const float m_new = (score > m_old) ? score : m_old;
+      const float alpha = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
+      const float p = expf(score - m_new);
+      m_loc[g] = m_new;
+      l_loc[g] = l_loc[g] * alpha + p;
+      // Uniform across all 32 lanes of the sub-warp (zero divergence).
+      if (alpha != 1.0f) {
+#pragma unroll
+        for (int r = 0; r < kElems; ++r) {
+          acc[g][r] *= alpha;
+        }
+      }
+      p_val[g] = p;
+      any_active = true;
+    }
+
+    if (!any_active) continue;
+
+    if constexpr (kVec) {
+      if (!shared_head_mask) {
+        v_pack = Vec::load(vt + lane_d);
+      }
+      Vec::unpack(v_pack, kv_reg);
+    } else {
+#pragma unroll
+      for (int r = 0; r < kElems; ++r) {
+        const int d = lane_d + r;
+        kv_reg[r] = (d < D) ? static_cast<float>(vt[d]) : 0.0f;
+      }
+    }
+#pragma unroll
+    for (int g = 0; g < kGChunk; ++g) {
+      if (g < g_cnt && p_val[g] != 0.0f) {
+        const float pg = p_val[g];
+#pragma unroll
+        for (int r = 0; r < kElems; ++r) {
+          acc[g][r] = fmaf(pg, kv_reg[r], acc[g][r]);
+        }
+      }
+    }
+  }
+
+  // Ensure all sub-warps have finished reading smem_buf.q before reusing it for acc.
+  __syncthreads();
+
+#pragma unroll
+  for (int g = 0; g < kGChunk; ++g) {
+    if (g >= g_cnt) break;
+    if (lane == 0) {
+      smem_m[sub] = m_loc[g];
+      smem_l[sub] = l_loc[g];
+    }
+#pragma unroll
+    for (int r = 0; r < kElems; ++r) {
+      const int d = lane_d + r;
+      if (d < D) {
+        smem_buf.acc[sub][d] = acc[g][r];
+      }
+    }
+    __syncthreads();
+
+    if (tid < D) {
+      float m_max = -INFINITY;
+#pragma unroll
+      for (int s = 0; s < kSubWarps; ++s) {
+        if (smem_m[s] > m_max) m_max = smem_m[s];
+      }
+      float l_tot = 0.0f;
+      float o_val = 0.0f;
+      if (m_max != -INFINITY) {
+#pragma unroll
+        for (int s = 0; s < kSubWarps; ++s) {
+          if (smem_l[s] > 0.0f) {
+            const float w = expf(smem_m[s] - m_max);
+            l_tot += smem_l[s] * w;
+            o_val = fmaf(smem_buf.acc[s][tid], w, o_val);
+          }
+        }
+      }
+      const int64_t hq = hq_base + g;
+      const int64_t bhq = b * Hq + hq;
+      if (num_splits == 1) {
+        const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+        out_ptr[bhq * D + tid] = T(o_val * inv_l);
+      } else {
+        const int64_t slot = bhq * num_splits + split;
+        partial_out[slot * D + tid] = o_val;
+        if (tid == 0) {
+          partial_m[slot] = m_max;
+          partial_l[slot] = l_tot;
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
+template <typename T>
+__global__ void __launch_bounds__(256)
+sdpa_decode_gqa_reduce_kernel(const float* __restrict__ partial_out,
+                              const float* __restrict__ partial_m,
+                              const float* __restrict__ partial_l,
+                              T* __restrict__ out_ptr,
+                              int64_t num_bhq,
+                              int64_t D,
+                              int num_splits) {
+  const int64_t bhq = static_cast<int64_t>(blockIdx.x);
+  if (bhq >= num_bhq) return;
+  const int d = static_cast<int>(threadIdx.x);
+  if (d >= D) return;
+
+  const int64_t base = bhq * num_splits;
+  float m_max = -INFINITY;
+  for (int s = 0; s < num_splits; ++s) {
+    const float ms = partial_m[base + s];
+    if (ms > m_max) m_max = ms;
+  }
+  float l_tot = 0.0f;
+  float o_val = 0.0f;
+  if (m_max != -INFINITY) {
+    for (int s = 0; s < num_splits; ++s) {
+      const float ls = partial_l[base + s];
+      if (ls > 0.0f) {
+        const float w = expf(partial_m[base + s] - m_max);
+        l_tot += ls * w;
+        o_val = fmaf(partial_out[(base + s) * D + d], w, o_val);
+      }
+    }
+  }
+  const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+  out_ptr[bhq * D + d] = T(o_val * inv_l);
+}
+
+template <typename ScalarT, int kElems, int kGChunk>
+inline void sdpa_decode_gqa_launch_inner(
+    const Tensor& q_v,
+    const Tensor& k_v,
+    const Tensor& v_v,
+    const void* mask_ptr,
+    int mask_kind,
+    int64_t mask_bs,
+    int64_t mask_hs,
+    int64_t mask_ts,
+    Tensor& out,
+    float* po_ptr,
+    float* pm_ptr,
+    float* pl_ptr,
+    int64_t B,
+    int64_t Hq,
+    int64_t Hkv,
+    int64_t G,
+    int64_t num_g_chunks,
+    int64_t Tk,
+    int64_t D,
+    float scale,
+    int num_splits,
+    unsigned grid,
+    cudaStream_t stream) {
+  const auto* qp = q_v.data_ptr<ScalarT>();
+  const auto* kp = k_v.data_ptr<ScalarT>();
+  const auto* vp = v_v.data_ptr<ScalarT>();
+  constexpr size_t kAlign = SdpaVecTraits<ScalarT, kElems>::kAlign;
+  const bool vec_ok =
+      (D == kElems * 32) &&
+      ((reinterpret_cast<uintptr_t>(kp) % kAlign) == 0) &&
+      ((reinterpret_cast<uintptr_t>(vp) % kAlign) == 0) &&
+      ((k_v.stride(0) % kElems) == 0) &&
+      ((k_v.stride(1) % kElems) == 0) &&
+      ((k_v.stride(2) % kElems) == 0) &&
+      ((v_v.stride(0) % kElems) == 0) &&
+      ((v_v.stride(1) % kElems) == 0) &&
+      ((v_v.stride(2) % kElems) == 0);
+  if (vec_ok) {
+    sdpa_decode_gqa_kernel<ScalarT, kElems, kGChunk, true>
+        <<<grid, 256, 0, stream>>>(
+            qp, kp, vp, mask_ptr, mask_kind, mask_bs, mask_hs, mask_ts,
+            out.data_ptr<ScalarT>(), po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G,
+            num_g_chunks, Tk, D, q_v.stride(0), q_v.stride(1), k_v.stride(0),
+            k_v.stride(1), k_v.stride(2), v_v.stride(0), v_v.stride(1),
+            v_v.stride(2), scale, num_splits);
+  } else {
+    sdpa_decode_gqa_kernel<ScalarT, kElems, kGChunk, false>
+        <<<grid, 256, 0, stream>>>(
+            qp, kp, vp, mask_ptr, mask_kind, mask_bs, mask_hs, mask_ts,
+            out.data_ptr<ScalarT>(), po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G,
+            num_g_chunks, Tk, D, q_v.stride(0), q_v.stride(1), k_v.stride(0),
+            k_v.stride(1), k_v.stride(2), v_v.stride(0), v_v.stride(1),
+            v_v.stride(2), scale, num_splits);
+  }
+}
+
+template <typename ScalarT, int kElems>
+inline void sdpa_decode_gqa_launch_g(
+    int g_chunk_sz,
+    const Tensor& q_v,
+    const Tensor& k_v,
+    const Tensor& v_v,
+    const void* mask_ptr,
+    int mask_kind,
+    int64_t mask_bs,
+    int64_t mask_hs,
+    int64_t mask_ts,
+    Tensor& out,
+    float* po_ptr,
+    float* pm_ptr,
+    float* pl_ptr,
+    int64_t B,
+    int64_t Hq,
+    int64_t Hkv,
+    int64_t G,
+    int64_t num_g_chunks,
+    int64_t Tk,
+    int64_t D,
+    float scale,
+    int num_splits,
+    unsigned grid,
+    cudaStream_t stream) {
+  if (g_chunk_sz == 2) {
+    sdpa_decode_gqa_launch_inner<ScalarT, kElems, 2>(
+        q_v, k_v, v_v, mask_ptr, mask_kind, mask_bs, mask_hs, mask_ts, out,
+        po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk, D, scale,
+        num_splits, grid, stream);
+  } else if (g_chunk_sz == 4) {
+    sdpa_decode_gqa_launch_inner<ScalarT, kElems, 4>(
+        q_v, k_v, v_v, mask_ptr, mask_kind, mask_bs, mask_hs, mask_ts, out,
+        po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk, D, scale,
+        num_splits, grid, stream);
+  } else if (g_chunk_sz == 6) {
+    sdpa_decode_gqa_launch_inner<ScalarT, kElems, 6>(
+        q_v, k_v, v_v, mask_ptr, mask_kind, mask_bs, mask_hs, mask_ts, out,
+        po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk, D, scale,
+        num_splits, grid, stream);
+  } else {
+    sdpa_decode_gqa_launch_inner<ScalarT, kElems, 8>(
+        q_v, k_v, v_v, mask_ptr, mask_kind, mask_bs, mask_hs, mask_ts, out,
+        po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk, D, scale,
+        num_splits, grid, stream);
+  }
+}
+
+template <typename ScalarT>
+inline void sdpa_decode_gqa_launch_dtype(
+    int g_chunk_sz,
+    const Tensor& q_v,
+    const Tensor& k_v,
+    const Tensor& v_v,
+    const void* mask_ptr,
+    int mask_kind,
+    int64_t mask_bs,
+    int64_t mask_hs,
+    int64_t mask_ts,
+    Tensor& out,
+    float* po_ptr,
+    float* pm_ptr,
+    float* pl_ptr,
+    int64_t B,
+    int64_t Hq,
+    int64_t Hkv,
+    int64_t G,
+    int64_t num_g_chunks,
+    int64_t Tk,
+    int64_t D,
+    float scale,
+    int num_splits,
+    unsigned grid,
+    cudaStream_t stream) {
+  if (D <= 64) {
+    sdpa_decode_gqa_launch_g<ScalarT, 2>(
+        g_chunk_sz, q_v, k_v, v_v, mask_ptr, mask_kind, mask_bs, mask_hs,
+        mask_ts, out, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk,
+        D, scale, num_splits, grid, stream);
+  } else if (D <= 128) {
+    sdpa_decode_gqa_launch_g<ScalarT, 4>(
+        g_chunk_sz, q_v, k_v, v_v, mask_ptr, mask_kind, mask_bs, mask_hs,
+        mask_ts, out, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk,
+        D, scale, num_splits, grid, stream);
+  } else {
+    sdpa_decode_gqa_launch_g<ScalarT, 8>(
+        g_chunk_sz, q_v, k_v, v_v, mask_ptr, mask_kind, mask_bs, mask_hs,
+        mask_ts, out, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk,
+        D, scale, num_splits, grid, stream);
+  }
+  if (num_splits > 1) {
+    sdpa_decode_gqa_reduce_kernel<ScalarT>
+        <<<static_cast<unsigned>(B * Hq), 256, 0, stream>>>(
+            po_ptr, pm_ptr, pl_ptr, out.data_ptr<ScalarT>(), B * Hq, D,
+            num_splits);
+  }
+}
+
+Tensor sdpa_decode_gqa_cuda_body(const Tensor& query,
+                            const Tensor& key,
+                            const Tensor& value,
+                            const std::optional<Tensor>& attn_mask,
+                            std::optional<double> scale_opt) {
+  TP_CHECK(query.device().is_cuda() && key.device() == query.device() &&
+               value.device() == query.device(),
+           "_sdpa_decode_gqa: q, k, v must be on the same CUDA device");
+  TP_CHECK(query.dim() == 4 && key.dim() == 4 && value.dim() == 4,
+           "_sdpa_decode_gqa: q, k, v must be 4D [B, H, T, D]");
+  const int64_t B = query.size(0);
+  const int64_t Hq = query.size(1);
+  const int64_t Tq = query.size(2);
+  const int64_t D = query.size(3);
+  const int64_t Hkv = key.size(1);
+  const int64_t Tk = key.size(2);
+  TP_CHECK(Tq == 1 && Tk > 0 && D > 0 && D <= 256 &&
+               key.size(0) == B && value.size(0) == B &&
+               value.size(1) == Hkv && value.size(2) == Tk &&
+               key.size(3) == D && value.size(3) == D &&
+               Hkv > 0 && Hq % Hkv == 0,
+           "_sdpa_decode_gqa: invalid decode shape (expected Tq==1, D<=256, Hq%Hkv==0)");
+  const DType dt = query.dtype();
+  TP_CHECK((dt == DType::BFloat16 || dt == DType::Float16 || dt == DType::Float32) &&
+               key.dtype() == dt && value.dtype() == dt,
+           "_sdpa_decode_gqa: q, k, v must share bf16/fp16/fp32 dtype");
+  OptionalCUDAGuard device_guard(query.device());
+
+  // Preserve non-contiguous static KV cache views without copying!
+  Tensor q_v = (query.stride(3) == 1) ? query : query.contiguous();
+  Tensor k_v = (key.stride(3) == 1) ? key : key.contiguous();
+  Tensor v_v = (value.stride(3) == 1) ? value : value.contiguous();
+
+  Tensor mask_holder;
+  const void* mask_ptr = nullptr;
+  int mask_kind = 0;
+  int64_t mask_bs = 0, mask_hs = 0, mask_ts = 1;
+  if (attn_mask.has_value() && attn_mask->defined()) {
+    const Tensor& m = *attn_mask;
+    TP_CHECK(m.device() == query.device() && m.dim() == 4 &&
+                 m.size(2) == 1 && m.size(3) == Tk &&
+                 (m.size(0) == 1 || m.size(0) == B) &&
+                 (m.size(1) == 1 || m.size(1) == Hq),
+             "_sdpa_decode_gqa: attn_mask must be 4D [1|B, 1|Hq, 1, Tk]");
+    mask_holder = m;
+    mask_ptr = mask_holder.data_ptr();
+    mask_bs = (mask_holder.size(0) == 1) ? 0 : mask_holder.stride(0);
+    mask_hs = (mask_holder.size(1) == 1) ? 0 : mask_holder.stride(1);
+    mask_ts = mask_holder.stride(3);
+    if (mask_holder.dtype() == DType::Bool) mask_kind = 1;
+    else if (mask_holder.dtype() == DType::Float32) mask_kind = 2;
+    else if (mask_holder.dtype() == DType::BFloat16) mask_kind = 3;
+    else if (mask_holder.dtype() == DType::Float16) mask_kind = 4;
+    else TP_THROW(RuntimeError, "_sdpa_decode_gqa: unsupported attn_mask dtype");
+  }
+
+  Tensor out = Tensor::empty({B, Hq, 1, D}, dt, query.device());
+  if (B == 0 || Hq == 0) return out;
+
+  const float scale = scale_opt.has_value()
+                          ? static_cast<float>(*scale_opt)
+                          : (1.0f / sqrtf(static_cast<float>(D)));
+  const int64_t G = Hq / Hkv;
+  const int g_chunk_sz = (G <= 2) ? 2 : ((G <= 4) ? 4 : ((G <= 6) ? 6 : 8));
+  const int64_t num_g_chunks = (G + g_chunk_sz - 1) / g_chunk_sz;
+  const int64_t base_blocks = B * Hkv * num_g_chunks;
+
+  // FlashDecoding Split-KV: target >= 384 blocks to saturate 104-AP MetaX C550
+  // & 82-SM Ampere GPUs while avoiding unnecessary reduce-kernel overhead when
+  // base_blocks already saturates all CUs/SMs.
+  int num_splits = 1;
+  if (base_blocks < 384 && Tk >= 256) {
+    const int max_by_tk = static_cast<int>(Tk / 128);
+    const int target = static_cast<int>((384 + base_blocks - 1) / base_blocks);
+    num_splits = std::max(1, std::min(16, std::min(max_by_tk, target)));
+  }
+
+  Tensor partial_out, partial_m, partial_l;
+  float* po_ptr = nullptr;
+  float* pm_ptr = nullptr;
+  float* pl_ptr = nullptr;
+  if (num_splits > 1) {
+    partial_out = Tensor::empty({B * Hq, num_splits, D}, DType::Float32, query.device());
+    partial_m = Tensor::empty({B * Hq, num_splits}, DType::Float32, query.device());
+    partial_l = Tensor::empty({B * Hq, num_splits}, DType::Float32, query.device());
+    po_ptr = partial_out.data_ptr<float>();
+    pm_ptr = partial_m.data_ptr<float>();
+    pl_ptr = partial_l.data_ptr<float>();
+  }
+
+  const unsigned grid = static_cast<unsigned>(base_blocks * num_splits);
+  const cudaStream_t stream = getCurrentCUDAStream().stream();
+
+  if (dt == DType::BFloat16) {
+    sdpa_decode_gqa_launch_dtype<tensorplay::BFloat16>(
+        g_chunk_sz, q_v, k_v, v_v, mask_ptr, mask_kind, mask_bs, mask_hs,
+        mask_ts, out, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk,
+        D, scale, num_splits, grid, stream);
+  } else if (dt == DType::Float16) {
+    sdpa_decode_gqa_launch_dtype<tensorplay::Half>(
+        g_chunk_sz, q_v, k_v, v_v, mask_ptr, mask_kind, mask_bs, mask_hs,
+        mask_ts, out, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk,
+        D, scale, num_splits, grid, stream);
+  } else {
+    sdpa_decode_gqa_launch_dtype<float>(
+        g_chunk_sz, q_v, k_v, v_v, mask_ptr, mask_kind, mask_bs, mask_hs,
+        mask_ts, out, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk,
+        D, scale, num_splits, grid, stream);
+  }
+
+  TP_GDN_CUDA_CHECK(cudaGetLastError());
+  return out;
+}
+
+template <typename T>
+__global__ void __launch_bounds__(256)
+kv_cache_update_kernel(T* __restrict__ k_cache,
+                       T* __restrict__ v_cache,
+                       const T* __restrict__ k_new,
+                       const T* __restrict__ v_new,
+                       const int64_t* __restrict__ cache_pos,
+                       bool per_batch_pos,
+                       int64_t B,
+                       int64_t Hkv,
+                       int64_t T_new,
+                       int64_t MaxT,
+                       int64_t D,
+                       int64_t kc_bs,
+                       int64_t kc_hs,
+                       int64_t kc_ts,
+                       int64_t vc_bs,
+                       int64_t vc_hs,
+                       int64_t vc_ts) {
+  const int64_t total = B * Hkv * T_new * D;
+  const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total; idx += stride) {
+    int64_t rem = idx;
+    const int64_t d = rem % D; rem /= D;
+    const int64_t t = rem % T_new; rem /= T_new;
+    const int64_t h = rem % Hkv; rem /= Hkv;
+    const int64_t b = rem;
+    const int64_t dst_t = (per_batch_pos ? cache_pos[b] : cache_pos[0]) + t;
+    if (dst_t >= 0 && dst_t < MaxT) {
+      k_cache[b * kc_bs + h * kc_hs + dst_t * kc_ts + d] = k_new[idx];
+      v_cache[b * vc_bs + h * vc_hs + dst_t * vc_ts + d] = v_new[idx];
+    }
+  }
+}
+
+void kv_cache_update_cuda_body(Tensor& k_cache,
+                          Tensor& v_cache,
+                          const Tensor& k_new,
+                          const Tensor& v_new,
+                          const Tensor& cache_pos) {
+  TP_CHECK(k_cache.device().is_cuda() && v_cache.device() == k_cache.device() &&
+               k_new.device() == k_cache.device() &&
+               v_new.device() == k_cache.device() &&
+               cache_pos.device() == k_cache.device(),
+           "_kv_cache_update: all tensors must be on the same CUDA device");
+  TP_CHECK(k_cache.dim() == 4 && v_cache.dim() == 4 && k_new.dim() == 4 &&
+               v_new.dim() == 4 && k_cache.stride(3) == 1 &&
+               v_cache.stride(3) == 1,
+           "_kv_cache_update: expected 4D [B, Hkv, T, D] tensors with stride(3)==1");
+  const int64_t B = k_new.size(0);
+  const int64_t Hkv = k_new.size(1);
+  const int64_t T_new = k_new.size(2);
+  const int64_t D = k_new.size(3);
+  const int64_t MaxT = k_cache.size(2);
+  TP_CHECK(k_cache.size(0) == B && k_cache.size(1) == Hkv &&
+               k_cache.size(3) == D && v_cache.size(0) == B &&
+               v_cache.size(1) == Hkv && v_cache.size(2) == MaxT &&
+               v_cache.size(3) == D && v_new.size(0) == B &&
+               v_new.size(1) == Hkv && v_new.size(2) == T_new &&
+               v_new.size(3) == D,
+           "_kv_cache_update: shape mismatch");
+  TP_CHECK(cache_pos.dtype() == DType::Int64 &&
+               (cache_pos.numel() == 1 || cache_pos.numel() == B),
+           "_kv_cache_update: cache_pos must be CUDA int64 with 1 or B elements");
+  const DType dt = k_cache.dtype();
+  TP_CHECK((dt == DType::BFloat16 || dt == DType::Float16 || dt == DType::Float32) &&
+               v_cache.dtype() == dt && k_new.dtype() == dt && v_new.dtype() == dt,
+           "_kv_cache_update: dtype mismatch");
+  OptionalCUDAGuard device_guard(k_cache.device());
+
+  Tensor kn = k_new.is_contiguous() ? k_new : k_new.contiguous();
+  Tensor vn = v_new.is_contiguous() ? v_new : v_new.contiguous();
+  Tensor cp = cache_pos.is_contiguous() ? cache_pos : cache_pos.contiguous();
+  const int64_t total = B * Hkv * T_new * D;
+  if (total == 0) return;
+  const bool per_batch = (cp.numel() == B && B > 1);
+  const int blocks =
+      static_cast<int>(std::min<int64_t>((total + 255) / 256, 65535));
+  const cudaStream_t stream = getCurrentCUDAStream().stream();
+
+  if (dt == DType::BFloat16) {
+    kv_cache_update_kernel<tensorplay::BFloat16>
+        <<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+            k_cache.data_ptr<tensorplay::BFloat16>(),
+            v_cache.data_ptr<tensorplay::BFloat16>(),
+            kn.data_ptr<tensorplay::BFloat16>(),
+            vn.data_ptr<tensorplay::BFloat16>(), cp.data_ptr<int64_t>(),
+            per_batch, B, Hkv, T_new, MaxT, D, k_cache.stride(0),
+            k_cache.stride(1), k_cache.stride(2), v_cache.stride(0),
+            v_cache.stride(1), v_cache.stride(2));
+  } else if (dt == DType::Float16) {
+    kv_cache_update_kernel<tensorplay::Half>
+        <<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+            k_cache.data_ptr<tensorplay::Half>(),
+            v_cache.data_ptr<tensorplay::Half>(),
+            kn.data_ptr<tensorplay::Half>(), vn.data_ptr<tensorplay::Half>(),
+            cp.data_ptr<int64_t>(), per_batch, B, Hkv, T_new, MaxT, D,
+            k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+            v_cache.stride(0), v_cache.stride(1), v_cache.stride(2));
+  } else {
+    kv_cache_update_kernel<float>
+        <<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+            k_cache.data_ptr<float>(), v_cache.data_ptr<float>(),
+            kn.data_ptr<float>(), vn.data_ptr<float>(), cp.data_ptr<int64_t>(),
+            per_batch, B, Hkv, T_new, MaxT, D, k_cache.stride(0),
+            k_cache.stride(1), k_cache.stride(2), v_cache.stride(0),
+            v_cache.stride(1), v_cache.stride(2));
+  }
+  TP_GDN_CUDA_CHECK(cudaGetLastError());
+}
+
+
+}  // namespace
+
+Tensor sdpa_decode_gqa_cuda(const Tensor& query,
+                            const Tensor& key,
+                            const Tensor& value,
+                            const std::optional<Tensor>& attn_mask,
+                            std::optional<double> scale_opt) {
+  return sdpa_decode_gqa_cuda_body(query, key, value, attn_mask, scale_opt);
+}
+
+void kv_cache_update_cuda(Tensor& k_cache,
+                          Tensor& v_cache,
+                          const Tensor& k_new,
+                          const Tensor& v_new,
+                          const Tensor& cache_pos) {
+  kv_cache_update_cuda_body(k_cache, v_cache, k_new, v_new, cache_pos);
+}
+
 TENSORPLAY_LIBRARY_IMPL(CUDA, GatedDeltaKernels) {
   m.impl("_gdn_chunk_decay", gdn_chunk_decay_fwd_cuda);
   m.impl("_gdn_chunk_decay_backward", gdn_chunk_decay_bwd_cuda);
