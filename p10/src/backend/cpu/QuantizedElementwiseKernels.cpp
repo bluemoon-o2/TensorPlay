@@ -1028,7 +1028,7 @@ template<class T, bool ContigParams>
 #if defined(__clang__)
 __attribute__((target("dotprod"), noinline))
 #else
-__attribute__((target("+dotprod"), noinline))
+__attribute__((target("arch=armv8.2-a+dotprod"), noinline))
 #endif
 static void int4_neon_sdot_gemv_col16(
         const int8_t* TP_RESTRICT act_i8,
