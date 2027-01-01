@@ -58,56 +58,22 @@ runs:
 
         $SUDO apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=60 update -qq
 
-        # Install the curated compile/runtime closure for TensorPlay (excludes
-        # ffmpeg/vpu/vscode/samples/tests/sanitizer/ompi/ucx bloat while keeping
-        # cu-bridge, math/dnn/ccl/tlassEx/flashattn/kernellib/thrust intact).
-        # Note: mcdnnlt and mctlassex are not declared in maca_sdk's Depends.
-        pkg_bases=(
-          commonlib
-          cu-bridge
-          maca_sdk_pkg_config
-          macainfo
-          mcblas
-          mcblaslt
-          mccl
-          mccompiler
-          mcdnn
-          mcdnnlt
-          mcfft
-          mcflashattn
-          mcflashinfer
-          mckernellib
-          mcmathlib
-          mcpti
-          mcrand
-          mcruntime
-          mcsolver
-          mcsparse
-          mcthrust
-          mctlass
-          mctlassex
-          mxcompute
-          mxgpu_llvm
-        )
-        hyphen_bases=(
-          mxmaca-install
-          mxsml-devel
-        )
-
+        # Install the complete maca_sdk meta-package (plus mcdnnlt and
+        # mctlassex, which are not listed in maca_sdk's Depends) so hidden
+        # cross-package headers such as include/misc/export_maca_api_*.h
+        # (shipped in mcanalyzer) are never missed.
         pin=""
         if [[ -n "$MACA_SDK_VERSION" ]]; then
           pin="=${MACA_SDK_VERSION}"
         fi
 
-        pkgs=()
-        for base in "${pkg_bases[@]}"; do
-          pkgs+=("${base}_${MACA_TOOLKIT}${pin}")
-        done
-        for base in "${hyphen_bases[@]}"; do
-          pkgs+=("${base}-${MACA_TOOLKIT}${pin}")
-        done
+        pkgs=(
+          "maca_sdk_${MACA_TOOLKIT}${pin}"
+          "mcdnnlt_${MACA_TOOLKIT}${pin}"
+          "mctlassex_${MACA_TOOLKIT}${pin}"
+        )
 
-        echo "Installing ${#pkgs[@]} MetaX MACA ${MACA_TOOLKIT}${pin} packages..."
+        echo "Installing MetaX MACA ${MACA_TOOLKIT}${pin} (${pkgs[*]})..."
         DEBIAN_FRONTEND=noninteractive $SUDO apt-get \
           -o Acquire::Retries=5 \
           -o Acquire::http::Timeout=120 \
