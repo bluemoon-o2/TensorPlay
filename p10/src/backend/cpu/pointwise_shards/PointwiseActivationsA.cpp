@@ -45,7 +45,7 @@ static Tensor relu_impl(const Tensor& self, const Tensor* destination) {
         const int64_t n = self.numel();
         const float* src = self.data_ptr<float>();
         float* dst = result.data_ptr<float>();
-        if (n <= kUnaryGrain) {
+        if (n <= 32768) {
             vecunary::run_f32(vecunary::VOp::Relu, vecunary::VParams{}, src, dst, 0, n);
         } else {
             parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
@@ -183,6 +183,11 @@ static void silu_stub_body(const Tensor& self, Tensor& dst) {
 
 static bool silu_keeps_stub(const Tensor& self) {
     const DType dt = self.dtype();
+    if (dt == DType::Float32 && vecunary::vec_ready()) {
+        // VecUnary's inline AVX-512/AVX2/NEON VOp::Silu uses range-checked fast
+        // exp + 1-NR reciprocal, beating the SLEEF-backed stub by 5-10x on AVX-512.
+        return false;
+    }
     return self.is_contiguous() &&
            (dt == DType::Float32 || dt == DType::Float64);
 }

@@ -2435,28 +2435,66 @@ static bool try_broadcast_lastdim_f32_neon(int code, const Tensor& a, const Tens
         const int64_t C = a.size(2);
         if (a.size(1) == 1 && b.size(0) == 1) {
             const int64_t A = a.size(0), B = b.size(1);
-            const float* ap = a.data_ptr<float>();
-            const float* bp = b.data_ptr<float>();
-            float* rp = out.data_ptr<float>();
-            const int64_t grain = std::max<int64_t>(1, kArithGrain / std::max<int64_t>(B * C, 1));
-            parallel_for(0, A, grain, [&](int64_t a0, int64_t a1) {
+            const float* __restrict ap = a.data_ptr<float>();
+            const float* __restrict bp = b.data_ptr<float>();
+            float* __restrict rp = out.data_ptr<float>();
+            auto run_range = [&](int64_t a0, int64_t a1) {
+                const float32x4_t valpha = vdupq_n_f32(alpha);
                 for (int64_t ia = a0; ia < a1; ++ia) {
                     const float* arow = ap + ia * C;
                     float* rblk = rp + ia * B * C;
-                    for (int64_t ib = 0; ib < B; ++ib) {
-                        binary_f32_vec(code, arow, bp + ib * C, rblk + ib * C, C, alpha);
+                    if (code == BIN_ADD && alpha == 1.0f) {
+                        for (int64_t ib = 0; ib < B; ++ib) {
+                            const float* brow = bp + ib * C;
+                            float* rrow = rblk + ib * C;
+                            int64_t i = 0;
+                            for (; i + 16 <= C; i += 16) {
+                                vst1q_f32(rrow + i,      vaddq_f32(vld1q_f32(arow + i),      vld1q_f32(brow + i)));
+                                vst1q_f32(rrow + i + 4,  vaddq_f32(vld1q_f32(arow + i + 4),  vld1q_f32(brow + i + 4)));
+                                vst1q_f32(rrow + i + 8,  vaddq_f32(vld1q_f32(arow + i + 8),  vld1q_f32(brow + i + 8)));
+                                vst1q_f32(rrow + i + 12, vaddq_f32(vld1q_f32(arow + i + 12), vld1q_f32(brow + i + 12)));
+                            }
+                            for (; i + 4 <= C; i += 4)
+                                vst1q_f32(rrow + i, vaddq_f32(vld1q_f32(arow + i), vld1q_f32(brow + i)));
+                            for (; i < C; ++i) rrow[i] = arow[i] + brow[i];
+                        }
+                    } else if (code == BIN_MUL) {
+                        for (int64_t ib = 0; ib < B; ++ib) {
+                            const float* brow = bp + ib * C;
+                            float* rrow = rblk + ib * C;
+                            int64_t i = 0;
+                            for (; i + 16 <= C; i += 16) {
+                                vst1q_f32(rrow + i,      vmulq_f32(vld1q_f32(arow + i),      vld1q_f32(brow + i)));
+                                vst1q_f32(rrow + i + 4,  vmulq_f32(vld1q_f32(arow + i + 4),  vld1q_f32(brow + i + 4)));
+                                vst1q_f32(rrow + i + 8,  vmulq_f32(vld1q_f32(arow + i + 8),  vld1q_f32(brow + i + 8)));
+                                vst1q_f32(rrow + i + 12, vmulq_f32(vld1q_f32(arow + i + 12), vld1q_f32(brow + i + 12)));
+                            }
+                            for (; i + 4 <= C; i += 4)
+                                vst1q_f32(rrow + i, vmulq_f32(vld1q_f32(arow + i), vld1q_f32(brow + i)));
+                            for (; i < C; ++i) rrow[i] = arow[i] * brow[i];
+                        }
+                    } else {
+                        (void)valpha;
+                        for (int64_t ib = 0; ib < B; ++ib) {
+                            binary_f32_vec(code, arow, bp + ib * C, rblk + ib * C, C, alpha);
+                        }
                     }
                 }
-            });
+            };
+            if (A * B * C <= 65536) {
+                run_range(0, A);
+            } else {
+                const int64_t grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(B * C, 1));
+                parallel_for(0, A, grain, run_range);
+            }
             return true;
         }
         if (a.size(0) == 1 && b.size(1) == 1) {
             const int64_t A = b.size(0), B = a.size(1);
-            const float* ap = a.data_ptr<float>();
-            const float* bp = b.data_ptr<float>();
-            float* rp = out.data_ptr<float>();
-            const int64_t grain = std::max<int64_t>(1, kArithGrain / std::max<int64_t>(B * C, 1));
-            parallel_for(0, A, grain, [&](int64_t a0, int64_t a1) {
+            const float* __restrict ap = a.data_ptr<float>();
+            const float* __restrict bp = b.data_ptr<float>();
+            float* __restrict rp = out.data_ptr<float>();
+            auto run_range = [&](int64_t a0, int64_t a1) {
                 for (int64_t ia = a0; ia < a1; ++ia) {
                     const float* brow = bp + ia * C;
                     float* rblk = rp + ia * B * C;
@@ -2464,7 +2502,13 @@ static bool try_broadcast_lastdim_f32_neon(int code, const Tensor& a, const Tens
                         binary_f32_vec(code, ap + ib * C, brow, rblk + ib * C, C, alpha);
                     }
                 }
-            });
+            };
+            if (A * B * C <= 65536) {
+                run_range(0, A);
+            } else {
+                const int64_t grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(B * C, 1));
+                parallel_for(0, A, grain, run_range);
+            }
             return true;
         }
     }

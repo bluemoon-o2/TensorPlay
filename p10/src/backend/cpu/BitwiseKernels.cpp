@@ -71,19 +71,26 @@ Tensor bitwise_binary_cpu(const Tensor& a_in, const Tensor& b_in,
                           BitwiseOp op, const char* name) {
     bitwise_check_cpu(a_in, name);
     bitwise_check_cpu(b_in, name);
-    std::vector<int64_t> out_shape = broadcast_shapes(
-        static_cast<std::vector<int64_t>>(a_in.shape()),
-        static_cast<std::vector<int64_t>>(b_in.shape()));
-    // A zero-dim operand takes part by category only, as it does in every
-    // other binary operation: it widens a tensor of a lower category but never
-    // one of its own.
-    DType dt = native::result_type(a_in, b_in);
+    const bool fast_same =
+        (a_in.dtype() == b_in.dtype() && a_in.shape() == b_in.shape() &&
+         a_in.is_contiguous() && b_in.is_contiguous());
+    DType dt = fast_same ? a_in.dtype() : native::result_type(a_in, b_in);
     if (dt != DType::Bool && !isIntegralType(dt)) {
         TP_THROW(TypeError, name, ": only integral and boolean types are supported");
     }
-    Tensor ac = (a_in.dtype() == dt ? a_in : a_in.to(dt)).expand(out_shape).contiguous();
-    Tensor bc = (b_in.dtype() == dt ? b_in : b_in.to(dt)).expand(out_shape).contiguous();
-    Tensor out = Tensor::empty(out_shape, dt, a_in.device());
+    Tensor ac, bc, out;
+    if (fast_same) {
+        ac = a_in;
+        bc = b_in;
+        out = Tensor::empty(static_cast<std::vector<int64_t>>(a_in.shape()), dt, a_in.device());
+    } else {
+        std::vector<int64_t> out_shape = broadcast_shapes(
+            static_cast<std::vector<int64_t>>(a_in.shape()),
+            static_cast<std::vector<int64_t>>(b_in.shape()));
+        ac = (a_in.dtype() == dt ? a_in : a_in.to(dt)).expand(out_shape).contiguous();
+        bc = (b_in.dtype() == dt ? b_in : b_in.to(dt)).expand(out_shape).contiguous();
+        out = Tensor::empty(out_shape, dt, a_in.device());
+    }
     int64_t n = out.numel();
     if (dt == DType::Bool) {
         const bool* ap = ac.data_ptr<bool>();
@@ -173,24 +180,71 @@ template <bool kLeft>
 Tensor bitwise_shift_tensor_cpu(const Tensor& a_in, const Tensor& b_in, const char* name) {
     bitwise_check_cpu(a_in, name);
     bitwise_check_cpu(b_in, name);
-    std::vector<int64_t> out_shape = broadcast_shapes(
-        static_cast<std::vector<int64_t>>(a_in.shape()),
-        static_cast<std::vector<int64_t>>(b_in.shape()));
-    // A zero-dim operand takes part by category only, as it does in every
-    // other binary operation: it widens a tensor of a lower category but never
-    // one of its own.
-    DType dt = native::result_type(a_in, b_in);
+    const bool fast_same =
+        (a_in.dtype() == b_in.dtype() && a_in.shape() == b_in.shape() &&
+         a_in.is_contiguous() && b_in.is_contiguous());
+    DType dt = fast_same ? a_in.dtype() : native::result_type(a_in, b_in);
     if (dt != DType::Bool && !isIntegralType(dt)) {
         TP_THROW(TypeError, name, ": only integral and boolean types are supported");
     }
-    Tensor ac = (a_in.dtype() == dt ? a_in : a_in.to(dt)).expand(out_shape).contiguous();
-    Tensor bc = (b_in.dtype() == dt ? b_in : b_in.to(dt)).expand(out_shape).contiguous();
-    Tensor out = Tensor::empty(out_shape, dt, a_in.device());
     if (dt == DType::Bool) {
         TP_THROW(TypeError, name, ": unsupported dtype");
     }
+    Tensor ac, bc, out;
+    if (fast_same) {
+        ac = a_in;
+        bc = b_in;
+        out = Tensor::empty(static_cast<std::vector<int64_t>>(a_in.shape()), dt, a_in.device());
+    } else {
+        std::vector<int64_t> out_shape = broadcast_shapes(
+            static_cast<std::vector<int64_t>>(a_in.shape()),
+            static_cast<std::vector<int64_t>>(b_in.shape()));
+        ac = (a_in.dtype() == dt ? a_in : a_in.to(dt)).expand(out_shape).contiguous();
+        bc = (b_in.dtype() == dt ? b_in : b_in.to(dt)).expand(out_shape).contiguous();
+        out = Tensor::empty(out_shape, dt, a_in.device());
+    }
+    const int64_t n = out.numel();
+    if (n <= GRAIN_SIZE && (dt == DType::Int64 || dt == DType::Int32)) {
+        if (dt == DType::Int64) {
+            const int64_t* __restrict ap = ac.data_ptr<int64_t>();
+            const int64_t* __restrict bp = bc.data_ptr<int64_t>();
+            int64_t* __restrict dp = out.data_ptr<int64_t>();
+            if constexpr (kLeft) {
+                for (int64_t i = 0; i < n; ++i) {
+                    const uint64_t s = static_cast<uint64_t>(bp[i]);
+                    dp[i] = (s >= 64) ? 0 : static_cast<int64_t>(static_cast<uint64_t>(ap[i]) << s);
+                }
+            } else {
+                for (int64_t i = 0; i < n; ++i) {
+                    const int64_t s = bp[i];
+                    dp[i] = (static_cast<uint64_t>(s) >= 64)
+                                ? (ap[i] < 0 ? int64_t(-1) : int64_t(0))
+                                : (ap[i] >> s);
+                }
+            }
+            return out;
+        } else {
+            const int32_t* __restrict ap = ac.data_ptr<int32_t>();
+            const int32_t* __restrict bp = bc.data_ptr<int32_t>();
+            int32_t* __restrict dp = out.data_ptr<int32_t>();
+            if constexpr (kLeft) {
+                for (int64_t i = 0; i < n; ++i) {
+                    const uint32_t s = static_cast<uint32_t>(bp[i]);
+                    dp[i] = (s >= 32) ? 0 : static_cast<int32_t>(static_cast<uint32_t>(ap[i]) << s);
+                }
+            } else {
+                for (int64_t i = 0; i < n; ++i) {
+                    const int32_t s = bp[i];
+                    dp[i] = (static_cast<uint32_t>(s) >= 32)
+                                ? (ap[i] < 0 ? int32_t(-1) : int32_t(0))
+                                : (ap[i] >> s);
+                }
+            }
+            return out;
+        }
+    }
     bitwise_binary_stub(DeviceType::CPU, ac.data_ptr(), bc.data_ptr(),
-                        out.data_ptr(), out.numel(), static_cast<int>(dt),
+                        out.data_ptr(), n, static_cast<int>(dt),
                         static_cast<int>(kLeft ? BitwiseOp::kLshift
                                                : BitwiseOp::kRshift));
     return out;
