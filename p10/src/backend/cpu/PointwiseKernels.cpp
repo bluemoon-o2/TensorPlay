@@ -331,15 +331,23 @@ Tensor tanhshrink_kernel_impl(const Tensor& self) {
             const float* sp = sc.data_ptr<float>();
             float* dp = out.data_ptr<float>();
             parallel_for(0, n, kUnaryGrain, [&](int64_t b, int64_t e) {
-                vecunary::run_f32(vecunary::VOp::Tanh, {}, sp, dp, b, e);
-                for (int64_t i = b; i < e; ++i) dp[i] = sp[i] - dp[i];
+                constexpr int64_t kTile = 1024;
+                for (int64_t t = b; t < e; t += kTile) {
+                    const int64_t te = std::min(e, t + kTile);
+                    vecunary::run_f32(vecunary::VOp::Tanh, {}, sp, dp, t, te);
+                    for (int64_t i = t; i < te; ++i) dp[i] = sp[i] - dp[i];
+                }
             });
         } else {
             const double* sp = sc.data_ptr<double>();
             double* dp = out.data_ptr<double>();
             parallel_for(0, n, kUnaryGrain, [&](int64_t b, int64_t e) {
-                vecunary::run_f64(vecunary::VOp::Tanh, {}, sp, dp, b, e);
-                for (int64_t i = b; i < e; ++i) dp[i] = sp[i] - dp[i];
+                constexpr int64_t kTile = 512;
+                for (int64_t t = b; t < e; t += kTile) {
+                    const int64_t te = std::min(e, t + kTile);
+                    vecunary::run_f64(vecunary::VOp::Tanh, {}, sp, dp, t, te);
+                    for (int64_t i = t; i < te; ++i) dp[i] = sp[i] - dp[i];
+                }
             });
         }
         return out;

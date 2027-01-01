@@ -86,16 +86,29 @@ void* alloc_cpu(size_t nbytes) {
                      std::to_string(nbytes));
     }
 
+    // On Intel Xeon (Sapphire/Emerald/Granite Rapids), consecutive power-of-two
+    // allocations (e.g. 1 MiB / 4 MiB tensors) from posix_memalign(64, nbytes)
+    // land at stride nbytes + 64, putting (dst - src) % 4096 at 64 bytes --
+    // directly inside the 4K-aliasing store-to-load replay window for 512-bit
+    // streaming loops (4x slowdown).  Adding a 1152-byte page-coloring pad
+    // (18 cache lines, coprime-ish spacing with 64-byte glibc overhead -> 1216B
+    // mod 4096) keeps consecutive allocations > 512B apart mod 4096 and in
+    // distinct L1/L2 sets while preserving 64-byte alignment and L2 reuse.
+    const size_t alloc_bytes =
+        (nbytes >= 32768 && !is_thp_alloc(nbytes) && (nbytes & 4095) == 0)
+            ? (nbytes + 1152)
+            : nbytes;
+
     void* data = nullptr;
 #ifdef _WIN32
-    data = _aligned_malloc(nbytes, kCPUAlignment);
+    data = _aligned_malloc(alloc_bytes, kCPUAlignment);
     if (!data) {
         TP_THROW(RuntimeError,
                  "DefaultCPUAllocator: not enough memory: tried to allocate " +
                      std::to_string(nbytes) + " bytes.");
     }
 #else
-    const int err = posix_memalign(&data, compute_cpu_alignment(nbytes), nbytes);
+    const int err = posix_memalign(&data, compute_cpu_alignment(nbytes), alloc_bytes);
     if (err != 0 || !data) {
         TP_THROW(RuntimeError,
                  "DefaultCPUAllocator: can't allocate memory: tried to allocate " +

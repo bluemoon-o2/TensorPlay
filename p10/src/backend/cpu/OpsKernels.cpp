@@ -210,19 +210,229 @@ inline bool logical_truth_cpu(const complex<T>& value) {
     return static_cast<bool>(value.real()) || static_cast<bool>(value.imag());
 }
 
-template <typename Pred>
+enum class LogicalBinOp { And, Or, Xor };
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+template <LogicalBinOp Op>
+__attribute__((target("avx2"), noinline))
+static void logical_bin_f32_avx2(const float* __restrict ap,
+                                 const float* __restrict bp,
+                                 bool* __restrict dp, int64_t n) {
+    const __m256 z = _mm256_setzero_ps();
+    const __m256i one32 = _mm256_set1_epi32(1);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m256i a0 = _mm256_and_si256(
+            _mm256_castps_si256(_mm256_cmp_ps(_mm256_loadu_ps(ap + i), z, _CMP_NEQ_UQ)), one32);
+        __m256i b0 = _mm256_and_si256(
+            _mm256_castps_si256(_mm256_cmp_ps(_mm256_loadu_ps(bp + i), z, _CMP_NEQ_UQ)), one32);
+        __m256i a1 = _mm256_and_si256(
+            _mm256_castps_si256(_mm256_cmp_ps(_mm256_loadu_ps(ap + i + 8), z, _CMP_NEQ_UQ)), one32);
+        __m256i b1 = _mm256_and_si256(
+            _mm256_castps_si256(_mm256_cmp_ps(_mm256_loadu_ps(bp + i + 8), z, _CMP_NEQ_UQ)), one32);
+        __m256i r0, r1;
+        if constexpr (Op == LogicalBinOp::And) {
+            r0 = _mm256_and_si256(a0, b0);
+            r1 = _mm256_and_si256(a1, b1);
+        } else if constexpr (Op == LogicalBinOp::Or) {
+            r0 = _mm256_or_si256(a0, b0);
+            r1 = _mm256_or_si256(a1, b1);
+        } else {
+            r0 = _mm256_xor_si256(a0, b0);
+            r1 = _mm256_xor_si256(a1, b1);
+        }
+        // Pack 16x i32 (0/1) -> 16x u8 preserving lane order across 128-bit lanes.
+        __m128i p0 = _mm_packs_epi32(_mm256_castsi256_si128(r0),
+                                     _mm256_extracti128_si256(r0, 1));
+        __m128i p1 = _mm_packs_epi32(_mm256_castsi256_si128(r1),
+                                     _mm256_extracti128_si256(r1, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + i), _mm_packus_epi16(p0, p1));
+    }
+    for (; i < n; ++i) {
+        const bool ta = (ap[i] != 0.0f);
+        const bool tb = (bp[i] != 0.0f);
+        if constexpr (Op == LogicalBinOp::And) dp[i] = ta && tb;
+        else if constexpr (Op == LogicalBinOp::Or) dp[i] = ta || tb;
+        else dp[i] = ta != tb;
+    }
+}
+
+template <LogicalBinOp Op>
+__attribute__((target("avx2"), noinline))
+static void logical_bin_bool_avx2(const uint8_t* __restrict ap,
+                                  const uint8_t* __restrict bp,
+                                  uint8_t* __restrict dp, int64_t n) {
+    const __m256i z = _mm256_setzero_si256();
+    const __m256i ones = _mm256_set1_epi8(1);
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m256i a = _mm256_andnot_si256(
+            _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ap + i)), z), ones);
+        __m256i b = _mm256_andnot_si256(
+            _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp + i)), z), ones);
+        __m256i r;
+        if constexpr (Op == LogicalBinOp::And) r = _mm256_and_si256(a, b);
+        else if constexpr (Op == LogicalBinOp::Or) r = _mm256_or_si256(a, b);
+        else r = _mm256_xor_si256(a, b);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + i), r);
+    }
+    for (; i < n; ++i) {
+        const bool ta = ap[i] != 0;
+        const bool tb = bp[i] != 0;
+        if constexpr (Op == LogicalBinOp::And) dp[i] = static_cast<uint8_t>(ta && tb);
+        else if constexpr (Op == LogicalBinOp::Or) dp[i] = static_cast<uint8_t>(ta || tb);
+        else dp[i] = static_cast<uint8_t>(ta != tb);
+    }
+}
+#elif defined(__aarch64__)
+template <LogicalBinOp Op>
+static void logical_bin_f32_neon(const float* __restrict ap,
+                                 const float* __restrict bp,
+                                 bool* __restrict dp, int64_t n) {
+    const float32x4_t z = vdupq_n_f32(0.0f);
+    const uint8x16_t ones = vdupq_n_u8(1);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        // vceqq_f32(v, 0) is all-1s iff v == +-0.0f (NaN gives 0 -> truthy, matching C++ static_cast<bool>(NaN)==true)
+        uint32x4_t a0 = vmvnq_u32(vceqq_f32(vld1q_f32(ap + i),      z));
+        uint32x4_t a1 = vmvnq_u32(vceqq_f32(vld1q_f32(ap + i + 4),  z));
+        uint32x4_t a2 = vmvnq_u32(vceqq_f32(vld1q_f32(ap + i + 8),  z));
+        uint32x4_t a3 = vmvnq_u32(vceqq_f32(vld1q_f32(ap + i + 12), z));
+        uint32x4_t b0 = vmvnq_u32(vceqq_f32(vld1q_f32(bp + i),      z));
+        uint32x4_t b1 = vmvnq_u32(vceqq_f32(vld1q_f32(bp + i + 4),  z));
+        uint32x4_t b2 = vmvnq_u32(vceqq_f32(vld1q_f32(bp + i + 8),  z));
+        uint32x4_t b3 = vmvnq_u32(vceqq_f32(vld1q_f32(bp + i + 12), z));
+        uint32x4_t r0, r1, r2, r3;
+        if constexpr (Op == LogicalBinOp::And) {
+            r0 = vandq_u32(a0, b0); r1 = vandq_u32(a1, b1);
+            r2 = vandq_u32(a2, b2); r3 = vandq_u32(a3, b3);
+        } else if constexpr (Op == LogicalBinOp::Or) {
+            r0 = vorrq_u32(a0, b0); r1 = vorrq_u32(a1, b1);
+            r2 = vorrq_u32(a2, b2); r3 = vorrq_u32(a3, b3);
+        } else {
+            r0 = veorq_u32(a0, b0); r1 = veorq_u32(a1, b1);
+            r2 = veorq_u32(a2, b2); r3 = veorq_u32(a3, b3);
+        }
+        uint16x8_t p0 = vcombine_u16(vmovn_u32(r0), vmovn_u32(r1));
+        uint16x8_t p1 = vcombine_u16(vmovn_u32(r2), vmovn_u32(r3));
+        uint8x16_t res = vandq_u8(vcombine_u8(vmovn_u16(p0), vmovn_u16(p1)), ones);
+        vst1q_u8(reinterpret_cast<uint8_t*>(dp + i), res);
+    }
+    for (; i < n; ++i) {
+        const bool ta = (ap[i] != 0.0f);
+        const bool tb = (bp[i] != 0.0f);
+        if constexpr (Op == LogicalBinOp::And) dp[i] = ta && tb;
+        else if constexpr (Op == LogicalBinOp::Or) dp[i] = ta || tb;
+        else dp[i] = ta != tb;
+    }
+}
+
+template <LogicalBinOp Op>
+static void logical_bin_bool_neon(const uint8_t* __restrict ap,
+                                  const uint8_t* __restrict bp,
+                                  uint8_t* __restrict dp, int64_t n) {
+    const uint8x16_t z = vdupq_n_u8(0);
+    const uint8x16_t ones = vdupq_n_u8(1);
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        uint8x16_t a0 = vandq_u8(vmvnq_u8(vceqq_u8(vld1q_u8(ap + i), z)), ones);
+        uint8x16_t b0 = vandq_u8(vmvnq_u8(vceqq_u8(vld1q_u8(bp + i), z)), ones);
+        uint8x16_t a1 = vandq_u8(vmvnq_u8(vceqq_u8(vld1q_u8(ap + i + 16), z)), ones);
+        uint8x16_t b1 = vandq_u8(vmvnq_u8(vceqq_u8(vld1q_u8(bp + i + 16), z)), ones);
+        uint8x16_t r0, r1;
+        if constexpr (Op == LogicalBinOp::And) { r0 = vandq_u8(a0, b0); r1 = vandq_u8(a1, b1); }
+        else if constexpr (Op == LogicalBinOp::Or) { r0 = vorrq_u8(a0, b0); r1 = vorrq_u8(a1, b1); }
+        else { r0 = veorq_u8(a0, b0); r1 = veorq_u8(a1, b1); }
+        vst1q_u8(dp + i, r0);
+        vst1q_u8(dp + i + 16, r1);
+    }
+    for (; i < n; ++i) {
+        const bool ta = ap[i] != 0;
+        const bool tb = bp[i] != 0;
+        if constexpr (Op == LogicalBinOp::And) dp[i] = static_cast<uint8_t>(ta && tb);
+        else if constexpr (Op == LogicalBinOp::Or) dp[i] = static_cast<uint8_t>(ta || tb);
+        else dp[i] = static_cast<uint8_t>(ta != tb);
+    }
+}
+#endif
+
+template <LogicalBinOp Op, typename Pred>
 Tensor logical_binary_kernel(const Tensor& a_in, const Tensor& b_in, Pred pred,
                              const char* name, const Tensor* destination = nullptr) {
-    std::vector<int64_t> out_shape = broadcast_shapes(
-        static_cast<std::vector<int64_t>>(a_in.shape()),
-        static_cast<std::vector<int64_t>>(b_in.shape()));
-    DType dt = promoteTypes(a_in.dtype(), b_in.dtype());
-    Tensor ac = (a_in.dtype() == dt ? a_in : a_in.to(dt)).expand(out_shape).contiguous();
-    Tensor bc = (b_in.dtype() == dt ? b_in : b_in.to(dt)).expand(out_shape).contiguous();
-    Tensor out = destination != nullptr
-                     ? *destination
-                     : Tensor::empty(out_shape, DType::Bool, a_in.device());
+    const bool same_shape = (a_in.shape() == b_in.shape());
+    DType dt = (a_in.dtype() == b_in.dtype()) ? a_in.dtype()
+                                              : promoteTypes(a_in.dtype(), b_in.dtype());
+    Tensor ac, bc, out;
+    if (same_shape && a_in.is_contiguous() && b_in.is_contiguous() &&
+        a_in.dtype() == dt && b_in.dtype() == dt) {
+        ac = a_in;
+        bc = b_in;
+        out = destination != nullptr
+                  ? *destination
+                  : Tensor::empty(static_cast<std::vector<int64_t>>(a_in.shape()),
+                                  DType::Bool, a_in.device());
+    } else {
+        std::vector<int64_t> out_shape = broadcast_shapes(
+            static_cast<std::vector<int64_t>>(a_in.shape()),
+            static_cast<std::vector<int64_t>>(b_in.shape()));
+        ac = (a_in.dtype() == dt ? a_in : a_in.to(dt)).expand(out_shape).contiguous();
+        bc = (b_in.dtype() == dt ? b_in : b_in.to(dt)).expand(out_shape).contiguous();
+        out = destination != nullptr
+                  ? *destination
+                  : Tensor::empty(out_shape, DType::Bool, a_in.device());
+    }
     const int64_t n = out.numel();
+    if (dt == DType::Float32) {
+        const float* ap = ac.data_ptr<float>();
+        const float* bp = bc.data_ptr<float>();
+        bool* dp = out.data_ptr<bool>();
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (vecunary::avx2_available()) {
+            if (n <= GRAIN_SIZE) {
+                logical_bin_f32_avx2<Op>(ap, bp, dp, n);
+            } else {
+                parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+                    logical_bin_f32_avx2<Op>(ap + begin, bp + begin, dp + begin, end - begin);
+                });
+            }
+            return out;
+        }
+#elif defined(__aarch64__)
+        if (n <= GRAIN_SIZE) {
+            logical_bin_f32_neon<Op>(ap, bp, dp, n);
+        } else {
+            parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+                logical_bin_f32_neon<Op>(ap + begin, bp + begin, dp + begin, end - begin);
+            });
+        }
+        return out;
+#endif
+    } else if (dt == DType::Bool) {
+        const uint8_t* ap = reinterpret_cast<const uint8_t*>(ac.data_ptr<bool>());
+        const uint8_t* bp = reinterpret_cast<const uint8_t*>(bc.data_ptr<bool>());
+        uint8_t* dp = reinterpret_cast<uint8_t*>(out.data_ptr<bool>());
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (vecunary::avx2_available()) {
+            if (n <= GRAIN_SIZE) {
+                logical_bin_bool_avx2<Op>(ap, bp, dp, n);
+            } else {
+                parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+                    logical_bin_bool_avx2<Op>(ap + begin, bp + begin, dp + begin, end - begin);
+                });
+            }
+            return out;
+        }
+#elif defined(__aarch64__)
+        if (n <= GRAIN_SIZE) {
+            logical_bin_bool_neon<Op>(ap, bp, dp, n);
+        } else {
+            parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+                logical_bin_bool_neon<Op>(ap + begin, bp + begin, dp + begin, end - begin);
+            });
+        }
+        return out;
+#endif
+    }
 #define TP_LOGICAL_BIN_CASE(ctype, name_) \
     case DType::name_: { \
         const ctype* ap = ac.data_ptr<ctype>(); \
@@ -357,7 +567,7 @@ Tensor& logical_unary_out_kernel(const Tensor& self, Tensor& out,
     return write_out(out, allocating(self));
 }
 
-template <typename Pred>
+template <LogicalBinOp Op, typename Pred>
 Tensor& logical_binary_out_kernel(const Tensor& self, const Tensor& other, Tensor& out,
                                  Tensor (*allocating)(const Tensor&, const Tensor&),
                                  Pred pred, const char* name) {
@@ -365,7 +575,7 @@ Tensor& logical_binary_out_kernel(const Tensor& self, const Tensor& other, Tenso
         static_cast<std::vector<int64_t>>(self.shape()),
         static_cast<std::vector<int64_t>>(other.shape()));
     if (destination_takes_flat(out, self.device(), DType::Bool, shape, self, other)) {
-        logical_binary_kernel(self, other, pred, name, &out);
+        logical_binary_kernel<Op>(self, other, pred, name, &out);
         return out;
     }
     return write_out(out, allocating(self, other));
@@ -1350,24 +1560,24 @@ Tensor& logical_not_out_cpu(const Tensor& self, Tensor& out) {
                                     LogicalNotPredicate{}, "logical_not");
 }
 Tensor logical_and_cpu(const Tensor& a, const Tensor& b) {
-    return logical_binary_kernel(a, b, LogicalAndPredicate{}, "logical_and");
+    return logical_binary_kernel<LogicalBinOp::And>(a, b, LogicalAndPredicate{}, "logical_and");
 }
 Tensor& logical_and_out_cpu(const Tensor& a, const Tensor& b, Tensor& out) {
-    return logical_binary_out_kernel(a, b, out, logical_and_cpu,
+    return logical_binary_out_kernel<LogicalBinOp::And>(a, b, out, logical_and_cpu,
                                      LogicalAndPredicate{}, "logical_and");
 }
 Tensor logical_or_cpu(const Tensor& a, const Tensor& b) {
-    return logical_binary_kernel(a, b, LogicalOrPredicate{}, "logical_or");
+    return logical_binary_kernel<LogicalBinOp::Or>(a, b, LogicalOrPredicate{}, "logical_or");
 }
 Tensor& logical_or_out_cpu(const Tensor& a, const Tensor& b, Tensor& out) {
-    return logical_binary_out_kernel(a, b, out, logical_or_cpu,
+    return logical_binary_out_kernel<LogicalBinOp::Or>(a, b, out, logical_or_cpu,
                                      LogicalOrPredicate{}, "logical_or");
 }
 Tensor logical_xor_cpu(const Tensor& a, const Tensor& b) {
-    return logical_binary_kernel(a, b, LogicalXorPredicate{}, "logical_xor");
+    return logical_binary_kernel<LogicalBinOp::Xor>(a, b, LogicalXorPredicate{}, "logical_xor");
 }
 Tensor& logical_xor_out_cpu(const Tensor& a, const Tensor& b, Tensor& out) {
-    return logical_binary_out_kernel(a, b, out, logical_xor_cpu,
+    return logical_binary_out_kernel<LogicalBinOp::Xor>(a, b, out, logical_xor_cpu,
                                      LogicalXorPredicate{}, "logical_xor");
 }
 Tensor isfinite_cpu(const Tensor& self) {
@@ -1656,7 +1866,7 @@ Tensor& i0_out_cpu(const Tensor& self, Tensor& out) {
 // ISA the translation unit is compiled with.
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("avx2,fma"), noinline))
-static void nan_to_num_f32_sweep(float* dp, const float* sp, int64_t n,
+static void nan_to_num_f32_sweep(float* __restrict dp, const float* __restrict sp, int64_t n,
                                  float nan_c, float pv, float nv) {
     int64_t i = 0;
     const __m256 vnan = _mm256_set1_ps(nan_c);
@@ -1664,14 +1874,35 @@ static void nan_to_num_f32_sweep(float* dp, const float* sp, int64_t n,
     const __m256 vneg = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
     const __m256 vpv = _mm256_set1_ps(pv);
     const __m256 vnv = _mm256_set1_ps(nv);
+#define TP_NTN_FIX(dst_, src_)                                                  \
+    do {                                                                        \
+        __m256 _r = _mm256_blendv_ps((src_), vnan,                              \
+                                     _mm256_cmp_ps((src_), (src_), _CMP_UNORD_Q)); \
+        _r = _mm256_blendv_ps(_r, vpv, _mm256_cmp_ps(_r, vpos, _CMP_EQ_OQ));    \
+        (dst_) = _mm256_blendv_ps(_r, vnv, _mm256_cmp_ps(_r, vneg, _CMP_EQ_OQ));\
+    } while (0)
+    for (; i + 32 <= n; i += 32) {
+        const __m256 v0 = _mm256_loadu_ps(sp + i);
+        const __m256 v1 = _mm256_loadu_ps(sp + i + 8);
+        const __m256 v2 = _mm256_loadu_ps(sp + i + 16);
+        const __m256 v3 = _mm256_loadu_ps(sp + i + 24);
+        __m256 r0, r1, r2, r3;
+        TP_NTN_FIX(r0, v0);
+        TP_NTN_FIX(r1, v1);
+        TP_NTN_FIX(r2, v2);
+        TP_NTN_FIX(r3, v3);
+        _mm256_storeu_ps(dp + i, r0);
+        _mm256_storeu_ps(dp + i + 8, r1);
+        _mm256_storeu_ps(dp + i + 16, r2);
+        _mm256_storeu_ps(dp + i + 24, r3);
+    }
     for (; i + 8 <= n; i += 8) {
         const __m256 v = _mm256_loadu_ps(sp + i);
-        __m256 r = _mm256_blendv_ps(v, vnan,
-                                    _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
-        r = _mm256_blendv_ps(r, vpv, _mm256_cmp_ps(r, vpos, _CMP_EQ_OQ));
-        r = _mm256_blendv_ps(r, vnv, _mm256_cmp_ps(r, vneg, _CMP_EQ_OQ));
+        __m256 r;
+        TP_NTN_FIX(r, v);
         _mm256_storeu_ps(dp + i, r);
     }
+#undef TP_NTN_FIX
     for (; i < n; ++i) {
         float v = sp[i];
         float r = (v != v) ? nan_c : v;

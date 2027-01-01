@@ -2080,16 +2080,235 @@ static void half_chunk_avx2(VOp op, VParams prm, const uint16_t* src, uint16_t* 
 constexpr float kSignBitF512 = -0.0f;  // (shared constant, kept for clarity)
 
 // rcp14 seeds at <=2^-14; one NR step reaches ~2^-28, i.e. float-exact for
-// the sigmoid/silu denominators seen here.
+// the sigmoid/silu/tanh denominators seen here.
 __attribute__((target("avx512f"), always_inline))
 inline __m512 v_rcp_nr_ps(__m512 d) {
     __m512 r = _mm512_rcp14_ps(d);
     return _mm512_mul_ps(r, _mm512_fnmadd_ps(d, r, _mm512_set1_ps(2.0f)));
 }
 
-// erf on float lanes.  Coefficients live in cpu/vec/ErfPoly.h so the vector
-// class and this kernel evaluate the same function.  The AVX-512 tier has no
-// inlined exponential, so the decay factor comes from the library entry point.
+// Range-restricted 512-bit exp for inputs proved to lie in [-87, 88].
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 v_exp_f32_512_fast(__m512 x) {
+    const __m512 log2e = _mm512_set1_ps(1.44269504088896341f);
+    const __m512 ln2 = _mm512_set1_ps(0.693147182464599609375f);
+    __m512i ki = _mm512_cvtps_epi32(_mm512_mul_ps(x, log2e));
+    __m512 k = _mm512_cvtepi32_ps(ki);
+    __m512 r = _mm512_fnmadd_ps(k, ln2, x);
+    __m512 p = _mm512_set1_ps(8.3572001485e-3f);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.1833804078e-2f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.6666630825e-1f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.9999748990e-1f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    const __m512 s = _mm512_castsi512_ps(
+        _mm512_slli_epi32(_mm512_add_epi32(ki, _mm512_set1_epi32(127)), 23));
+    return _mm512_mul_ps(p, s);
+}
+
+// Full-domain 512-bit exp (exact 16-wide twin of v_exp_f32).
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 v_exp_f32_512(__m512 x) {
+    x = _mm512_max_ps(_mm512_set1_ps(-103.97208404541015625f), x);
+    const __m512 log2e = _mm512_set1_ps(1.44269504088896341f);
+    const __m512 ln2_hi = _mm512_set1_ps(0.693145751953125f);
+    const __m512 ln2_lo = _mm512_set1_ps(1.428606765330187e-6f);
+    __m512i ki = _mm512_cvtps_epi32(_mm512_mul_ps(x, log2e));
+    __m512 k = _mm512_cvtepi32_ps(ki);
+    __m512 r = _mm512_fnmadd_ps(k, ln2_hi, x);
+    r = _mm512_fnmadd_ps(k, ln2_lo, r);
+    __m512 p = _mm512_set1_ps(8.3572001485e-3f);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.1833804078e-2f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.6666630825e-1f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.9999748990e-1f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    __m512i ks = _mm512_max_epi32(
+        _mm512_min_epi32(ki, _mm512_set1_epi32(254)),
+        _mm512_set1_epi32(-252));
+    __m512i k1 = _mm512_srai_epi32(ks, 1);
+    __m512i k2 = _mm512_sub_epi32(ks, k1);
+    __m512 s1 = _mm512_castsi512_ps(_mm512_slli_epi32(
+        _mm512_add_epi32(k1, _mm512_set1_epi32(127)), 23));
+    __m512 s2 = _mm512_castsi512_ps(_mm512_slli_epi32(
+        _mm512_add_epi32(k2, _mm512_set1_epi32(127)), 23));
+    return _mm512_mul_ps(_mm512_mul_ps(p, s1), s2);
+}
+
+// Fast 512-bit expm1: degree-6 Horner for |x| <= 0.35, exp(x) - 1 elsewhere.
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 v_expm1_f32_512(__m512 x) {
+    const __m512 sign_bit = _mm512_set1_ps(-0.0f);
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 ax = _mm512_andnot_ps(sign_bit, x);
+    __m512 p = _mm512_set1_ps(1.98412698e-4f);
+    p = _mm512_fmadd_ps(p, x, _mm512_set1_ps(1.38888889e-3f));
+    p = _mm512_fmadd_ps(p, x, _mm512_set1_ps(8.33333333e-3f));
+    p = _mm512_fmadd_ps(p, x, _mm512_set1_ps(4.16666667e-2f));
+    p = _mm512_fmadd_ps(p, x, _mm512_set1_ps(1.66666667e-1f));
+    p = _mm512_fmadd_ps(p, x, _mm512_set1_ps(0.5f));
+    const __m512 small_v = _mm512_fmadd_ps(_mm512_mul_ps(x, x), p, x);
+    const __m512 wide_v = _mm512_sub_ps(v_exp_f32_512(x), one);
+    const __mmask16 small = _mm512_cmp_ps_mask(ax, _mm512_set1_ps(0.35f), _CMP_LE_OQ);
+    return _mm512_mask_blend_ps(small, wide_v, small_v);
+}
+
+// Fast 512-bit tanh (exact 16-wide twin of v_tanh_f32 using 1-NR rcp14).
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 v_tanh_f32_512(__m512 x) {
+    const __m512 signbit = _mm512_set1_ps(-0.0f);
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 ax = _mm512_andnot_ps(signbit, x);
+    const __m512 y = _mm512_mul_ps(x, x);
+    __m512 q = _mm512_set1_ps(-6.947868038e-03f);
+    q = _mm512_fmadd_ps(q, y, _mm512_set1_ps(2.147315815e-02f));
+    q = _mm512_fmadd_ps(q, y, _mm512_set1_ps(-5.393385887e-02f));
+    q = _mm512_fmadd_ps(q, y, _mm512_set1_ps(1.333322823e-01f));
+    q = _mm512_fmadd_ps(q, y, _mm512_set1_ps(-3.333333135e-01f));
+    const __m512 small = _mm512_mul_ps(x, _mm512_fmadd_ps(y, q, one));
+
+    const __m512 ax_clamped = _mm512_min_ps(_mm512_set1_ps(9.1f), ax);
+    const __m512 z = _mm512_add_ps(ax_clamped, ax_clamped);
+    const __m512i ki = _mm512_cvtps_epi32(
+        _mm512_mul_ps(z, _mm512_set1_ps(1.44269504088896341f)));
+    const __m512 k = _mm512_cvtepi32_ps(ki);
+    __m512 r = _mm512_fnmadd_ps(k, _mm512_set1_ps(0.693145751953125f), z);
+    r = _mm512_fnmadd_ps(k, _mm512_set1_ps(1.428606765330187e-6f), r);
+    __m512 pe = _mm512_set1_ps(1.3888889e-3f);
+    pe = _mm512_fmadd_ps(pe, r, _mm512_set1_ps(8.3333338e-3f));
+    pe = _mm512_fmadd_ps(pe, r, _mm512_set1_ps(4.1666668e-2f));
+    pe = _mm512_fmadd_ps(pe, r, _mm512_set1_ps(1.6666667e-1f));
+    pe = _mm512_fmadd_ps(pe, r, _mm512_set1_ps(0.5f));
+    pe = _mm512_fmadd_ps(pe, r, one);
+    pe = _mm512_fmadd_ps(pe, r, one);
+    const __m512 s = _mm512_castsi512_ps(
+        _mm512_slli_epi32(_mm512_add_epi32(ki, _mm512_set1_epi32(127)), 23));
+    const __m512 den = _mm512_fmadd_ps(pe, s, one);
+    __m512 wide = _mm512_fnmadd_ps(_mm512_set1_ps(2.0f), v_rcp_nr_ps(den), one);
+    wide = _mm512_or_ps(wide, _mm512_and_ps(x, signbit));
+    return _mm512_mask_blend_ps(
+        _mm512_cmp_ps_mask(ax, _mm512_set1_ps(0.5f), _CMP_LT_OQ), wide, small);
+}
+
+// 512-bit log/log2/log10 (exact 16-wide twin of v_log_impl).
+template <LogBase Base, bool Fast>
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 v_log_impl_512(__m512 x) {
+    constexpr float kScale = log_poly_scale<Base>();
+    __m512i ix;
+    __mmask16 tiny = 0;
+    if constexpr (Fast) {
+        ix = _mm512_castps_si512(x);
+    } else {
+        tiny = _mm512_cmp_ps_mask(x, _mm512_set1_ps(1.1754944e-38f), _CMP_LT_OQ);
+        ix = _mm512_castps_si512(
+            _mm512_mask_blend_ps(tiny, x, _mm512_mul_ps(x, _mm512_set1_ps(1.8446744e19f))));
+    }
+    const __m512i biased =
+        _mm512_srli_epi32(_mm512_add_epi32(ix, _mm512_set1_epi32(0x00400000)), 23);
+    const __m512i ei = _mm512_sub_epi32(biased, _mm512_set1_epi32(127));
+    const __m512 m = _mm512_castsi512_ps(
+        _mm512_sub_epi32(ix, _mm512_slli_epi32(ei, 23)));
+    __m512 e = _mm512_cvtepi32_ps(ei);
+    if constexpr (!Fast) {
+        e = _mm512_mask_sub_ps(e, tiny, e, _mm512_set1_ps(64.0f));
+    }
+    const __m512 u = _mm512_sub_ps(m, _mm512_set1_ps(1.0f));
+    __m512 p = _mm512_set1_ps(-4.413553457e-2f * kScale);
+    p = _mm512_fmadd_ps(p, u, _mm512_set1_ps(1.032194468e-1f * kScale));
+    p = _mm512_fmadd_ps(p, u, _mm512_set1_ps(-1.310681637e-1f * kScale));
+    p = _mm512_fmadd_ps(p, u, _mm512_set1_ps(1.448485294e-1f * kScale));
+    p = _mm512_fmadd_ps(p, u, _mm512_set1_ps(-1.665304757e-1f * kScale));
+    p = _mm512_fmadd_ps(p, u, _mm512_set1_ps(1.999078531e-1f * kScale));
+    p = _mm512_fmadd_ps(p, u, _mm512_set1_ps(-2.499990939e-1f * kScale));
+    p = _mm512_fmadd_ps(p, u, _mm512_set1_ps(3.333346255e-1f * kScale));
+    p = _mm512_fmadd_ps(p, u, _mm512_set1_ps(-5.000000213e-1f * kScale));
+    p = _mm512_fmadd_ps(p, u, _mm512_set1_ps(9.999999972e-1f * kScale));
+
+    __m512 r;
+    if constexpr (Base == LogBase::Two) {
+        r = _mm512_add_ps(e, _mm512_mul_ps(u, p));
+    } else {
+        constexpr float kHi = Base == LogBase::Ten ? 0.30102999566398119521f
+                                                   : 0.693147182464599609375f;
+        r = _mm512_fmadd_ps(e, _mm512_set1_ps(kHi), _mm512_mul_ps(u, p));
+    }
+    if constexpr (!Fast) {
+        const __m512 zero = _mm512_setzero_ps();
+        const __mmask16 bad = _mm512_cmp_ps_mask(_mm512_max_ps(x, zero), x, _CMP_NEQ_UQ);
+        r = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(x, zero, _CMP_EQ_OQ),
+                                 r, _mm512_set1_ps(-INFINITY));
+        r = _mm512_mask_blend_ps(
+            _mm512_cmp_ps_mask(x, _mm512_set1_ps(3.4028235e38f), _CMP_GT_OQ), r, x);
+        r = _mm512_mask_blend_ps(bad, r, _mm512_set1_ps(NAN));
+    }
+    return r;
+}
+
+template <LogBase Base>
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline void log_range_loop_512(const float* __restrict s, float* __restrict d,
+                               int64_t n, int64_t& i) {
+    const __m512 min_normal = _mm512_set1_ps(1.1754944e-38f);
+    const __m512 inf = _mm512_set1_ps(INFINITY);
+    for (; i + 64 <= n; i += 64) {
+        __m512 x0 = _mm512_loadu_ps(s + i);
+        __m512 x1 = _mm512_loadu_ps(s + i + 16);
+        __m512 x2 = _mm512_loadu_ps(s + i + 32);
+        __m512 x3 = _mm512_loadu_ps(s + i + 48);
+        __mmask16 good =
+            (_mm512_cmp_ps_mask(x0, min_normal, _CMP_GE_OQ) & _mm512_cmp_ps_mask(x0, inf, _CMP_LT_OQ)) &
+            (_mm512_cmp_ps_mask(x1, min_normal, _CMP_GE_OQ) & _mm512_cmp_ps_mask(x1, inf, _CMP_LT_OQ)) &
+            (_mm512_cmp_ps_mask(x2, min_normal, _CMP_GE_OQ) & _mm512_cmp_ps_mask(x2, inf, _CMP_LT_OQ)) &
+            (_mm512_cmp_ps_mask(x3, min_normal, _CMP_GE_OQ) & _mm512_cmp_ps_mask(x3, inf, _CMP_LT_OQ));
+        if (good == static_cast<__mmask16>(0xffff)) {
+            __m512 y0 = v_log_impl_512<Base, true>(x0);
+            __m512 y1 = v_log_impl_512<Base, true>(x1);
+            __m512 y2 = v_log_impl_512<Base, true>(x2);
+            __m512 y3 = v_log_impl_512<Base, true>(x3);
+            _mm512_storeu_ps(d + i, y0);
+            _mm512_storeu_ps(d + i + 16, y1);
+            _mm512_storeu_ps(d + i + 32, y2);
+            _mm512_storeu_ps(d + i + 48, y3);
+        } else {
+            __m512 y0 = v_log_impl_512<Base, false>(x0);
+            __m512 y1 = v_log_impl_512<Base, false>(x1);
+            __m512 y2 = v_log_impl_512<Base, false>(x2);
+            __m512 y3 = v_log_impl_512<Base, false>(x3);
+            _mm512_storeu_ps(d + i, y0);
+            _mm512_storeu_ps(d + i + 16, y1);
+            _mm512_storeu_ps(d + i + 32, y2);
+            _mm512_storeu_ps(d + i + 48, y3);
+        }
+    }
+    for (; i + 16 <= n; i += 16) {
+        _mm512_storeu_ps(d + i, v_log_impl_512<Base, false>(_mm512_loadu_ps(s + i)));
+    }
+}
+
+// Fast 512-bit log1p for normal inputs in (-0.9999, 1e37): degree-9 Horner on
+// |x| <= 0.25, fast log(1+x) elsewhere (caller verifies range).
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 v_log1p_f32_512_fast(__m512 x) {
+    const __m512 sign_bit = _mm512_set1_ps(-0.0f);
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 ax = _mm512_andnot_ps(sign_bit, x);
+    __m512 p = _mm512_set1_ps(1.11111111e-1f);
+    p = _mm512_fmadd_ps(p, x, _mm512_set1_ps(-1.25f * 0.1f)); // -1/8
+    p = _mm512_fmadd_ps(p, x, _mm512_set1_ps(1.42857143e-1f));
+    p = _mm512_fmadd_ps(p, x, _mm512_set1_ps(-1.66666667e-1f));
+    p = _mm512_fmadd_ps(p, x, _mm512_set1_ps(2.0e-1f));
+    p = _mm512_fmadd_ps(p, x, _mm512_set1_ps(-2.5e-1f));
+    p = _mm512_fmadd_ps(p, x, _mm512_set1_ps(3.33333333e-1f));
+    p = _mm512_fmadd_ps(p, x, _mm512_set1_ps(-0.5f));
+    const __m512 small_v = _mm512_fmadd_ps(_mm512_mul_ps(x, x), p, x);
+    const __m512 u = _mm512_add_ps(one, x);
+    const __m512 wide_v = v_log_impl_512<LogBase::E, true>(u);
+    const __mmask16 small = _mm512_cmp_ps_mask(ax, _mm512_set1_ps(0.25f), _CMP_LE_OQ);
+    return _mm512_mask_blend_ps(small, wide_v, small_v);
+}
+
+// 512-bit erf using fast inline exp (exact 16-wide twin of v_erf_f32).
 __attribute__((target("avx512f,avx512dq"), always_inline))
 inline __m512 v_erf_f32_512(__m512 x) {
     const __m512 sign_bit = _mm512_set1_ps(-0.0f);
@@ -2101,9 +2320,258 @@ inline __m512 v_erf_f32_512(__m512 x) {
     for (int i = 3; i >= 0; --i)
         p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(tensorplay::vecmath::kErfTail[i]));
     p = _mm512_mul_ps(p, t);
-    const __m512 decay = tensorplay::tpsleef::exp(_mm512_xor_ps(sign_bit, _mm512_mul_ps(x, x)));
+    const __m512 arg = _mm512_xor_ps(sign_bit, _mm512_mul_ps(x, x));
+    const __m512 decay = v_exp_f32_512_fast(
+        _mm512_max_ps(_mm512_set1_ps(-87.33654475055310f), arg));
     const __m512 r = _mm512_sub_ps(one, _mm512_mul_ps(p, decay));
     return _mm512_or_ps(_mm512_and_ps(sign_bit, x), r);
+}
+
+// 512-bit erfc (exact 16-wide twin of v_erfc_f32_impl).
+template <bool Fast>
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 v_erfc_f32_512_impl(__m512 x) {
+    const __m512 sign_bit = _mm512_set1_ps(-0.0f);
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 abs_x = _mm512_andnot_ps(sign_bit, x);
+    const __m512 t = _mm512_div_ps(
+        one, _mm512_fmadd_ps(_mm512_set1_ps(0.3275911f), abs_x, one));
+    __m512 q = _mm512_set1_ps(1.7310578515e-2f);
+    q = _mm512_fmadd_ps(q, t, _mm512_set1_ps(-4.6872685983e-2f));
+    q = _mm512_fmadd_ps(q, t, _mm512_set1_ps(-4.4495100226e-2f));
+    q = _mm512_fmadd_ps(q, t, _mm512_set1_ps(2.1182032722e-1f));
+    q = _mm512_fmadd_ps(q, t, _mm512_set1_ps(-1.5454427326e-1f));
+    q = _mm512_fmadd_ps(q, t, _mm512_set1_ps(2.3693767973e-1f));
+    q = _mm512_fmadd_ps(q, t, _mm512_set1_ps(6.6187245797e-2f));
+    q = _mm512_fmadd_ps(q, t, _mm512_set1_ps(1.7168252403e-1f));
+    q = _mm512_fmadd_ps(q, t, _mm512_set1_ps(1.7206103609e-1f));
+    q = _mm512_fmadd_ps(q, t, _mm512_set1_ps(1.8510092770e-1f));
+    q = _mm512_fmadd_ps(q, t, _mm512_set1_ps(1.8481174722e-1f));
+    const __m512 sq = _mm512_mul_ps(x, x);
+    const __m512 sq_err = _mm512_fnmadd_ps(x, x, sq);
+    const __m512 arg = _mm512_xor_ps(sign_bit, sq);
+    __m512 decay;
+    if constexpr (Fast) {
+        decay = v_exp_f32_512_fast(arg);
+    } else {
+        decay = v_exp_f32_512(arg);
+    }
+    decay = _mm512_fmadd_ps(decay, sq_err, decay);
+    const __m512 tail = _mm512_mul_ps(_mm512_mul_ps(q, t), decay);
+    const __mmask16 neg = _mm512_cmp_ps_mask(x, _mm512_setzero_ps(), _CMP_LT_OQ);
+    return _mm512_mask_blend_ps(neg, tail, _mm512_sub_ps(_mm512_set1_ps(2.0f), tail));
+}
+
+// 512-bit asin/acos/atan/tan (exact 16-wide twins of the AVX2 helpers).
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 v_asin_f32_512(__m512 x) {
+    const __m512 sign_bit = _mm512_set1_ps(-0.0f);
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 ax = _mm512_andnot_ps(sign_bit, x);
+    const __mmask16 small = _mm512_cmp_ps_mask(ax, _mm512_set1_ps(0.5f), _CMP_LE_OQ);
+    const __m512 y = _mm512_mask_blend_ps(
+        small,
+        _mm512_mul_ps(_mm512_sub_ps(one, ax), _mm512_set1_ps(0.5f)),
+        _mm512_mul_ps(ax, ax));
+    __m512 p = _mm512_set1_ps(3.4078566240e-2f);
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(7.0976971196e-4f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(2.1211881877e-2f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(2.1733134550e-2f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(3.0443983482e-2f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(4.4639437168e-2f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(7.5000096023e-2f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(1.6666666565e-1f));
+    const __m512 direct = _mm512_fmadd_ps(_mm512_mul_ps(ax, y), p, ax);
+    const __m512 t = _mm512_sqrt_ps(y);
+    const __m512 wide = _mm512_fnmadd_ps(
+        _mm512_add_ps(t, t),
+        _mm512_fmadd_ps(y, p, one),
+        _mm512_set1_ps(1.57079632679489661923f));
+    return _mm512_or_ps(_mm512_and_ps(sign_bit, x),
+                        _mm512_mask_blend_ps(small, wide, direct));
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 v_acos_f32_512(__m512 x) {
+    const __m512 sign_bit = _mm512_set1_ps(-0.0f);
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 half = _mm512_set1_ps(0.5f);
+    const __m512 ax = _mm512_andnot_ps(sign_bit, x);
+    const __mmask16 mid = _mm512_cmp_ps_mask(ax, half, _CMP_LE_OQ);
+    const __m512 y = _mm512_mask_blend_ps(
+        mid,
+        _mm512_mul_ps(_mm512_sub_ps(one, ax), half),
+        _mm512_mul_ps(ax, ax));
+    __m512 p = _mm512_set1_ps(3.4078566240e-2f);
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(7.0976971196e-4f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(2.1211881877e-2f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(2.1733134550e-2f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(3.0443983482e-2f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(4.4639437168e-2f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(7.5000096023e-2f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(1.6666666565e-1f));
+    const __m512 direct = _mm512_fmadd_ps(_mm512_mul_ps(ax, y), p, ax);
+    const __m512 t = _mm512_sqrt_ps(y);
+    const __m512 tail =
+        _mm512_mul_ps(_mm512_add_ps(t, t), _mm512_fmadd_ps(y, p, one));
+    const __m512 signed_direct =
+        _mm512_or_ps(_mm512_and_ps(sign_bit, x), direct);
+    __m512 r = _mm512_sub_ps(_mm512_set1_ps(1.57079632679489661923f), signed_direct);
+    r = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(x, half, _CMP_GT_OQ), r, tail);
+    r = _mm512_mask_blend_ps(
+        _mm512_cmp_ps_mask(x, _mm512_set1_ps(-0.5f), _CMP_LT_OQ),
+        r, _mm512_sub_ps(_mm512_set1_ps(3.14159265358979323846f), tail));
+    return r;
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 v_atan_f32_512(__m512 x) {
+    const __m512 sign_bit = _mm512_set1_ps(-0.0f);
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 t8 = _mm512_set1_ps(0.41421356237309504880f);
+    const __m512 ax = _mm512_andnot_ps(sign_bit, x);
+    const __mmask16 big = _mm512_cmp_ps_mask(ax, one, _CMP_GT_OQ);
+    const __m512 u = _mm512_mask_blend_ps(big, ax, _mm512_div_ps(one, ax));
+    const __mmask16 over = _mm512_cmp_ps_mask(u, t8, _CMP_GT_OQ);
+    const __m512 v = _mm512_div_ps(_mm512_sub_ps(u, t8),
+                                   _mm512_fmadd_ps(u, t8, one));
+    const __m512 w = _mm512_mask_blend_ps(over, u, v);
+    const __m512 y = _mm512_mul_ps(w, w);
+    __m512 p = _mm512_set1_ps(-2.5157289730e-2f);
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(5.0106401570e-2f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(-6.5007834513e-2f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(7.6725048792e-2f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(-9.0894109278e-2f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(1.1111040776e-1f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(-1.4285712355e-1f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(1.9999999973e-1f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(-3.3333333333e-1f));
+    const __m512 a = _mm512_fmadd_ps(_mm512_mul_ps(w, y), p, w);
+    const __m512 lifted = _mm512_mask_blend_ps(
+        over, a, _mm512_add_ps(a, _mm512_set1_ps(0.39269908169872415481f)));
+    const __m512 r = _mm512_mask_blend_ps(
+        big, lifted, _mm512_sub_ps(_mm512_set1_ps(1.57079632679489661923f), lifted));
+    return _mm512_or_ps(_mm512_and_ps(sign_bit, x), r);
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 v_tan_poly_f32_512(__m512 r) {
+    const __m512 y = _mm512_mul_ps(r, r);
+    __m512 p = _mm512_set1_ps(2.1161404219e-4f);
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(-2.7136352998e-4f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(6.3633578712e-4f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(3.3067524298e-4f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(1.5654777697e-3f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(3.5614434028e-3f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(8.8688866982e-3f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(2.1868825315e-2f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(5.3968300325e-2f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(1.3333333165e-1f));
+    p = _mm512_fmadd_ps(p, y, _mm512_set1_ps(3.3333333336e-1f));
+    return _mm512_fmadd_ps(_mm512_mul_ps(r, y), p, r);
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 v_tan_f32_512(__m512 x) {
+    const __m512 sign_bit = _mm512_set1_ps(-0.0f);
+    const __m512d two_over_pi = _mm512_set1_pd(0.63661977236758134308);
+    const __m512d pio2_hi = _mm512_set1_pd(1.5707963267948966);
+    const __m512d pio2_lo = _mm512_set1_pd(6.123233995736766e-17);
+    const __m512d x0 = _mm512_cvtps_pd(_mm512_castps512_ps256(x));
+    const __m512d x1 = _mm512_cvtps_pd(_mm512_extractf32x8_ps(x, 1));
+    const __m512d k0 = _mm512_roundscale_pd(
+        _mm512_mul_pd(x0, two_over_pi), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m512d k1 = _mm512_roundscale_pd(
+        _mm512_mul_pd(x1, two_over_pi), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512d d0 = _mm512_fnmadd_pd(k0, pio2_hi, x0);
+    __m512d d1 = _mm512_fnmadd_pd(k1, pio2_hi, x1);
+    d0 = _mm512_fnmadd_pd(k0, pio2_lo, d0);
+    d1 = _mm512_fnmadd_pd(k1, pio2_lo, d1);
+    const __m512 r = _mm512_insertf32x8(
+        _mm512_castps256_ps512(_mm512_cvtpd_ps(d0)), _mm512_cvtpd_ps(d1), 1);
+    const __m512i ki = _mm512_inserti32x8(
+        _mm512_castsi256_si512(_mm512_cvtpd_epi32(k0)), _mm512_cvtpd_epi32(k1), 1);
+    const __m512 t = v_tan_poly_f32_512(r);
+    const __mmask16 odd = _mm512_cmpeq_epi32_mask(
+        _mm512_and_si512(ki, _mm512_set1_epi32(1)), _mm512_set1_epi32(1));
+    return _mm512_mask_blend_ps(odd, t, _mm512_xor_ps(v_rcp_nr_ps(t), sign_bit));
+}
+
+// Fast 512-bit sin/cos for |x| <= 117 via 3-term Cody-Waite + degree-9/8 minimax.
+template <bool IsCos>
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 v_sincos_f32_512_fast(__m512 x) {
+    const __m512 sign_bit = _mm512_set1_ps(-0.0f);
+    const __m512 inv_pio2 = _mm512_set1_ps(0.63661977236758134308f);
+    const __m512 pio2_1 = _mm512_set1_ps(1.5707963705062866211f);
+    const __m512 pio2_2 = _mm512_set1_ps(-4.37113900018624283e-8f);
+    const __m512 pio2_3 = _mm512_set1_ps(-3.8981718325193755e-15f);
+    __m512i q = _mm512_cvtps_epi32(_mm512_mul_ps(x, inv_pio2));
+    const __m512 qf = _mm512_cvtepi32_ps(q);
+    __m512 r = _mm512_fnmadd_ps(qf, pio2_1, x);
+    r = _mm512_fnmadd_ps(qf, pio2_2, r);
+    r = _mm512_fnmadd_ps(qf, pio2_3, r);
+    const __m512 r2 = _mm512_mul_ps(r, r);
+    __m512 s = _mm512_set1_ps(2.7525562e-6f);
+    s = _mm512_fmadd_ps(s, r2, _mm512_set1_ps(-1.9840874e-4f));
+    s = _mm512_fmadd_ps(s, r2, _mm512_set1_ps(8.3333310e-3f));
+    s = _mm512_fmadd_ps(s, r2, _mm512_set1_ps(-1.6666667e-1f));
+    s = _mm512_fmadd_ps(_mm512_mul_ps(s, r2), r, r);
+    __m512 c = _mm512_set1_ps(2.4760495e-5f);
+    c = _mm512_fmadd_ps(c, r2, _mm512_set1_ps(-1.3888397e-3f));
+    c = _mm512_fmadd_ps(c, r2, _mm512_set1_ps(4.1666642e-2f));
+    c = _mm512_fmadd_ps(c, r2, _mm512_set1_ps(-0.5f));
+    c = _mm512_fmadd_ps(c, r2, _mm512_set1_ps(1.0f));
+    if constexpr (IsCos) {
+        q = _mm512_add_epi32(q, _mm512_set1_epi32(1));
+    }
+    const __mmask16 use_cos = _mm512_cmpeq_epi32_mask(
+        _mm512_and_si512(q, _mm512_set1_epi32(1)), _mm512_set1_epi32(1));
+    const __mmask16 flip_sign = _mm512_cmpeq_epi32_mask(
+        _mm512_and_si512(q, _mm512_set1_epi32(2)), _mm512_set1_epi32(2));
+    const __m512 res = _mm512_mask_blend_ps(use_cos, s, c);
+    return _mm512_mask_xor_ps(res, flip_sign, res, sign_bit);
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 v_sigmoid_f32_512_fast(__m512 x, __m512 one, __m512 signbit) {
+    return v_rcp_nr_ps(_mm512_add_ps(one, v_exp_f32_512_fast(_mm512_xor_ps(x, signbit))));
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 v_sigmoid_f32_512(__m512 x, __m512 one, __m512 signbit) {
+    return _mm512_div_ps(one, _mm512_add_ps(one, v_exp_f32_512(_mm512_xor_ps(x, signbit))));
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 v_gelu_none_f32_512(__m512 x, __m512 one) {
+    const __m512 alpha = _mm512_set1_ps(0.7071067811865476f);
+    const __m512 z = _mm512_mul_ps(alpha, x);
+    const __m512 az = _mm512_andnot_ps(_mm512_set1_ps(kSignBitF512), z);
+    if (_mm512_cmp_ps_mask(az, _mm512_set1_ps(1.5f), _CMP_LE_OQ) ==
+        static_cast<__mmask16>(0xffff)) {
+        const __m512 q = _mm512_mul_ps(z, z);
+        __m512 p = _mm512_set1_ps(0.0000473397310f);
+        p = _mm512_fmadd_ps(p, q, _mm512_set1_ps(-0.000664962729f));
+        p = _mm512_fmadd_ps(p, q, _mm512_set1_ps(0.00495391422f));
+        p = _mm512_fmadd_ps(p, q, _mm512_set1_ps(-0.0266572969f));
+        p = _mm512_fmadd_ps(p, q, _mm512_set1_ps(0.112756411f));
+        p = _mm512_fmadd_ps(p, q, _mm512_set1_ps(-0.376113147f));
+        p = _mm512_fmadd_ps(p, q, _mm512_set1_ps(1.12837863f));
+        const __m512 cdf = _mm512_add_ps(one, _mm512_mul_ps(z, p));
+        return _mm512_mul_ps(_mm512_mul_ps(_mm512_set1_ps(0.5f), x), cdf);
+    }
+    const __m512 cdf = _mm512_add_ps(one, v_erf_f32_512(z));
+    return _mm512_mul_ps(_mm512_mul_ps(_mm512_set1_ps(0.5f), x), cdf);
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 v_gelu_tanh_f32_512(__m512 x, __m512 one) {
+    const __m512 kBeta = _mm512_set1_ps(static_cast<float>(1.41421356237309504880 * 1.12837916709551257390 * 0.5));
+    const __m512 kKappa = _mm512_set1_ps(0.044715f);
+    const __m512 inner = _mm512_mul_ps(kBeta, _mm512_fmadd_ps(kKappa, _mm512_mul_ps(_mm512_mul_ps(x, x), x), x));
+    const __m512 cdf = _mm512_add_ps(one, v_tanh_f32_512(inner));
+    return _mm512_mul_ps(_mm512_mul_ps(_mm512_set1_ps(0.5f), x), cdf);
 }
 __attribute__((target("avx512f,avx512dq"), always_inline))
 inline __m512 gelu_poly_f32_512(__m512 x) {
@@ -2123,22 +2591,29 @@ inline __m512 gelu_poly_f32_512(__m512 x) {
     return _mm512_mul_ps(_mm512_mul_ps(half, x), cdf);
 }
 
-// 512-bit twin of v_elu_f32; same reason for the coefficient arguments.
+// 512-bit twin of v_elu_f32 using fast inline expm1.
 __attribute__((target("avx512f,avx512dq"), always_inline))
 inline __m512 v_elu_f32_512(__m512 negcoef, __m512 poscoef, __m512 negipt, __m512 x) {
     const __m512 zero = _mm512_setzero_ps();
     __m512 scaled = _mm512_mul_ps(x, negipt);
-    __m512 neg = _mm512_mul_ps(tensorplay::tpsleef::expm1(scaled), negcoef);
+    __m512 neg = _mm512_mul_ps(v_expm1_f32_512(scaled), negcoef);
     __m512 pos = _mm512_mul_ps(x, poscoef);
     return _mm512_mask_mov_ps(neg, _mm512_cmp_ps_mask(x, zero, _CMP_GE_OQ), pos);
 }
 
-// 512-bit twin of v_softplus_f32; same reason for the coefficient arguments.
+// 512-bit twin of v_softplus_f32 using fast inline exp + log1p.
 __attribute__((target("avx512f,avx512dq"), always_inline))
 inline __m512 v_softplus_f32_512(__m512 beta, __m512 threshold, __m512 x) {
-    __m512 bx = _mm512_mul_ps(x, beta);
-    __m512 sp = _mm512_div_ps(tensorplay::tpsleef::log1p(tensorplay::tpsleef::exp(bx)), beta);
-    return _mm512_mask_mov_ps(sp, _mm512_cmp_ps_mask(bx, threshold, _CMP_GT_OQ), x);
+    const __m512 bx = _mm512_mul_ps(x, beta);
+    // Above bx = 85, log1p(exp(bx)) == bx to float32 precision (< 1e-37 diff),
+    // so clamping the effective threshold to <= 85 keeps exp(bx_safe) finite.
+    const __m512 eff_thr = _mm512_min_ps(threshold, _mm512_set1_ps(85.0f));
+    const __mmask16 above = _mm512_cmp_ps_mask(bx, eff_thr, _CMP_GT_OQ);
+    const __mmask16 is_nan = _mm512_cmp_ps_mask(bx, bx, _CMP_UNORD_Q);
+    const __m512 bx_safe = _mm512_mask_blend_ps(above | is_nan, bx, eff_thr);
+    const __m512 e = v_exp_f32_512(bx_safe);
+    const __m512 sp = _mm512_div_ps(v_log1p_f32_512_fast(e), beta);
+    return _mm512_mask_mov_ps(sp, above | is_nan, x);
 }
 
 // 512-bit twins of the sinc helpers above: same register-resident product, so
@@ -2334,14 +2809,18 @@ inline __m512 apply16_f32(VOp op, VParams prm, __m512 x) {
 #define TP_F32_SIMPLE_LOOP_16(EXPR)                                       \
     {                                                                     \
         for (; i + 64 <= n; i += 64) {                                    \
-            __m512 x = _mm512_loadu_ps(s + i);                            \
-            _mm512_storeu_ps(d + i, (EXPR));                              \
-            x = _mm512_loadu_ps(s + i + 16);                              \
-            _mm512_storeu_ps(d + i + 16, (EXPR));                         \
-            x = _mm512_loadu_ps(s + i + 32);                              \
-            _mm512_storeu_ps(d + i + 32, (EXPR));                         \
-            x = _mm512_loadu_ps(s + i + 48);                              \
-            _mm512_storeu_ps(d + i + 48, (EXPR));                         \
+            const __m512 x0 = _mm512_loadu_ps(s + i);                     \
+            const __m512 x1 = _mm512_loadu_ps(s + i + 16);                \
+            const __m512 x2 = _mm512_loadu_ps(s + i + 32);                \
+            const __m512 x3 = _mm512_loadu_ps(s + i + 48);                \
+            __m512 x = x0; const __m512 y0 = (EXPR);                      \
+            x = x1;        const __m512 y1 = (EXPR);                      \
+            x = x2;        const __m512 y2 = (EXPR);                      \
+            x = x3;        const __m512 y3 = (EXPR);                      \
+            _mm512_storeu_ps(d + i,      y0);                             \
+            _mm512_storeu_ps(d + i + 16, y1);                             \
+            _mm512_storeu_ps(d + i + 32, y2);                             \
+            _mm512_storeu_ps(d + i + 48, y3);                             \
         }                                                                 \
         for (; i + 16 <= n; i += 16) {                                    \
             __m512 x = _mm512_loadu_ps(s + i);                            \
@@ -2505,65 +2984,331 @@ static void f32_chunk_avx512(VOp op, VParams prm, const float* src, float* dst, 
                 _mm512_add_ps(x, lam)));
             break;
         }
-        case VOp::Exp:
-            TP_F32_SIMPLE_LOOP_16(tensorplay::tpsleef::exp(x));
+        case VOp::Exp: {
+            const __m512 exp_lo = _mm512_set1_ps(-87.0f);
+            const __m512 exp_hi = _mm512_set1_ps(88.0f);
+            for (; i + 64 <= n; i += 64) {
+                const __m512 x0 = _mm512_loadu_ps(s + i);
+                const __m512 x1 = _mm512_loadu_ps(s + i + 16);
+                const __m512 x2 = _mm512_loadu_ps(s + i + 32);
+                const __m512 x3 = _mm512_loadu_ps(s + i + 48);
+                const __mmask16 bad =
+                    _mm512_cmp_ps_mask(x0, exp_lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x0, exp_hi, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(x1, exp_lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x1, exp_hi, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(x2, exp_lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x2, exp_hi, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(x3, exp_lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x3, exp_hi, _CMP_NLE_UQ);
+                if (bad == 0) {
+                    _mm512_storeu_ps(d + i,      v_exp_f32_512_fast(x0));
+                    _mm512_storeu_ps(d + i + 16, v_exp_f32_512_fast(x1));
+                    _mm512_storeu_ps(d + i + 32, v_exp_f32_512_fast(x2));
+                    _mm512_storeu_ps(d + i + 48, v_exp_f32_512_fast(x3));
+                } else {
+                    _mm512_storeu_ps(d + i,      v_exp_f32_512(x0));
+                    _mm512_storeu_ps(d + i + 16, v_exp_f32_512(x1));
+                    _mm512_storeu_ps(d + i + 32, v_exp_f32_512(x2));
+                    _mm512_storeu_ps(d + i + 48, v_exp_f32_512(x3));
+                }
+            }
+            for (; i + 16 <= n; i += 16) {
+                _mm512_storeu_ps(d + i, v_exp_f32_512(_mm512_loadu_ps(s + i)));
+            }
+            break;
+        }
+        case VOp::Expm1:
+            TP_F32_SIMPLE_LOOP_16(v_expm1_f32_512(x));
             break;
         case VOp::Tanh:
-            TP_F32_SIMPLE_LOOP_16(tensorplay::tpsleef::tanh(x));
+            TP_F32_SIMPLE_LOOP_16(v_tanh_f32_512(x));
             break;
-        case VOp::Sigmoid:
-            TP_F32_SIMPLE_LOOP_16(_mm512_div_ps(
-                one, _mm512_add_ps(one, tensorplay::tpsleef::exp(_mm512_xor_ps(x, signbit)))));
+        case VOp::Sigmoid: {
+            const __m512 sig_lo = _mm512_set1_ps(-87.0f);
+            const __m512 sig_hi = _mm512_set1_ps(87.0f);
+            for (; i + 64 <= n; i += 64) {
+                const __m512 x0 = _mm512_loadu_ps(s + i);
+                const __m512 x1 = _mm512_loadu_ps(s + i + 16);
+                const __m512 x2 = _mm512_loadu_ps(s + i + 32);
+                const __m512 x3 = _mm512_loadu_ps(s + i + 48);
+                const __mmask16 bad =
+                    _mm512_cmp_ps_mask(x0, sig_lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x0, sig_hi, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(x1, sig_lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x1, sig_hi, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(x2, sig_lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x2, sig_hi, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(x3, sig_lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x3, sig_hi, _CMP_NLE_UQ);
+                if (bad == 0) {
+                    _mm512_storeu_ps(d + i,      v_sigmoid_f32_512_fast(x0, one, signbit));
+                    _mm512_storeu_ps(d + i + 16, v_sigmoid_f32_512_fast(x1, one, signbit));
+                    _mm512_storeu_ps(d + i + 32, v_sigmoid_f32_512_fast(x2, one, signbit));
+                    _mm512_storeu_ps(d + i + 48, v_sigmoid_f32_512_fast(x3, one, signbit));
+                } else {
+                    _mm512_storeu_ps(d + i,      v_sigmoid_f32_512(x0, one, signbit));
+                    _mm512_storeu_ps(d + i + 16, v_sigmoid_f32_512(x1, one, signbit));
+                    _mm512_storeu_ps(d + i + 32, v_sigmoid_f32_512(x2, one, signbit));
+                    _mm512_storeu_ps(d + i + 48, v_sigmoid_f32_512(x3, one, signbit));
+                }
+            }
+            for (; i + 16 <= n; i += 16) {
+                _mm512_storeu_ps(d + i, v_sigmoid_f32_512(_mm512_loadu_ps(s + i), one, signbit));
+            }
             break;
-        case VOp::Silu:
-            TP_F32_SIMPLE_LOOP_16(_mm512_mul_ps(
-                x, v_rcp_nr_ps(_mm512_add_ps(one, tensorplay::tpsleef::exp(_mm512_xor_ps(x, signbit))))));
+        }
+        case VOp::Silu: {
+            const __m512 silu_lo = _mm512_set1_ps(-87.0f);
+            const __m512 silu_hi = _mm512_set1_ps(87.0f);
+            for (; i + 64 <= n; i += 64) {
+                const __m512 x0 = _mm512_loadu_ps(s + i);
+                const __m512 x1 = _mm512_loadu_ps(s + i + 16);
+                const __m512 x2 = _mm512_loadu_ps(s + i + 32);
+                const __m512 x3 = _mm512_loadu_ps(s + i + 48);
+                const __mmask16 bad =
+                    _mm512_cmp_ps_mask(x0, silu_lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x0, silu_hi, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(x1, silu_lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x1, silu_hi, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(x2, silu_lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x2, silu_hi, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(x3, silu_lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x3, silu_hi, _CMP_NLE_UQ);
+                if (bad == 0) {
+                    _mm512_storeu_ps(d + i,      _mm512_mul_ps(x0, v_sigmoid_f32_512_fast(x0, one, signbit)));
+                    _mm512_storeu_ps(d + i + 16, _mm512_mul_ps(x1, v_sigmoid_f32_512_fast(x1, one, signbit)));
+                    _mm512_storeu_ps(d + i + 32, _mm512_mul_ps(x2, v_sigmoid_f32_512_fast(x2, one, signbit)));
+                    _mm512_storeu_ps(d + i + 48, _mm512_mul_ps(x3, v_sigmoid_f32_512_fast(x3, one, signbit)));
+                } else {
+                    _mm512_storeu_ps(d + i,      _mm512_mul_ps(x0, v_sigmoid_f32_512(x0, one, signbit)));
+                    _mm512_storeu_ps(d + i + 16, _mm512_mul_ps(x1, v_sigmoid_f32_512(x1, one, signbit)));
+                    _mm512_storeu_ps(d + i + 32, _mm512_mul_ps(x2, v_sigmoid_f32_512(x2, one, signbit)));
+                    _mm512_storeu_ps(d + i + 48, _mm512_mul_ps(x3, v_sigmoid_f32_512(x3, one, signbit)));
+                }
+            }
+            for (; i + 16 <= n; i += 16) {
+                const __m512 x = _mm512_loadu_ps(s + i);
+                _mm512_storeu_ps(d + i, _mm512_mul_ps(x, v_sigmoid_f32_512(x, one, signbit)));
+            }
             break;
+        }
         case VOp::Erf:
             TP_F32_SIMPLE_LOOP_16(v_erf_f32_512(x));
             break;
-        case VOp::GeluTanh: {
-            const __m512 kBeta = _mm512_set1_ps(static_cast<float>(1.41421356237309504880 * 1.12837916709551257390 * 0.5));
-            const __m512 kKappa = _mm512_set1_ps(0.044715f);
-            const __m512 half = _mm512_set1_ps(0.5f);
-            TP_F32_SIMPLE_LOOP_16(_mm512_mul_ps(
-                _mm512_mul_ps(half, x),
-                _mm512_add_ps(one, tensorplay::tpsleef::tanh(
-                    _mm512_mul_ps(kBeta, _mm512_fmadd_ps(kKappa, _mm512_mul_ps(_mm512_mul_ps(x, x), x), x))))));
+        case VOp::Erfc: {
+            const __m512 limit = _mm512_set1_ps(9.0f);
+            for (; i + 64 <= n; i += 64) {
+                const __m512 x0 = _mm512_loadu_ps(s + i);
+                const __m512 x1 = _mm512_loadu_ps(s + i + 16);
+                const __m512 x2 = _mm512_loadu_ps(s + i + 32);
+                const __m512 x3 = _mm512_loadu_ps(s + i + 48);
+                const __mmask16 bad =
+                    _mm512_cmp_ps_mask(_mm512_andnot_ps(signbit, x0), limit, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(_mm512_andnot_ps(signbit, x1), limit, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(_mm512_andnot_ps(signbit, x2), limit, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(_mm512_andnot_ps(signbit, x3), limit, _CMP_NLE_UQ);
+                if (bad == 0) {
+                    _mm512_storeu_ps(d + i,      v_erfc_f32_512_impl<true>(x0));
+                    _mm512_storeu_ps(d + i + 16, v_erfc_f32_512_impl<true>(x1));
+                    _mm512_storeu_ps(d + i + 32, v_erfc_f32_512_impl<true>(x2));
+                    _mm512_storeu_ps(d + i + 48, v_erfc_f32_512_impl<true>(x3));
+                } else {
+                    _mm512_storeu_ps(d + i,      v_erfc_f32_512_impl<false>(x0));
+                    _mm512_storeu_ps(d + i + 16, v_erfc_f32_512_impl<false>(x1));
+                    _mm512_storeu_ps(d + i + 32, v_erfc_f32_512_impl<false>(x2));
+                    _mm512_storeu_ps(d + i + 48, v_erfc_f32_512_impl<false>(x3));
+                }
+            }
+            for (; i + 16 <= n; i += 16) {
+                _mm512_storeu_ps(d + i, v_erfc_f32_512_impl<false>(_mm512_loadu_ps(s + i)));
+            }
             break;
         }
-        case VOp::Sin:
-            TP_F32_SIMPLE_LOOP_16(tensorplay::tpsleef::sin(x));
+        case VOp::GeluNone:
+            TP_F32_SIMPLE_LOOP_16(v_gelu_none_f32_512(x, one));
             break;
-        case VOp::Cos:
-            TP_F32_SIMPLE_LOOP_16(tensorplay::tpsleef::cos(x));
+        case VOp::GeluTanh:
+            TP_F32_SIMPLE_LOOP_16(v_gelu_tanh_f32_512(x, one));
+            break;
+        case VOp::Sin: {
+            const __m512 lim = _mm512_set1_ps(117.0f);
+            for (; i + 64 <= n; i += 64) {
+                const __m512 x0 = _mm512_loadu_ps(s + i);
+                const __m512 x1 = _mm512_loadu_ps(s + i + 16);
+                const __m512 x2 = _mm512_loadu_ps(s + i + 32);
+                const __m512 x3 = _mm512_loadu_ps(s + i + 48);
+                const __mmask16 bad =
+                    _mm512_cmp_ps_mask(_mm512_andnot_ps(signbit, x0), lim, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(_mm512_andnot_ps(signbit, x1), lim, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(_mm512_andnot_ps(signbit, x2), lim, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(_mm512_andnot_ps(signbit, x3), lim, _CMP_NLE_UQ);
+                if (bad == 0) {
+                    _mm512_storeu_ps(d + i,      v_sincos_f32_512_fast<false>(x0));
+                    _mm512_storeu_ps(d + i + 16, v_sincos_f32_512_fast<false>(x1));
+                    _mm512_storeu_ps(d + i + 32, v_sincos_f32_512_fast<false>(x2));
+                    _mm512_storeu_ps(d + i + 48, v_sincos_f32_512_fast<false>(x3));
+                } else {
+                    _mm512_storeu_ps(d + i,      tensorplay::tpsleef::sin(x0));
+                    _mm512_storeu_ps(d + i + 16, tensorplay::tpsleef::sin(x1));
+                    _mm512_storeu_ps(d + i + 32, tensorplay::tpsleef::sin(x2));
+                    _mm512_storeu_ps(d + i + 48, tensorplay::tpsleef::sin(x3));
+                }
+            }
+            for (; i + 16 <= n; i += 16) {
+                _mm512_storeu_ps(d + i, tensorplay::tpsleef::sin(_mm512_loadu_ps(s + i)));
+            }
+            break;
+        }
+        case VOp::Cos: {
+            const __m512 lim = _mm512_set1_ps(117.0f);
+            for (; i + 64 <= n; i += 64) {
+                const __m512 x0 = _mm512_loadu_ps(s + i);
+                const __m512 x1 = _mm512_loadu_ps(s + i + 16);
+                const __m512 x2 = _mm512_loadu_ps(s + i + 32);
+                const __m512 x3 = _mm512_loadu_ps(s + i + 48);
+                const __mmask16 bad =
+                    _mm512_cmp_ps_mask(_mm512_andnot_ps(signbit, x0), lim, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(_mm512_andnot_ps(signbit, x1), lim, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(_mm512_andnot_ps(signbit, x2), lim, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(_mm512_andnot_ps(signbit, x3), lim, _CMP_NLE_UQ);
+                if (bad == 0) {
+                    _mm512_storeu_ps(d + i,      v_sincos_f32_512_fast<true>(x0));
+                    _mm512_storeu_ps(d + i + 16, v_sincos_f32_512_fast<true>(x1));
+                    _mm512_storeu_ps(d + i + 32, v_sincos_f32_512_fast<true>(x2));
+                    _mm512_storeu_ps(d + i + 48, v_sincos_f32_512_fast<true>(x3));
+                } else {
+                    _mm512_storeu_ps(d + i,      tensorplay::tpsleef::cos(x0));
+                    _mm512_storeu_ps(d + i + 16, tensorplay::tpsleef::cos(x1));
+                    _mm512_storeu_ps(d + i + 32, tensorplay::tpsleef::cos(x2));
+                    _mm512_storeu_ps(d + i + 48, tensorplay::tpsleef::cos(x3));
+                }
+            }
+            for (; i + 16 <= n; i += 16) {
+                _mm512_storeu_ps(d + i, tensorplay::tpsleef::cos(_mm512_loadu_ps(s + i)));
+            }
+            break;
+        }
+        case VOp::Tan: {
+            const __m512 limit = _mm512_set1_ps(1.0e6f);
+            const __m512 quarter_pi = _mm512_set1_ps(0.78539816339744830962f);
+            for (; i + 64 <= n; i += 64) {
+                const __m512 x0 = _mm512_loadu_ps(s + i);
+                const __m512 x1 = _mm512_loadu_ps(s + i + 16);
+                const __m512 x2 = _mm512_loadu_ps(s + i + 32);
+                const __m512 x3 = _mm512_loadu_ps(s + i + 48);
+                const __m512 m = _mm512_max_ps(
+                    _mm512_max_ps(_mm512_andnot_ps(signbit, x0), _mm512_andnot_ps(signbit, x1)),
+                    _mm512_max_ps(_mm512_andnot_ps(signbit, x2), _mm512_andnot_ps(signbit, x3)));
+                if (_mm512_cmp_ps_mask(m, quarter_pi, _CMP_LE_OQ) == static_cast<__mmask16>(0xffff)) {
+                    _mm512_storeu_ps(d + i,      v_tan_poly_f32_512(x0));
+                    _mm512_storeu_ps(d + i + 16, v_tan_poly_f32_512(x1));
+                    _mm512_storeu_ps(d + i + 32, v_tan_poly_f32_512(x2));
+                    _mm512_storeu_ps(d + i + 48, v_tan_poly_f32_512(x3));
+                } else if (_mm512_cmp_ps_mask(m, limit, _CMP_NLE_UQ) == 0) {
+                    _mm512_storeu_ps(d + i,      v_tan_f32_512(x0));
+                    _mm512_storeu_ps(d + i + 16, v_tan_f32_512(x1));
+                    _mm512_storeu_ps(d + i + 32, v_tan_f32_512(x2));
+                    _mm512_storeu_ps(d + i + 48, v_tan_f32_512(x3));
+                } else {
+                    _mm512_storeu_ps(d + i,      tensorplay::tpsleef::tan(x0));
+                    _mm512_storeu_ps(d + i + 16, tensorplay::tpsleef::tan(x1));
+                    _mm512_storeu_ps(d + i + 32, tensorplay::tpsleef::tan(x2));
+                    _mm512_storeu_ps(d + i + 48, tensorplay::tpsleef::tan(x3));
+                }
+            }
+            for (; i + 16 <= n; i += 16) {
+                _mm512_storeu_ps(d + i, tensorplay::tpsleef::tan(_mm512_loadu_ps(s + i)));
+            }
+            break;
+        }
+        case VOp::Asin:
+            TP_F32_SIMPLE_LOOP_16(v_asin_f32_512(x));
+            break;
+        case VOp::Acos:
+            TP_F32_SIMPLE_LOOP_16(v_acos_f32_512(x));
+            break;
+        case VOp::Atan:
+            TP_F32_SIMPLE_LOOP_16(v_atan_f32_512(x));
             break;
         case VOp::Log:
-            TP_F32_SIMPLE_LOOP_16(tensorplay::tpsleef::log(x));
+            log_range_loop_512<LogBase::E>(s, d, n, i);
             break;
         case VOp::Log2:
-            TP_F32_SIMPLE_LOOP_16(tensorplay::tpsleef::log2(x));
+            log_range_loop_512<LogBase::Two>(s, d, n, i);
             break;
         case VOp::Log10:
-            TP_F32_SIMPLE_LOOP_16(tensorplay::tpsleef::log10(x));
+            log_range_loop_512<LogBase::Ten>(s, d, n, i);
             break;
+        case VOp::Log1p: {
+            const __m512 lo = _mm512_set1_ps(-0.9999f);
+            const __m512 hi = _mm512_set1_ps(1.0e37f);
+            for (; i + 64 <= n; i += 64) {
+                const __m512 x0 = _mm512_loadu_ps(s + i);
+                const __m512 x1 = _mm512_loadu_ps(s + i + 16);
+                const __m512 x2 = _mm512_loadu_ps(s + i + 32);
+                const __m512 x3 = _mm512_loadu_ps(s + i + 48);
+                const __mmask16 bad =
+                    _mm512_cmp_ps_mask(x0, lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x0, hi, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(x1, lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x1, hi, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(x2, lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x2, hi, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(x3, lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x3, hi, _CMP_NLE_UQ);
+                if (bad == 0) {
+                    _mm512_storeu_ps(d + i,      v_log1p_f32_512_fast(x0));
+                    _mm512_storeu_ps(d + i + 16, v_log1p_f32_512_fast(x1));
+                    _mm512_storeu_ps(d + i + 32, v_log1p_f32_512_fast(x2));
+                    _mm512_storeu_ps(d + i + 48, v_log1p_f32_512_fast(x3));
+                } else {
+                    _mm512_storeu_ps(d + i,      tensorplay::tpsleef::log1p(x0));
+                    _mm512_storeu_ps(d + i + 16, tensorplay::tpsleef::log1p(x1));
+                    _mm512_storeu_ps(d + i + 32, tensorplay::tpsleef::log1p(x2));
+                    _mm512_storeu_ps(d + i + 48, tensorplay::tpsleef::log1p(x3));
+                }
+            }
+            for (; i + 16 <= n; i += 16) {
+                _mm512_storeu_ps(d + i, tensorplay::tpsleef::log1p(_mm512_loadu_ps(s + i)));
+            }
+            break;
+        }
+        case VOp::Selu: {
+            const __m512 lambda = _mm512_set1_ps(static_cast<float>(1.0507009873554804934193349852946));
+            const __m512 alphalambda = _mm512_set1_ps(static_cast<float>(1.6732632423543772848170429916717 * 1.0507009873554804934193349852946));
+            TP_F32_SIMPLE_LOOP_16(_mm512_mask_mov_ps(
+                _mm512_mul_ps(alphalambda, v_expm1_f32_512(x)),
+                _mm512_cmp_ps_mask(x, zero, _CMP_GT_OQ),
+                _mm512_mul_ps(x, lambda)));
+            break;
+        }
+        case VOp::Mish: {
+            const __m512 mish_lo = _mm512_set1_ps(-87.0f);
+            const __m512 mish_hi = _mm512_set1_ps(20.0f);
+            for (; i + 64 <= n; i += 64) {
+                const __m512 x0 = _mm512_loadu_ps(s + i);
+                const __m512 x1 = _mm512_loadu_ps(s + i + 16);
+                const __m512 x2 = _mm512_loadu_ps(s + i + 32);
+                const __m512 x3 = _mm512_loadu_ps(s + i + 48);
+                const __mmask16 bad =
+                    _mm512_cmp_ps_mask(x0, mish_lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x0, mish_hi, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(x1, mish_lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x1, mish_hi, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(x2, mish_lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x2, mish_hi, _CMP_NLE_UQ) |
+                    _mm512_cmp_ps_mask(x3, mish_lo, _CMP_NGE_UQ) | _mm512_cmp_ps_mask(x3, mish_hi, _CMP_NLE_UQ);
+                if (bad == 0) {
+                    _mm512_storeu_ps(d + i,      _mm512_mul_ps(x0, v_tanh_f32_512(v_log_impl_512<LogBase::E, true>(_mm512_add_ps(one, v_exp_f32_512_fast(x0))))));
+                    _mm512_storeu_ps(d + i + 16, _mm512_mul_ps(x1, v_tanh_f32_512(v_log_impl_512<LogBase::E, true>(_mm512_add_ps(one, v_exp_f32_512_fast(x1))))));
+                    _mm512_storeu_ps(d + i + 32, _mm512_mul_ps(x2, v_tanh_f32_512(v_log_impl_512<LogBase::E, true>(_mm512_add_ps(one, v_exp_f32_512_fast(x2))))));
+                    _mm512_storeu_ps(d + i + 48, _mm512_mul_ps(x3, v_tanh_f32_512(v_log_impl_512<LogBase::E, true>(_mm512_add_ps(one, v_exp_f32_512_fast(x3))))));
+                } else {
+                    _mm512_storeu_ps(d + i,      _mm512_mul_ps(x0, v_tanh_f32_512(v_log_impl_512<LogBase::E, false>(_mm512_add_ps(one, v_exp_f32_512(x0))))));
+                    _mm512_storeu_ps(d + i + 16, _mm512_mul_ps(x1, v_tanh_f32_512(v_log_impl_512<LogBase::E, false>(_mm512_add_ps(one, v_exp_f32_512(x1))))));
+                    _mm512_storeu_ps(d + i + 32, _mm512_mul_ps(x2, v_tanh_f32_512(v_log_impl_512<LogBase::E, false>(_mm512_add_ps(one, v_exp_f32_512(x2))))));
+                    _mm512_storeu_ps(d + i + 48, _mm512_mul_ps(x3, v_tanh_f32_512(v_log_impl_512<LogBase::E, false>(_mm512_add_ps(one, v_exp_f32_512(x3))))));
+                }
+            }
+            for (; i + 16 <= n; i += 16) {
+                const __m512 x = _mm512_loadu_ps(s + i);
+                _mm512_storeu_ps(d + i, _mm512_mul_ps(x, v_tanh_f32_512(v_log_impl_512<LogBase::E, false>(_mm512_add_ps(one, v_exp_f32_512(x))))));
+            }
+            break;
+        }
         case VOp::Elu: {
             const __m512 negcoef = _mm512_set1_ps(static_cast<float>(prm.p0)); // alpha*scale
             const __m512 poscoef = _mm512_set1_ps(static_cast<float>(prm.p1)); // scale
             const __m512 negipt = _mm512_set1_ps(static_cast<float>(prm.p2));  // input_scale
-            for (; i + 16 <= n; i += 16) {
-                __m512 x = _mm512_loadu_ps(s + i);
-                _mm512_storeu_ps(d + i, v_elu_f32_512(negcoef, poscoef, negipt, x));
-            }
+            TP_F32_SIMPLE_LOOP_16(v_elu_f32_512(negcoef, poscoef, negipt, x));
             break;
         }
         case VOp::Softplus: {
             const __m512 beta = _mm512_set1_ps(static_cast<float>(prm.p0));
             const __m512 threshold = _mm512_set1_ps(static_cast<float>(prm.p1));
-            for (; i + 16 <= n; i += 16) {
-                __m512 x = _mm512_loadu_ps(s + i);
-                _mm512_storeu_ps(d + i, v_softplus_f32_512(beta, threshold, x));
-            }
+            TP_F32_SIMPLE_LOOP_16(v_softplus_f32_512(beta, threshold, x));
             break;
         }
         default:

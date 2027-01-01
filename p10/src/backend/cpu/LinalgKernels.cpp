@@ -11,6 +11,9 @@
 #include "DTypeNames.h"
 #include "cpu/Lapack.h"
 #include "tensorplay/ops/TPXOpsGenerated.h"
+#ifdef USE_MKL
+#include <mkl.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -1097,53 +1100,74 @@ void apply_syevd(const Tensor& vectors, const Tensor& values, const Tensor& info
     int64_t lwork = -1;
     int64_t lrwork = -1;
     int64_t liwork = -1;
-    std::vector<scalar_t> work(1);
-    std::vector<value_t> rwork(1);
-    std::vector<int64_t> iwork(1);
+    scalar_t work_q = scalar_t(0);
+    value_t rwork_q = value_t(0);
+    int64_t iwork_q = 0;
+#ifdef USE_MKL
+    // For single small matrices (n <= 192), MKL divide-and-conquer OpenMP
+    // barriers inside tiny subproblems add ~200-350us overhead vs 1 thread.
+    const bool pin_single_mkl = (batch_size == 1 && n <= 192);
+    const int prev_mkl_threads = pin_single_mkl ? MKL_Set_Num_Threads_Local(1) : 0;
+#endif
     if constexpr (is_float) {
         lapack_ssyevd(jobz, uplo, n, vectors_data, lda, values_data,
-                      work.data(), lwork, iwork.data(), liwork);
+                      &work_q, lwork, &iwork_q, liwork);
     } else if constexpr (std::is_same_v<scalar_t, double>) {
         lapack_dsyevd(jobz, uplo, n, vectors_data, lda, values_data,
-                      work.data(), lwork, iwork.data(), liwork);
+                      &work_q, lwork, &iwork_q, liwork);
     } else if constexpr (std::is_same_v<scalar_t, complex<float>>) {
-        lapack_cheevd(jobz, uplo, n, vectors_data, lda, values_data, work.data(),
-                      lwork, rwork.data(), lrwork, iwork.data(), liwork);
+        lapack_cheevd(jobz, uplo, n, vectors_data, lda, values_data, &work_q,
+                      lwork, &rwork_q, lrwork, &iwork_q, liwork);
     } else {
-        lapack_zheevd(jobz, uplo, n, vectors_data, lda, values_data, work.data(),
-                      lwork, rwork.data(), lrwork, iwork.data(), liwork);
+        lapack_zheevd(jobz, uplo, n, vectors_data, lda, values_data, &work_q,
+                      lwork, &rwork_q, lrwork, &iwork_q, liwork);
     }
     if constexpr (LinalgScalarTraits<scalar_t>::is_complex) {
-        lwork = std::max<int64_t>(1, static_cast<int64_t>(work[0].real()));
-        lrwork = std::max<int64_t>(1, static_cast<int64_t>(rwork[0]));
+        lwork = std::max<int64_t>(1, static_cast<int64_t>(work_q.real()));
+        lrwork = std::max<int64_t>(1, static_cast<int64_t>(rwork_q));
     } else {
-        lwork = std::max<int64_t>(1, static_cast<int64_t>(work[0]));
+        lwork = std::max<int64_t>(1, static_cast<int64_t>(work_q));
     }
-    liwork = std::max<int64_t>(1, iwork[0]);
-    work.resize(lwork);
-    if constexpr (LinalgScalarTraits<scalar_t>::is_complex) rwork.resize(lrwork);
-    iwork.resize(liwork);
+    liwork = std::max<int64_t>(1, iwork_q);
+    thread_local std::vector<char> tl_work;
+    const size_t work_bytes = static_cast<size_t>(lwork) * sizeof(scalar_t);
+    if (tl_work.size() < work_bytes) tl_work.resize(work_bytes);
+    auto* work_ptr = reinterpret_cast<scalar_t*>(tl_work.data());
+    thread_local std::vector<char> tl_rwork;
+    value_t* rwork_ptr = nullptr;
+    if constexpr (LinalgScalarTraits<scalar_t>::is_complex) {
+        const size_t rwork_bytes = static_cast<size_t>(lrwork) * sizeof(value_t);
+        if (tl_rwork.size() < rwork_bytes) tl_rwork.resize(rwork_bytes);
+        rwork_ptr = reinterpret_cast<value_t*>(tl_rwork.data());
+    }
+    thread_local std::vector<int64_t> tl_iwork;
+    if (tl_iwork.size() < static_cast<size_t>(liwork)) tl_iwork.resize(static_cast<size_t>(liwork));
 
     for (int64_t i = 0; i < batch_size; ++i) {
         scalar_t* v = &vectors_data[i * vectors_stride];
         value_t* w = &values_data[i * values_stride];
         int64_t err;
         if constexpr (is_float) {
-            err = lapack_ssyevd(jobz, uplo, n, v, lda, w, work.data(), lwork,
-                                iwork.data(), liwork);
+            err = lapack_ssyevd(jobz, uplo, n, v, lda, w, work_ptr, lwork,
+                                tl_iwork.data(), liwork);
         } else if constexpr (std::is_same_v<scalar_t, double>) {
-            err = lapack_dsyevd(jobz, uplo, n, v, lda, w, work.data(), lwork,
-                                iwork.data(), liwork);
+            err = lapack_dsyevd(jobz, uplo, n, v, lda, w, work_ptr, lwork,
+                                tl_iwork.data(), liwork);
         } else if constexpr (std::is_same_v<scalar_t, complex<float>>) {
-            err = lapack_cheevd(jobz, uplo, n, v, lda, w, work.data(), lwork,
-                                rwork.data(), lrwork, iwork.data(), liwork);
+            err = lapack_cheevd(jobz, uplo, n, v, lda, w, work_ptr, lwork,
+                                rwork_ptr, lrwork, tl_iwork.data(), liwork);
         } else {
-            err = lapack_zheevd(jobz, uplo, n, v, lda, w, work.data(), lwork,
-                                rwork.data(), lrwork, iwork.data(), liwork);
+            err = lapack_zheevd(jobz, uplo, n, v, lda, w, work_ptr, lwork,
+                                rwork_ptr, lrwork, tl_iwork.data(), liwork);
         }
         infos_data[i] = static_cast<int32_t>(err);
         if (err != 0) break;
     }
+#ifdef USE_MKL
+    if (pin_single_mkl) {
+        MKL_Set_Num_Threads_Local(prev_mkl_threads);
+    }
+#endif
 }
 
 std::tuple<Tensor, Tensor> eigh_impl(const Tensor& A, bool upper, bool compute_eigenvectors) {
@@ -1419,35 +1443,49 @@ void apply_svd(const Tensor& A, bool full_matrices, bool compute_uv,
     const int64_t lda = A.stride(-1);
     const int64_t ldu = compute_uv ? U.stride(-1) : 1;
     const int64_t ldvh = compute_uv ? Vh.stride(-1) : 1;
-    std::vector<int64_t> iwork(static_cast<size_t>(std::max<int64_t>(1, 8 * k)));
+    thread_local std::vector<int64_t> tl_iwork;
+    const size_t iwork_len = static_cast<size_t>(std::max<int64_t>(1, 8 * k));
+    if (tl_iwork.size() < iwork_len) tl_iwork.resize(iwork_len);
 
     int64_t lwork = -1;
-    std::vector<scalar_t> work(1);
-    std::vector<value_t> rwork;
+    scalar_t work_q = scalar_t(0);
+    thread_local std::vector<char> tl_rwork;
+    value_t* rwork_data = nullptr;
     if constexpr (LinalgScalarTraits<scalar_t>::is_complex) {
-        rwork.resize(static_cast<size_t>(std::max<int64_t>(1,
-                                                           svd_real_workspace(jobz, m, n))));
+        const size_t rwork_bytes =
+            static_cast<size_t>(std::max<int64_t>(1, svd_real_workspace(jobz, m, n))) *
+            sizeof(value_t);
+        if (tl_rwork.size() < rwork_bytes) tl_rwork.resize(rwork_bytes);
+        rwork_data = reinterpret_cast<value_t*>(tl_rwork.data());
     }
-    value_t* rwork_data = rwork.empty() ? nullptr : rwork.data();
+#ifdef USE_MKL
+    // For single small matrices (m*n <= 192*192), MKL sgesdd/dgesdd OpenMP
+    // barriers inside tiny bidiagonal/D&C subproblems add ~300-400us overhead.
+    const bool pin_single_mkl = (batch_size == 1 && m * n <= 192 * 192);
+    const int prev_mkl_threads = pin_single_mkl ? MKL_Set_Num_Threads_Local(1) : 0;
+#endif
     if constexpr (is_float) {
         lapack_sgesdd(jobz, m, n, a_data, lda, s_data, u_data, ldu, vh_data, ldvh,
-                      work.data(), lwork, iwork.data());
+                      &work_q, lwork, tl_iwork.data());
     } else if constexpr (is_double) {
         lapack_dgesdd(jobz, m, n, a_data, lda, s_data, u_data, ldu, vh_data, ldvh,
-                      work.data(), lwork, iwork.data());
+                      &work_q, lwork, tl_iwork.data());
     } else if constexpr (std::is_same_v<scalar_t, complex<float>>) {
         lapack_cgesdd(jobz, m, n, a_data, lda, s_data, u_data, ldu, vh_data, ldvh,
-                      work.data(), lwork, rwork_data, iwork.data());
+                      &work_q, lwork, rwork_data, tl_iwork.data());
     } else {
         lapack_zgesdd(jobz, m, n, a_data, lda, s_data, u_data, ldu, vh_data, ldvh,
-                      work.data(), lwork, rwork_data, iwork.data());
+                      &work_q, lwork, rwork_data, tl_iwork.data());
     }
     if constexpr (LinalgScalarTraits<scalar_t>::is_complex) {
-        lwork = std::max<int64_t>(1, static_cast<int64_t>(work[0].real()));
+        lwork = std::max<int64_t>(1, static_cast<int64_t>(work_q.real()));
     } else {
-        lwork = std::max<int64_t>(1, static_cast<int64_t>(work[0]));
+        lwork = std::max<int64_t>(1, static_cast<int64_t>(work_q));
     }
-    work.resize(lwork);
+    thread_local std::vector<char> tl_work;
+    const size_t work_bytes = static_cast<size_t>(lwork) * sizeof(scalar_t);
+    if (tl_work.size() < work_bytes) tl_work.resize(work_bytes);
+    auto* work_ptr = reinterpret_cast<scalar_t*>(tl_work.data());
 
     for (int64_t i = 0; i < batch_size; ++i) {
         int64_t err;
@@ -1456,28 +1494,33 @@ void apply_svd(const Tensor& A, bool full_matrices, bool compute_uv,
                                 &s_data[i * s_stride],
                                 compute_uv ? &u_data[i * u_stride] : nullptr, ldu,
                                 compute_uv ? &vh_data[i * vh_stride] : nullptr, ldvh,
-                                work.data(), lwork, iwork.data());
+                                work_ptr, lwork, tl_iwork.data());
         } else if constexpr (is_double) {
             err = lapack_dgesdd(jobz, m, n, &a_data[i * a_stride], lda,
                                 &s_data[i * s_stride],
                                 compute_uv ? &u_data[i * u_stride] : nullptr, ldu,
                                 compute_uv ? &vh_data[i * vh_stride] : nullptr, ldvh,
-                                work.data(), lwork, iwork.data());
+                                work_ptr, lwork, tl_iwork.data());
         } else if constexpr (std::is_same_v<scalar_t, complex<float>>) {
             err = lapack_cgesdd(jobz, m, n, &a_data[i * a_stride], lda,
                                 &s_data[i * s_stride],
                                 compute_uv ? &u_data[i * u_stride] : nullptr, ldu,
                                 compute_uv ? &vh_data[i * vh_stride] : nullptr, ldvh,
-                                work.data(), lwork, rwork_data, iwork.data());
+                                work_ptr, lwork, rwork_data, tl_iwork.data());
         } else {
             err = lapack_zgesdd(jobz, m, n, &a_data[i * a_stride], lda,
                                 &s_data[i * s_stride],
                                 compute_uv ? &u_data[i * u_stride] : nullptr, ldu,
                                 compute_uv ? &vh_data[i * vh_stride] : nullptr, ldvh,
-                                work.data(), lwork, rwork_data, iwork.data());
+                                work_ptr, lwork, rwork_data, tl_iwork.data());
         }
         info_data[i] = static_cast<int32_t>(err);
     }
+#ifdef USE_MKL
+    if (pin_single_mkl) {
+        MKL_Set_Num_Threads_Local(prev_mkl_threads);
+    }
+#endif
 }
 
 std::tuple<Tensor, Tensor, Tensor> svd_impl(const Tensor& A, bool full_matrices,
