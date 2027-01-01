@@ -2564,6 +2564,56 @@ void searchsorted_cpu_plain(Tensor& result, const Tensor& input,
     auto below = [&](const input_t& probe, const input_t& val) {
         return right ? !(probe > val) : !(probe >= val);
     };
+
+    // Fast 1-D boundary table path: Shar's branchless binary search keeps an
+    // identical remaining window `rem` across 8 interleaved lanes with zero
+    // per-lane length tracking or upper-bound clamping. Runs serially when
+    // numel_in <= 1024 to eliminate thread wake-up overhead on small queries.
+    if (is_1d_boundaries && idim_bd >= 1) {
+        auto run_1d = [&](int64_t b, int64_t e) {
+            int64_t i = b;
+            constexpr int64_t kLanes = 8;
+            for (; i + kLanes <= e; i += kLanes) {
+                input_t val[kLanes];
+                int64_t base[kLanes];
+                for (int j = 0; j < kLanes; ++j) {
+                    val[j] = data_in[i + j];
+                    base[j] = 0;
+                }
+                int64_t rem = idim_bd;
+                while (rem > 1) {
+                    const int64_t half = rem >> 1;
+                    for (int j = 0; j < kLanes; ++j) {
+                        base[j] += below(data_bd[base[j] + half], val[j]) ? half : 0;
+                    }
+                    rem -= half;
+                }
+                for (int j = 0; j < kLanes; ++j) {
+                    data_out[i + j] = static_cast<output_t>(
+                        base[j] + (below(data_bd[base[j]], val[j]) ? 1 : 0));
+                }
+            }
+            for (; i < e; ++i) {
+                const input_t val = data_in[i];
+                int64_t base = 0;
+                int64_t rem = idim_bd;
+                while (rem > 1) {
+                    const int64_t half = rem >> 1;
+                    base += below(data_bd[base + half], val) ? half : 0;
+                    rem -= half;
+                }
+                data_out[i] = static_cast<output_t>(
+                    base + (below(data_bd[base], val) ? 1 : 0));
+            }
+        };
+        if (numel_in <= 1024) {
+            run_1d(0, numel_in);
+        } else {
+            parallel_for(0, numel_in, std::max<int64_t>(kSearchSortedGrainSize, 512), run_1d);
+        }
+        return;
+    }
+
     int64_t depth = 0;
     for (int64_t w = idim_bd; w > 0; w >>= 1) ++depth;
     constexpr int64_t kLaneCount = 4;

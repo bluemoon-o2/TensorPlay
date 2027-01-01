@@ -67,14 +67,25 @@ inline void pair_math_walk(const T* a, const T* b, T* d, int64_t n) {
     // The chunk kernels exist only where SLEEF's AVX2 bodies are built;
     // elsewhere avx2_available() is false and no caller reaches the walk.
 #if defined(TP_VECBINARY_SLEEF)
+    const bool use_avx512 = vecbinary::avx512_available();
     parallel::parallel_for_balanced(0, n, parallel::GRAIN_SIZE,
                                     [&](int64_t begin, int64_t end) {
         if constexpr (std::is_same_v<T, float>) {
-            vecbinary::f32_chunk_avx2<op>(
-                a + begin, b + begin, d + begin, 0, end - begin);
+            if (use_avx512) {
+                vecbinary::f32_chunk_avx512<op>(
+                    a + begin, b + begin, d + begin, 0, end - begin);
+            } else {
+                vecbinary::f32_chunk_avx2<op>(
+                    a + begin, b + begin, d + begin, 0, end - begin);
+            }
         } else if constexpr (std::is_same_v<T, double>) {
-            vecbinary::f64_chunk_avx2<op>(a + begin, b + begin, d + begin, 0,
-                                          end - begin);
+            if (use_avx512) {
+                vecbinary::f64_chunk_avx512<op>(
+                    a + begin, b + begin, d + begin, 0, end - begin);
+            } else {
+                vecbinary::f64_chunk_avx2<op>(a + begin, b + begin, d + begin, 0,
+                                              end - begin);
+            }
         } else if constexpr (std::is_same_v<T, tensorplay::BFloat16>) {
             vecbinary::bf16_chunk_avx2<op>(
                 reinterpret_cast<const uint16_t*>(a + begin),

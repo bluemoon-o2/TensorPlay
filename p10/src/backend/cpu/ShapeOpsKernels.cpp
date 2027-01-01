@@ -8,6 +8,7 @@
 #include "Parallel.h"
 #include "Quantizer.h"
 #include "TypePromotion.h"
+#include "cpu/vec/intrinsics.h"
 #include "tensorplay/ops/TPXOpsGenerated.h"
 
 #include <algorithm>
@@ -16,6 +17,11 @@
 #include <complex>
 #include <cstdint>
 #include <cstring>
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <limits>
 #include <optional>
 #include <string>
@@ -38,6 +44,78 @@ inline int64_t wrap_dim(int64_t dim, int64_t ndim) {
                  min, ", ", max, "], but got ", dim, ")");
     }
     return dim < 0 ? dim + ndim : dim;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f"), noinline))
+static void reverse_row_u32_avx512(const uint32_t* __restrict srow,
+                                   uint32_t* __restrict drow, int64_t cols) {
+    const __m512i rev = _mm512_set_epi32(
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    int64_t j = 0;
+    for (; j + 16 <= cols; j += 16) {
+        const __m512i v = _mm512_loadu_si512(
+            reinterpret_cast<const void*>(srow + cols - j - 16));
+        _mm512_storeu_si512(
+            reinterpret_cast<void*>(drow + j), _mm512_permutexvar_epi32(rev, v));
+    }
+    for (; j < cols; ++j) drow[j] = srow[cols - 1 - j];
+}
+
+__attribute__((target("avx2"), noinline))
+static void reverse_row_u32_avx2(const uint32_t* __restrict srow,
+                                 uint32_t* __restrict drow, int64_t cols) {
+    const __m256i rev = _mm256_set_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    int64_t j = 0;
+    for (; j + 8 <= cols; j += 8) {
+        const __m256i v = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(srow + cols - j - 8));
+        _mm256_storeu_si256(
+            reinterpret_cast<__m256i*>(drow + j), _mm256_permutevar8x32_epi32(v, rev));
+    }
+    for (; j < cols; ++j) drow[j] = srow[cols - 1 - j];
+}
+#elif defined(__aarch64__)
+static inline void reverse_row_u32_neon(const uint32_t* __restrict srow,
+                                        uint32_t* __restrict drow, int64_t cols) {
+    int64_t j = 0;
+    for (; j + 8 <= cols; j += 8) {
+        uint32x4_t v0 = vld1q_u32(srow + cols - j - 4);
+        uint32x4_t v1 = vld1q_u32(srow + cols - j - 8);
+        v0 = vrev64q_u32(v0);
+        v0 = vextq_u32(v0, v0, 2);
+        v1 = vrev64q_u32(v1);
+        v1 = vextq_u32(v1, v1, 2);
+        vst1q_u32(drow + j, v0);
+        vst1q_u32(drow + j + 4, v1);
+    }
+    for (; j + 4 <= cols; j += 4) {
+        uint32x4_t v = vld1q_u32(srow + cols - j - 4);
+        v = vrev64q_u32(v);
+        v = vextq_u32(v, v, 2);
+        vst1q_u32(drow + j, v);
+    }
+    for (; j < cols; ++j) drow[j] = srow[cols - 1 - j];
+}
+#endif
+
+template <typename cell_t>
+static inline void reverse_row_elems(const cell_t* __restrict srow,
+                                     cell_t* __restrict drow, int64_t cols) {
+    if constexpr (sizeof(cell_t) == 4) {
+        const auto* su = reinterpret_cast<const uint32_t*>(srow);
+        auto* du = reinterpret_cast<uint32_t*>(drow);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        static const bool has_avx512 = ::tp_cpu_supports_avx512();
+        static const bool has_avx2 = ::tp_cpu_supports_avx2();
+        if (has_avx512) { reverse_row_u32_avx512(su, du, cols); return; }
+        if (has_avx2)   { reverse_row_u32_avx2(su, du, cols); return; }
+#elif defined(__aarch64__)
+        reverse_row_u32_neon(su, du, cols);
+        return;
+#endif
+    }
+    for (int64_t j = 0; j < cols; ++j) drow[j] = srow[cols - 1 - j];
 }
 
 // Scalar wrapping: rank-0 accepts dims [-1, 0] (both wrap to 0).  Used by
@@ -315,11 +393,7 @@ Tensor flip_cpu(const Tensor& self, const std::vector<int64_t>& dims) {
                     1, GRAIN_SIZE / std::max<int64_t>(cols, 1));
                 parallel_for(0, rows, row_grain, [&](int64_t b, int64_t e) {
                     for (int64_t r = b; r < e; ++r) {
-                        const cell_t* srow = s + r * cols;
-                        cell_t* drow = d + r * cols;
-                        for (int64_t j = 0; j < cols; ++j) {
-                            drow[j] = srow[cols - 1 - j];
-                        }
+                        reverse_row_elems(s + r * cols, d + r * cols, cols);
                     }
                 });
             };
@@ -411,9 +485,7 @@ Tensor flip_cpu(const Tensor& self, const std::vector<int64_t>& dims) {
                 const cell_t* srow = s + src_row;
                 cell_t* drow = d + r * cols;
                 if (flip_cols) {
-                    for (int64_t j = 0; j < cols; ++j) {
-                        drow[j] = srow[cols - 1 - j];
-                    }
+                    reverse_row_elems(srow, drow, cols);
                 } else {
                     std::memcpy(drow, srow,
                                 static_cast<size_t>(cols) * sizeof(cell_t));
@@ -789,6 +861,73 @@ Tensor pixel_shuffle_cpu(const Tensor& self, int64_t upscale_factor) {
     return out;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2"), noinline))
+static void deinterleave2_f32_avx2(const float* __restrict src,
+                                   float* __restrict dst0,
+                                   float* __restrict dst1, int64_t W) {
+    int64_t w = 0;
+    for (; w + 8 <= W; w += 8) {
+        const __m256 a = _mm256_loadu_ps(src + 2 * w);
+        const __m256 b = _mm256_loadu_ps(src + 2 * w + 8);
+        const __m256 ev_raw = _mm256_shuffle_ps(a, b, 0x88);
+        const __m256 od_raw = _mm256_shuffle_ps(a, b, 0xDD);
+        const __m256 ev = _mm256_castpd_ps(
+            _mm256_permute4x64_pd(_mm256_castps_pd(ev_raw), 0xD8));
+        const __m256 od = _mm256_castpd_ps(
+            _mm256_permute4x64_pd(_mm256_castps_pd(od_raw), 0xD8));
+        _mm256_storeu_ps(dst0 + w, ev);
+        _mm256_storeu_ps(dst1 + w, od);
+    }
+    for (; w < W; ++w) {
+        dst0[w] = src[2 * w];
+        dst1[w] = src[2 * w + 1];
+    }
+}
+#elif defined(__aarch64__)
+static inline void deinterleave2_f32_neon(const float* __restrict src,
+                                          float* __restrict dst0,
+                                          float* __restrict dst1, int64_t W) {
+    int64_t w = 0;
+    for (; w + 8 <= W; w += 8) {
+        const float32x4x2_t v0 = vld2q_f32(src + 2 * w);
+        const float32x4x2_t v1 = vld2q_f32(src + 2 * w + 8);
+        vst1q_f32(dst0 + w, v0.val[0]);
+        vst1q_f32(dst1 + w, v0.val[1]);
+        vst1q_f32(dst0 + w + 4, v1.val[0]);
+        vst1q_f32(dst1 + w + 4, v1.val[1]);
+    }
+    for (; w + 4 <= W; w += 4) {
+        const float32x4x2_t v = vld2q_f32(src + 2 * w);
+        vst1q_f32(dst0 + w, v.val[0]);
+        vst1q_f32(dst1 + w, v.val[1]);
+    }
+    for (; w < W; ++w) {
+        dst0[w] = src[2 * w];
+        dst1[w] = src[2 * w + 1];
+    }
+}
+#endif
+
+static inline void deinterleave2_f32(const float* __restrict src,
+                                     float* __restrict dst0,
+                                     float* __restrict dst1, int64_t W) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool has_avx2 = ::tp_cpu_supports_avx2();
+    if (has_avx2) {
+        deinterleave2_f32_avx2(src, dst0, dst1, W);
+        return;
+    }
+#elif defined(__aarch64__)
+    deinterleave2_f32_neon(src, dst0, dst1, W);
+    return;
+#endif
+    for (int64_t w = 0; w < W; ++w) {
+        dst0[w] = src[2 * w];
+        dst1[w] = src[2 * w + 1];
+    }
+}
+
 Tensor pixel_unshuffle_cpu(const Tensor& self, int64_t downscale_factor) {
     if (self.dim() < 3) {
         TP_THROW(RuntimeError, "pixel_unshuffle expects input to have at least 3 dimensions, but got input with ",
@@ -809,12 +948,39 @@ Tensor pixel_unshuffle_cpu(const Tensor& self, int64_t downscale_factor) {
     output_shape.push_back(C * factor_squared);
     output_shape.push_back(H);
     output_shape.push_back(W);
-    // Composite path: view the input as (..., C, H, r, W, r), permute to
-    // (..., c, ih, iw, h, w) so the channel axis flattens as c*r*r + ih*r + iw,
-    // then reshape (which copies through the optimized elementwise kernels).
-    // Leading dims are preserved, so both 4-D and 5-D inputs follow the same
-    // channel-unfolding rule on the third-to-last axis.
     Tensor sc = self.contiguous();
+    const int64_t total_elems = sc.numel();
+    if (total_elems == 0) {
+        return Tensor::empty(output_shape, sc.dtype(), sc.device());
+    }
+    if (r == 1) {
+        return sc.clone().view(output_shape);
+    }
+    // Fast direct SIMD deinterleave for the common r == 2 Float32 case:
+    // scans each contiguous input row once and writes both iw=0 and iw=1
+    // output rows without building a 5D permuted strided view.
+    if (r == 2 && sc.dtype() == DType::Float32) {
+        Tensor out = Tensor::empty(output_shape, sc.dtype(), sc.device());
+        const int64_t nc = total_elems / (4 * H * W);
+        const float* src = sc.data_ptr<float>();
+        float* dst = out.data_ptr<float>();
+        const int64_t plane = H * W;
+        const int64_t in_W = 2 * W;
+        const int64_t in_plane = 2 * H * in_W;
+        const int64_t total_h = nc * H;
+        const int64_t grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(4 * W, 1));
+        parallel_for(0, total_h, grain, [&](int64_t b, int64_t e) {
+            for (int64_t idx = b; idx < e; ++idx) {
+                const int64_t c_idx = idx / H;
+                const int64_t h = idx % H;
+                const float* sbase = src + c_idx * in_plane + (2 * h) * in_W;
+                float* dbase = dst + (c_idx * 4) * plane + h * W;
+                deinterleave2_f32(sbase, dbase, dbase + plane, W);
+                deinterleave2_f32(sbase + in_W, dbase + 2 * plane, dbase + 3 * plane, W);
+            }
+        });
+        return out;
+    }
     std::vector<int64_t> vshape = static_cast<std::vector<int64_t>>(self.shape());
     vshape.resize(vshape.size() - 3);
     vshape.push_back(C);

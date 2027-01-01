@@ -3,7 +3,9 @@
 #include "Tensor.h"
 #include "Dispatcher.h"
 #include "Exception.h"
+#include "Parallel.h"
 #include "TypePromotion.h"
+#include "cpu/vec/intrinsics.h"
 #include "tensorplay/ops/TPXOpsGenerated.h"
 
 #include <algorithm>
@@ -11,6 +13,8 @@
 #include <functional>
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 #include <limits>
 #include <optional>
@@ -806,16 +810,80 @@ Tensor ger_native_cpu(const Tensor& self, const Tensor& vec2) {
     return ops::outer(self, vec2);
 }
 
-// The 1D kron lays each scaled copy of the other back to back: eight-lane
-// multiplies per step against a broadcast scalar, per the AVX2 tier.
-#if defined(__x86_64__) || defined(__i386__)
+// Vectorized scaled-row kernel for 1D and 2D kron: multiplies a contiguous
+// row b[0..bn-1] by each scalar a_row[i] and writes to dp + i * bn.
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f"), noinline))
+void kron_scale_rows_f32_avx512(const float* __restrict a, int64_t an,
+                                const float* __restrict b, int64_t bn,
+                                float* __restrict dp) {
+    if (bn == 16) {
+        const __m512 bv = _mm512_loadu_ps(b);
+        for (int64_t i = 0; i < an; ++i) {
+            _mm512_storeu_ps(dp + i * 16, _mm512_mul_ps(_mm512_set1_ps(a[i]), bv));
+        }
+        return;
+    }
+    for (int64_t i = 0; i < an; ++i) {
+        float* dst = dp + i * bn;
+        const __m512 av = _mm512_set1_ps(a[i]);
+        int64_t j = 0;
+        for (; j + 64 <= bn; j += 64) {
+            _mm512_storeu_ps(dst + j,      _mm512_mul_ps(av, _mm512_loadu_ps(b + j)));
+            _mm512_storeu_ps(dst + j + 16, _mm512_mul_ps(av, _mm512_loadu_ps(b + j + 16)));
+            _mm512_storeu_ps(dst + j + 32, _mm512_mul_ps(av, _mm512_loadu_ps(b + j + 32)));
+            _mm512_storeu_ps(dst + j + 48, _mm512_mul_ps(av, _mm512_loadu_ps(b + j + 48)));
+        }
+        for (; j + 16 <= bn; j += 16)
+            _mm512_storeu_ps(dst + j, _mm512_mul_ps(av, _mm512_loadu_ps(b + j)));
+        for (; j < bn; ++j) dst[j] = a[i] * b[j];
+    }
+}
+
+__attribute__((target("avx512f"), noinline))
+void kron_scale_rows_f64_avx512(const double* __restrict a, int64_t an,
+                                const double* __restrict b, int64_t bn,
+                                double* __restrict dp) {
+    for (int64_t i = 0; i < an; ++i) {
+        double* dst = dp + i * bn;
+        const __m512d av = _mm512_set1_pd(a[i]);
+        int64_t j = 0;
+        for (; j + 32 <= bn; j += 32) {
+            _mm512_storeu_pd(dst + j,      _mm512_mul_pd(av, _mm512_loadu_pd(b + j)));
+            _mm512_storeu_pd(dst + j + 8,  _mm512_mul_pd(av, _mm512_loadu_pd(b + j + 8)));
+            _mm512_storeu_pd(dst + j + 16, _mm512_mul_pd(av, _mm512_loadu_pd(b + j + 16)));
+            _mm512_storeu_pd(dst + j + 24, _mm512_mul_pd(av, _mm512_loadu_pd(b + j + 24)));
+        }
+        for (; j + 8 <= bn; j += 8)
+            _mm512_storeu_pd(dst + j, _mm512_mul_pd(av, _mm512_loadu_pd(b + j)));
+        for (; j < bn; ++j) dst[j] = a[i] * b[j];
+    }
+}
+
 __attribute__((target("avx2,fma"), noinline))
-void kron_block_f32_avx2(const float* a, int64_t an, const float* b,
-                         int64_t bn, float* dp) {
+void kron_block_f32_avx2(const float* __restrict a, int64_t an,
+                         const float* __restrict b, int64_t bn,
+                         float* __restrict dp) {
+    if (bn == 16) {
+        const __m256 b0 = _mm256_loadu_ps(b);
+        const __m256 b1 = _mm256_loadu_ps(b + 8);
+        for (int64_t i = 0; i < an; ++i) {
+            const __m256 av = _mm256_set1_ps(a[i]);
+            _mm256_storeu_ps(dp + i * 16,     _mm256_mul_ps(av, b0));
+            _mm256_storeu_ps(dp + i * 16 + 8, _mm256_mul_ps(av, b1));
+        }
+        return;
+    }
     for (int64_t i = 0; i < an; ++i) {
         float* dst = dp + i * bn;
         const __m256 av = _mm256_set1_ps(a[i]);
         int64_t j = 0;
+        for (; j + 32 <= bn; j += 32) {
+            _mm256_storeu_ps(dst + j,      _mm256_mul_ps(av, _mm256_loadu_ps(b + j)));
+            _mm256_storeu_ps(dst + j + 8,  _mm256_mul_ps(av, _mm256_loadu_ps(b + j + 8)));
+            _mm256_storeu_ps(dst + j + 16, _mm256_mul_ps(av, _mm256_loadu_ps(b + j + 16)));
+            _mm256_storeu_ps(dst + j + 24, _mm256_mul_ps(av, _mm256_loadu_ps(b + j + 24)));
+        }
         for (; j + 8 <= bn; j += 8)
             _mm256_storeu_ps(dst + j, _mm256_mul_ps(av, _mm256_loadu_ps(b + j)));
         for (; j < bn; ++j) dst[j] = a[i] * b[j];
@@ -823,18 +891,105 @@ void kron_block_f32_avx2(const float* a, int64_t an, const float* b,
 }
 
 __attribute__((target("avx2,fma"), noinline))
-void kron_block_f64_avx2(const double* a, int64_t an, const double* b,
-                         int64_t bn, double* dp) {
+void kron_block_f64_avx2(const double* __restrict a, int64_t an,
+                         const double* __restrict b, int64_t bn,
+                         double* __restrict dp) {
     for (int64_t i = 0; i < an; ++i) {
         double* dst = dp + i * bn;
         const __m256d av = _mm256_set1_pd(a[i]);
         int64_t j = 0;
+        for (; j + 16 <= bn; j += 16) {
+            _mm256_storeu_pd(dst + j,      _mm256_mul_pd(av, _mm256_loadu_pd(b + j)));
+            _mm256_storeu_pd(dst + j + 4,  _mm256_mul_pd(av, _mm256_loadu_pd(b + j + 4)));
+            _mm256_storeu_pd(dst + j + 8,  _mm256_mul_pd(av, _mm256_loadu_pd(b + j + 8)));
+            _mm256_storeu_pd(dst + j + 12, _mm256_mul_pd(av, _mm256_loadu_pd(b + j + 12)));
+        }
         for (; j + 4 <= bn; j += 4)
             _mm256_storeu_pd(dst + j, _mm256_mul_pd(av, _mm256_loadu_pd(b + j)));
         for (; j < bn; ++j) dst[j] = a[i] * b[j];
     }
 }
-#endif  // __x86_64__ || __i386__
+#elif defined(__aarch64__)
+void kron_block_f32_neon(const float* __restrict a, int64_t an,
+                         const float* __restrict b, int64_t bn,
+                         float* __restrict dp) {
+    if (bn == 16) {
+        const float32x4_t b0 = vld1q_f32(b);
+        const float32x4_t b1 = vld1q_f32(b + 4);
+        const float32x4_t b2 = vld1q_f32(b + 8);
+        const float32x4_t b3 = vld1q_f32(b + 12);
+        for (int64_t i = 0; i < an; ++i) {
+            const float32x4_t av = vdupq_n_f32(a[i]);
+            vst1q_f32(dp + i * 16,      vmulq_f32(av, b0));
+            vst1q_f32(dp + i * 16 + 4,  vmulq_f32(av, b1));
+            vst1q_f32(dp + i * 16 + 8,  vmulq_f32(av, b2));
+            vst1q_f32(dp + i * 16 + 12, vmulq_f32(av, b3));
+        }
+        return;
+    }
+    for (int64_t i = 0; i < an; ++i) {
+        float* dst = dp + i * bn;
+        const float32x4_t av = vdupq_n_f32(a[i]);
+        int64_t j = 0;
+        for (; j + 16 <= bn; j += 16) {
+            vst1q_f32(dst + j,      vmulq_f32(av, vld1q_f32(b + j)));
+            vst1q_f32(dst + j + 4,  vmulq_f32(av, vld1q_f32(b + j + 4)));
+            vst1q_f32(dst + j + 8,  vmulq_f32(av, vld1q_f32(b + j + 8)));
+            vst1q_f32(dst + j + 12, vmulq_f32(av, vld1q_f32(b + j + 12)));
+        }
+        for (; j + 4 <= bn; j += 4)
+            vst1q_f32(dst + j, vmulq_f32(av, vld1q_f32(b + j)));
+        for (; j < bn; ++j) dst[j] = a[i] * b[j];
+    }
+}
+
+void kron_block_f64_neon(const double* __restrict a, int64_t an,
+                         const double* __restrict b, int64_t bn,
+                         double* __restrict dp) {
+    for (int64_t i = 0; i < an; ++i) {
+        double* dst = dp + i * bn;
+        const float64x2_t av = vdupq_n_f64(a[i]);
+        int64_t j = 0;
+        for (; j + 8 <= bn; j += 8) {
+            vst1q_f64(dst + j,     vmulq_f64(av, vld1q_f64(b + j)));
+            vst1q_f64(dst + j + 2, vmulq_f64(av, vld1q_f64(b + j + 2)));
+            vst1q_f64(dst + j + 4, vmulq_f64(av, vld1q_f64(b + j + 4)));
+            vst1q_f64(dst + j + 6, vmulq_f64(av, vld1q_f64(b + j + 6)));
+        }
+        for (; j + 2 <= bn; j += 2)
+            vst1q_f64(dst + j, vmulq_f64(av, vld1q_f64(b + j)));
+        for (; j < bn; ++j) dst[j] = a[i] * b[j];
+    }
+}
+#endif
+
+template <typename T>
+inline void kron_scale_rows(const T* a, int64_t an, const T* b, int64_t bn, T* dp) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool has_avx512 = ::tp_cpu_supports_avx512();
+    static const bool has_avx2 = ::tp_cpu_supports_avx2();
+    if constexpr (std::is_same_v<T, float>) {
+        if (has_avx512) { kron_scale_rows_f32_avx512(a, an, b, bn, dp); return; }
+        if (has_avx2)   { kron_block_f32_avx2(a, an, b, bn, dp); return; }
+    } else if constexpr (std::is_same_v<T, double>) {
+        if (has_avx512) { kron_scale_rows_f64_avx512(a, an, b, bn, dp); return; }
+        if (has_avx2)   { kron_block_f64_avx2(a, an, b, bn, dp); return; }
+    }
+#elif defined(__aarch64__)
+    if constexpr (std::is_same_v<T, float>) {
+        kron_block_f32_neon(a, an, b, bn, dp);
+        return;
+    } else if constexpr (std::is_same_v<T, double>) {
+        kron_block_f64_neon(a, an, b, bn, dp);
+        return;
+    }
+#endif
+    for (int64_t i = 0; i < an; ++i) {
+        T* dst = dp + i * bn;
+        const T av = a[i];
+        for (int64_t j = 0; j < bn; ++j) dst[j] = av * b[j];
+    }
+}
 
 Tensor kron_native_cpu(const Tensor& self, const Tensor& other) {
     // multiply, then view the product back to the result shape.
@@ -851,28 +1006,79 @@ Tensor kron_native_cpu(const Tensor& self, const Tensor& other) {
         b_shape[2 * i + 1] = i >= pad_other ? other.size(i - pad_other) : 1;
         result_shape[i] = a_shape[2 * i] * b_shape[2 * i + 1];
     }
-    // CPU 1D fast path: the flattened kron of one-dimensional operands lays
-    // each scaled copy of the other back to back — a block multiply that
-    // skips the broadcast iterator.  Multi-dim operands interleave the
-    // copies across dims, so they keep the broadcast walk.
-#if defined(__x86_64__) || defined(__i386__)
+    // Direct SIMD fast paths for 1D and 2D Float32/Float64 CPU operands:
+    // skips 2D/4D broadcast views and tensor iterator overhead.
     if (self.device().is_cpu() && other.device().is_cpu()
-            && self.dim() == 1 && other.dim() == 1
+            && self.dtype() == other.dtype()
             && (self.dtype() == DType::Float32 || self.dtype() == DType::Float64)) {
-        Tensor a = self.reshape({-1}).contiguous();
-        Tensor b = other.reshape({-1}).contiguous();
-        Tensor flat = Tensor::empty({a.numel() * b.numel()}, self.dtype(),
-                                    self.device());
-        if (self.dtype() == DType::Float32) {
-            kron_block_f32_avx2(a.data_ptr<float>(), a.numel(), b.data_ptr<float>(),
-                                b.numel(), flat.data_ptr<float>());
-        } else {
-            kron_block_f64_avx2(a.data_ptr<double>(), a.numel(), b.data_ptr<double>(),
-                                b.numel(), flat.data_ptr<double>());
+        if (self.dim() == 1 && other.dim() == 1) {
+            Tensor a = self.contiguous();
+            Tensor b = other.contiguous();
+            const int64_t an = a.numel();
+            const int64_t bn = b.numel();
+            const int64_t total = an * bn;
+            Tensor out = Tensor::empty(result_shape, self.dtype(), self.device());
+            if (total == 0) return out;
+            auto run1d = [&]<typename T>() {
+                const T* ap = a.data_ptr<T>();
+                const T* bp = b.data_ptr<T>();
+                T* dp = out.data_ptr<T>();
+                constexpr int64_t kKronSerialElems = 65536;
+                if (total <= kKronSerialElems || an <= 1) {
+                    kron_scale_rows(ap, an, bp, bn, dp);
+                } else {
+                    const int64_t grain = std::max<int64_t>(1, kKronSerialElems / std::max<int64_t>(bn, 1));
+                    tensorplay::parallel::parallel_for(0, an, grain, [&](int64_t r0, int64_t r1) {
+                        kron_scale_rows(ap + r0, r1 - r0, bp, bn, dp + r0 * bn);
+                    });
+                }
+            };
+            if (self.dtype() == DType::Float32) run1d.template operator()<float>();
+            else run1d.template operator()<double>();
+            return out;
         }
-        return ops::view(flat, result_shape);
+        if (self.dim() == 2 && other.dim() == 2) {
+            Tensor a = self.contiguous();
+            Tensor b = other.contiguous();
+            const int64_t A0 = a.size(0), A1 = a.size(1);
+            const int64_t B0 = b.size(0), B1 = b.size(1);
+            const int64_t out_rows = A0 * B0;
+            const int64_t out_cols = A1 * B1;
+            const int64_t total = out_rows * out_cols;
+            Tensor out = Tensor::empty(result_shape, self.dtype(), self.device());
+            if (total == 0) return out;
+            auto run2d = [&]<typename T>() {
+                const T* ap = a.data_ptr<T>();
+                const T* bp = b.data_ptr<T>();
+                T* dp = out.data_ptr<T>();
+                constexpr int64_t kKronSerialElems = 65536;
+                if (total <= kKronSerialElems) {
+                    for (int64_t i0 = 0; i0 < A0; ++i0) {
+                        const T* arow = ap + i0 * A1;
+                        for (int64_t j0 = 0; j0 < B0; ++j0) {
+                            kron_scale_rows(arow, A1, bp + j0 * B1, B1,
+                                            dp + (i0 * B0 + j0) * out_cols);
+                        }
+                    }
+                } else {
+                    const int64_t row_grain = std::max<int64_t>(
+                        1, kKronSerialElems / std::max<int64_t>(out_cols, 1));
+                    tensorplay::parallel::parallel_for(0, out_rows, row_grain,
+                                                       [&](int64_t r0, int64_t r1) {
+                        for (int64_t r = r0; r < r1; ++r) {
+                            const int64_t i0 = r / B0;
+                            const int64_t j0 = r % B0;
+                            kron_scale_rows(ap + i0 * A1, A1, bp + j0 * B1, B1,
+                                            dp + r * out_cols);
+                        }
+                    });
+                }
+            };
+            if (self.dtype() == DType::Float32) run2d.template operator()<float>();
+            else run2d.template operator()<double>();
+            return out;
+        }
     }
-#endif  // __x86_64__ || __i386__
     return ops::view(
         ops::mul(ops::view(self, a_shape), ops::view(other, b_shape)),
         result_shape);

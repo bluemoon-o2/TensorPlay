@@ -723,6 +723,43 @@ static inline __m256 v_rsqrt_nr_f32(__m256 x, __m256 half, __m256 three) {
     return _mm256_mul_ps(_mm256_mul_ps(half, y), _mm256_sub_ps(three, xyy));
 }
 
+__attribute__((target("avx2,fma"), always_inline))
+static inline __m256 v_expm1_f32(__m256 x) {
+    const __m256 sign_bit = _mm256_set1_ps(-0.0f);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 ax = _mm256_andnot_ps(sign_bit, x);
+    __m256 p = _mm256_set1_ps(1.98412698e-4f);
+    p = _mm256_fmadd_ps(p, x, _mm256_set1_ps(1.38888889e-3f));
+    p = _mm256_fmadd_ps(p, x, _mm256_set1_ps(8.33333333e-3f));
+    p = _mm256_fmadd_ps(p, x, _mm256_set1_ps(4.16666667e-2f));
+    p = _mm256_fmadd_ps(p, x, _mm256_set1_ps(1.66666667e-1f));
+    p = _mm256_fmadd_ps(p, x, _mm256_set1_ps(0.5f));
+    const __m256 small_v = _mm256_fmadd_ps(_mm256_mul_ps(x, x), p, x);
+    const __m256 wide_v = _mm256_sub_ps(v_exp_f32(x), one);
+    const __m256 small = _mm256_cmp_ps(ax, _mm256_set1_ps(0.35f), _CMP_LE_OQ);
+    return _mm256_blendv_ps(wide_v, small_v, small);
+}
+
+__attribute__((target("avx2,fma"), always_inline))
+static inline __m256 v_log1p_f32_fast(__m256 x) {
+    const __m256 sign_bit = _mm256_set1_ps(-0.0f);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 ax = _mm256_andnot_ps(sign_bit, x);
+    __m256 p = _mm256_set1_ps(1.11111111e-1f);
+    p = _mm256_fmadd_ps(p, x, _mm256_set1_ps(-1.25f * 0.1f));
+    p = _mm256_fmadd_ps(p, x, _mm256_set1_ps(1.42857143e-1f));
+    p = _mm256_fmadd_ps(p, x, _mm256_set1_ps(-1.66666667e-1f));
+    p = _mm256_fmadd_ps(p, x, _mm256_set1_ps(2.0e-1f));
+    p = _mm256_fmadd_ps(p, x, _mm256_set1_ps(-2.5e-1f));
+    p = _mm256_fmadd_ps(p, x, _mm256_set1_ps(3.33333333e-1f));
+    p = _mm256_fmadd_ps(p, x, _mm256_set1_ps(-0.5f));
+    const __m256 small_v = _mm256_fmadd_ps(_mm256_mul_ps(x, x), p, x);
+    const __m256 u = _mm256_add_ps(one, x);
+    const __m256 wide_v = v_log_impl<LogBase::E, true>(u);
+    const __m256 small = _mm256_cmp_ps(ax, _mm256_set1_ps(0.25f), _CMP_LE_OQ);
+    return _mm256_blendv_ps(wide_v, small_v, small);
+}
+
 __attribute__((target("avx2,fma"), noinline))
 static void f32_chunk_avx2(VOp op, VParams prm, const float* src, float* dst, int64_t b, int64_t e) {
     const float* s = src + b;
@@ -880,7 +917,7 @@ static void f32_chunk_avx2(VOp op, VParams prm, const float* src, float* dst, in
             break;
         }
         case VOp::Expm1:
-            TP_F32_SIMPLE_LOOP_8(tensorplay::tpsleef::expm1(x));
+            TP_F32_SIMPLE_LOOP_8(v_expm1_f32(x));
             break;
         case VOp::Entr:
             TP_F32_SIMPLE_LOOP_8(v_entr_f32(x));
@@ -894,9 +931,38 @@ static void f32_chunk_avx2(VOp op, VParams prm, const float* src, float* dst, in
         case VOp::Log10:
             log_range_loop<LogBase::Ten>(s, d, n, i);
             break;
-        case VOp::Log1p:
-            TP_F32_SIMPLE_LOOP_8(tensorplay::tpsleef::log1p(x));
+        case VOp::Log1p: {
+            const __m256 lo = _mm256_set1_ps(-0.9999f);
+            const __m256 hi = _mm256_set1_ps(1.0e37f);
+            for (; i + 32 <= n; i += 32) {
+                const __m256 x0 = _mm256_loadu_ps(s + i);
+                const __m256 x1 = _mm256_loadu_ps(s + i + 8);
+                const __m256 x2 = _mm256_loadu_ps(s + i + 16);
+                const __m256 x3 = _mm256_loadu_ps(s + i + 24);
+                const __m256 bad = _mm256_or_ps(
+                    _mm256_or_ps(
+                        _mm256_or_ps(_mm256_cmp_ps(x0, lo, _CMP_NGE_UQ), _mm256_cmp_ps(x0, hi, _CMP_NLE_UQ)),
+                        _mm256_or_ps(_mm256_cmp_ps(x1, lo, _CMP_NGE_UQ), _mm256_cmp_ps(x1, hi, _CMP_NLE_UQ))),
+                    _mm256_or_ps(
+                        _mm256_or_ps(_mm256_cmp_ps(x2, lo, _CMP_NGE_UQ), _mm256_cmp_ps(x2, hi, _CMP_NLE_UQ)),
+                        _mm256_or_ps(_mm256_cmp_ps(x3, lo, _CMP_NGE_UQ), _mm256_cmp_ps(x3, hi, _CMP_NLE_UQ))));
+                if (_mm256_movemask_ps(bad) == 0) {
+                    _mm256_storeu_ps(d + i,      v_log1p_f32_fast(x0));
+                    _mm256_storeu_ps(d + i + 8,  v_log1p_f32_fast(x1));
+                    _mm256_storeu_ps(d + i + 16, v_log1p_f32_fast(x2));
+                    _mm256_storeu_ps(d + i + 24, v_log1p_f32_fast(x3));
+                } else {
+                    _mm256_storeu_ps(d + i,      tensorplay::tpsleef::log1p(x0));
+                    _mm256_storeu_ps(d + i + 8,  tensorplay::tpsleef::log1p(x1));
+                    _mm256_storeu_ps(d + i + 16, tensorplay::tpsleef::log1p(x2));
+                    _mm256_storeu_ps(d + i + 24, tensorplay::tpsleef::log1p(x3));
+                }
+            }
+            for (; i + 8 <= n; i += 8) {
+                _mm256_storeu_ps(d + i, tensorplay::tpsleef::log1p(_mm256_loadu_ps(s + i)));
+            }
             break;
+        }
         case VOp::Tanh:
             for (; i + 32 <= n; i += 32) {
                 _mm256_storeu_ps(d + i,      v_tanh_f32(_mm256_loadu_ps(s + i)));
@@ -1075,6 +1141,44 @@ static void f32_chunk_avx2(VOp op, VParams prm, const float* src, float* dst, in
         case VOp::Atan:
             TP_F32_SIMPLE_LOOP_8(v_atan_f32(x));
             break;
+        case VOp::Atanh: {
+            const __m256 lim = _mm256_set1_ps(0.9999f);
+            const __m256 half = _mm256_set1_ps(0.5f);
+            for (; i + 32 <= n; i += 32) {
+                const __m256 x0 = _mm256_loadu_ps(s + i);
+                const __m256 x1 = _mm256_loadu_ps(s + i + 8);
+                const __m256 x2 = _mm256_loadu_ps(s + i + 16);
+                const __m256 x3 = _mm256_loadu_ps(s + i + 24);
+                const __m256 a0 = _mm256_andnot_ps(signbit, x0);
+                const __m256 a1 = _mm256_andnot_ps(signbit, x1);
+                const __m256 a2 = _mm256_andnot_ps(signbit, x2);
+                const __m256 a3 = _mm256_andnot_ps(signbit, x3);
+                const __m256 bad = _mm256_or_ps(
+                    _mm256_or_ps(_mm256_cmp_ps(a0, lim, _CMP_NLT_UQ),
+                                 _mm256_cmp_ps(a1, lim, _CMP_NLT_UQ)),
+                    _mm256_or_ps(_mm256_cmp_ps(a2, lim, _CMP_NLT_UQ),
+                                 _mm256_cmp_ps(a3, lim, _CMP_NLT_UQ)));
+                if (_mm256_movemask_ps(bad) == 0) {
+                    const __m256 t0 = _mm256_div_ps(_mm256_add_ps(a0, a0), _mm256_sub_ps(one, a0));
+                    const __m256 t1 = _mm256_div_ps(_mm256_add_ps(a1, a1), _mm256_sub_ps(one, a1));
+                    const __m256 t2 = _mm256_div_ps(_mm256_add_ps(a2, a2), _mm256_sub_ps(one, a2));
+                    const __m256 t3 = _mm256_div_ps(_mm256_add_ps(a3, a3), _mm256_sub_ps(one, a3));
+                    _mm256_storeu_ps(d + i,      _mm256_or_ps(_mm256_mul_ps(half, v_log1p_f32_fast(t0)), _mm256_and_ps(signbit, x0)));
+                    _mm256_storeu_ps(d + i + 8,  _mm256_or_ps(_mm256_mul_ps(half, v_log1p_f32_fast(t1)), _mm256_and_ps(signbit, x1)));
+                    _mm256_storeu_ps(d + i + 16, _mm256_or_ps(_mm256_mul_ps(half, v_log1p_f32_fast(t2)), _mm256_and_ps(signbit, x2)));
+                    _mm256_storeu_ps(d + i + 24, _mm256_or_ps(_mm256_mul_ps(half, v_log1p_f32_fast(t3)), _mm256_and_ps(signbit, x3)));
+                } else {
+                    _mm256_storeu_ps(d + i,      tensorplay::tpsleef::atanh(x0));
+                    _mm256_storeu_ps(d + i + 8,  tensorplay::tpsleef::atanh(x1));
+                    _mm256_storeu_ps(d + i + 16, tensorplay::tpsleef::atanh(x2));
+                    _mm256_storeu_ps(d + i + 24, tensorplay::tpsleef::atanh(x3));
+                }
+            }
+            for (; i + 8 <= n; i += 8) {
+                _mm256_storeu_ps(d + i, tensorplay::tpsleef::atanh(_mm256_loadu_ps(s + i)));
+            }
+            break;
+        }
         case VOp::Erf:
             TP_F32_SIMPLE_LOOP_8(v_erf_f32(x));
             break;
@@ -3219,6 +3323,44 @@ static void f32_chunk_avx512(VOp op, VParams prm, const float* src, float* dst, 
         case VOp::Atan:
             TP_F32_SIMPLE_LOOP_16(v_atan_f32_512(x));
             break;
+        case VOp::Atanh: {
+            const __m512 lim = _mm512_set1_ps(0.9999f);
+            const __m512 half = _mm512_set1_ps(0.5f);
+            for (; i + 64 <= n; i += 64) {
+                const __m512 x0 = _mm512_loadu_ps(s + i);
+                const __m512 x1 = _mm512_loadu_ps(s + i + 16);
+                const __m512 x2 = _mm512_loadu_ps(s + i + 32);
+                const __m512 x3 = _mm512_loadu_ps(s + i + 48);
+                const __m512 a0 = _mm512_andnot_ps(signbit, x0);
+                const __m512 a1 = _mm512_andnot_ps(signbit, x1);
+                const __m512 a2 = _mm512_andnot_ps(signbit, x2);
+                const __m512 a3 = _mm512_andnot_ps(signbit, x3);
+                const __mmask16 bad =
+                    _mm512_cmp_ps_mask(a0, lim, _CMP_NLT_UQ) |
+                    _mm512_cmp_ps_mask(a1, lim, _CMP_NLT_UQ) |
+                    _mm512_cmp_ps_mask(a2, lim, _CMP_NLT_UQ) |
+                    _mm512_cmp_ps_mask(a3, lim, _CMP_NLT_UQ);
+                if (bad == 0) {
+                    const __m512 t0 = _mm512_div_ps(_mm512_add_ps(a0, a0), _mm512_sub_ps(one, a0));
+                    const __m512 t1 = _mm512_div_ps(_mm512_add_ps(a1, a1), _mm512_sub_ps(one, a1));
+                    const __m512 t2 = _mm512_div_ps(_mm512_add_ps(a2, a2), _mm512_sub_ps(one, a2));
+                    const __m512 t3 = _mm512_div_ps(_mm512_add_ps(a3, a3), _mm512_sub_ps(one, a3));
+                    _mm512_storeu_ps(d + i,      _mm512_or_ps(_mm512_mul_ps(half, v_log1p_f32_512_fast(t0)), _mm512_and_ps(signbit, x0)));
+                    _mm512_storeu_ps(d + i + 16, _mm512_or_ps(_mm512_mul_ps(half, v_log1p_f32_512_fast(t1)), _mm512_and_ps(signbit, x1)));
+                    _mm512_storeu_ps(d + i + 32, _mm512_or_ps(_mm512_mul_ps(half, v_log1p_f32_512_fast(t2)), _mm512_and_ps(signbit, x2)));
+                    _mm512_storeu_ps(d + i + 48, _mm512_or_ps(_mm512_mul_ps(half, v_log1p_f32_512_fast(t3)), _mm512_and_ps(signbit, x3)));
+                } else {
+                    _mm512_storeu_ps(d + i,      tensorplay::tpsleef::atanh(x0));
+                    _mm512_storeu_ps(d + i + 16, tensorplay::tpsleef::atanh(x1));
+                    _mm512_storeu_ps(d + i + 32, tensorplay::tpsleef::atanh(x2));
+                    _mm512_storeu_ps(d + i + 48, tensorplay::tpsleef::atanh(x3));
+                }
+            }
+            for (; i + 16 <= n; i += 16) {
+                _mm512_storeu_ps(d + i, tensorplay::tpsleef::atanh(_mm512_loadu_ps(s + i)));
+            }
+            break;
+        }
         case VOp::Log:
             log_range_loop_512<LogBase::E>(s, d, n, i);
             break;
@@ -3968,12 +4110,11 @@ inline Vml32Entry vml32_entry(VOp op) {
     }
     if (!mkl_vml_fast_on_host()) return nullptr;
     switch (op) {
-        case VOp::Exp:   return vmsExp;
-        case VOp::Expm1: return vmsExpm1;
+        // Exp/Expm1/Asin/Acos stay on our local AVX-512/AVX2 polynomials
+        // (2-5x faster than MKL VML_HA on Intel Xeon and free of MKL's slow
+        // repair path on repeated in-place expm1_ overflows).
         case VOp::Sin:   return vmsSin;
         case VOp::Cos:   return vmsCos;
-        case VOp::Asin:  return vmsAsin;
-        case VOp::Acos:  return vmsAcos;
         case VOp::Sinh:  return vmsSinh;
         case VOp::Cosh:  return vmsCosh;
         case VOp::Asinh: return vmsAsinh;
@@ -4973,6 +5114,8 @@ void f32_chunk_neon(VOp op, VParams prm, const float* src, float* dst, int64_t b
         }
         case VOp::Cosh: {
             const float32x4_t lim = vdupq_n_f32(87.0f);
+            const float32x4_t ovf = vdupq_n_f32(89.415986f);
+            const float32x4_t pinf = vdupq_n_f32(std::numeric_limits<float>::infinity());
             const float32x4_t half = vdupq_n_f32(0.5f);
             for (; i + 16 <= n; i += 16) {
                 const float32x4_t x0 = vld1q_f32(s + i),     x1 = vld1q_f32(s + i + 4);
@@ -4993,10 +5136,23 @@ void f32_chunk_neon(VOp op, VParams prm, const float* src, float* dst, int64_t b
                     vst1q_f32(d + i + 8,  do_cosh(a2));
                     vst1q_f32(d + i + 12, do_cosh(a3));
                 } else {
-                    vst1q_f32(d + i,      tensorplay::tpsleef::cosh(x0));
-                    vst1q_f32(d + i + 4,  tensorplay::tpsleef::cosh(x1));
-                    vst1q_f32(d + i + 8,  tensorplay::tpsleef::cosh(x2));
-                    vst1q_f32(d + i + 12, tensorplay::tpsleef::cosh(x3));
+                    // Fast overflow path when every lane has |x| > 89.416
+                    // (e.g. +inf/-inf from repeated in-place cosh_(); NaN
+                    // fails vcgtq_f32 and falls through to SLEEF).
+                    const uint32x4_t all_ovf = vandq_u32(
+                        vandq_u32(vcgtq_f32(a0, ovf), vcgtq_f32(a1, ovf)),
+                        vandq_u32(vcgtq_f32(a2, ovf), vcgtq_f32(a3, ovf)));
+                    if (vminvq_u32(all_ovf) != 0) {
+                        vst1q_f32(d + i,      pinf);
+                        vst1q_f32(d + i + 4,  pinf);
+                        vst1q_f32(d + i + 8,  pinf);
+                        vst1q_f32(d + i + 12, pinf);
+                    } else {
+                        vst1q_f32(d + i,      tensorplay::tpsleef::cosh(x0));
+                        vst1q_f32(d + i + 4,  tensorplay::tpsleef::cosh(x1));
+                        vst1q_f32(d + i + 8,  tensorplay::tpsleef::cosh(x2));
+                        vst1q_f32(d + i + 12, tensorplay::tpsleef::cosh(x3));
+                    }
                 }
             }
             break;

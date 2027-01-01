@@ -33,6 +33,12 @@
 #include "TypePromotion.h"
 #include "TypeProperties.h"
 #include "cpu/BitwiseKernels.h"
+#include <cstring>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <cstdint>
 #include <vector>
@@ -157,20 +163,187 @@ Tensor bitwise_shift_scalar_cpu(const Tensor& self_in, Scalar other, const char*
     return out;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f,avx512bw"), noinline))
+static void bitwise_not_bytes_avx512(const uint8_t* __restrict s,
+                                     uint8_t* __restrict d, int64_t n) {
+    const __m512i ones = _mm512_set1_epi8(-1);
+    int64_t i = 0;
+    for (; i + 256 <= n; i += 256) {
+        const __m512i v0 = _mm512_loadu_si512(s + i);
+        const __m512i v1 = _mm512_loadu_si512(s + i + 64);
+        const __m512i v2 = _mm512_loadu_si512(s + i + 128);
+        const __m512i v3 = _mm512_loadu_si512(s + i + 192);
+        _mm512_storeu_si512(d + i,       _mm512_xor_si512(v0, ones));
+        _mm512_storeu_si512(d + i + 64,  _mm512_xor_si512(v1, ones));
+        _mm512_storeu_si512(d + i + 128, _mm512_xor_si512(v2, ones));
+        _mm512_storeu_si512(d + i + 192, _mm512_xor_si512(v3, ones));
+    }
+    for (; i + 64 <= n; i += 64) {
+        _mm512_storeu_si512(d + i, _mm512_xor_si512(_mm512_loadu_si512(s + i), ones));
+    }
+    for (; i < n; ++i) d[i] = static_cast<uint8_t>(~s[i]);
+}
+
+__attribute__((target("avx2"), noinline))
+static void bitwise_not_bytes_avx2(const uint8_t* __restrict s,
+                                   uint8_t* __restrict d, int64_t n) {
+    const __m256i ones = _mm256_set1_epi8(-1);
+    int64_t i = 0;
+    for (; i + 128 <= n; i += 128) {
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i));
+        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 32));
+        const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 64));
+        const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 96));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + i),      _mm256_xor_si256(v0, ones));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + i + 32), _mm256_xor_si256(v1, ones));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + i + 64), _mm256_xor_si256(v2, ones));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + i + 96), _mm256_xor_si256(v3, ones));
+    }
+    for (; i + 32 <= n; i += 32) {
+        _mm256_storeu_si256(
+            reinterpret_cast<__m256i*>(d + i),
+            _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i)), ones));
+    }
+    for (; i < n; ++i) d[i] = static_cast<uint8_t>(~s[i]);
+}
+
+__attribute__((target("avx2"), noinline))
+static void bool_not_bytes_avx2(const uint8_t* __restrict s,
+                                uint8_t* __restrict d, int64_t n) {
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i one = _mm256_set1_epi8(1);
+    int64_t i = 0;
+    for (; i + 128 <= n; i += 128) {
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i));
+        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 32));
+        const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 64));
+        const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 96));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + i),      _mm256_and_si256(_mm256_cmpeq_epi8(v0, zero), one));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + i + 32), _mm256_and_si256(_mm256_cmpeq_epi8(v1, zero), one));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + i + 64), _mm256_and_si256(_mm256_cmpeq_epi8(v2, zero), one));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + i + 96), _mm256_and_si256(_mm256_cmpeq_epi8(v3, zero), one));
+    }
+    for (; i + 32 <= n; i += 32) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + i), _mm256_and_si256(_mm256_cmpeq_epi8(v, zero), one));
+    }
+    for (; i < n; ++i) d[i] = static_cast<uint8_t>(s[i] == 0);
+}
+#elif defined(__aarch64__)
+static void bitwise_not_bytes_neon(const uint8_t* __restrict s,
+                                   uint8_t* __restrict d, int64_t n) {
+    int64_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        const uint8x16_t v0 = vld1q_u8(s + i);
+        const uint8x16_t v1 = vld1q_u8(s + i + 16);
+        const uint8x16_t v2 = vld1q_u8(s + i + 32);
+        const uint8x16_t v3 = vld1q_u8(s + i + 48);
+        vst1q_u8(d + i,      vmvnq_u8(v0));
+        vst1q_u8(d + i + 16, vmvnq_u8(v1));
+        vst1q_u8(d + i + 32, vmvnq_u8(v2));
+        vst1q_u8(d + i + 48, vmvnq_u8(v3));
+    }
+    for (; i + 16 <= n; i += 16) vst1q_u8(d + i, vmvnq_u8(vld1q_u8(s + i)));
+    for (; i < n; ++i) d[i] = static_cast<uint8_t>(~s[i]);
+}
+
+static void bool_not_bytes_neon(const uint8_t* __restrict s,
+                                uint8_t* __restrict d, int64_t n) {
+    const uint8x16_t one = vdupq_n_u8(1);
+    int64_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        const uint8x16_t v0 = vld1q_u8(s + i);
+        const uint8x16_t v1 = vld1q_u8(s + i + 16);
+        const uint8x16_t v2 = vld1q_u8(s + i + 32);
+        const uint8x16_t v3 = vld1q_u8(s + i + 48);
+        vst1q_u8(d + i,      vandq_u8(vceqzq_u8(v0), one));
+        vst1q_u8(d + i + 16, vandq_u8(vceqzq_u8(v1), one));
+        vst1q_u8(d + i + 32, vandq_u8(vceqzq_u8(v2), one));
+        vst1q_u8(d + i + 48, vandq_u8(vceqzq_u8(v3), one));
+    }
+    for (; i + 16 <= n; i += 16) vst1q_u8(d + i, vandq_u8(vceqzq_u8(vld1q_u8(s + i)), one));
+    for (; i < n; ++i) d[i] = static_cast<uint8_t>(s[i] == 0);
+}
+#endif
+
 Tensor bitwise_not_cpu(const Tensor& self) {
     bitwise_check_cpu(self, "bitwise_not");
     Tensor sc = self.contiguous();
     Tensor out = Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()),
                                self.dtype(), self.device());
-    int64_t n = out.numel();
+    const int64_t n = out.numel();
+    if (n == 0) return out;
     if (self.dtype() == DType::Bool) {
-        const bool* sp = sc.data_ptr<bool>();
-        bool* dp = out.data_ptr<bool>();
+        const uint8_t* sp = reinterpret_cast<const uint8_t*>(sc.data_ptr<bool>());
+        uint8_t* dp = reinterpret_cast<uint8_t*>(out.data_ptr<bool>());
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        static const bool has_avx2 = __builtin_cpu_supports("avx2");
+        if (has_avx2) {
+            if (n <= 32768) {
+                bool_not_bytes_avx2(sp, dp, n);
+            } else {
+                parallel_for(0, n, 16384, [&](int64_t b, int64_t e) {
+                    bool_not_bytes_avx2(sp + b, dp + b, e - b);
+                });
+            }
+            return out;
+        }
+#elif defined(__aarch64__)
+        if (n <= 32768) {
+            bool_not_bytes_neon(sp, dp, n);
+        } else {
+            parallel_for(0, n, 16384, [&](int64_t b, int64_t e) {
+                bool_not_bytes_neon(sp + b, dp + b, e - b);
+            });
+        }
+        return out;
+#endif
+        const bool* sb = sc.data_ptr<bool>();
+        bool* db = out.data_ptr<bool>();
         parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
-            for (int64_t i = begin; i < end; ++i) dp[i] = !sp[i];
+            for (int64_t i = begin; i < end; ++i) db[i] = !sb[i];
         });
         return out;
     }
+
+    const int64_t nbytes = n * static_cast<int64_t>(self.itemsize());
+    const uint8_t* sp = static_cast<const uint8_t*>(sc.data_ptr());
+    uint8_t* dp = static_cast<uint8_t*>(out.data_ptr());
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool has_avx512 =
+        __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw");
+    static const bool has_avx2 = __builtin_cpu_supports("avx2");
+    if (has_avx512) {
+        if (nbytes <= 65536) {
+            bitwise_not_bytes_avx512(sp, dp, nbytes);
+        } else {
+            parallel_for(0, nbytes, 32768, [&](int64_t b, int64_t e) {
+                bitwise_not_bytes_avx512(sp + b, dp + b, e - b);
+            });
+        }
+        return out;
+    }
+    if (has_avx2) {
+        if (nbytes <= 65536) {
+            bitwise_not_bytes_avx2(sp, dp, nbytes);
+        } else {
+            parallel_for(0, nbytes, 32768, [&](int64_t b, int64_t e) {
+                bitwise_not_bytes_avx2(sp + b, dp + b, e - b);
+            });
+        }
+        return out;
+    }
+#elif defined(__aarch64__)
+    if (nbytes <= 65536) {
+        bitwise_not_bytes_neon(sp, dp, nbytes);
+    } else {
+        parallel_for(0, nbytes, 32768, [&](int64_t b, int64_t e) {
+            bitwise_not_bytes_neon(sp + b, dp + b, e - b);
+        });
+    }
+    return out;
+#endif
     bitwise_not_stub(DeviceType::CPU, sc.data_ptr(), out.data_ptr(), n,
                      static_cast<int>(self.dtype()));
     return out;

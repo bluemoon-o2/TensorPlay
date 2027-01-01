@@ -48,6 +48,8 @@ extern "C" {
 #endif
 __m256 Sleef_fmodf8(__m256, __m256);
 __m256d Sleef_fmodd4(__m256d, __m256d);
+__m512 Sleef_fmodf16(__m512, __m512);
+__m512d Sleef_fmodd8(__m512d, __m512d);
 __m256 Sleef_nextafterf8(__m256, __m256);
 __m256d Sleef_nextafterd4(__m256d, __m256d);
 #ifdef __cplusplus
@@ -225,6 +227,15 @@ inline float scalar_f32_of<BOp::Xlogy>(float x, float y) {
 inline bool avx2_available() {
 #if defined(TP_VECBINARY_X86)
     static const bool ok = __builtin_cpu_supports("avx2") != 0;
+    return ok;
+#else
+    return false;
+#endif
+}
+
+inline bool avx512_available() {
+#if defined(TP_VECBINARY_SLEEF)
+    static const bool ok = ::tp_cpu_supports_avx512();
     return ok;
 #else
     return false;
@@ -1176,6 +1187,379 @@ static void f64_chunk_avx2(const double* a, const double* b, double* d,
             r = log_add_exp_f64(x, y);
         }
         _mm256_storeu_pd(d + i, r);
+    }
+    for (; i < end; ++i) {
+        d[i] = scalar_f64(op, a[i], b[i]);
+    }
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 pow_lane_f32_512(__m512 x, __m512 y) {
+    if (_mm512_cmp_ps_mask(y, _mm512_set1_ps(2.0f), _CMP_EQ_OQ) == 0xffff) {
+        return _mm512_mul_ps(x, x);
+    }
+    if (_mm512_cmp_ps_mask(y, _mm512_set1_ps(3.0f), _CMP_EQ_OQ) == 0xffff) {
+        return _mm512_mul_ps(_mm512_mul_ps(x, x), x);
+    }
+    if (_mm512_cmp_ps_mask(y, _mm512_set1_ps(0.5f), _CMP_EQ_OQ) == 0xffff) {
+        return _mm512_sqrt_ps(x);
+    }
+    if (_mm512_cmp_ps_mask(y, _mm512_set1_ps(-1.0f), _CMP_EQ_OQ) == 0xffff) {
+        return _mm512_div_ps(_mm512_set1_ps(1.0f), x);
+    }
+    return tensorplay::tpsleef::pow(x, y);
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512d pow_lane_f64_512(__m512d x, __m512d y) {
+    if (_mm512_cmp_pd_mask(y, _mm512_set1_pd(2.0), _CMP_EQ_OQ) == 0xff) {
+        return _mm512_mul_pd(x, x);
+    }
+    if (_mm512_cmp_pd_mask(y, _mm512_set1_pd(3.0), _CMP_EQ_OQ) == 0xff) {
+        return _mm512_mul_pd(_mm512_mul_pd(x, x), x);
+    }
+    if (_mm512_cmp_pd_mask(y, _mm512_set1_pd(0.5), _CMP_EQ_OQ) == 0xff) {
+        return _mm512_sqrt_pd(x);
+    }
+    if (_mm512_cmp_pd_mask(y, _mm512_set1_pd(-1.0), _CMP_EQ_OQ) == 0xff) {
+        return _mm512_div_pd(_mm512_set1_pd(1.0), x);
+    }
+    return tensorplay::tpsleef::pow(x, y);
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 log_add_exp_f32_512(__m512 x, __m512 y) {
+    const __m512 signbit = _mm512_set1_ps(-0.0f);
+    const __m512 inf = _mm512_set1_ps(std::numeric_limits<float>::infinity());
+    const __m512 m = _mm512_max_ps(x, y);
+    const __m512 diff = _mm512_andnot_ps(signbit, _mm512_sub_ps(x, y));
+    const __m512 folded = tensorplay::tpsleef::log1p(
+        tensorplay::tpsleef::exp(_mm512_xor_ps(diff, signbit)));
+    const __m512 sum = _mm512_add_ps(m, folded);
+    const __mmask16 same_inf =
+        _mm512_cmp_ps_mask(x, y, _CMP_EQ_OQ) &
+        _mm512_cmp_ps_mask(_mm512_andnot_ps(signbit, x), inf, _CMP_EQ_OQ);
+    return _mm512_mask_blend_ps(same_inf, sum, x);
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512d log_add_exp_f64_512(__m512d x, __m512d y) {
+    const __m512d signbit = _mm512_set1_pd(-0.0);
+    const __m512d inf = _mm512_set1_pd(std::numeric_limits<double>::infinity());
+    const __m512d m = _mm512_max_pd(x, y);
+    const __m512d diff = _mm512_andnot_pd(signbit, _mm512_sub_pd(x, y));
+    const __m512d folded = tensorplay::tpsleef::log1p(
+        tensorplay::tpsleef::exp(_mm512_xor_pd(diff, signbit)));
+    const __m512d sum = _mm512_add_pd(m, folded);
+    const __mmask8 same_inf =
+        _mm512_cmp_pd_mask(x, y, _CMP_EQ_OQ) &
+        _mm512_cmp_pd_mask(_mm512_andnot_pd(signbit, x), inf, _CMP_EQ_OQ);
+    return _mm512_mask_blend_pd(same_inf, sum, x);
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 log_add_exp2_f32_512(__m512 x, __m512 y) {
+    const __m512 signbit = _mm512_set1_ps(-0.0f);
+    const __m512 inf = _mm512_set1_ps(std::numeric_limits<float>::infinity());
+    const __m512 m = _mm512_max_ps(x, y);
+    const __m512 diff = _mm512_andnot_ps(signbit, _mm512_sub_ps(x, y));
+    const __m512 folded = _mm512_mul_ps(
+        tensorplay::tpsleef::log1p(
+            tensorplay::tpsleef::exp2(_mm512_xor_ps(diff, signbit))),
+        _mm512_set1_ps(1.4426950408889634073599246810018921f));
+    const __m512 sum = _mm512_add_ps(m, folded);
+    const __mmask16 same_inf =
+        _mm512_cmp_ps_mask(x, y, _CMP_EQ_OQ) &
+        _mm512_cmp_ps_mask(_mm512_andnot_ps(signbit, x), inf, _CMP_EQ_OQ);
+    return _mm512_mask_blend_ps(same_inf, sum, x);
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512d log_add_exp2_f64_512(__m512d x, __m512d y) {
+    const __m512d signbit = _mm512_set1_pd(-0.0);
+    const __m512d inf = _mm512_set1_pd(std::numeric_limits<double>::infinity());
+    const __m512d m = _mm512_max_pd(x, y);
+    const __m512d diff = _mm512_andnot_pd(signbit, _mm512_sub_pd(x, y));
+    const __m512d folded = _mm512_mul_pd(
+        tensorplay::tpsleef::log1p(
+            tensorplay::tpsleef::exp2(_mm512_xor_pd(diff, signbit))),
+        _mm512_set1_pd(1.4426950408889634073599246810018921));
+    const __m512d sum = _mm512_add_pd(m, folded);
+    const __mmask8 same_inf =
+        _mm512_cmp_pd_mask(x, y, _CMP_EQ_OQ) &
+        _mm512_cmp_pd_mask(_mm512_andnot_pd(signbit, x), inf, _CMP_EQ_OQ);
+    return _mm512_mask_blend_pd(same_inf, sum, x);
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 copysign_f32_512(__m512 x, __m512 y) {
+    const __m512i signbit = _mm512_set1_epi32(static_cast<int>(0x80000000u));
+    // vpternlogd 0xD8: (a & ~c) | (b & c) with a=x, b=y, c=signbit
+    return _mm512_castsi512_ps(_mm512_ternarylogic_epi32(
+        _mm512_castps_si512(x), _mm512_castps_si512(y), signbit, 0xD8));
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512d copysign_f64_512(__m512d x, __m512d y) {
+    const __m512i signbit = _mm512_set1_epi64(static_cast<long long>(0x8000000000000000ull));
+    return _mm512_castsi512_pd(_mm512_ternarylogic_epi64(
+        _mm512_castpd_si512(x), _mm512_castpd_si512(y), signbit, 0xD8));
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 maximum_f32_512(__m512 x, __m512 y) {
+    const __mmask16 unord = _mm512_cmp_ps_mask(x, y, _CMP_UNORD_Q);
+    return _mm512_mask_blend_ps(unord, _mm512_max_ps(x, y),
+                                _mm512_set1_ps(std::numeric_limits<float>::quiet_NaN()));
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 minimum_f32_512(__m512 x, __m512 y) {
+    const __mmask16 unord = _mm512_cmp_ps_mask(x, y, _CMP_UNORD_Q);
+    return _mm512_mask_blend_ps(unord, _mm512_min_ps(x, y),
+                                _mm512_set1_ps(std::numeric_limits<float>::quiet_NaN()));
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512d maximum_f64_512(__m512d x, __m512d y) {
+    const __mmask8 unord = _mm512_cmp_pd_mask(x, y, _CMP_UNORD_Q);
+    return _mm512_mask_blend_pd(unord, _mm512_max_pd(x, y),
+                                _mm512_set1_pd(std::numeric_limits<double>::quiet_NaN()));
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512d minimum_f64_512(__m512d x, __m512d y) {
+    const __mmask8 unord = _mm512_cmp_pd_mask(x, y, _CMP_UNORD_Q);
+    return _mm512_mask_blend_pd(unord, _mm512_min_pd(x, y),
+                                _mm512_set1_pd(std::numeric_limits<double>::quiet_NaN()));
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 fmod_pair_f32_512(__m512 x, __m512 y) {
+    __m512 r = Sleef_fmodf16(x, y);
+    const __mmask16 r_nan = _mm512_cmp_ps_mask(r, r, _CMP_UNORD_Q);
+    if (r_nan == 0) return r;
+    const __mmask16 finite = _mm512_cmp_ps_mask(x, x, _CMP_ORD_Q) &
+                             _mm512_cmp_ps_mask(y, y, _CMP_ORD_Q);
+    const __mmask16 nonzero = _mm512_cmp_ps_mask(y, _mm512_setzero_ps(), _CMP_NEQ_OQ);
+    const __mmask16 broken = r_nan & finite & nonzero;
+    if (broken != 0) {
+        alignas(64) float xs[16], ys[16], rs[16];
+        _mm512_store_ps(xs, x);
+        _mm512_store_ps(ys, y);
+        _mm512_store_ps(rs, r);
+        for (int lane = 0; lane < 16; ++lane) {
+            if (broken & (1u << lane)) {
+                rs[lane] = std::fmod(xs[lane], ys[lane]);
+            }
+        }
+        r = _mm512_load_ps(rs);
+    }
+    return r;
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512d fmod_pair_f64_512(__m512d x, __m512d y) {
+    __m512d r = Sleef_fmodd8(x, y);
+    const __mmask8 r_nan = _mm512_cmp_pd_mask(r, r, _CMP_UNORD_Q);
+    if (r_nan == 0) return r;
+    const __mmask8 finite = _mm512_cmp_pd_mask(x, x, _CMP_ORD_Q) &
+                            _mm512_cmp_pd_mask(y, y, _CMP_ORD_Q);
+    const __mmask8 nonzero = _mm512_cmp_pd_mask(y, _mm512_setzero_pd(), _CMP_NEQ_OQ);
+    const __mmask8 broken = r_nan & finite & nonzero;
+    if (broken != 0) {
+        alignas(64) double xs[8], ys[8], rs[8];
+        _mm512_store_pd(xs, x);
+        _mm512_store_pd(ys, y);
+        _mm512_store_pd(rs, r);
+        for (int lane = 0; lane < 8; ++lane) {
+            if (broken & (1u << lane)) {
+                rs[lane] = std::fmod(xs[lane], ys[lane]);
+            }
+        }
+        r = _mm512_load_pd(rs);
+    }
+    return r;
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 remainder_f32_512(__m512 x, __m512 y) {
+    const __m512 mod = fmod_pair_f32_512(x, y);
+    const __m512 zero = _mm512_setzero_ps();
+    const __mmask16 mixed = _mm512_cmp_ps_mask(y, zero, _CMP_LT_OQ) ^
+                            _mm512_cmp_ps_mask(mod, zero, _CMP_LT_OQ);
+    const __mmask16 adjust = _mm512_cmp_ps_mask(mod, zero, _CMP_NEQ_UQ) & mixed;
+    return _mm512_mask_add_ps(mod, adjust, mod, y);
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512d remainder_f64_512(__m512d x, __m512d y) {
+    const __m512d mod = fmod_pair_f64_512(x, y);
+    const __m512d zero = _mm512_setzero_pd();
+    const __mmask8 mixed = _mm512_cmp_pd_mask(y, zero, _CMP_LT_OQ) ^
+                           _mm512_cmp_pd_mask(mod, zero, _CMP_LT_OQ);
+    const __mmask8 adjust = _mm512_cmp_pd_mask(mod, zero, _CMP_NEQ_UQ) & mixed;
+    return _mm512_mask_add_pd(mod, adjust, mod, y);
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 floor_div_f32_512(__m512 x, __m512 y) {
+    const __m512 zero = _mm512_setzero_ps();
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 absmask = _mm512_set1_ps(-0.0f);
+    const __m512 inf = _mm512_set1_ps(std::numeric_limits<float>::infinity());
+    const __m512 basic = _mm512_div_ps(x, y);
+    const __m512 mod = Sleef_fmodf16(x, y);
+    const __mmask16 over =
+        _mm512_cmp_ps_mask(_mm512_andnot_ps(absmask, basic), inf, _CMP_EQ_OQ) &
+        _mm512_cmp_ps_mask(_mm512_andnot_ps(absmask, x), inf, _CMP_NEQ_OQ);
+    const __m512 whole = _mm512_mask_blend_ps(over, _mm512_sub_ps(x, mod), x);
+    __m512 div = _mm512_div_ps(whole, y);
+    const __mmask16 mixed = _mm512_cmp_ps_mask(y, zero, _CMP_LT_OQ) ^
+                            _mm512_cmp_ps_mask(mod, zero, _CMP_LT_OQ);
+    const __mmask16 down = _mm512_cmp_ps_mask(mod, zero, _CMP_NEQ_UQ) & mixed;
+    div = _mm512_mask_sub_ps(div, down, div, one);
+    __m512 fd = _mm512_floor_ps(div);
+    const __mmask16 above = _mm512_cmp_ps_mask(_mm512_sub_ps(div, fd),
+                                               _mm512_set1_ps(0.5f), _CMP_GT_OQ);
+    fd = _mm512_mask_add_ps(fd, above, fd, one);
+    const __m512 signed_zero = _mm512_and_ps(basic, absmask);
+    fd = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(div, zero, _CMP_EQ_OQ), fd, signed_zero);
+    return _mm512_mask_blend_ps(_mm512_cmp_ps_mask(y, zero, _CMP_EQ_OQ), fd, basic);
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512d floor_div_f64_512(__m512d x, __m512d y) {
+    const __m512d zero = _mm512_setzero_pd();
+    const __m512d one = _mm512_set1_pd(1.0);
+    const __m512d absmask = _mm512_set1_pd(-0.0);
+    const __m512d inf = _mm512_set1_pd(std::numeric_limits<double>::infinity());
+    const __m512d basic = _mm512_div_pd(x, y);
+    const __m512d mod = Sleef_fmodd8(x, y);
+    const __mmask8 over =
+        _mm512_cmp_pd_mask(_mm512_andnot_pd(absmask, basic), inf, _CMP_EQ_OQ) &
+        _mm512_cmp_pd_mask(_mm512_andnot_pd(absmask, x), inf, _CMP_NEQ_OQ);
+    const __m512d whole = _mm512_mask_blend_pd(over, _mm512_sub_pd(x, mod), x);
+    __m512d div = _mm512_div_pd(whole, y);
+    const __mmask8 mixed = _mm512_cmp_pd_mask(y, zero, _CMP_LT_OQ) ^
+                           _mm512_cmp_pd_mask(mod, zero, _CMP_LT_OQ);
+    const __mmask8 down = _mm512_cmp_pd_mask(mod, zero, _CMP_NEQ_UQ) & mixed;
+    div = _mm512_mask_sub_pd(div, down, div, one);
+    __m512d fd = _mm512_floor_pd(div);
+    const __mmask8 above = _mm512_cmp_pd_mask(_mm512_sub_pd(div, fd),
+                                              _mm512_set1_pd(0.5), _CMP_GT_OQ);
+    fd = _mm512_mask_add_pd(fd, above, fd, one);
+    const __m512d signed_zero = _mm512_and_pd(basic, absmask);
+    fd = _mm512_mask_blend_pd(_mm512_cmp_pd_mask(div, zero, _CMP_EQ_OQ), fd, signed_zero);
+    return _mm512_mask_blend_pd(_mm512_cmp_pd_mask(y, zero, _CMP_EQ_OQ), fd, basic);
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 trunc_div_f32_512(__m512 x, __m512 y) {
+    return _mm512_roundscale_ps(_mm512_div_ps(x, y),
+                                _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512d trunc_div_f64_512(__m512d x, __m512d y) {
+    return _mm512_roundscale_pd(_mm512_div_pd(x, y),
+                                _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 xlogy_f32_512(__m512 x, __m512 y) {
+    const __m512 zero = _mm512_setzero_ps();
+    const __m512 prod = _mm512_mul_ps(x, tensorplay::tpsleef::log(y));
+    const __m512 r = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(x, zero, _CMP_EQ_OQ), prod, zero);
+    return _mm512_mask_blend_ps(_mm512_cmp_ps_mask(y, y, _CMP_UNORD_Q), r, y);
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512d xlogy_f64_512(__m512d x, __m512d y) {
+    const __m512d zero = _mm512_setzero_pd();
+    const __m512d prod = _mm512_mul_pd(x, tensorplay::tpsleef::log(y));
+    const __m512d r = _mm512_mask_blend_pd(_mm512_cmp_pd_mask(x, zero, _CMP_EQ_OQ), prod, zero);
+    return _mm512_mask_blend_pd(_mm512_cmp_pd_mask(y, y, _CMP_UNORD_Q), r, y);
+}
+
+template <BOp op>
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512 eval_binary_f32_512(__m512 x, __m512 y) {
+    if constexpr (op == BOp::Hypot) return tensorplay::tpsleef::hypot(x, y);
+    else if constexpr (op == BOp::Atan2) return tensorplay::tpsleef::atan2(x, y);
+    else if constexpr (op == BOp::Remainder) return remainder_f32_512(x, y);
+    else if constexpr (op == BOp::Fmod) return fmod_pair_f32_512(x, y);
+    else if constexpr (op == BOp::LogAddExp2) return log_add_exp2_f32_512(x, y);
+    else if constexpr (op == BOp::CopySign) return copysign_f32_512(x, y);
+    else if constexpr (op == BOp::Maximum) return maximum_f32_512(x, y);
+    else if constexpr (op == BOp::Minimum) return minimum_f32_512(x, y);
+    else if constexpr (op == BOp::Pow) return pow_lane_f32_512(x, y);
+    else if constexpr (op == BOp::FloorDiv) return floor_div_f32_512(x, y);
+    else if constexpr (op == BOp::TruncDiv) return trunc_div_f32_512(x, y);
+    else if constexpr (op == BOp::Xlogy) return xlogy_f32_512(x, y);
+    else return log_add_exp_f32_512(x, y);
+}
+
+template <BOp op>
+__attribute__((target("avx512f,avx512dq"), always_inline))
+inline __m512d eval_binary_f64_512(__m512d x, __m512d y) {
+    if constexpr (op == BOp::Hypot) return tensorplay::tpsleef::hypot(x, y);
+    else if constexpr (op == BOp::Atan2) return tensorplay::tpsleef::atan2(x, y);
+    else if constexpr (op == BOp::Remainder) return remainder_f64_512(x, y);
+    else if constexpr (op == BOp::Fmod) return fmod_pair_f64_512(x, y);
+    else if constexpr (op == BOp::LogAddExp2) return log_add_exp2_f64_512(x, y);
+    else if constexpr (op == BOp::CopySign) return copysign_f64_512(x, y);
+    else if constexpr (op == BOp::Maximum) return maximum_f64_512(x, y);
+    else if constexpr (op == BOp::Minimum) return minimum_f64_512(x, y);
+    else if constexpr (op == BOp::Pow) return pow_lane_f64_512(x, y);
+    else if constexpr (op == BOp::FloorDiv) return floor_div_f64_512(x, y);
+    else if constexpr (op == BOp::TruncDiv) return trunc_div_f64_512(x, y);
+    else if constexpr (op == BOp::Xlogy) return xlogy_f64_512(x, y);
+    else return log_add_exp_f64_512(x, y);
+}
+
+template <BOp op>
+__attribute__((target("avx512f,avx512dq"), noinline))
+static void f32_chunk_avx512(const float* __restrict a, const float* __restrict b,
+                             float* __restrict d, int64_t begin, int64_t end) {
+    int64_t i = begin;
+    for (; i + 32 <= end; i += 32) {
+        const __m512 x0 = _mm512_loadu_ps(a + i);
+        const __m512 y0 = _mm512_loadu_ps(b + i);
+        const __m512 x1 = _mm512_loadu_ps(a + i + 16);
+        const __m512 y1 = _mm512_loadu_ps(b + i + 16);
+        const __m512 r0 = eval_binary_f32_512<op>(x0, y0);
+        const __m512 r1 = eval_binary_f32_512<op>(x1, y1);
+        _mm512_storeu_ps(d + i, r0);
+        _mm512_storeu_ps(d + i + 16, r1);
+    }
+    for (; i + 16 <= end; i += 16) {
+        _mm512_storeu_ps(d + i, eval_binary_f32_512<op>(
+            _mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i)));
+    }
+    for (; i < end; ++i) {
+        d[i] = scalar_f32_of<op>(a[i], b[i]);
+    }
+}
+
+template <BOp op>
+__attribute__((target("avx512f,avx512dq"), noinline))
+static void f64_chunk_avx512(const double* __restrict a, const double* __restrict b,
+                             double* __restrict d, int64_t begin, int64_t end) {
+    int64_t i = begin;
+    for (; i + 16 <= end; i += 16) {
+        const __m512d x0 = _mm512_loadu_pd(a + i);
+        const __m512d y0 = _mm512_loadu_pd(b + i);
+        const __m512d x1 = _mm512_loadu_pd(a + i + 8);
+        const __m512d y1 = _mm512_loadu_pd(b + i + 8);
+        const __m512d r0 = eval_binary_f64_512<op>(x0, y0);
+        const __m512d r1 = eval_binary_f64_512<op>(x1, y1);
+        _mm512_storeu_pd(d + i, r0);
+        _mm512_storeu_pd(d + i + 8, r1);
+    }
+    for (; i + 8 <= end; i += 8) {
+        _mm512_storeu_pd(d + i, eval_binary_f64_512<op>(
+            _mm512_loadu_pd(a + i), _mm512_loadu_pd(b + i)));
     }
     for (; i < end; ++i) {
         d[i] = scalar_f64(op, a[i], b[i]);
