@@ -1,4 +1,7 @@
 #include "backend/cpu/PointwiseKernelsCommon.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace tensorplay {
 namespace cpu {
@@ -1628,6 +1631,158 @@ bool lerp_tensor_fast(const Tensor& self, const Tensor& end,
 }
 
 } // namespace
+#elif defined(__aarch64__)
+namespace {
+
+static inline void lerp_f32_neon(const float* self, const float* end,
+                                 float* result, int64_t n, float w) {
+    int64_t i = 0;
+    if (std::abs(w) < 0.5f) {
+        const float32x4_t vw = vdupq_n_f32(w);
+        for (; i + 16 <= n; i += 16) {
+            const float32x4_t s0 = vld1q_f32(self + i),      e0 = vld1q_f32(end + i);
+            const float32x4_t s1 = vld1q_f32(self + i + 4),  e1 = vld1q_f32(end + i + 4);
+            const float32x4_t s2 = vld1q_f32(self + i + 8),  e2 = vld1q_f32(end + i + 8);
+            const float32x4_t s3 = vld1q_f32(self + i + 12), e3 = vld1q_f32(end + i + 12);
+            vst1q_f32(result + i,      vfmaq_f32(s0, vw, vsubq_f32(e0, s0)));
+            vst1q_f32(result + i + 4,  vfmaq_f32(s1, vw, vsubq_f32(e1, s1)));
+            vst1q_f32(result + i + 8,  vfmaq_f32(s2, vw, vsubq_f32(e2, s2)));
+            vst1q_f32(result + i + 12, vfmaq_f32(s3, vw, vsubq_f32(e3, s3)));
+        }
+        for (; i + 4 <= n; i += 4) {
+            const float32x4_t s = vld1q_f32(self + i), e = vld1q_f32(end + i);
+            vst1q_f32(result + i, vfmaq_f32(s, vw, vsubq_f32(e, s)));
+        }
+    } else {
+        const float32x4_t vw1 = vdupq_n_f32(w - 1.0f);
+        for (; i + 16 <= n; i += 16) {
+            const float32x4_t s0 = vld1q_f32(self + i),      e0 = vld1q_f32(end + i);
+            const float32x4_t s1 = vld1q_f32(self + i + 4),  e1 = vld1q_f32(end + i + 4);
+            const float32x4_t s2 = vld1q_f32(self + i + 8),  e2 = vld1q_f32(end + i + 8);
+            const float32x4_t s3 = vld1q_f32(self + i + 12), e3 = vld1q_f32(end + i + 12);
+            vst1q_f32(result + i,      vfmaq_f32(e0, vw1, vsubq_f32(e0, s0)));
+            vst1q_f32(result + i + 4,  vfmaq_f32(e1, vw1, vsubq_f32(e1, s1)));
+            vst1q_f32(result + i + 8,  vfmaq_f32(e2, vw1, vsubq_f32(e2, s2)));
+            vst1q_f32(result + i + 12, vfmaq_f32(e3, vw1, vsubq_f32(e3, s3)));
+        }
+        for (; i + 4 <= n; i += 4) {
+            const float32x4_t s = vld1q_f32(self + i), e = vld1q_f32(end + i);
+            vst1q_f32(result + i, vfmaq_f32(e, vw1, vsubq_f32(e, s)));
+        }
+    }
+    for (; i < n; ++i) result[i] = lerp_scalar_value(self[i], end[i], w);
+}
+
+static inline void lerp_f64_neon(const double* self, const double* end,
+                                 double* result, int64_t n, double w) {
+    int64_t i = 0;
+    if (std::abs(w) < 0.5) {
+        const float64x2_t vw = vdupq_n_f64(w);
+        for (; i + 4 <= n; i += 4) {
+            const float64x2_t s0 = vld1q_f64(self + i),     e0 = vld1q_f64(end + i);
+            const float64x2_t s1 = vld1q_f64(self + i + 2), e1 = vld1q_f64(end + i + 2);
+            vst1q_f64(result + i,     vfmaq_f64(s0, vw, vsubq_f64(e0, s0)));
+            vst1q_f64(result + i + 2, vfmaq_f64(s1, vw, vsubq_f64(e1, s1)));
+        }
+        for (; i + 2 <= n; i += 2) {
+            const float64x2_t s = vld1q_f64(self + i), e = vld1q_f64(end + i);
+            vst1q_f64(result + i, vfmaq_f64(s, vw, vsubq_f64(e, s)));
+        }
+    } else {
+        const float64x2_t vw1 = vdupq_n_f64(w - 1.0);
+        for (; i + 4 <= n; i += 4) {
+            const float64x2_t s0 = vld1q_f64(self + i),     e0 = vld1q_f64(end + i);
+            const float64x2_t s1 = vld1q_f64(self + i + 2), e1 = vld1q_f64(end + i + 2);
+            vst1q_f64(result + i,     vfmaq_f64(e0, vw1, vsubq_f64(e0, s0)));
+            vst1q_f64(result + i + 2, vfmaq_f64(e1, vw1, vsubq_f64(e1, s1)));
+        }
+        for (; i + 2 <= n; i += 2) {
+            const float64x2_t s = vld1q_f64(self + i), e = vld1q_f64(end + i);
+            vst1q_f64(result + i, vfmaq_f64(e, vw1, vsubq_f64(e, s)));
+        }
+    }
+    for (; i < n; ++i) result[i] = lerp_scalar_value(self[i], end[i], w);
+}
+
+static inline void lerp_tensor_f32_neon(const float* self, const float* end,
+                                        const float* weight, float* result, int64_t n) {
+    const float32x4_t half = vdupq_n_f32(0.5f);
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        for (int64_t k = 0; k < 16; k += 4) {
+            const float32x4_t s = vld1q_f32(self + i + k);
+            const float32x4_t e = vld1q_f32(end + i + k);
+            const float32x4_t w = vld1q_f32(weight + i + k);
+            const uint32x4_t small = vcltq_f32(vabsq_f32(w), half);
+            const float32x4_t coeff = vbslq_f32(small, w, vsubq_f32(w, one));
+            const float32x4_t base = vbslq_f32(small, s, e);
+            vst1q_f32(result + i + k, vfmaq_f32(base, coeff, vsubq_f32(e, s)));
+        }
+    }
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t s = vld1q_f32(self + i);
+        const float32x4_t e = vld1q_f32(end + i);
+        const float32x4_t w = vld1q_f32(weight + i);
+        const uint32x4_t small = vcltq_f32(vabsq_f32(w), half);
+        const float32x4_t coeff = vbslq_f32(small, w, vsubq_f32(w, one));
+        const float32x4_t base = vbslq_f32(small, s, e);
+        vst1q_f32(result + i, vfmaq_f32(base, coeff, vsubq_f32(e, s)));
+    }
+    for (; i < n; ++i) result[i] = lerp_scalar_value(self[i], end[i], weight[i]);
+}
+
+static inline void lerp_tensor_f64_neon(const double* self, const double* end,
+                                        const double* weight, double* result, int64_t n) {
+    const float64x2_t half = vdupq_n_f64(0.5);
+    const float64x2_t one = vdupq_n_f64(1.0);
+    int64_t i = 0;
+    for (; i + 2 <= n; i += 2) {
+        const float64x2_t s = vld1q_f64(self + i);
+        const float64x2_t e = vld1q_f64(end + i);
+        const float64x2_t w = vld1q_f64(weight + i);
+        const uint64x2_t small = vcltq_f64(vabsq_f64(w), half);
+        const float64x2_t coeff = vbslq_f64(small, w, vsubq_f64(w, one));
+        const float64x2_t base = vbslq_f64(small, s, e);
+        vst1q_f64(result + i, vfmaq_f64(base, coeff, vsubq_f64(e, s)));
+    }
+    for (; i < n; ++i) result[i] = lerp_scalar_value(self[i], end[i], weight[i]);
+}
+
+bool lerp_tensor_fast(const Tensor& self, const Tensor& end,
+                      const Tensor& weight, Tensor& result) {
+    if (!self.is_contiguous() || !end.is_contiguous() || !weight.is_contiguous()) return false;
+    if (!lerp_same_shape(self, end) || !lerp_same_shape(self, weight)) return false;
+    const DType dt = self.dtype();
+    if (end.dtype() != dt || weight.dtype() != dt ||
+        (dt != DType::Float32 && dt != DType::Float64)) {
+        return false;
+    }
+    if (!result.defined()) {
+        result = Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()), dt, self.device());
+    }
+    const int64_t n = self.numel();
+    if (dt == DType::Float32) {
+        const float* s = self.data_ptr<float>();
+        const float* e = end.data_ptr<float>();
+        const float* w = weight.data_ptr<float>();
+        float* r = result.data_ptr<float>();
+        parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t fin) {
+            lerp_tensor_f32_neon(s + b, e + b, w + b, r + b, fin - b);
+        });
+    } else {
+        const double* s = self.data_ptr<double>();
+        const double* e = end.data_ptr<double>();
+        const double* w = weight.data_ptr<double>();
+        double* r = result.data_ptr<double>();
+        parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t fin) {
+            lerp_tensor_f64_neon(s + b, e + b, w + b, r + b, fin - b);
+        });
+    }
+    return true;
+}
+
+} // namespace
 #endif
 
 template <typename T, typename W>
@@ -1682,6 +1837,22 @@ void lerp_scalar_contiguous(const T* self, const T* end, T* result,
             return;
         }
 #endif
+    }
+#elif defined(__aarch64__)
+    if constexpr (std::is_same_v<T, float>) {
+        const float w = static_cast<float>(weight);
+        parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t finish) {
+            lerp_f32_neon(self + begin, end + begin, result + begin,
+                          finish - begin, w);
+        });
+        return;
+    } else if constexpr (std::is_same_v<T, double>) {
+        const double w = static_cast<double>(weight);
+        parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t finish) {
+            lerp_f64_neon(self + begin, end + begin, result + begin,
+                          finish - begin, w);
+        });
+        return;
     }
 #endif
     parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t finish) {
@@ -1742,7 +1913,7 @@ Tensor lerp_tensor_kernel(const Tensor& self, const Tensor& end, const Tensor& w
     // architectures keep the general composition.
     if (self.dtype() == common_dtype && end.dtype() == common_dtype &&
         weight.dtype() == common_dtype) {
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
         Tensor result;
         if (lerp_tensor_fast(self, end, weight, result)) {
             return result;
@@ -1856,7 +2027,7 @@ Tensor& lerp_scalar_out_kernel(const Tensor& self, const Tensor& end,
 
 Tensor& lerp_tensor_out_kernel(const Tensor& self, const Tensor& end,
                                const Tensor& weight, Tensor& out) {
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
     if (destination_takes_flat(out, self.device(), self.dtype(),
                                static_cast<std::vector<int64_t>>(self.shape()),
                                self, end) &&
@@ -1887,7 +2058,7 @@ Tensor& lerp_scalar_inplace_kernel(Tensor& self, const Tensor& end, const Scalar
 }
 
 Tensor& lerp_tensor_inplace_kernel(Tensor& self, const Tensor& end, const Tensor& weight) {
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
     // The input doubles as the destination here, so the walk is the one the
     // fused form already answers: it reads element i of the input before laying
     // the answer on it.  An operand that is a second window of those bytes, or a

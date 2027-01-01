@@ -2404,6 +2404,73 @@ inline void binary_f64_contiguous(int code, const double* a, const double* b,
     });
 }
 
+inline void scalar_f32_contiguous(int code, const float* a, float* y,
+                                  int64_t n, float scalar) {
+    parallel_for(0, n, kArithGrain, [&](int64_t begin, int64_t end) {
+        binary_f32_vec_scalar_b(code, a + begin, scalar, y + begin, end - begin, 1.0f);
+    });
+}
+
+inline void scalar_f64_contiguous(int code, const double* a, double* y,
+                                  int64_t n, double scalar) {
+    parallel_for(0, n, kArithGrain, [&](int64_t begin, int64_t end) {
+        binary_f64_vec_scalar_b(code, a + begin, scalar, y + begin, end - begin, 1.0);
+    });
+}
+
+// Direct fast path for contiguous 3D outer-mid broadcast:
+//   [A, 1, C] op [1, B, C]  or  [1, B, C] op [A, 1, C]
+// and 2D/ND outer broadcast:
+//   [A, C] op [1, C]  or  [1, C] op [A, C]
+// Avoids TensorIterator allocation, dim reordering, and per-row dispatch.
+static bool try_broadcast_lastdim_f32_neon(int code, const Tensor& a, const Tensor& b,
+                                           Tensor& out, float alpha) {
+    if (!a.is_contiguous() || !b.is_contiguous() || !out.is_contiguous() ||
+        a.dtype() != DType::Float32 || b.dtype() != DType::Float32 ||
+        out.dtype() != DType::Float32 || out.numel() == 0) {
+        return false;
+    }
+    const int64_t na = a.dim(), nb = b.dim();
+    if (na == 3 && nb == 3 && a.size(2) == b.size(2) && a.size(2) > 0) {
+        const int64_t C = a.size(2);
+        if (a.size(1) == 1 && b.size(0) == 1) {
+            const int64_t A = a.size(0), B = b.size(1);
+            const float* ap = a.data_ptr<float>();
+            const float* bp = b.data_ptr<float>();
+            float* rp = out.data_ptr<float>();
+            const int64_t grain = std::max<int64_t>(1, kArithGrain / std::max<int64_t>(B * C, 1));
+            parallel_for(0, A, grain, [&](int64_t a0, int64_t a1) {
+                for (int64_t ia = a0; ia < a1; ++ia) {
+                    const float* arow = ap + ia * C;
+                    float* rblk = rp + ia * B * C;
+                    for (int64_t ib = 0; ib < B; ++ib) {
+                        binary_f32_vec(code, arow, bp + ib * C, rblk + ib * C, C, alpha);
+                    }
+                }
+            });
+            return true;
+        }
+        if (a.size(0) == 1 && b.size(1) == 1) {
+            const int64_t A = b.size(0), B = a.size(1);
+            const float* ap = a.data_ptr<float>();
+            const float* bp = b.data_ptr<float>();
+            float* rp = out.data_ptr<float>();
+            const int64_t grain = std::max<int64_t>(1, kArithGrain / std::max<int64_t>(B * C, 1));
+            parallel_for(0, A, grain, [&](int64_t a0, int64_t a1) {
+                for (int64_t ia = a0; ia < a1; ++ia) {
+                    const float* brow = bp + ia * C;
+                    float* rblk = rp + ia * B * C;
+                    for (int64_t ib = 0; ib < B; ++ib) {
+                        binary_f32_vec(code, ap + ib * C, brow, rblk + ib * C, C, alpha);
+                    }
+                }
+            });
+            return true;
+        }
+    }
+    return false;
+}
+
 static void binary_f32_ti_2d(TensorIterator& iter, int code, float alpha) {
     iter.for_each(
         [code, alpha](char** data, const int64_t* strides, int64_t size0, int64_t size1) {
@@ -2756,6 +2823,10 @@ Tensor binary_op_kernel_impl(const Tensor& self, const Tensor& other, Op op, Mkl
 #elif defined(__aarch64__)
         if (vec_code >= 0 &&
             (result_dtype == DType::Float32 || result_dtype == DType::Float64)) {
+            if (result_dtype == DType::Float32 &&
+                try_broadcast_lastdim_f32_neon(vec_code, self_casted, other_casted, result, 1.0f)) {
+                return result;
+            }
             TensorIterator iter = TensorIterator::binary_op(result, self_casted, other_casted);
             if (result_dtype == DType::Float32) {
                 binary_f32_ti_2d(iter, vec_code, 1.0f);
@@ -3494,6 +3565,9 @@ Tensor add_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) 
             binary_f32_contiguous(BIN_ADD, s_ptr, o_ptr, r_ptr, n, alpha_val);
             optimized = true;
         }
+#elif defined(__aarch64__)
+        binary_f32_contiguous(BIN_ADD, s_ptr, o_ptr, r_ptr, n, alpha_val);
+        optimized = true;
 #endif
         #ifdef USE_MKL
         if (!optimized && n >= GRAIN_SIZE) {
@@ -3714,6 +3788,13 @@ Tensor add_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) 
         Tensor self_casted = (self.dtype() == result_dtype) ? self : self.to(result_dtype);
         Tensor other_casted = (other.dtype() == result_dtype) ? other : other.to(result_dtype);
 
+#if defined(__aarch64__)
+        if (result_dtype == DType::Float32 &&
+            try_broadcast_lastdim_f32_neon(BIN_ADD, self_casted, other_casted, result, alpha.to<float>())) {
+            return result;
+        }
+#endif
+
         // alpha * y with per-dtype semantics; a template so the if constexpr
         // branches are truly discarded per instantiation.
         TensorIterator iter = TensorIterator::binary_op(result, self_casted, other_casted);
@@ -3723,6 +3804,14 @@ Tensor add_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) 
             binary_f32_ti_2d(iter, BIN_ADD, alpha.to<float>());
             optimized = true;
         } else if (result_dtype == DType::Float64 && cpu_has_avx2f()) {
+            binary_f64_ti_2d(iter, BIN_ADD, alpha.toDouble());
+            optimized = true;
+        }
+#elif defined(__aarch64__)
+        if (result_dtype == DType::Float32) {
+            binary_f32_ti_2d(iter, BIN_ADD, alpha.to<float>());
+            optimized = true;
+        } else if (result_dtype == DType::Float64) {
             binary_f64_ti_2d(iter, BIN_ADD, alpha.toDouble());
             optimized = true;
         }
@@ -3818,6 +3907,17 @@ Tensor add_relu_same_shape(const Tensor& self, const Tensor& other) {
             const __m256 sum = _mm256_add_ps(
                 _mm256_loadu_ps(self_ptr + i), _mm256_loadu_ps(other_ptr + i));
             _mm256_storeu_ps(result_ptr + i, _mm256_max_ps(zero, sum));
+        }
+#elif defined(__aarch64__)
+        const float32x4_t zero = vdupq_n_f32(0.0f);
+        for (; i + 16 <= end; i += 16) {
+            vst1q_f32(result_ptr + i,      vmaxq_f32(zero, vaddq_f32(vld1q_f32(self_ptr + i),      vld1q_f32(other_ptr + i))));
+            vst1q_f32(result_ptr + i + 4,  vmaxq_f32(zero, vaddq_f32(vld1q_f32(self_ptr + i + 4),  vld1q_f32(other_ptr + i + 4))));
+            vst1q_f32(result_ptr + i + 8,  vmaxq_f32(zero, vaddq_f32(vld1q_f32(self_ptr + i + 8),  vld1q_f32(other_ptr + i + 8))));
+            vst1q_f32(result_ptr + i + 12, vmaxq_f32(zero, vaddq_f32(vld1q_f32(self_ptr + i + 12), vld1q_f32(other_ptr + i + 12))));
+        }
+        for (; i + 4 <= end; i += 4) {
+            vst1q_f32(result_ptr + i, vmaxq_f32(zero, vaddq_f32(vld1q_f32(self_ptr + i), vld1q_f32(other_ptr + i))));
         }
 #endif
         for (; i < end; ++i) {
@@ -5388,6 +5488,27 @@ Tensor add_scalar_kernel(const Tensor& self, const Scalar& other, const Scalar& 
             return result;
         }
     }
+#elif defined(__aarch64__)
+    if (self.dtype() == DType::Float32 && result_dtype == DType::Float32 &&
+        !other.isComplex() && !alpha.isComplex() && self.is_contiguous()) {
+        Tensor result = Tensor::empty(
+            static_cast<std::vector<int64_t>>(self.shape()), DType::Float32,
+            self.device());
+        scalar_f32_contiguous(BIN_ADD, self.data_ptr<float>(),
+                              result.data_ptr<float>(), self.numel(),
+                              alpha.to<float>() * other.to<float>());
+        return result;
+    }
+    if (self.dtype() == DType::Float64 && result_dtype == DType::Float64 &&
+        !other.isComplex() && !alpha.isComplex() && self.is_contiguous()) {
+        Tensor result = Tensor::empty(
+            static_cast<std::vector<int64_t>>(self.shape()), DType::Float64,
+            self.device());
+        scalar_f64_contiguous(BIN_ADD, self.data_ptr<double>(),
+                              result.data_ptr<double>(), self.numel(),
+                              alpha.to<double>() * other.to<double>());
+        return result;
+    }
 #endif
 
     Tensor result = empty_scalar_result(self, result_dtype);
@@ -5489,6 +5610,27 @@ Tensor sub_scalar_kernel(const Tensor& self, const Scalar& other, const Scalar& 
                 -narrow_scalar_fold(alpha, other, self.dtype()))) {
             return result;
         }
+    }
+#elif defined(__aarch64__)
+    if (self.dtype() == DType::Float32 && result_dtype == DType::Float32 &&
+        !other.isComplex() && !alpha.isComplex() && self.is_contiguous()) {
+        Tensor result = Tensor::empty(
+            static_cast<std::vector<int64_t>>(self.shape()), DType::Float32,
+            self.device());
+        scalar_f32_contiguous(BIN_ADD, self.data_ptr<float>(),
+                              result.data_ptr<float>(), self.numel(),
+                              -(alpha.to<float>() * other.to<float>()));
+        return result;
+    }
+    if (self.dtype() == DType::Float64 && result_dtype == DType::Float64 &&
+        !other.isComplex() && !alpha.isComplex() && self.is_contiguous()) {
+        Tensor result = Tensor::empty(
+            static_cast<std::vector<int64_t>>(self.shape()), DType::Float64,
+            self.device());
+        scalar_f64_contiguous(BIN_ADD, self.data_ptr<double>(),
+                              result.data_ptr<double>(), self.numel(),
+                              -(alpha.to<double>() * other.to<double>()));
+        return result;
     }
 #endif
 
@@ -5608,6 +5750,27 @@ Tensor mul_scalar_kernel(const Tensor& self, const Scalar& other) {
         if (narrow_scalar_fill(result, self, BIN_MUL, other.to<float>())) {
             return result;
         }
+    }
+#elif defined(__aarch64__)
+    if (self.dtype() == DType::Float32 && result_dtype == DType::Float32 &&
+        !other.isComplex() && self.is_contiguous()) {
+        Tensor result = Tensor::empty(
+            static_cast<std::vector<int64_t>>(self.shape()), DType::Float32,
+            self.device());
+        scalar_f32_contiguous(BIN_MUL, self.data_ptr<float>(),
+                              result.data_ptr<float>(), self.numel(),
+                              other.to<float>());
+        return result;
+    }
+    if (self.dtype() == DType::Float64 && result_dtype == DType::Float64 &&
+        !other.isComplex() && self.is_contiguous()) {
+        Tensor result = Tensor::empty(
+            static_cast<std::vector<int64_t>>(self.shape()), DType::Float64,
+            self.device());
+        scalar_f64_contiguous(BIN_MUL, self.data_ptr<double>(),
+                              result.data_ptr<double>(), self.numel(),
+                              other.to<double>());
+        return result;
     }
 #endif
 
@@ -5734,6 +5897,27 @@ Tensor div_scalar_kernel(const Tensor& self, const Scalar& other) {
             return result;
         }
     }
+#elif defined(__aarch64__)
+    if (self.dtype() == DType::Float32 && result_dtype == DType::Float32 &&
+        !other.isComplex() && self.is_contiguous()) {
+        Tensor result = Tensor::empty(
+            static_cast<std::vector<int64_t>>(self.shape()), DType::Float32,
+            self.device());
+        scalar_f32_contiguous(BIN_DIV, self.data_ptr<float>(),
+                              result.data_ptr<float>(), self.numel(),
+                              other.to<float>());
+        return result;
+    }
+    if (self.dtype() == DType::Float64 && result_dtype == DType::Float64 &&
+        !other.isComplex() && self.is_contiguous()) {
+        Tensor result = Tensor::empty(
+            static_cast<std::vector<int64_t>>(self.shape()), DType::Float64,
+            self.device());
+        scalar_f64_contiguous(BIN_DIV, self.data_ptr<double>(),
+                              result.data_ptr<double>(), self.numel(),
+                              other.to<double>());
+        return result;
+    }
 #endif
 
     Tensor result = empty_scalar_result(self, result_dtype);
@@ -5815,6 +5999,20 @@ Tensor& add_scalar_inplace_kernel(Tensor& self, const Scalar& other, const Scala
             return self;
         }
     }
+#elif defined(__aarch64__)
+    if ((self.dtype() == DType::Float32 || self.dtype() == DType::Float64) &&
+        !other.isComplex() && !alpha.isComplex() && self.is_contiguous()) {
+        if (self.dtype() == DType::Float32) {
+            scalar_f32_contiguous(BIN_ADD, self.data_ptr<float>(),
+                                  self.data_ptr<float>(), self.numel(),
+                                  alpha.to<float>() * other.to<float>());
+        } else {
+            scalar_f64_contiguous(BIN_ADD, self.data_ptr<double>(),
+                                  self.data_ptr<double>(), self.numel(),
+                                  alpha.to<double>() * other.to<double>());
+        }
+        return self;
+    }
 #endif
 
     #define OP_CASE(ctype, name) \
@@ -5885,6 +6083,20 @@ Tensor& sub_scalar_inplace_kernel(Tensor& self, const Scalar& other, const Scala
                 -narrow_scalar_fold(alpha, other, self.dtype()))) {
             return self;
         }
+    }
+#elif defined(__aarch64__)
+    if ((self.dtype() == DType::Float32 || self.dtype() == DType::Float64) &&
+        !other.isComplex() && !alpha.isComplex() && self.is_contiguous()) {
+        if (self.dtype() == DType::Float32) {
+            scalar_f32_contiguous(BIN_ADD, self.data_ptr<float>(),
+                                  self.data_ptr<float>(), self.numel(),
+                                  -(alpha.to<float>() * other.to<float>()));
+        } else {
+            scalar_f64_contiguous(BIN_ADD, self.data_ptr<double>(),
+                                  self.data_ptr<double>(), self.numel(),
+                                  -(alpha.to<double>() * other.to<double>()));
+        }
+        return self;
     }
 #endif
 
@@ -5969,6 +6181,20 @@ Tensor& mul_scalar_inplace_kernel(Tensor& self, const Scalar& other) {
         if (narrow_scalar_fill(self, self, BIN_MUL, other.to<float>())) {
             return self;
         }
+    }
+#elif defined(__aarch64__)
+    if ((self.dtype() == DType::Float32 || self.dtype() == DType::Float64) &&
+        !other.isComplex() && self.is_contiguous()) {
+        if (self.dtype() == DType::Float32) {
+            scalar_f32_contiguous(BIN_MUL, self.data_ptr<float>(),
+                                  self.data_ptr<float>(), self.numel(),
+                                  other.to<float>());
+        } else {
+            scalar_f64_contiguous(BIN_MUL, self.data_ptr<double>(),
+                                  self.data_ptr<double>(), self.numel(),
+                                  other.to<double>());
+        }
+        return self;
     }
 #endif
 

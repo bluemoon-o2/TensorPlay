@@ -24,6 +24,8 @@
 
 #if defined(__x86_64__)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 namespace tensorplay {
@@ -46,10 +48,183 @@ inline Target copy_cast(const Source& src) {
 template <typename dst_t, typename src_t>
 void cast_contiguous(dst_t* dst, const src_t* src, int64_t len);
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2")))
+inline void transpose_tile8_f32_avx2(float* __restrict__ d, int64_t dstride,
+                                     const float* __restrict__ s,
+                                     int64_t sstride) {
+    const __m256 r0 = _mm256_loadu_ps(s + 0 * sstride);
+    const __m256 r1 = _mm256_loadu_ps(s + 1 * sstride);
+    const __m256 r2 = _mm256_loadu_ps(s + 2 * sstride);
+    const __m256 r3 = _mm256_loadu_ps(s + 3 * sstride);
+    const __m256 r4 = _mm256_loadu_ps(s + 4 * sstride);
+    const __m256 r5 = _mm256_loadu_ps(s + 5 * sstride);
+    const __m256 r6 = _mm256_loadu_ps(s + 6 * sstride);
+    const __m256 r7 = _mm256_loadu_ps(s + 7 * sstride);
+
+    const __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+    const __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+    const __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+    const __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+    const __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+    const __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+    const __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+    const __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+
+    const __m256 u0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 u1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m256 u2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 u3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m256 u4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 u5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m256 u6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 u7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+
+    _mm256_storeu_ps(d + 0 * dstride, _mm256_permute2f128_ps(u0, u4, 0x20));
+    _mm256_storeu_ps(d + 1 * dstride, _mm256_permute2f128_ps(u1, u5, 0x20));
+    _mm256_storeu_ps(d + 2 * dstride, _mm256_permute2f128_ps(u2, u6, 0x20));
+    _mm256_storeu_ps(d + 3 * dstride, _mm256_permute2f128_ps(u3, u7, 0x20));
+    _mm256_storeu_ps(d + 4 * dstride, _mm256_permute2f128_ps(u0, u4, 0x31));
+    _mm256_storeu_ps(d + 5 * dstride, _mm256_permute2f128_ps(u1, u5, 0x31));
+    _mm256_storeu_ps(d + 6 * dstride, _mm256_permute2f128_ps(u2, u6, 0x31));
+    _mm256_storeu_ps(d + 7 * dstride, _mm256_permute2f128_ps(u3, u7, 0x31));
+}
+
+__attribute__((target("avx2"), noinline))
+inline void transpose_copy_f32_avx2_range(float* __restrict__ dst,
+                                          const float* __restrict__ src,
+                                          int64_t rows, int64_t cols,
+                                          int64_t tile_cols, int64_t begin,
+                                          int64_t end) {
+    constexpr int64_t block = 32;
+    alignas(64) float tile[block * block];
+    for (int64_t tile_id = begin; tile_id < end; ++tile_id) {
+        const int64_t row0 = (tile_id / tile_cols) * block;
+        const int64_t col0 = (tile_id % tile_cols) * block;
+        const int64_t nr = std::min(block, rows - row0);
+        const int64_t nc = std::min(block, cols - col0);
+        if (nr == block && nc == block) {
+            for (int64_t rb = 0; rb < block; rb += 8) {
+                for (int64_t cb = 0; cb < block; cb += 8) {
+                    transpose_tile8_f32_avx2(
+                        tile + rb * block + cb, block,
+                        src + (col0 + cb) * rows + (row0 + rb), rows);
+                }
+            }
+            for (int64_t r = 0; r < block; ++r) {
+                std::memcpy(dst + (row0 + r) * cols + col0,
+                            tile + r * block, block * sizeof(float));
+            }
+        } else {
+            for (int64_t c = 0; c < nc; ++c) {
+                const float* sc = src + (col0 + c) * rows + row0;
+                for (int64_t r = 0; r < nr; ++r) tile[r * block + c] = sc[r];
+            }
+            for (int64_t r = 0; r < nr; ++r) {
+                std::memcpy(dst + (row0 + r) * cols + col0,
+                            tile + r * block,
+                            static_cast<size_t>(nc) * sizeof(float));
+            }
+        }
+    }
+}
+#elif defined(__aarch64__)
+inline void transpose_tile4_f32_neon(float* __restrict__ d, int64_t dstride,
+                                     const float* __restrict__ s,
+                                     int64_t sstride) {
+    const float32x4_t r0 = vld1q_f32(s + 0 * sstride);
+    const float32x4_t r1 = vld1q_f32(s + 1 * sstride);
+    const float32x4_t r2 = vld1q_f32(s + 2 * sstride);
+    const float32x4_t r3 = vld1q_f32(s + 3 * sstride);
+    const float32x4_t t0 = vtrn1q_f32(r0, r1);
+    const float32x4_t t1 = vtrn2q_f32(r0, r1);
+    const float32x4_t t2 = vtrn1q_f32(r2, r3);
+    const float32x4_t t3 = vtrn2q_f32(r2, r3);
+    vst1q_f32(d + 0 * dstride, vcombine_f32(vget_low_f32(t0), vget_low_f32(t2)));
+    vst1q_f32(d + 1 * dstride, vcombine_f32(vget_low_f32(t1), vget_low_f32(t3)));
+    vst1q_f32(d + 2 * dstride, vcombine_f32(vget_high_f32(t0), vget_high_f32(t2)));
+    vst1q_f32(d + 3 * dstride, vcombine_f32(vget_high_f32(t1), vget_high_f32(t3)));
+}
+
+inline void transpose_copy_f32_neon_range(float* __restrict__ dst,
+                                          const float* __restrict__ src,
+                                          int64_t rows, int64_t cols,
+                                          int64_t tile_cols, int64_t begin,
+                                          int64_t end) {
+    constexpr int64_t block = 32;
+    alignas(64) float tile[block * block];
+    for (int64_t tile_id = begin; tile_id < end; ++tile_id) {
+        const int64_t row0 = (tile_id / tile_cols) * block;
+        const int64_t col0 = (tile_id % tile_cols) * block;
+        const int64_t nr = std::min(block, rows - row0);
+        const int64_t nc = std::min(block, cols - col0);
+        if (nr == block && nc == block) {
+            for (int64_t rb = 0; rb < block; rb += 4) {
+                for (int64_t cb = 0; cb < block; cb += 4) {
+                    transpose_tile4_f32_neon(
+                        tile + rb * block + cb, block,
+                        src + (col0 + cb) * rows + (row0 + rb), rows);
+                }
+            }
+            for (int64_t r = 0; r < block; ++r) {
+                std::memcpy(dst + (row0 + r) * cols + col0,
+                            tile + r * block, block * sizeof(float));
+            }
+        } else {
+            for (int64_t c = 0; c < nc; ++c) {
+                const float* sc = src + (col0 + c) * rows + row0;
+                for (int64_t r = 0; r < nr; ++r) tile[r * block + c] = sc[r];
+            }
+            for (int64_t r = 0; r < nr; ++r) {
+                std::memcpy(dst + (row0 + r) * cols + col0,
+                            tile + r * block,
+                            static_cast<size_t>(nc) * sizeof(float));
+            }
+        }
+    }
+}
+#endif
+
 // Cache-blocked 2-D transpose for contiguous destination and transposed source.
 template <typename T>
 void transpose_copy_tiled(T* dst, const T* src, int64_t rows, int64_t cols) {
-    constexpr int64_t block = 60;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if constexpr (sizeof(T) == 4) {
+        static const bool has_avx2 = __builtin_cpu_supports("avx2") != 0;
+        if (has_avx2) {
+            constexpr int64_t block = 32;
+            const int64_t tile_rows = (rows + block - 1) / block;
+            const int64_t tile_cols = (cols + block - 1) / block;
+            const int64_t tile_grain =
+                std::max<int64_t>(1, 8192 / (block * block));
+            parallel::parallel_for(0, tile_rows * tile_cols, tile_grain,
+                [=](int64_t begin, int64_t end) {
+                    transpose_copy_f32_avx2_range(
+                        reinterpret_cast<float*>(dst),
+                        reinterpret_cast<const float*>(src),
+                        rows, cols, tile_cols, begin, end);
+                });
+            return;
+        }
+    }
+#elif defined(__aarch64__)
+    if constexpr (sizeof(T) == 4) {
+        constexpr int64_t block = 32;
+        const int64_t tile_rows = (rows + block - 1) / block;
+        const int64_t tile_cols = (cols + block - 1) / block;
+        const int64_t tile_grain =
+            std::max<int64_t>(1, 8192 / (block * block));
+        parallel::parallel_for(0, tile_rows * tile_cols, tile_grain,
+            [=](int64_t begin, int64_t end) {
+                transpose_copy_f32_neon_range(
+                    reinterpret_cast<float*>(dst),
+                    reinterpret_cast<const float*>(src),
+                    rows, cols, tile_cols, begin, end);
+            });
+        return;
+    }
+#endif
+    constexpr int64_t block = 32;
     const int64_t tile_rows = (rows + block - 1) / block;
     const int64_t tile_cols = (cols + block - 1) / block;
     const int64_t tile_grain =
@@ -62,9 +237,11 @@ void transpose_copy_tiled(T* dst, const T* src, int64_t rows, int64_t cols) {
                 const int64_t col0 = (tile_id % tile_cols) * block;
                 const int64_t nr = std::min(block, rows - row0);
                 const int64_t nc = std::min(block, cols - col0);
-                for (int64_t r = 0; r < nr; ++r) {
-                    for (int64_t c = 0; c < nc; ++c) {
-                        tile[r * block + c] = src[row0 + r + (col0 + c) * rows];
+                // Read contiguous runs of src (along r) into transposed L1 tile.
+                for (int64_t c = 0; c < nc; ++c) {
+                    const T* sc = src + (col0 + c) * rows + row0;
+                    for (int64_t r = 0; r < nr; ++r) {
+                        tile[r * block + c] = sc[r];
                     }
                 }
                 for (int64_t r = 0; r < nr; ++r) {

@@ -3300,6 +3300,9 @@ inline bool composed_f32(VOp op, VParams prm, const float* src, float* dst, int6
                          int64_t e) {
     switch (op) {
         case VOp::Logit: {
+#if defined(TP_VECUNARY_NEON)
+            return false;
+#else
             const float eps = static_cast<float>(prm.p0);
             const bool clamp = prm.p0 >= 0.0;
             for (int64_t i = b; i < e; ++i) {
@@ -3309,6 +3312,7 @@ inline bool composed_f32(VOp op, VParams prm, const float* src, float* dst, int6
             }
             run_f32(VOp::Log, {}, dst, dst, b, e);
             return true;
+#endif
         }
         case VOp::LogSigmoid: {
             for (int64_t i = b; i < e; ++i) dst[i] = -std::abs(src[i]);
@@ -3618,6 +3622,89 @@ inline void bessel_i_block_f64(VOp op, const double* src, double* dst, int64_t b
 
 #ifdef TP_VECUNARY_NEON
 namespace {
+
+static inline float32x4_t neon_exp_f32_fast(float32x4_t x) {
+    const float32x4_t log2e = vdupq_n_f32(1.44269504088896341f);
+    const float32x4_t ln2_hi = vdupq_n_f32(0.693145751953125f);
+    const float32x4_t ln2_lo = vdupq_n_f32(1.428606765330187e-6f);
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t k = vrndnq_f32(vmulq_f32(x, log2e));
+    const int32x4_t ki = vcvtq_s32_f32(k);
+    float32x4_t r = vfmsq_f32(x, k, ln2_hi);
+    r = vfmsq_f32(r, k, ln2_lo);
+    float32x4_t p = vdupq_n_f32(1.3888889e-3f);
+    p = vfmaq_f32(vdupq_n_f32(8.3333338e-3f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(4.1666668e-2f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.6666667e-1f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(0.5f), p, r);
+    p = vfmaq_f32(one, p, r);
+    p = vfmaq_f32(one, p, r);
+    const float32x4_t s = vreinterpretq_f32_s32(
+        vshlq_n_s32(vaddq_s32(ki, vdupq_n_s32(127)), 23));
+    return vmulq_f32(p, s);
+}
+
+static inline float32x4_t neon_rcp_nr_f32(float32x4_t d) {
+    float32x4_t r = vrecpeq_f32(d);
+    r = vmulq_f32(r, vrecpsq_f32(d, r));
+    r = vmulq_f32(r, vrecpsq_f32(d, r));
+    return r;
+}
+
+static inline float32x4_t neon_tanh_f32(float32x4_t x) {
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t ax = vabsq_f32(x);
+    const float32x4_t y = vmulq_f32(x, x);
+    float32x4_t q = vdupq_n_f32(-6.947868038e-03f);
+    q = vfmaq_f32(vdupq_n_f32(2.147315815e-02f), q, y);
+    q = vfmaq_f32(vdupq_n_f32(-5.393385887e-02f), q, y);
+    q = vfmaq_f32(vdupq_n_f32(1.333322823e-01f), q, y);
+    q = vfmaq_f32(vdupq_n_f32(-3.333333135e-01f), q, y);
+    const float32x4_t small = vmulq_f32(x, vfmaq_f32(one, y, q));
+
+    const float32x4_t ax_clamped = vminq_f32(vdupq_n_f32(9.1f), ax);
+    const float32x4_t e2 = neon_exp_f32_fast(vaddq_f32(ax_clamped, ax_clamped));
+    const float32x4_t den = vaddq_f32(e2, one);
+    float32x4_t wide = vfmsq_f32(one, vdupq_n_f32(2.0f), neon_rcp_nr_f32(den));
+    const uint32x4_t sign_mask = vdupq_n_u32(0x80000000u);
+    wide = vreinterpretq_f32_u32(
+        vorrq_u32(vreinterpretq_u32_f32(wide),
+                  vandq_u32(vreinterpretq_u32_f32(x), sign_mask)));
+    const float32x4_t res = vbslq_f32(vcltq_f32(ax, vdupq_n_f32(0.5f)), small, wide);
+    return vbslq_f32(vceqq_f32(x, x), res, x);
+}
+
+template <bool IsCos>
+static inline float32x4_t neon_sincos_f32_fast(float32x4_t x) {
+    const float32x4_t inv_pio2 = vdupq_n_f32(0.63661977236758134308f);
+    const float32x4_t pio2_hi = vdupq_n_f32(1.5707962512969970703125f);
+    const float32x4_t pio2_mid = vdupq_n_f32(7.54978941586159635335e-8f);
+    const float32x4_t pio2_lo = vdupq_n_f32(5.39030252995776476554e-15f);
+    const float32x4_t k = vrndnq_f32(vmulq_f32(x, inv_pio2));
+    int32x4_t ki = vcvtq_s32_f32(k);
+    float32x4_t r = vfmsq_f32(x, k, pio2_hi);
+    r = vfmsq_f32(r, k, pio2_mid);
+    r = vfmsq_f32(r, k, pio2_lo);
+    const float32x4_t r2 = vmulq_f32(r, r);
+    // Degree-9 odd sin(r) and degree-8 even cos(r) on [-pi/4, pi/4] (<0.5 ULP).
+    float32x4_t sp = vdupq_n_f32(2.75573192e-6f);
+    sp = vfmaq_f32(vdupq_n_f32(-1.98412698e-4f), sp, r2);
+    sp = vfmaq_f32(vdupq_n_f32(8.33333377e-3f), sp, r2);
+    sp = vfmaq_f32(vdupq_n_f32(-1.66666667e-1f), sp, r2);
+    const float32x4_t sv = vfmaq_f32(r, vmulq_f32(r, r2), sp);
+
+    float32x4_t cp = vdupq_n_f32(2.48015873e-5f);
+    cp = vfmaq_f32(vdupq_n_f32(-1.38888892e-3f), cp, r2);
+    cp = vfmaq_f32(vdupq_n_f32(4.16666679e-2f), cp, r2);
+    cp = vfmaq_f32(vdupq_n_f32(-0.5f), cp, r2);
+    const float32x4_t cv = vfmaq_f32(vdupq_n_f32(1.0f), r2, cp);
+
+    if constexpr (IsCos) ki = vaddq_s32(ki, vdupq_n_s32(1));
+    const uint32x4_t swap = vtstq_u32(vreinterpretq_u32_s32(ki), vdupq_n_u32(1u));
+    const uint32x4_t neg = vshlq_n_u32(vandq_u32(vreinterpretq_u32_s32(ki), vdupq_n_u32(2u)), 30);
+    const float32x4_t val = vbslq_f32(swap, cv, sv);
+    return vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(val), neg));
+}
 
 inline float32x4_t neon_eval_f32(VOp op, VParams prm, float32x4_t x) {
     const float32x4_t zero = vdupq_n_f32(0.0f);
@@ -4036,32 +4123,188 @@ void f32_chunk_neon(VOp op, VParams prm, const float* src, float* dst, int64_t b
                 vst1q_f32(d + i + 12, vsubq_f32(x3, vrndq_f32(x3)));
             }
             break;
-        case VOp::Exp:
-            for (; i + 8 <= n; i += 8) {
-                vst1q_f32(d + i,     tensorplay::tpsleef::exp(vld1q_f32(s + i)));
-                vst1q_f32(d + i + 4, tensorplay::tpsleef::exp(vld1q_f32(s + i + 4)));
+        case VOp::Exp: {
+            const float32x4_t lo = vdupq_n_f32(-87.0f);
+            const float32x4_t hi = vdupq_n_f32(88.0f);
+            for (; i + 16 <= n; i += 16) {
+                const float32x4_t x0 = vld1q_f32(s + i),     x1 = vld1q_f32(s + i + 4);
+                const float32x4_t x2 = vld1q_f32(s + i + 8), x3 = vld1q_f32(s + i + 12);
+                const uint32x4_t ok = vandq_u32(
+                    vandq_u32(vandq_u32(vcgeq_f32(x0, lo), vcleq_f32(x0, hi)),
+                              vandq_u32(vcgeq_f32(x1, lo), vcleq_f32(x1, hi))),
+                    vandq_u32(vandq_u32(vcgeq_f32(x2, lo), vcleq_f32(x2, hi)),
+                              vandq_u32(vcgeq_f32(x3, lo), vcleq_f32(x3, hi))));
+                if (vminvq_u32(ok) != 0) {
+                    vst1q_f32(d + i,      neon_exp_f32_fast(x0));
+                    vst1q_f32(d + i + 4,  neon_exp_f32_fast(x1));
+                    vst1q_f32(d + i + 8,  neon_exp_f32_fast(x2));
+                    vst1q_f32(d + i + 12, neon_exp_f32_fast(x3));
+                } else {
+                    vst1q_f32(d + i,      tensorplay::tpsleef::exp(x0));
+                    vst1q_f32(d + i + 4,  tensorplay::tpsleef::exp(x1));
+                    vst1q_f32(d + i + 8,  tensorplay::tpsleef::exp(x2));
+                    vst1q_f32(d + i + 12, tensorplay::tpsleef::exp(x3));
+                }
             }
             break;
-        case VOp::Tanh:
-            for (; i + 8 <= n; i += 8) {
-                vst1q_f32(d + i,     tensorplay::tpsleef::tanh(vld1q_f32(s + i)));
-                vst1q_f32(d + i + 4, tensorplay::tpsleef::tanh(vld1q_f32(s + i + 4)));
+        }
+        case VOp::Tanh: {
+            for (; i + 16 <= n; i += 16) {
+                vst1q_f32(d + i,      neon_tanh_f32(vld1q_f32(s + i)));
+                vst1q_f32(d + i + 4,  neon_tanh_f32(vld1q_f32(s + i + 4)));
+                vst1q_f32(d + i + 8,  neon_tanh_f32(vld1q_f32(s + i + 8)));
+                vst1q_f32(d + i + 12, neon_tanh_f32(vld1q_f32(s + i + 12)));
+            }
+            for (; i + 4 <= n; i += 4) vst1q_f32(d + i, neon_tanh_f32(vld1q_f32(s + i)));
+            break;
+        }
+        case VOp::Sin: {
+            const float32x4_t lim = vdupq_n_f32(117.0f);
+            for (; i + 16 <= n; i += 16) {
+                const float32x4_t x0 = vld1q_f32(s + i),     x1 = vld1q_f32(s + i + 4);
+                const float32x4_t x2 = vld1q_f32(s + i + 8), x3 = vld1q_f32(s + i + 12);
+                const uint32x4_t ok = vandq_u32(
+                    vandq_u32(vcleq_f32(vabsq_f32(x0), lim), vcleq_f32(vabsq_f32(x1), lim)),
+                    vandq_u32(vcleq_f32(vabsq_f32(x2), lim), vcleq_f32(vabsq_f32(x3), lim)));
+                if (vminvq_u32(ok) != 0) {
+                    vst1q_f32(d + i,      neon_sincos_f32_fast<false>(x0));
+                    vst1q_f32(d + i + 4,  neon_sincos_f32_fast<false>(x1));
+                    vst1q_f32(d + i + 8,  neon_sincos_f32_fast<false>(x2));
+                    vst1q_f32(d + i + 12, neon_sincos_f32_fast<false>(x3));
+                } else {
+                    vst1q_f32(d + i,      tensorplay::tpsleef::sin(x0));
+                    vst1q_f32(d + i + 4,  tensorplay::tpsleef::sin(x1));
+                    vst1q_f32(d + i + 8,  tensorplay::tpsleef::sin(x2));
+                    vst1q_f32(d + i + 12, tensorplay::tpsleef::sin(x3));
+                }
             }
             break;
+        }
+        case VOp::Cos: {
+            const float32x4_t lim = vdupq_n_f32(117.0f);
+            for (; i + 16 <= n; i += 16) {
+                const float32x4_t x0 = vld1q_f32(s + i),     x1 = vld1q_f32(s + i + 4);
+                const float32x4_t x2 = vld1q_f32(s + i + 8), x3 = vld1q_f32(s + i + 12);
+                const uint32x4_t ok = vandq_u32(
+                    vandq_u32(vcleq_f32(vabsq_f32(x0), lim), vcleq_f32(vabsq_f32(x1), lim)),
+                    vandq_u32(vcleq_f32(vabsq_f32(x2), lim), vcleq_f32(vabsq_f32(x3), lim)));
+                if (vminvq_u32(ok) != 0) {
+                    vst1q_f32(d + i,      neon_sincos_f32_fast<true>(x0));
+                    vst1q_f32(d + i + 4,  neon_sincos_f32_fast<true>(x1));
+                    vst1q_f32(d + i + 8,  neon_sincos_f32_fast<true>(x2));
+                    vst1q_f32(d + i + 12, neon_sincos_f32_fast<true>(x3));
+                } else {
+                    vst1q_f32(d + i,      tensorplay::tpsleef::cos(x0));
+                    vst1q_f32(d + i + 4,  tensorplay::tpsleef::cos(x1));
+                    vst1q_f32(d + i + 8,  tensorplay::tpsleef::cos(x2));
+                    vst1q_f32(d + i + 12, tensorplay::tpsleef::cos(x3));
+                }
+            }
+            break;
+        }
+        case VOp::Cosh: {
+            const float32x4_t lim = vdupq_n_f32(87.0f);
+            const float32x4_t half = vdupq_n_f32(0.5f);
+            for (; i + 16 <= n; i += 16) {
+                const float32x4_t x0 = vld1q_f32(s + i),     x1 = vld1q_f32(s + i + 4);
+                const float32x4_t x2 = vld1q_f32(s + i + 8), x3 = vld1q_f32(s + i + 12);
+                const float32x4_t a0 = vabsq_f32(x0), a1 = vabsq_f32(x1);
+                const float32x4_t a2 = vabsq_f32(x2), a3 = vabsq_f32(x3);
+                const uint32x4_t ok = vandq_u32(
+                    vandq_u32(vcleq_f32(a0, lim), vcleq_f32(a1, lim)),
+                    vandq_u32(vcleq_f32(a2, lim), vcleq_f32(a3, lim)));
+                if (vminvq_u32(ok) != 0) {
+                    auto do_cosh = [&](float32x4_t a) __attribute__((always_inline)) {
+                        const float32x4_t ep = neon_exp_f32_fast(a);
+                        const float32x4_t em = neon_rcp_nr_f32(ep);
+                        return vmulq_f32(half, vaddq_f32(ep, em));
+                    };
+                    vst1q_f32(d + i,      do_cosh(a0));
+                    vst1q_f32(d + i + 4,  do_cosh(a1));
+                    vst1q_f32(d + i + 8,  do_cosh(a2));
+                    vst1q_f32(d + i + 12, do_cosh(a3));
+                } else {
+                    vst1q_f32(d + i,      tensorplay::tpsleef::cosh(x0));
+                    vst1q_f32(d + i + 4,  tensorplay::tpsleef::cosh(x1));
+                    vst1q_f32(d + i + 8,  tensorplay::tpsleef::cosh(x2));
+                    vst1q_f32(d + i + 12, tensorplay::tpsleef::cosh(x3));
+                }
+            }
+            break;
+        }
+        case VOp::Logit: {
+            const float32x4_t one = vdupq_n_f32(1.0f);
+            const float eps = static_cast<float>(prm.p0);
+            const bool clamp = prm.p0 >= 0.0;
+            const float32x4_t veps = vdupq_n_f32(eps);
+            const float32x4_t vhi = vdupq_n_f32(1.0f - eps);
+            for (; i + 8 <= n; i += 8) {
+                float32x4_t p0 = vld1q_f32(s + i);
+                float32x4_t p1 = vld1q_f32(s + i + 4);
+                if (clamp) {
+                    p0 = vminq_f32(vmaxq_f32(p0, veps), vhi);
+                    p1 = vminq_f32(vmaxq_f32(p1, veps), vhi);
+                }
+                vst1q_f32(d + i,     tensorplay::tpsleef::log(vdivq_f32(p0, vsubq_f32(one, p0))));
+                vst1q_f32(d + i + 4, tensorplay::tpsleef::log(vdivq_f32(p1, vsubq_f32(one, p1))));
+            }
+            for (; i + 4 <= n; i += 4) {
+                float32x4_t p0 = vld1q_f32(s + i);
+                if (clamp) p0 = vminq_f32(vmaxq_f32(p0, veps), vhi);
+                vst1q_f32(d + i, tensorplay::tpsleef::log(vdivq_f32(p0, vsubq_f32(one, p0))));
+            }
+            for (; i < n; ++i) d[i] = scalar_apply(op, prm, s[i]);
+            return;
+        }
         case VOp::Sigmoid: {
             const float32x4_t o = vdupq_n_f32(1.0f);
-            for (; i + 8 <= n; i += 8) {
-                vst1q_f32(d + i,     vdivq_f32(o, vaddq_f32(o, tensorplay::tpsleef::exp(vnegq_f32(vld1q_f32(s + i))))));
-                vst1q_f32(d + i + 4, vdivq_f32(o, vaddq_f32(o, tensorplay::tpsleef::exp(vnegq_f32(vld1q_f32(s + i + 4))))));
+            const float32x4_t lo = vdupq_n_f32(-87.0f);
+            const float32x4_t hi = vdupq_n_f32(87.0f);
+            for (; i + 16 <= n; i += 16) {
+                const float32x4_t x0 = vld1q_f32(s + i),     x1 = vld1q_f32(s + i + 4);
+                const float32x4_t x2 = vld1q_f32(s + i + 8), x3 = vld1q_f32(s + i + 12);
+                const uint32x4_t ok = vandq_u32(
+                    vandq_u32(vandq_u32(vcgeq_f32(x0, lo), vcleq_f32(x0, hi)),
+                              vandq_u32(vcgeq_f32(x1, lo), vcleq_f32(x1, hi))),
+                    vandq_u32(vandq_u32(vcgeq_f32(x2, lo), vcleq_f32(x2, hi)),
+                              vandq_u32(vcgeq_f32(x3, lo), vcleq_f32(x3, hi))));
+                if (vminvq_u32(ok) != 0) {
+                    vst1q_f32(d + i,      neon_rcp_nr_f32(vaddq_f32(o, neon_exp_f32_fast(vnegq_f32(x0)))));
+                    vst1q_f32(d + i + 4,  neon_rcp_nr_f32(vaddq_f32(o, neon_exp_f32_fast(vnegq_f32(x1)))));
+                    vst1q_f32(d + i + 8,  neon_rcp_nr_f32(vaddq_f32(o, neon_exp_f32_fast(vnegq_f32(x2)))));
+                    vst1q_f32(d + i + 12, neon_rcp_nr_f32(vaddq_f32(o, neon_exp_f32_fast(vnegq_f32(x3)))));
+                } else {
+                    vst1q_f32(d + i,      vdivq_f32(o, vaddq_f32(o, tensorplay::tpsleef::exp(vnegq_f32(x0)))));
+                    vst1q_f32(d + i + 4,  vdivq_f32(o, vaddq_f32(o, tensorplay::tpsleef::exp(vnegq_f32(x1)))));
+                    vst1q_f32(d + i + 8,  vdivq_f32(o, vaddq_f32(o, tensorplay::tpsleef::exp(vnegq_f32(x2)))));
+                    vst1q_f32(d + i + 12, vdivq_f32(o, vaddq_f32(o, tensorplay::tpsleef::exp(vnegq_f32(x3)))));
+                }
             }
             break;
         }
         case VOp::Silu: {
             const float32x4_t o = vdupq_n_f32(1.0f);
-            for (; i + 8 <= n; i += 8) {
-                float32x4_t x0 = vld1q_f32(s + i), x1 = vld1q_f32(s + i + 4);
-                vst1q_f32(d + i,     vdivq_f32(x0, vaddq_f32(o, tensorplay::tpsleef::exp(vnegq_f32(x0)))));
-                vst1q_f32(d + i + 4, vdivq_f32(x1, vaddq_f32(o, tensorplay::tpsleef::exp(vnegq_f32(x1)))));
+            const float32x4_t lo = vdupq_n_f32(-87.0f);
+            const float32x4_t hi = vdupq_n_f32(87.0f);
+            for (; i + 16 <= n; i += 16) {
+                const float32x4_t x0 = vld1q_f32(s + i),     x1 = vld1q_f32(s + i + 4);
+                const float32x4_t x2 = vld1q_f32(s + i + 8), x3 = vld1q_f32(s + i + 12);
+                const uint32x4_t ok = vandq_u32(
+                    vandq_u32(vandq_u32(vcgeq_f32(x0, lo), vcleq_f32(x0, hi)),
+                              vandq_u32(vcgeq_f32(x1, lo), vcleq_f32(x1, hi))),
+                    vandq_u32(vandq_u32(vcgeq_f32(x2, lo), vcleq_f32(x2, hi)),
+                              vandq_u32(vcgeq_f32(x3, lo), vcleq_f32(x3, hi))));
+                if (vminvq_u32(ok) != 0) {
+                    vst1q_f32(d + i,      vmulq_f32(x0, neon_rcp_nr_f32(vaddq_f32(o, neon_exp_f32_fast(vnegq_f32(x0))))));
+                    vst1q_f32(d + i + 4,  vmulq_f32(x1, neon_rcp_nr_f32(vaddq_f32(o, neon_exp_f32_fast(vnegq_f32(x1))))));
+                    vst1q_f32(d + i + 8,  vmulq_f32(x2, neon_rcp_nr_f32(vaddq_f32(o, neon_exp_f32_fast(vnegq_f32(x2))))));
+                    vst1q_f32(d + i + 12, vmulq_f32(x3, neon_rcp_nr_f32(vaddq_f32(o, neon_exp_f32_fast(vnegq_f32(x3))))));
+                } else {
+                    vst1q_f32(d + i,      vdivq_f32(x0, vaddq_f32(o, tensorplay::tpsleef::exp(vnegq_f32(x0)))));
+                    vst1q_f32(d + i + 4,  vdivq_f32(x1, vaddq_f32(o, tensorplay::tpsleef::exp(vnegq_f32(x1)))));
+                    vst1q_f32(d + i + 8,  vdivq_f32(x2, vaddq_f32(o, tensorplay::tpsleef::exp(vnegq_f32(x2)))));
+                    vst1q_f32(d + i + 12, vdivq_f32(x3, vaddq_f32(o, tensorplay::tpsleef::exp(vnegq_f32(x3)))));
+                }
             }
             break;
         }
@@ -4077,36 +4320,31 @@ void f32_chunk_neon(VOp op, VParams prm, const float* src, float* dst, int64_t b
             const float32x4_t c3 = vdupq_n_f32(tensorplay::vecmath::kErfTail[3]);
             const float32x4_t c4 = vdupq_n_f32(tensorplay::vecmath::kErfTail[4]);
             const float32x4_t cap = vdupq_n_f32(87.0f);
-            const float32x4_t log2e = vdupq_n_f32(1.4426950408889634f);
-            const float32x4_t ln2_hi = vdupq_n_f32(0.693145751953125f);
-            const float32x4_t ln2_lo = vdupq_n_f32(1.428606765330187045e-6f);
-            const float32x4_t ec6 = vdupq_n_f32(0.00138888889f);
-            const float32x4_t ec5 = vdupq_n_f32(0.00833333333f);
-            const float32x4_t ec4 = vdupq_n_f32(0.0416666667f);
-            const float32x4_t ec3 = vdupq_n_f32(0.166666667f);
-            const float32x4_t ec2 = vdupq_n_f32(0.5f);
-            const int32x4_t c127 = vdupq_n_s32(127);
             const uint32x4_t sign_mask = vdupq_n_u32(0x80000000u);
+            const float32x4_t poly_lim = vdupq_n_f32(1.5f);
+            auto neon_erf_poly = [&](float32x4_t x) __attribute__((always_inline)) {
+                const float32x4_t q = vmulq_f32(x, x);
+                float32x4_t p = vdupq_n_f32(0.0000473397310f);
+                p = vfmaq_f32(vdupq_n_f32(-0.000664962729f), p, q);
+                p = vfmaq_f32(vdupq_n_f32(0.00495391422f), p, q);
+                p = vfmaq_f32(vdupq_n_f32(-0.0266572969f), p, q);
+                p = vfmaq_f32(vdupq_n_f32(0.112756411f), p, q);
+                p = vfmaq_f32(vdupq_n_f32(-0.376113147f), p, q);
+                p = vfmaq_f32(vdupq_n_f32(1.12837863f), p, q);
+                return vmulq_f32(x, p);
+            };
             auto neon_erf = [&](float32x4_t x) __attribute__((always_inline)) {
                 const float32x4_t ax = vabsq_f32(x);
+                if (vminvq_u32(vcleq_f32(ax, poly_lim)) != 0) {
+                    return neon_erf_poly(x);
+                }
                 const float32x4_t t = vdivq_f32(o, vfmaq_f32(o, p_scale, ax));
                 float32x4_t poly = vfmaq_f32(c3, c4, t);
                 poly = vfmaq_f32(c2, poly, t);
                 poly = vfmaq_f32(c1, poly, t);
                 poly = vfmaq_f32(c0, poly, t);
                 const float32x4_t z = vnegq_f32(vminq_f32(vmulq_f32(ax, ax), cap));
-                const float32x4_t k = vrndnq_f32(vmulq_f32(z, log2e));
-                float32x4_t r = vfmsq_f32(z, k, ln2_hi);
-                r = vfmsq_f32(r, k, ln2_lo);
-                float32x4_t ep = vfmaq_f32(ec5, ec6, r);
-                ep = vfmaq_f32(ec4, ep, r);
-                ep = vfmaq_f32(ec3, ep, r);
-                ep = vfmaq_f32(ec2, ep, r);
-                ep = vfmaq_f32(o, ep, r);
-                ep = vfmaq_f32(o, ep, r);
-                const float32x4_t pow2k = vreinterpretq_f32_s32(
-                    vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(k), c127), 23));
-                const float32x4_t ex = vmulq_f32(ep, pow2k);
+                const float32x4_t ex = neon_exp_f32_fast(z);
                 const float32x4_t mag = vfmsq_f32(o, vmulq_f32(poly, t), ex);
                 const float32x4_t res = vreinterpretq_f32_u32(
                     vorrq_u32(vandq_u32(vreinterpretq_u32_f32(x), sign_mask),
@@ -4114,10 +4352,25 @@ void f32_chunk_neon(VOp op, VParams prm, const float* src, float* dst, int64_t b
                 // Propagate NaN unchanged.
                 return vbslq_f32(vceqq_f32(x, x), res, x);
             };
-            for (; i + 8 <= n; i += 8) {
-                vst1q_f32(d + i,     neon_erf(vld1q_f32(s + i)));
-                vst1q_f32(d + i + 4, neon_erf(vld1q_f32(s + i + 4)));
+            for (; i + 16 <= n; i += 16) {
+                const float32x4_t x0 = vld1q_f32(s + i),     x1 = vld1q_f32(s + i + 4);
+                const float32x4_t x2 = vld1q_f32(s + i + 8), x3 = vld1q_f32(s + i + 12);
+                const uint32x4_t ok = vandq_u32(
+                    vandq_u32(vcleq_f32(vabsq_f32(x0), poly_lim), vcleq_f32(vabsq_f32(x1), poly_lim)),
+                    vandq_u32(vcleq_f32(vabsq_f32(x2), poly_lim), vcleq_f32(vabsq_f32(x3), poly_lim)));
+                if (vminvq_u32(ok) != 0) {
+                    vst1q_f32(d + i,      neon_erf_poly(x0));
+                    vst1q_f32(d + i + 4,  neon_erf_poly(x1));
+                    vst1q_f32(d + i + 8,  neon_erf_poly(x2));
+                    vst1q_f32(d + i + 12, neon_erf_poly(x3));
+                } else {
+                    vst1q_f32(d + i,      neon_erf(x0));
+                    vst1q_f32(d + i + 4,  neon_erf(x1));
+                    vst1q_f32(d + i + 8,  neon_erf(x2));
+                    vst1q_f32(d + i + 12, neon_erf(x3));
+                }
             }
+            for (; i + 4 <= n; i += 4) vst1q_f32(d + i, neon_erf(vld1q_f32(s + i)));
             break;
         }
         case VOp::GeluNone: {
@@ -4131,37 +4384,32 @@ void f32_chunk_neon(VOp op, VParams prm, const float* src, float* dst, int64_t b
             const float32x4_t c3 = vdupq_n_f32(tensorplay::vecmath::kErfTail[3]);
             const float32x4_t c4 = vdupq_n_f32(tensorplay::vecmath::kErfTail[4]);
             const float32x4_t cap = vdupq_n_f32(87.0f);
-            const float32x4_t log2e = vdupq_n_f32(1.4426950408889634f);
-            const float32x4_t ln2_hi = vdupq_n_f32(0.693145751953125f);
-            const float32x4_t ln2_lo = vdupq_n_f32(1.428606765330187045e-6f);
-            const float32x4_t ec6 = vdupq_n_f32(0.00138888889f);
-            const float32x4_t ec5 = vdupq_n_f32(0.00833333333f);
-            const float32x4_t ec4 = vdupq_n_f32(0.0416666667f);
-            const float32x4_t ec3 = vdupq_n_f32(0.166666667f);
-            const float32x4_t ec2 = vdupq_n_f32(0.5f);
-            const int32x4_t c127 = vdupq_n_s32(127);
             const uint32x4_t sign_mask = vdupq_n_u32(0x80000000u);
+            const float32x4_t poly_lim = vdupq_n_f32(1.5f);
+            auto neon_gelu_poly = [&](float32x4_t x, float32x4_t z) __attribute__((always_inline)) {
+                const float32x4_t q = vmulq_f32(z, z);
+                float32x4_t p = vdupq_n_f32(0.0000473397310f);
+                p = vfmaq_f32(vdupq_n_f32(-0.000664962729f), p, q);
+                p = vfmaq_f32(vdupq_n_f32(0.00495391422f), p, q);
+                p = vfmaq_f32(vdupq_n_f32(-0.0266572969f), p, q);
+                p = vfmaq_f32(vdupq_n_f32(0.112756411f), p, q);
+                p = vfmaq_f32(vdupq_n_f32(-0.376113147f), p, q);
+                p = vfmaq_f32(vdupq_n_f32(1.12837863f), p, q);
+                return vmulq_f32(vmulq_f32(half, x), vfmaq_f32(o, z, p));
+            };
             auto neon_gelu = [&](float32x4_t x) __attribute__((always_inline)) {
                 const float32x4_t xa = vmulq_f32(x, alpha);
                 const float32x4_t ax = vabsq_f32(xa);
+                if (vminvq_u32(vcleq_f32(ax, poly_lim)) != 0) {
+                    return neon_gelu_poly(x, xa);
+                }
                 const float32x4_t t = vdivq_f32(o, vfmaq_f32(o, p_scale, ax));
                 float32x4_t poly = vfmaq_f32(c3, c4, t);
                 poly = vfmaq_f32(c2, poly, t);
                 poly = vfmaq_f32(c1, poly, t);
                 poly = vfmaq_f32(c0, poly, t);
                 const float32x4_t z = vnegq_f32(vminq_f32(vmulq_f32(ax, ax), cap));
-                const float32x4_t k = vrndnq_f32(vmulq_f32(z, log2e));
-                float32x4_t r = vfmsq_f32(z, k, ln2_hi);
-                r = vfmsq_f32(r, k, ln2_lo);
-                float32x4_t ep = vfmaq_f32(ec5, ec6, r);
-                ep = vfmaq_f32(ec4, ep, r);
-                ep = vfmaq_f32(ec3, ep, r);
-                ep = vfmaq_f32(ec2, ep, r);
-                ep = vfmaq_f32(o, ep, r);
-                ep = vfmaq_f32(o, ep, r);
-                const float32x4_t pow2k = vreinterpretq_f32_s32(
-                    vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(k), c127), 23));
-                const float32x4_t ex = vmulq_f32(ep, pow2k);
+                const float32x4_t ex = neon_exp_f32_fast(z);
                 const float32x4_t mag = vfmsq_f32(o, vmulq_f32(poly, t), ex);
                 const float32x4_t erf_val = vreinterpretq_f32_u32(
                     vorrq_u32(vandq_u32(vreinterpretq_u32_f32(xa), sign_mask),
@@ -4169,10 +4417,27 @@ void f32_chunk_neon(VOp op, VParams prm, const float* src, float* dst, int64_t b
                 const float32x4_t res = vmulq_f32(vmulq_f32(half, x), vaddq_f32(o, erf_val));
                 return vbslq_f32(vceqq_f32(x, x), res, x);
             };
-            for (; i + 8 <= n; i += 8) {
-                vst1q_f32(d + i,     neon_gelu(vld1q_f32(s + i)));
-                vst1q_f32(d + i + 4, neon_gelu(vld1q_f32(s + i + 4)));
+            for (; i + 16 <= n; i += 16) {
+                const float32x4_t x0 = vld1q_f32(s + i),     x1 = vld1q_f32(s + i + 4);
+                const float32x4_t x2 = vld1q_f32(s + i + 8), x3 = vld1q_f32(s + i + 12);
+                const float32x4_t z0 = vmulq_f32(x0, alpha), z1 = vmulq_f32(x1, alpha);
+                const float32x4_t z2 = vmulq_f32(x2, alpha), z3 = vmulq_f32(x3, alpha);
+                const uint32x4_t ok = vandq_u32(
+                    vandq_u32(vcleq_f32(vabsq_f32(z0), poly_lim), vcleq_f32(vabsq_f32(z1), poly_lim)),
+                    vandq_u32(vcleq_f32(vabsq_f32(z2), poly_lim), vcleq_f32(vabsq_f32(z3), poly_lim)));
+                if (vminvq_u32(ok) != 0) {
+                    vst1q_f32(d + i,      neon_gelu_poly(x0, z0));
+                    vst1q_f32(d + i + 4,  neon_gelu_poly(x1, z1));
+                    vst1q_f32(d + i + 8,  neon_gelu_poly(x2, z2));
+                    vst1q_f32(d + i + 12, neon_gelu_poly(x3, z3));
+                } else {
+                    vst1q_f32(d + i,      neon_gelu(x0));
+                    vst1q_f32(d + i + 4,  neon_gelu(x1));
+                    vst1q_f32(d + i + 8,  neon_gelu(x2));
+                    vst1q_f32(d + i + 12, neon_gelu(x3));
+                }
             }
+            for (; i + 4 <= n; i += 4) vst1q_f32(d + i, neon_gelu(vld1q_f32(s + i)));
             break;
         }
         case VOp::GeluTanh: {
@@ -4180,13 +4445,17 @@ void f32_chunk_neon(VOp op, VParams prm, const float* src, float* dst, int64_t b
             const float32x4_t o = vdupq_n_f32(1.0f);
             const float32x4_t beta = vdupq_n_f32(0.79788456080286535588f);
             const float32x4_t kappa = vdupq_n_f32(0.044715f);
-            for (; i + 8 <= n; i += 8) {
-                float32x4_t x0 = vld1q_f32(s + i), x1 = vld1q_f32(s + i + 4);
-                float32x4_t in0 = vmulq_f32(beta, vfmaq_f32(x0, kappa, vmulq_f32(vmulq_f32(x0, x0), x0)));
-                float32x4_t in1 = vmulq_f32(beta, vfmaq_f32(x1, kappa, vmulq_f32(vmulq_f32(x1, x1), x1)));
-                vst1q_f32(d + i,     vmulq_f32(vmulq_f32(half, x0), vaddq_f32(o, tensorplay::tpsleef::tanh(in0))));
-                vst1q_f32(d + i + 4, vmulq_f32(vmulq_f32(half, x1), vaddq_f32(o, tensorplay::tpsleef::tanh(in1))));
+            auto neon_gelu_t = [&](float32x4_t x) __attribute__((always_inline)) {
+                const float32x4_t in = vmulq_f32(beta, vfmaq_f32(x, kappa, vmulq_f32(vmulq_f32(x, x), x)));
+                return vmulq_f32(vmulq_f32(half, x), vaddq_f32(o, neon_tanh_f32(in)));
+            };
+            for (; i + 16 <= n; i += 16) {
+                vst1q_f32(d + i,      neon_gelu_t(vld1q_f32(s + i)));
+                vst1q_f32(d + i + 4,  neon_gelu_t(vld1q_f32(s + i + 4)));
+                vst1q_f32(d + i + 8,  neon_gelu_t(vld1q_f32(s + i + 8)));
+                vst1q_f32(d + i + 12, neon_gelu_t(vld1q_f32(s + i + 12)));
             }
+            for (; i + 4 <= n; i += 4) vst1q_f32(d + i, neon_gelu_t(vld1q_f32(s + i)));
             break;
         }
         default: break;

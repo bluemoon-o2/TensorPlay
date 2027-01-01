@@ -441,7 +441,17 @@ Tensor expand_to_batch(const Tensor& t, const std::vector<int64_t>& batch) {
 }
 
 void linalg_check_errors(const Tensor& infos, std::string_view api_name, bool is_matrix) {
-    if (!infos.any().item<bool>()) return;
+    if (infos.dtype() == DType::Int32 && infos.is_contiguous()) {
+        const int32_t* ptr = infos.data_ptr<int32_t>();
+        const int64_t n = infos.numel();
+        bool any_err = false;
+        for (int64_t i = 0; i < n; ++i) {
+            if (ptr[i] != 0) { any_err = true; break; }
+        }
+        if (!any_err) return;
+    } else if (!infos.any().item<bool>()) {
+        return;
+    }
 
     int64_t info = 0;
     std::string batch_str;
@@ -586,18 +596,22 @@ void apply_lu_factor(const Tensor& input, const Tensor& pivots, const Tensor& in
     const double rank3 = static_cast<double>(matrix_rank) * matrix_rank * matrix_rank;
     const int64_t chunk_size_per_thread = static_cast<int64_t>(
         std::min(1.0, rank3 == 0.0 ? 3200.0 : 3200.0 / rank3));
-    const int64_t grain_size = chunk_size_per_thread * static_cast<int64_t>(1);
-    parallel_for(0, batch_size > 0 ? batch_size : 1, grain_size,
+    auto run_one = [&](int64_t i) {
+        scalar_t* a = &input_data[i * input_matrix_stride];
+        int32_t* piv = &pivots_data[i * pivots_stride];
+        std::vector<int64_t> ipiv(pivots_stride);
+        int64_t info = lapack_getrf(m, n, a, leading_dimension, ipiv.data());
+        for (int64_t j = 0; j < pivots_stride; ++j) piv[j] = static_cast<int32_t>(ipiv[j]);
+        infos_data[i] = static_cast<int32_t>(info);
+    };
+    if (batch_size <= 1) {
+        if (batch_size == 1) run_one(0);
+        return;
+    }
+    const int64_t grain_size = std::max<int64_t>(1, chunk_size_per_thread);
+    parallel_for(0, batch_size, grain_size,
                  [&](int64_t begin, int64_t end) {
-                     for (int64_t i = begin; i < end && i < batch_size; ++i) {
-                         scalar_t* a = &input_data[i * input_matrix_stride];
-                         int32_t* piv = &pivots_data[i * pivots_stride];
-                         std::vector<int64_t> ipiv(pivots_stride);
-                         int64_t info;
-                         info = lapack_getrf(m, n, a, leading_dimension, ipiv.data());
-                         for (int64_t j = 0; j < pivots_stride; ++j) piv[j] = static_cast<int32_t>(ipiv[j]);
-                         infos_data[i] = static_cast<int32_t>(info);
-                     }
+                     for (int64_t i = begin; i < end; ++i) run_one(i);
                  });
 }
 
@@ -885,11 +899,13 @@ void apply_cholesky(const Tensor& input, const Tensor& info, bool upper) {
         err = lapack_potrf(uplo, n, a, lda);
         // (LAPACK leaves the input's untouched entries there).
         if (err == 0) {
-            for (int64_t r = 0; r < n; ++r) {
-                for (int64_t c = 0; c < n; ++c) {
-                    const bool strictly_opposite =
-                        upper ? (r > c) : (r < c);
-                    if (strictly_opposite) a[c * n + r] = scalar_t(0);
+            if (upper) {
+                for (int64_t c = 0; c < n - 1; ++c) {
+                    std::fill_n(a + c * n + (c + 1), n - 1 - c, scalar_t(0));
+                }
+            } else {
+                for (int64_t c = 1; c < n; ++c) {
+                    std::fill_n(a + c * n, c, scalar_t(0));
                 }
             }
         }

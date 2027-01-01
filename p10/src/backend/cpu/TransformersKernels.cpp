@@ -252,6 +252,260 @@ void flash_softmax_tile_f32_avx2(float* __restrict__ qk, int64_t qb, int64_t kvb
     }
   }
 }
+#elif defined(__aarch64__)
+static inline float32x4_t flash_fast_exp_nonpos_f32_neon(float32x4_t x) {
+  const float32x4_t c1 = vdupq_n_f32(0.999999701f);
+  const float32x4_t c2 = vdupq_n_f32(0.499991506f);
+  const float32x4_t c3 = vdupq_n_f32(0.166676521f);
+  const float32x4_t c4 = vdupq_n_f32(0.0418978221f);
+  const float32x4_t c5 = vdupq_n_f32(0.00828929059f);
+  const float32x4_t log2e = vreinterpretq_f32_u32(vdupq_n_u32(0x3fb8aa3bu));
+  const float32x4_t ln2 = vreinterpretq_f32_u32(vdupq_n_u32(0x3f317218u));
+  const float32x4_t ln_min = vreinterpretq_f32_u32(vdupq_n_u32(0xc2aeac50u));
+  const float32x4_t half = vdupq_n_f32(0.5f);
+  const float32x4_t one = vdupq_n_f32(1.0f);
+  const float32x4_t two = vdupq_n_f32(2.0f);
+  const float32x4_t zero = vdupq_n_f32(0.0f);
+  const int32x4_t bias = vdupq_n_s32(127);
+
+  const uint32x4_t underflow = vcltq_f32(x, ln_min);
+  const float32x4_t xc = vmaxq_f32(x, ln_min);
+  const float32x4_t fx = vrndmq_f32(vfmaq_f32(half, xc, log2e));
+  const float32x4_t r = vfmsq_f32(xc, fx, ln2);
+  float32x4_t poly = vfmaq_f32(c4, r, c5);
+  poly = vfmaq_f32(c3, r, poly);
+  poly = vfmaq_f32(c2, r, poly);
+  poly = vfmaq_f32(c1, r, poly);
+  poly = vfmaq_f32(one, r, poly);
+  const int32x4_t exp_i = vshlq_n_s32(
+      vaddq_s32(vcvtq_s32_f32(vsubq_f32(fx, one)), bias), 23);
+  const float32x4_t scale = vbslq_f32(underflow, zero, vreinterpretq_f32_s32(exp_i));
+  return vmulq_f32(vmulq_f32(poly, scale), two);
+}
+
+static void flash_softmax_tile_f32_neon(float* __restrict__ qk, int64_t qb, int64_t kvb,
+                                        int64_t m, int64_t Skv,
+                                        const float* __restrict__ mp, bool is_causal,
+                                        float* __restrict__ lp) {
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  for (int64_t row = 0; row < qb; ++row) {
+    float* r = qk + row * kvb;
+    const int64_t valid =
+        is_causal ? std::min<int64_t>(std::max<int64_t>(m + row + 1, 0), kvb)
+                  : kvb;
+    if (valid <= 0) {
+      std::memset(r, 0, static_cast<size_t>(kvb) * sizeof(float));
+      if (lp != nullptr) lp[row] = 0.0f;
+      continue;
+    }
+    float32x4_t vmax0 = vdupq_n_f32(neg_inf);
+    float32x4_t vmax1 = vmax0, vmax2 = vmax0, vmax3 = vmax0;
+    int64_t c = 0;
+    if (mp != nullptr) {
+      const float* mr = mp + (m + row) * Skv;
+      for (; c + 16 <= valid; c += 16) {
+        const float32x4_t v0 = vaddq_f32(vld1q_f32(r + c), vld1q_f32(mr + c));
+        const float32x4_t v1 = vaddq_f32(vld1q_f32(r + c + 4), vld1q_f32(mr + c + 4));
+        const float32x4_t v2 = vaddq_f32(vld1q_f32(r + c + 8), vld1q_f32(mr + c + 8));
+        const float32x4_t v3 = vaddq_f32(vld1q_f32(r + c + 12), vld1q_f32(mr + c + 12));
+        vst1q_f32(r + c, v0);
+        vst1q_f32(r + c + 4, v1);
+        vst1q_f32(r + c + 8, v2);
+        vst1q_f32(r + c + 12, v3);
+        vmax0 = vmaxq_f32(vmax0, v0);
+        vmax1 = vmaxq_f32(vmax1, v1);
+        vmax2 = vmaxq_f32(vmax2, v2);
+        vmax3 = vmaxq_f32(vmax3, v3);
+      }
+      for (; c + 4 <= valid; c += 4) {
+        const float32x4_t v = vaddq_f32(vld1q_f32(r + c), vld1q_f32(mr + c));
+        vst1q_f32(r + c, v);
+        vmax0 = vmaxq_f32(vmax0, v);
+      }
+    } else {
+      for (; c + 16 <= valid; c += 16) {
+        vmax0 = vmaxq_f32(vmax0, vld1q_f32(r + c));
+        vmax1 = vmaxq_f32(vmax1, vld1q_f32(r + c + 4));
+        vmax2 = vmaxq_f32(vmax2, vld1q_f32(r + c + 8));
+        vmax3 = vmaxq_f32(vmax3, vld1q_f32(r + c + 12));
+      }
+      for (; c + 4 <= valid; c += 4) {
+        vmax0 = vmaxq_f32(vmax0, vld1q_f32(r + c));
+      }
+    }
+    float mx = vmaxvq_f32(vmaxq_f32(vmaxq_f32(vmax0, vmax1), vmaxq_f32(vmax2, vmax3)));
+    if (mp != nullptr) {
+      const float* mr = mp + (m + row) * Skv;
+      for (; c < valid; ++c) {
+        const float v = r[c] + mr[c];
+        r[c] = v;
+        if (v > mx) mx = v;
+      }
+    } else {
+      for (; c < valid; ++c) {
+        if (r[c] > mx) mx = r[c];
+      }
+    }
+    if (mx == neg_inf) {
+      std::memset(r, 0, static_cast<size_t>(kvb) * sizeof(float));
+      if (lp != nullptr) lp[row] = 0.0f;
+      continue;
+    }
+    const float32x4_t vmx = vdupq_n_f32(mx);
+    float32x4_t vsum0 = vdupq_n_f32(0.0f), vsum1 = vsum0, vsum2 = vsum0, vsum3 = vsum0;
+    c = 0;
+    for (; c + 16 <= valid; c += 16) {
+      const float32x4_t e0 = flash_fast_exp_nonpos_f32_neon(vsubq_f32(vld1q_f32(r + c), vmx));
+      const float32x4_t e1 = flash_fast_exp_nonpos_f32_neon(vsubq_f32(vld1q_f32(r + c + 4), vmx));
+      const float32x4_t e2 = flash_fast_exp_nonpos_f32_neon(vsubq_f32(vld1q_f32(r + c + 8), vmx));
+      const float32x4_t e3 = flash_fast_exp_nonpos_f32_neon(vsubq_f32(vld1q_f32(r + c + 12), vmx));
+      vst1q_f32(r + c, e0);
+      vst1q_f32(r + c + 4, e1);
+      vst1q_f32(r + c + 8, e2);
+      vst1q_f32(r + c + 12, e3);
+      vsum0 = vaddq_f32(vsum0, e0);
+      vsum1 = vaddq_f32(vsum1, e1);
+      vsum2 = vaddq_f32(vsum2, e2);
+      vsum3 = vaddq_f32(vsum3, e3);
+    }
+    float32x4_t vsum = vaddq_f32(vaddq_f32(vsum0, vsum1), vaddq_f32(vsum2, vsum3));
+    for (; c + 4 <= valid; c += 4) {
+      const float32x4_t e = flash_fast_exp_nonpos_f32_neon(vsubq_f32(vld1q_f32(r + c), vmx));
+      vst1q_f32(r + c, e);
+      vsum = vaddq_f32(vsum, e);
+    }
+    float sum = vaddvq_f32(vsum);
+    for (; c < valid; ++c) {
+      const float e = std::exp(r[c] - mx);
+      r[c] = e;
+      sum += e;
+    }
+    const float inv = (sum == 0.0f) ? 0.0f : (1.0f / sum);
+    const float32x4_t vinv = vdupq_n_f32(inv);
+    c = 0;
+    for (; c + 16 <= valid; c += 16) {
+      vst1q_f32(r + c, vmulq_f32(vld1q_f32(r + c), vinv));
+      vst1q_f32(r + c + 4, vmulq_f32(vld1q_f32(r + c + 4), vinv));
+      vst1q_f32(r + c + 8, vmulq_f32(vld1q_f32(r + c + 8), vinv));
+      vst1q_f32(r + c + 12, vmulq_f32(vld1q_f32(r + c + 12), vinv));
+    }
+    for (; c + 4 <= valid; c += 4) {
+      vst1q_f32(r + c, vmulq_f32(vld1q_f32(r + c), vinv));
+    }
+    for (; c < valid; ++c) r[c] *= inv;
+    if (valid < kvb) {
+      std::memset(r + valid, 0, static_cast<size_t>(kvb - valid) * sizeof(float));
+    }
+    if (lp != nullptr) {
+      lp[row] = mx + std::log(sum == 0.0f ? 1.0f : sum);
+    }
+  }
+}
+
+// Fused single-query (Tq == 1) decode kernel on ARM64 NEON: computes 4 key dot
+// products at a time sharing Q in registers, inline fast softmax, and 4-row V
+// weighted FMA accumulation — bypassing cblas_sgemm(M=1) call overhead.
+static void flash_decode_single_q_f32_neon(
+    const float* __restrict__ qp, const float* __restrict__ kp, int64_t kst,
+    const float* __restrict__ vp, int64_t vst, const float* __restrict__ mp,
+    float* __restrict__ qk, float* __restrict__ op, float* __restrict__ lp,
+    int64_t kvb, int64_t D, float scale) {
+  int64_t c = 0;
+  for (; c + 4 <= kvb; c += 4) {
+    const float* k0 = kp + (c + 0) * kst;
+    const float* k1 = kp + (c + 1) * kst;
+    const float* k2 = kp + (c + 2) * kst;
+    const float* k3 = kp + (c + 3) * kst;
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
+    int64_t d = 0;
+    for (; d + 8 <= D; d += 8) {
+      const float32x4_t q0 = vld1q_f32(qp + d);
+      const float32x4_t q1 = vld1q_f32(qp + d + 4);
+      a0 = vfmaq_f32(a0, q0, vld1q_f32(k0 + d));
+      a0 = vfmaq_f32(a0, q1, vld1q_f32(k0 + d + 4));
+      a1 = vfmaq_f32(a1, q0, vld1q_f32(k1 + d));
+      a1 = vfmaq_f32(a1, q1, vld1q_f32(k1 + d + 4));
+      a2 = vfmaq_f32(a2, q0, vld1q_f32(k2 + d));
+      a2 = vfmaq_f32(a2, q1, vld1q_f32(k2 + d + 4));
+      a3 = vfmaq_f32(a3, q0, vld1q_f32(k3 + d));
+      a3 = vfmaq_f32(a3, q1, vld1q_f32(k3 + d + 4));
+    }
+    for (; d + 4 <= D; d += 4) {
+      const float32x4_t q0 = vld1q_f32(qp + d);
+      a0 = vfmaq_f32(a0, q0, vld1q_f32(k0 + d));
+      a1 = vfmaq_f32(a1, q0, vld1q_f32(k1 + d));
+      a2 = vfmaq_f32(a2, q0, vld1q_f32(k2 + d));
+      a3 = vfmaq_f32(a3, q0, vld1q_f32(k3 + d));
+    }
+    float s0 = vaddvq_f32(a0), s1 = vaddvq_f32(a1), s2 = vaddvq_f32(a2), s3 = vaddvq_f32(a3);
+    for (; d < D; ++d) {
+      const float qv = qp[d];
+      s0 += qv * k0[d]; s1 += qv * k1[d]; s2 += qv * k2[d]; s3 += qv * k3[d];
+    }
+    qk[c + 0] = s0 * scale;
+    qk[c + 1] = s1 * scale;
+    qk[c + 2] = s2 * scale;
+    qk[c + 3] = s3 * scale;
+  }
+  for (; c < kvb; ++c) {
+    const float* kc = kp + c * kst;
+    float32x4_t a0 = vdupq_n_f32(0.0f);
+    int64_t d = 0;
+    for (; d + 4 <= D; d += 4) a0 = vfmaq_f32(a0, vld1q_f32(qp + d), vld1q_f32(kc + d));
+    float s = vaddvq_f32(a0);
+    for (; d < D; ++d) s += qp[d] * kc[d];
+    qk[c] = s * scale;
+  }
+  flash_softmax_tile_f32_neon(qk, 1, kvb, 0, kvb, mp, false, lp);
+  std::memset(op, 0, static_cast<size_t>(D) * sizeof(float));
+  c = 0;
+  for (; c + 4 <= kvb; c += 4) {
+    const float32x4_t w0 = vdupq_n_f32(qk[c + 0]);
+    const float32x4_t w1 = vdupq_n_f32(qk[c + 1]);
+    const float32x4_t w2 = vdupq_n_f32(qk[c + 2]);
+    const float32x4_t w3 = vdupq_n_f32(qk[c + 3]);
+    const float* v0 = vp + (c + 0) * vst;
+    const float* v1 = vp + (c + 1) * vst;
+    const float* v2 = vp + (c + 2) * vst;
+    const float* v3 = vp + (c + 3) * vst;
+    int64_t d = 0;
+    for (; d + 8 <= D; d += 8) {
+      float32x4_t o0 = vld1q_f32(op + d);
+      float32x4_t o1 = vld1q_f32(op + d + 4);
+      o0 = vfmaq_f32(o0, w0, vld1q_f32(v0 + d));
+      o1 = vfmaq_f32(o1, w0, vld1q_f32(v0 + d + 4));
+      o0 = vfmaq_f32(o0, w1, vld1q_f32(v1 + d));
+      o1 = vfmaq_f32(o1, w1, vld1q_f32(v1 + d + 4));
+      o0 = vfmaq_f32(o0, w2, vld1q_f32(v2 + d));
+      o1 = vfmaq_f32(o1, w2, vld1q_f32(v2 + d + 4));
+      o0 = vfmaq_f32(o0, w3, vld1q_f32(v3 + d));
+      o1 = vfmaq_f32(o1, w3, vld1q_f32(v3 + d + 4));
+      vst1q_f32(op + d, o0);
+      vst1q_f32(op + d + 4, o1);
+    }
+    for (; d + 4 <= D; d += 4) {
+      float32x4_t o0 = vld1q_f32(op + d);
+      o0 = vfmaq_f32(o0, w0, vld1q_f32(v0 + d));
+      o0 = vfmaq_f32(o0, w1, vld1q_f32(v1 + d));
+      o0 = vfmaq_f32(o0, w2, vld1q_f32(v2 + d));
+      o0 = vfmaq_f32(o0, w3, vld1q_f32(v3 + d));
+      vst1q_f32(op + d, o0);
+    }
+    for (; d < D; ++d) {
+      op[d] += qk[c + 0] * v0[d] + qk[c + 1] * v1[d] + qk[c + 2] * v2[d] + qk[c + 3] * v3[d];
+    }
+  }
+  for (; c < kvb; ++c) {
+    const float w = qk[c];
+    const float32x4_t vw = vdupq_n_f32(w);
+    const float* vc = vp + c * vst;
+    int64_t d = 0;
+    for (; d + 4 <= D; d += 4) {
+      vst1q_f32(op + d, vfmaq_f32(vld1q_f32(op + d), vw, vld1q_f32(vc + d)));
+    }
+    for (; d < D; ++d) op[d] += w * vc[d];
+  }
+}
 #endif
 
 void vexp_f32(const float* x, float* y, int64_t n) {
@@ -262,6 +516,11 @@ void vexp_f32(const float* x, float* y, int64_t n) {
     i = vexp_f32_avx512(x, y, n);
   } else if (level == 1) {
     i = vexp_f32_avx2(x, y, n);
+  }
+#elif defined(__aarch64__) && !defined(__ANDROID__) && \
+    !(defined(CPU_CAPABILITY_SVE256) || defined(CPU_CAPABILITY_SVE128))
+  for (; i + 4 <= n; i += 4) {
+    vst1q_f32(y + i, tensorplay::tpsleef::exp(vld1q_f32(x + i)));
   }
 #endif
   for (; i < n; ++i) y[i] = std::exp(x[i]);
@@ -275,6 +534,11 @@ void vexp_f64(const double* x, double* y, int64_t n) {
     i = vexp_f64_avx512(x, y, n);
   } else if (level == 1) {
     i = vexp_f64_avx2(x, y, n);
+  }
+#elif defined(__aarch64__) && !defined(__ANDROID__) && \
+    !(defined(CPU_CAPABILITY_SVE256) || defined(CPU_CAPABILITY_SVE128))
+  for (; i + 2 <= n; i += 2) {
+    vst1q_f64(y + i, tensorplay::tpsleef::exp(vld1q_f64(x + i)));
   }
 #endif
   for (; i < n; ++i) y[i] = std::exp(x[i]);
@@ -1259,12 +1523,31 @@ void flash_forward(const FlashStridedTensor<A>& qv,
           continue;
         }
         const int64_t kvb = num_keys;
+#if defined(__aarch64__)
+        if constexpr (std::is_same_v<A, float>) {
+          if (qb == 1 && !has_softcap) {
+            flash_decode_single_q_f32_neon(
+                qp, kp, kv.st, vp, vv.st, mp ? (mp + m * Skv) : nullptr,
+                qk, op, lp, kvb, D, qk_alpha);
+            continue;
+          }
+        }
+#endif
         flash_gemm<A>(false, true, qb, kvb, D, qk_alpha, qp, qv.st, kp, kv.st,
                       A(0), qk, kvb);
 #if defined(TP_SDPA_SLEEF)
         if constexpr (std::is_same_v<A, float>) {
           if (!has_softcap && flash_has_avx2_fma()) {
             flash_softmax_tile_f32_avx2(qk, qb, kvb, m, Skv, mp, is_causal, lp);
+            flash_gemm<A>(false, false, qb, D, kvb, A(1), qk, kvb, vp, vv.st,
+                          A(0), op, D);
+            continue;
+          }
+        }
+#elif defined(__aarch64__)
+        if constexpr (std::is_same_v<A, float>) {
+          if (!has_softcap) {
+            flash_softmax_tile_f32_neon(qk, qb, kvb, m, Skv, mp, is_causal, lp);
             flash_gemm<A>(false, false, qb, D, kvb, A(1), qk, kvb, vp, vv.st,
                           A(0), op, D);
             continue;

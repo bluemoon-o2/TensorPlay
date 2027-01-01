@@ -1835,10 +1835,10 @@ struct Atan2Pair {
 };
 
 Tensor xlogy_cpu(const Tensor& a, const Tensor& b) {
-    return binary_float_kernel(a, b, XlogyPair{}, "xlogy");
+    return pair_math_kernel<vecbinary::BOp::Xlogy>(a, b, XlogyPair{}, "xlogy");
 }
 Tensor& xlogy_out_cpu(const Tensor& a, const Tensor& b, Tensor& out) {
-    return binary_float_out_kernel(a, b, out, xlogy_cpu, XlogyPair{}, "xlogy");
+    return pair_math_out_kernel<vecbinary::BOp::Xlogy>(a, b, out, XlogyPair{}, "xlogy");
 }
 // The same pairing for fmod and the modulo built on it.  Integral operands
 // keep their own semantics and stay on the flat map, as do pairs that are

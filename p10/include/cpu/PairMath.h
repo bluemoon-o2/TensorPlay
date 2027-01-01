@@ -32,10 +32,16 @@ namespace cpu {
 // Whether a pair of operands is one the vector walk answers: both carry the
 // same floating width, share their shape, and are packed.
 inline bool pair_vector_takes(const Tensor& a, const Tensor& b) {
-    if (!vecbinary::avx2_available() || a.dtype() != b.dtype()) return false;
+    if (a.dtype() != b.dtype()) return false;
     const DType dt = a.dtype();
-    if (dt != DType::Float32 && dt != DType::Float64 &&
-        dt != DType::Float16 && dt != DType::BFloat16) {
+    if (vecbinary::avx2_available()) {
+        if (dt != DType::Float32 && dt != DType::Float64 &&
+            dt != DType::Float16 && dt != DType::BFloat16) {
+            return false;
+        }
+    } else if (vecbinary::neon_available()) {
+        if (dt != DType::Float32 && dt != DType::Float64) return false;
+    } else {
         return false;
     }
     return a.shape() == b.shape() && a.is_contiguous() && b.is_contiguous();
@@ -79,6 +85,17 @@ inline void pair_math_walk(const T* a, const T* b, T* d, int64_t n) {
                 reinterpret_cast<const uint16_t*>(a + begin),
                 reinterpret_cast<const uint16_t*>(b + begin),
                 reinterpret_cast<uint16_t*>(d + begin), 0, end - begin);
+        }
+    });
+#elif defined(TP_VECBINARY_NEON)
+    parallel::parallel_for(0, n, parallel::GRAIN_SIZE,
+                           [&](int64_t begin, int64_t end) {
+        if constexpr (std::is_same_v<T, float>) {
+            vecbinary::f32_chunk_neon<op>(
+                a + begin, b + begin, d + begin, 0, end - begin);
+        } else if constexpr (std::is_same_v<T, double>) {
+            vecbinary::f64_chunk_neon<op>(
+                a + begin, b + begin, d + begin, 0, end - begin);
         }
     });
 #endif

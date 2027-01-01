@@ -1,6 +1,10 @@
 #include "backend/cpu/PointwiseKernelsCommon.h"
 #include "cpu/VecUnaryPrimitives.h"
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace tensorplay {
 namespace cpu {
 
@@ -530,7 +534,192 @@ TP_SOFTMAX_COLS_REDUCED(bf16, "avx2,fma",
                         tensorplay::cpu::vecreduced::store_bf16_8)
 #undef TP_SOFTMAX_COLS_REDUCED
 
-#endif  // __x86_64__
+#elif defined(__aarch64__)
+
+static inline float32x4_t fast_exp_nonpos_f32_neon(float32x4_t x) {
+    const float32x4_t c1 = vdupq_n_f32(0.999999701f);
+    const float32x4_t c2 = vdupq_n_f32(0.499991506f);
+    const float32x4_t c3 = vdupq_n_f32(0.166676521f);
+    const float32x4_t c4 = vdupq_n_f32(0.0418978221f);
+    const float32x4_t c5 = vdupq_n_f32(0.00828929059f);
+    const float32x4_t log2e = vreinterpretq_f32_u32(vdupq_n_u32(0x3fb8aa3bu));
+    const float32x4_t ln2 = vreinterpretq_f32_u32(vdupq_n_u32(0x3f317218u));
+    const float32x4_t ln_min = vreinterpretq_f32_u32(vdupq_n_u32(0xc2aeac50u));
+    const float32x4_t half = vdupq_n_f32(0.5f);
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t two = vdupq_n_f32(2.0f);
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const int32x4_t bias = vdupq_n_s32(127);
+
+    const uint32x4_t underflow = vcltq_f32(x, ln_min);
+    const float32x4_t xc = vmaxq_f32(x, ln_min);
+    const float32x4_t fx = vrndmq_f32(vfmaq_f32(half, xc, log2e));
+    const float32x4_t r = vfmsq_f32(xc, fx, ln2);
+    float32x4_t poly = vfmaq_f32(c4, r, c5);
+    poly = vfmaq_f32(c3, r, poly);
+    poly = vfmaq_f32(c2, r, poly);
+    poly = vfmaq_f32(c1, r, poly);
+    poly = vfmaq_f32(one, r, poly);
+    const int32x4_t exp_i = vshlq_n_s32(
+        vaddq_s32(vcvtq_s32_f32(vsubq_f32(fx, one)), bias), 23);
+    const float32x4_t scale = vbslq_f32(underflow, zero, vreinterpretq_f32_s32(exp_i));
+    const float32x4_t res = vmulq_f32(vmulq_f32(poly, scale), two);
+    return vbslq_f32(vceqq_f32(x, x), res, x);
+}
+
+inline float row_max_f32_neon(const float* x, int64_t n) {
+    float32x4_t m0 = vdupq_n_f32(x[0]);
+    float32x4_t m1 = m0, m2 = m0, m3 = m0;
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        m0 = vmaxq_f32(m0, vld1q_f32(x + i));
+        m1 = vmaxq_f32(m1, vld1q_f32(x + i + 4));
+        m2 = vmaxq_f32(m2, vld1q_f32(x + i + 8));
+        m3 = vmaxq_f32(m3, vld1q_f32(x + i + 12));
+    }
+    m0 = vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3));
+    for (; i + 4 <= n; i += 4) m0 = vmaxq_f32(m0, vld1q_f32(x + i));
+    float best = vmaxvq_f32(m0);
+    for (; i < n; ++i) best = (x[i] > best || std::isnan(x[i])) ? x[i] : best;
+    return best;
+}
+
+template <bool Store>
+inline float row_expsum_f32_neon(const float* x, float m, float* out, int64_t n) {
+    const float32x4_t vm = vdupq_n_f32(m);
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const float32x4_t e0 = fast_exp_nonpos_f32_neon(vsubq_f32(vld1q_f32(x + i), vm));
+        const float32x4_t e1 = fast_exp_nonpos_f32_neon(vsubq_f32(vld1q_f32(x + i + 4), vm));
+        const float32x4_t e2 = fast_exp_nonpos_f32_neon(vsubq_f32(vld1q_f32(x + i + 8), vm));
+        const float32x4_t e3 = fast_exp_nonpos_f32_neon(vsubq_f32(vld1q_f32(x + i + 12), vm));
+        if constexpr (Store) {
+            vst1q_f32(out + i, e0);
+            vst1q_f32(out + i + 4, e1);
+            vst1q_f32(out + i + 8, e2);
+            vst1q_f32(out + i + 12, e3);
+        }
+        a0 = vaddq_f32(a0, e0);
+        a1 = vaddq_f32(a1, e1);
+        a2 = vaddq_f32(a2, e2);
+        a3 = vaddq_f32(a3, e3);
+    }
+    float32x4_t acc = vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3));
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t e = fast_exp_nonpos_f32_neon(vsubq_f32(vld1q_f32(x + i), vm));
+        if constexpr (Store) vst1q_f32(out + i, e);
+        acc = vaddq_f32(acc, e);
+    }
+    float s = vaddvq_f32(acc);
+    for (; i < n; ++i) {
+        const float e = std::exp(x[i] - m);
+        if constexpr (Store) out[i] = e;
+        s += e;
+    }
+    return s;
+}
+
+inline void row_scale_f32_neon(float* out, float inv, int64_t n) {
+    const float32x4_t vi = vdupq_n_f32(inv);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        vst1q_f32(out + i, vmulq_f32(vld1q_f32(out + i), vi));
+        vst1q_f32(out + i + 4, vmulq_f32(vld1q_f32(out + i + 4), vi));
+        vst1q_f32(out + i + 8, vmulq_f32(vld1q_f32(out + i + 8), vi));
+        vst1q_f32(out + i + 12, vmulq_f32(vld1q_f32(out + i + 12), vi));
+    }
+    for (; i + 4 <= n; i += 4) vst1q_f32(out + i, vmulq_f32(vld1q_f32(out + i), vi));
+    for (; i < n; ++i) out[i] *= inv;
+}
+
+inline void row_logmode_f32_neon(const float* x, float* out, float m, float lse, int64_t n) {
+    const float32x4_t vm = vdupq_n_f32(m);
+    const float32x4_t vl = vdupq_n_f32(lse);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        vst1q_f32(out + i, vsubq_f32(vsubq_f32(vld1q_f32(x + i), vm), vl));
+        vst1q_f32(out + i + 4, vsubq_f32(vsubq_f32(vld1q_f32(x + i + 4), vm), vl));
+        vst1q_f32(out + i + 8, vsubq_f32(vsubq_f32(vld1q_f32(x + i + 8), vm), vl));
+        vst1q_f32(out + i + 12, vsubq_f32(vsubq_f32(vld1q_f32(x + i + 12), vm), vl));
+    }
+    for (; i + 4 <= n; i += 4) {
+        vst1q_f32(out + i, vsubq_f32(vsubq_f32(vld1q_f32(x + i), vm), vl));
+    }
+    for (; i < n; ++i) out[i] = (x[i] - m) - lse;
+}
+
+inline double row_max_f64_neon(const double* x, int64_t n) {
+    float64x2_t m0 = vdupq_n_f64(x[0]), m1 = m0;
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        m0 = vmaxq_f64(m0, vld1q_f64(x + i));
+        m1 = vmaxq_f64(m1, vld1q_f64(x + i + 2));
+    }
+    m0 = vmaxq_f64(m0, m1);
+    for (; i + 2 <= n; i += 2) m0 = vmaxq_f64(m0, vld1q_f64(x + i));
+    double best = vmaxvq_f64(m0);
+    for (; i < n; ++i) best = (x[i] > best || std::isnan(x[i])) ? x[i] : best;
+    return best;
+}
+
+template <bool Store>
+inline double row_expsum_f64_neon(const double* x, double m, double* out, int64_t n) {
+    const float64x2_t vm = vdupq_n_f64(m);
+    float64x2_t a0 = vdupq_n_f64(0.0), a1 = a0;
+    int64_t i = 0;
+#if !defined(__ANDROID__) && \
+    !(defined(CPU_CAPABILITY_SVE256) || defined(CPU_CAPABILITY_SVE128))
+    for (; i + 4 <= n; i += 4) {
+        const float64x2_t e0 = tensorplay::tpsleef::exp(vsubq_f64(vld1q_f64(x + i), vm));
+        const float64x2_t e1 = tensorplay::tpsleef::exp(vsubq_f64(vld1q_f64(x + i + 2), vm));
+        if constexpr (Store) {
+            vst1q_f64(out + i, e0);
+            vst1q_f64(out + i + 2, e1);
+        }
+        a0 = vaddq_f64(a0, e0);
+        a1 = vaddq_f64(a1, e1);
+    }
+    for (; i + 2 <= n; i += 2) {
+        const float64x2_t e = tensorplay::tpsleef::exp(vsubq_f64(vld1q_f64(x + i), vm));
+        if constexpr (Store) vst1q_f64(out + i, e);
+        a0 = vaddq_f64(a0, e);
+    }
+#endif
+    double s = vaddvq_f64(vaddq_f64(a0, a1));
+    for (; i < n; ++i) {
+        const double e = std::exp(x[i] - m);
+        if constexpr (Store) out[i] = e;
+        s += e;
+    }
+    return s;
+}
+
+inline void row_scale_f64_neon(double* out, double inv, int64_t n) {
+    const float64x2_t vi = vdupq_n_f64(inv);
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        vst1q_f64(out + i, vmulq_f64(vld1q_f64(out + i), vi));
+        vst1q_f64(out + i + 2, vmulq_f64(vld1q_f64(out + i + 2), vi));
+    }
+    for (; i + 2 <= n; i += 2) vst1q_f64(out + i, vmulq_f64(vld1q_f64(out + i), vi));
+    for (; i < n; ++i) out[i] *= inv;
+}
+
+inline void row_logmode_f64_neon(const double* x, double* out, double m, double lse, int64_t n) {
+    const float64x2_t vm = vdupq_n_f64(m), vl = vdupq_n_f64(lse);
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        vst1q_f64(out + i, vsubq_f64(vsubq_f64(vld1q_f64(x + i), vm), vl));
+        vst1q_f64(out + i + 2, vsubq_f64(vsubq_f64(vld1q_f64(x + i + 2), vm), vl));
+    }
+    for (; i + 2 <= n; i += 2) {
+        vst1q_f64(out + i, vsubq_f64(vsubq_f64(vld1q_f64(x + i), vm), vl));
+    }
+    for (; i < n; ++i) out[i] = (x[i] - m) - lse;
+}
+
+#endif  // __x86_64__ / __aarch64__
 
 }  // namespace softmax_row
 
@@ -645,6 +834,19 @@ static Tensor softmax_fused_kernel_impl(const Tensor& self, int64_t dim, DType o
                 softmax_row::row_scale_##suffix(orow_, ctype(1) / sum, size); \
             } \
         }
+#elif defined(__aarch64__)
+    #define SOFTMAX_ROW_VEC_NEON(suffix, ctype, row_, orow_) \
+        { \
+            ctype m = softmax_row::row_max_##suffix(row_, size); \
+            ctype sum = softmax_row::row_expsum_##suffix<!LogMode>(row_, m, orow_, size); \
+            if constexpr (LogMode) { \
+                softmax_row::row_logmode_##suffix(row_, orow_, m, std::log(sum), size); \
+            } else { \
+                softmax_row::row_scale_##suffix(orow_, ctype(1) / sum, size); \
+            } \
+        }
+    #define SOFTMAX_ROW_VEC(ns, suffix, ctype, row_, orow_) \
+        { (void)row_; (void)orow_; }
 #else
     // No AVX vector rows on this architecture: the CASE macro's use512 /
     // use256 probes return false, so only the scalar row body is ever taken.
@@ -656,7 +858,27 @@ static Tensor softmax_fused_kernel_impl(const Tensor& self, int64_t dim, DType o
     // Process one row at a time so each row stays L1-resident across the
     // max, exp-sum, and final normalization/log-shift passes, and all
     // intra-op workers share the rows with no shared scratch buffers.
-    #define SOFTMAX_CASE(ctype, name, s512, s256, t512, t256) \
+#if defined(__aarch64__)
+    #define SOFTMAX_CASE(ctype, name, s512, s256, sneon, t512, t256) \
+    case DType::name: { \
+        const ctype* in = input.data_ptr<ctype>(); \
+        ctype* out = result.data_ptr<ctype>(); \
+        const int64_t row_grain = std::max<int64_t>(1, 1024 / std::max<int64_t>(size, 1)); \
+        parallel_for(0, rows, row_grain, [&](int64_t begin, int64_t end) { \
+            for (int64_t r = begin; r < end; ++r) { \
+                const ctype* row = in + r * size; \
+                ctype* orow = out + r * size; \
+                if (size >= 4) { \
+                    SOFTMAX_ROW_VEC_NEON(sneon, ctype, row, orow) \
+                } else { \
+                    SOFTMAX_SCALAR_ROW(ctype) \
+                } \
+            } \
+        }); \
+        break; \
+    }
+#else
+    #define SOFTMAX_CASE(ctype, name, s512, s256, sneon, t512, t256) \
     case DType::name: { \
         const ctype* in = input.data_ptr<ctype>(); \
         ctype* out = result.data_ptr<ctype>(); \
@@ -678,6 +900,7 @@ static Tensor softmax_fused_kernel_impl(const Tensor& self, int64_t dim, DType o
         }); \
         break; \
     }
+#endif
     switch (out_dtype) {
 #if defined(_M_X64)
         // The row walk is compiled per CPU_CAPABILITY in
@@ -700,12 +923,15 @@ static Tensor softmax_fused_kernel_impl(const Tensor& self, int64_t dim, DType o
         // lane fold is a handful of register operations and the remainder is
         // still walked one element at a time, so the scalar body is only the
         // answer below a single vector.
-        SOFTMAX_CASE(float, Float32, f32_512, f32_256, 16, 8)
-        SOFTMAX_CASE(double, Float64, f64_512, f64_256, 8, 4)
+        SOFTMAX_CASE(float, Float32, f32_512, f32_256, f32_neon, 16, 8)
+        SOFTMAX_CASE(double, Float64, f64_512, f64_256, f64_neon, 8, 4)
 #endif
         default: TP_THROW(TypeError, "softmax: unsupported dtype");
     }
     #undef SOFTMAX_CASE
+    #ifdef SOFTMAX_ROW_VEC_NEON
+    #undef SOFTMAX_ROW_VEC_NEON
+    #endif
     #undef SOFTMAX_ROW_VEC
     #undef SOFTMAX_SCALAR_ROW
     return result;

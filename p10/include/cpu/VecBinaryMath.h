@@ -58,6 +58,10 @@ __m256d Sleef_nextafterd4(__m256d, __m256d);
 #if defined(TP_VECBINARY_X86) && defined(__x86_64__) \
     && (defined(__GNUC__) || defined(__clang__))
 #define TP_VECBINARY_SLEEF 1
+#elif defined(__aarch64__) && !defined(__ANDROID__) && \
+    !(defined(CPU_CAPABILITY_SVE256) || defined(CPU_CAPABILITY_SVE128))
+#include <arm_neon.h>
+#define TP_VECBINARY_NEON 1
 #endif
 
 namespace tensorplay {
@@ -78,6 +82,7 @@ enum class BOp : int {
     Pow,
     FloorDiv,
     TruncDiv,
+    Xlogy,
 };
 
 // Two equal infinities cancel in the difference the fold takes, so the
@@ -210,10 +215,25 @@ inline float scalar_f32_of<BOp::TruncDiv>(float x, float y) {
     return std::trunc(x / y);
 }
 
+template <>
+inline float scalar_f32_of<BOp::Xlogy>(float x, float y) {
+    if (y != y) return y;
+    if (x == 0.0f) return 0.0f;
+    return x * std::log(y);
+}
+
 inline bool avx2_available() {
 #if defined(TP_VECBINARY_X86)
     static const bool ok = __builtin_cpu_supports("avx2") != 0;
     return ok;
+#else
+    return false;
+#endif
+}
+
+inline bool neon_available() {
+#if defined(TP_VECBINARY_NEON)
+    return true;
 #else
     return false;
 #endif
@@ -255,6 +275,10 @@ inline float scalar_f32(BOp op, float x, float y) {
             return floor_div_value(x, y);
         case BOp::TruncDiv:
             return std::trunc(x / y);
+        case BOp::Xlogy:
+            if (y != y) return y;
+            if (x == 0.0f) return 0.0f;
+            return x * std::log(y);
     }
     return 0.0f;
 }
@@ -291,6 +315,10 @@ inline double scalar_f64(BOp op, double x, double y) {
             return floor_div_value(x, y);
         case BOp::TruncDiv:
             return std::trunc(x / y);
+        case BOp::Xlogy:
+            if (y != y) return y;
+            if (x == 0.0) return 0.0;
+            return x * std::log(y);
     }
     return 0.0;
 }
@@ -340,6 +368,9 @@ inline uint16_t scalar_f16(BOp op, uint16_t a, uint16_t b) {
         case BOp::TruncDiv:
             return tensorplay::cpu::vecreduced::narrow_one(
                 scalar_f32_of<BOp::TruncDiv>(x, y));
+        case BOp::Xlogy:
+            return tensorplay::cpu::vecreduced::narrow_one(
+                scalar_f32_of<BOp::Xlogy>(x, y));
     }
     return 0;
 }
@@ -387,6 +418,9 @@ inline uint16_t scalar_bf16(BOp op, uint16_t a, uint16_t b) {
         case BOp::TruncDiv:
             return tensorplay::cpu::vecreduced::narrow_bf16_one(
                 scalar_f32_of<BOp::TruncDiv>(x, y));
+        case BOp::Xlogy:
+            return tensorplay::cpu::vecreduced::narrow_bf16_one(
+                scalar_f32_of<BOp::Xlogy>(x, y));
     }
     return 0;
 }
@@ -714,6 +748,22 @@ inline __m256d remainder_f64(__m256d x, __m256d y) {
     return _mm256_blendv_pd(mod, _mm256_add_pd(mod, y), adjust);
 }
 
+__attribute__((target("avx2,fma"), always_inline))
+inline __m256 xlogy_f32(__m256 x, __m256 y) {
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 prod = _mm256_mul_ps(x, tensorplay::tpsleef::log(y));
+    const __m256 r = _mm256_blendv_ps(prod, zero, _mm256_cmp_ps(x, zero, _CMP_EQ_OQ));
+    return _mm256_blendv_ps(r, y, _mm256_cmp_ps(y, y, _CMP_UNORD_Q));
+}
+
+__attribute__((target("avx2,fma"), always_inline))
+inline __m256d xlogy_f64(__m256d x, __m256d y) {
+    const __m256d zero = _mm256_setzero_pd();
+    const __m256d prod = _mm256_mul_pd(x, tensorplay::tpsleef::log(y));
+    const __m256d r = _mm256_blendv_pd(prod, zero, _mm256_cmp_pd(x, zero, _CMP_EQ_OQ));
+    return _mm256_blendv_pd(r, y, _mm256_cmp_pd(y, y, _CMP_UNORD_Q));
+}
+
 // The chunk answers one map, so the map is named once rather than chosen
 // at every step.
 template <BOp op>
@@ -763,6 +813,9 @@ static void f32_chunk_avx2(const float* a, const float* b, float* d,
         } else if constexpr (op == BOp::TruncDiv) {
             r0 = trunc_div_f32(x0, y0);
             r1 = trunc_div_f32(x1, y1);
+        } else if constexpr (op == BOp::Xlogy) {
+            r0 = xlogy_f32(x0, y0);
+            r1 = xlogy_f32(x1, y1);
         } else {
             r0 = log_add_exp_f32(x0, y0);
             r1 = log_add_exp_f32(x1, y1);
@@ -796,6 +849,8 @@ static void f32_chunk_avx2(const float* a, const float* b, float* d,
             r = floor_div_f32(x, y);
         } else if constexpr (op == BOp::TruncDiv) {
             r = trunc_div_f32(x, y);
+        } else if constexpr (op == BOp::Xlogy) {
+            r = xlogy_f32(x, y);
         } else {
             r = log_add_exp_f32(x, y);
         }
@@ -874,6 +929,9 @@ static void f16_chunk_avx2(const uint16_t* a, const uint16_t* b,
         } else if constexpr (op == BOp::TruncDiv) {
             r0 = trunc_div_f32(x0, y0);
             r1 = trunc_div_f32(x1, y1);
+        } else if constexpr (op == BOp::Xlogy) {
+            r0 = xlogy_f32(x0, y0);
+            r1 = xlogy_f32(x1, y1);
         } else {
             r0 = log_add_exp_f32(x0, y0);
             r1 = log_add_exp_f32(x1, y1);
@@ -904,6 +962,8 @@ static void f16_chunk_avx2(const uint16_t* a, const uint16_t* b,
             r = floor_div_f32(x, y);
         } else if constexpr (op == BOp::TruncDiv) {
             r = trunc_div_f32(x, y);
+        } else if constexpr (op == BOp::Xlogy) {
+            r = xlogy_f32(x, y);
         } else {
             r = log_add_exp_f32(x, y);
         }
@@ -984,6 +1044,9 @@ static void bf16_chunk_avx2(const uint16_t* a, const uint16_t* b,
         } else if constexpr (op == BOp::TruncDiv) {
             r0 = trunc_div_f32(x0, y0);
             r1 = trunc_div_f32(x1, y1);
+        } else if constexpr (op == BOp::Xlogy) {
+            r0 = xlogy_f32(x0, y0);
+            r1 = xlogy_f32(x1, y1);
         } else {
             r0 = log_add_exp_f32(x0, y0);
             r1 = log_add_exp_f32(x1, y1);
@@ -1015,6 +1078,8 @@ static void bf16_chunk_avx2(const uint16_t* a, const uint16_t* b,
             r = floor_div_f32(x, y);
         } else if constexpr (op == BOp::TruncDiv) {
             r = trunc_div_f32(x, y);
+        } else if constexpr (op == BOp::Xlogy) {
+            r = xlogy_f32(x, y);
         } else {
             r = log_add_exp_f32(x, y);
         }
@@ -1069,6 +1134,9 @@ static void f64_chunk_avx2(const double* a, const double* b, double* d,
         } else if constexpr (op == BOp::TruncDiv) {
             r0 = trunc_div_f64(x0, y0);
             r1 = trunc_div_f64(x1, y1);
+        } else if constexpr (op == BOp::Xlogy) {
+            r0 = xlogy_f64(x0, y0);
+            r1 = xlogy_f64(x1, y1);
         } else {
             r0 = log_add_exp_f64(x0, y0);
             r1 = log_add_exp_f64(x1, y1);
@@ -1102,6 +1170,8 @@ static void f64_chunk_avx2(const double* a, const double* b, double* d,
             r = floor_div_f64(x, y);
         } else if constexpr (op == BOp::TruncDiv) {
             r = trunc_div_f64(x, y);
+        } else if constexpr (op == BOp::Xlogy) {
+            r = xlogy_f64(x, y);
         } else {
             r = log_add_exp_f64(x, y);
         }
@@ -1112,7 +1182,224 @@ static void f64_chunk_avx2(const double* a, const double* b, double* d,
     }
 }
 
-#endif  // TP_VECBINARY_SLEEF
+#elif defined(TP_VECBINARY_NEON)
+
+inline double scalar_f64_neon(BOp op, double x, double y) {
+    switch (op) {
+        case BOp::Hypot: return std::hypot(x, y);
+        case BOp::Atan2: return std::atan2(x, y);
+        case BOp::LogAddExp: return log_add_exp_value(x, y);
+        case BOp::Remainder: {
+            const double mod = std::fmod(x, y);
+            return (mod != 0.0 && ((y < 0.0) != (mod < 0.0))) ? mod + y : mod;
+        }
+        case BOp::Fmod: return std::fmod(x, y);
+        case BOp::LogAddExp2: return log_add_exp2_value(x, y);
+        case BOp::CopySign: return std::copysign(x, y);
+        case BOp::Maximum: return (x != x || y != y) ? std::numeric_limits<double>::quiet_NaN() : (x < y ? y : x);
+        case BOp::Minimum: return (x != x || y != y) ? std::numeric_limits<double>::quiet_NaN() : (x < y ? x : y);
+        case BOp::Pow: return std::pow(x, y);
+        case BOp::FloorDiv: return floor_div_value(x, y);
+        case BOp::TruncDiv: return std::trunc(x / y);
+        case BOp::Xlogy:
+            if (y != y) return y;
+            if (x == 0.0) return 0.0;
+            return x * std::log(y);
+    }
+    return 0.0;
+}
+
+static inline float32x4_t neon_log_add_exp_f32(float32x4_t x, float32x4_t y) {
+    const float32x4_t inf = vdupq_n_f32(std::numeric_limits<float>::infinity());
+    const uint32x4_t same_inf = vandq_u32(vceqq_f32(x, y), vceqq_f32(vabsq_f32(x), inf));
+    const float32x4_t m = vmaxq_f32(x, y);
+    const float32x4_t diff = vnegq_f32(vabsq_f32(vsubq_f32(x, y)));
+    const float32x4_t folded = vaddq_f32(m, tensorplay::tpsleef::log1p(tensorplay::tpsleef::exp(diff)));
+    return vbslq_f32(same_inf, x, folded);
+}
+
+static inline float32x4_t neon_log_add_exp2_f32(float32x4_t x, float32x4_t y) {
+    const float32x4_t inf = vdupq_n_f32(std::numeric_limits<float>::infinity());
+    const uint32x4_t same_inf = vandq_u32(vceqq_f32(x, y), vceqq_f32(vabsq_f32(x), inf));
+    const float32x4_t m = vmaxq_f32(x, y);
+    const float32x4_t diff = vnegq_f32(vabsq_f32(vsubq_f32(x, y)));
+    const float32x4_t inv_ln2 = vdupq_n_f32(1.44269504088896340736f);
+    const float32x4_t folded = vfmaq_f32(m, tensorplay::tpsleef::log1p(tensorplay::tpsleef::exp2(diff)), inv_ln2);
+    return vbslq_f32(same_inf, x, folded);
+}
+
+static inline float32x4_t neon_fmod_f32(float32x4_t x, float32x4_t y) {
+    return tensorplay::tpsleef::fmod(x, y);
+}
+
+static inline float32x4_t neon_remainder_f32(float32x4_t x, float32x4_t y) {
+    const float32x4_t mod = tensorplay::tpsleef::fmod(x, y);
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const uint32x4_t mixed = veorq_u32(vcltq_f32(y, zero), vcltq_f32(mod, zero));
+    const uint32x4_t nz = vmvnq_u32(vceqq_f32(mod, zero));
+    const uint32x4_t adjust = vandq_u32(nz, mixed);
+    return vbslq_f32(adjust, vaddq_f32(mod, y), mod);
+}
+
+static inline float32x4_t neon_xlogy_f32(float32x4_t x, float32x4_t y) {
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const float32x4_t prod = vmulq_f32(x, tensorplay::tpsleef::log(y));
+    const float32x4_t r = vbslq_f32(vceqq_f32(x, zero), zero, prod);
+    return vbslq_f32(vceqq_f32(y, y), r, y);
+}
+
+static inline float32x4_t neon_copysign_f32(float32x4_t x, float32x4_t y) {
+    const uint32x4_t sign = vdupq_n_u32(0x80000000u);
+    return vreinterpretq_f32_u32(vbslq_u32(sign, vreinterpretq_u32_f32(y), vreinterpretq_u32_f32(x)));
+}
+
+static inline float32x4_t neon_floor_div_f32(float32x4_t a, float32x4_t b) {
+    const float32x4_t q = vdivq_f32(a, b);
+    const float32x4_t mod = tensorplay::tpsleef::fmod(a, b);
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const uint32x4_t b_zero = vceqq_f32(b, zero);
+    const float32x4_t d = vdivq_f32(vsubq_f32(a, mod), b);
+    const float32x4_t fd = vrndmq_f32(d);
+    const uint32x4_t need_sub = vandq_u32(vmvnq_u32(vceqq_f32(mod, zero)),
+                                          veorq_u32(vcltq_f32(mod, zero), vcltq_f32(b, zero)));
+    const float32x4_t nz_res = vbslq_f32(need_sub, vsubq_f32(fd, vdupq_n_f32(1.0f)), fd);
+    const float32x4_t z_res = neon_copysign_f32(zero, q);
+    const float32x4_t res = vbslq_f32(vceqq_f32(d, zero), z_res, nz_res);
+    return vbslq_f32(b_zero, q, res);
+}
+
+static inline float32x4_t neon_eval_binary_f32(BOp op, float32x4_t x, float32x4_t y) {
+    switch (op) {
+        case BOp::Hypot: return tensorplay::tpsleef::hypot(x, y);
+        case BOp::Atan2: return tensorplay::tpsleef::atan2(x, y);
+        case BOp::LogAddExp: return neon_log_add_exp_f32(x, y);
+        case BOp::LogAddExp2: return neon_log_add_exp2_f32(x, y);
+        case BOp::Fmod: return neon_fmod_f32(x, y);
+        case BOp::Remainder: return neon_remainder_f32(x, y);
+        case BOp::CopySign: return neon_copysign_f32(x, y);
+        case BOp::Maximum: return vmaxq_f32(x, y);
+        case BOp::Minimum: return vminq_f32(x, y);
+        case BOp::Pow: return tensorplay::tpsleef::pow(x, y);
+        case BOp::FloorDiv: return neon_floor_div_f32(x, y);
+        case BOp::TruncDiv: return vrndq_f32(vdivq_f32(x, y));
+        case BOp::Xlogy: return neon_xlogy_f32(x, y);
+    }
+    return x;
+}
+
+template <BOp op>
+static void f32_chunk_neon(const float* a, const float* b, float* d,
+                           int64_t begin, int64_t end) {
+    int64_t i = begin;
+    if constexpr (op == BOp::Maximum) {
+        for (; i + 16 <= end; i += 16) {
+            vst1q_f32(d + i,      vmaxq_f32(vld1q_f32(a + i),      vld1q_f32(b + i)));
+            vst1q_f32(d + i + 4,  vmaxq_f32(vld1q_f32(a + i + 4),  vld1q_f32(b + i + 4)));
+            vst1q_f32(d + i + 8,  vmaxq_f32(vld1q_f32(a + i + 8),  vld1q_f32(b + i + 8)));
+            vst1q_f32(d + i + 12, vmaxq_f32(vld1q_f32(a + i + 12), vld1q_f32(b + i + 12)));
+        }
+    } else if constexpr (op == BOp::Minimum) {
+        for (; i + 16 <= end; i += 16) {
+            vst1q_f32(d + i,      vminq_f32(vld1q_f32(a + i),      vld1q_f32(b + i)));
+            vst1q_f32(d + i + 4,  vminq_f32(vld1q_f32(a + i + 4),  vld1q_f32(b + i + 4)));
+            vst1q_f32(d + i + 8,  vminq_f32(vld1q_f32(a + i + 8),  vld1q_f32(b + i + 8)));
+            vst1q_f32(d + i + 12, vminq_f32(vld1q_f32(a + i + 12), vld1q_f32(b + i + 12)));
+        }
+    } else if constexpr (op == BOp::CopySign) {
+        for (; i + 16 <= end; i += 16) {
+            vst1q_f32(d + i,      neon_copysign_f32(vld1q_f32(a + i),      vld1q_f32(b + i)));
+            vst1q_f32(d + i + 4,  neon_copysign_f32(vld1q_f32(a + i + 4),  vld1q_f32(b + i + 4)));
+            vst1q_f32(d + i + 8,  neon_copysign_f32(vld1q_f32(a + i + 8),  vld1q_f32(b + i + 8)));
+            vst1q_f32(d + i + 12, neon_copysign_f32(vld1q_f32(a + i + 12), vld1q_f32(b + i + 12)));
+        }
+    }
+    for (; i + 8 <= end; i += 8) {
+        const float32x4_t r0 = neon_eval_binary_f32(op, vld1q_f32(a + i), vld1q_f32(b + i));
+        const float32x4_t r1 = neon_eval_binary_f32(op, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+        vst1q_f32(d + i, r0);
+        vst1q_f32(d + i + 4, r1);
+    }
+    for (; i + 4 <= end; i += 4) {
+        vst1q_f32(d + i, neon_eval_binary_f32(op, vld1q_f32(a + i), vld1q_f32(b + i)));
+    }
+    for (; i < end; ++i) d[i] = scalar_f32_of<op>(a[i], b[i]);
+}
+
+static inline float64x2_t neon_eval_binary_f64(BOp op, float64x2_t x, float64x2_t y) {
+    switch (op) {
+        case BOp::Hypot: return tensorplay::tpsleef::hypot(x, y);
+        case BOp::Atan2: return tensorplay::tpsleef::atan2(x, y);
+        case BOp::LogAddExp: {
+            const float64x2_t inf = vdupq_n_f64(std::numeric_limits<double>::infinity());
+            const uint64x2_t same_inf = vandq_u64(vceqq_f64(x, y), vceqq_f64(vabsq_f64(x), inf));
+            const float64x2_t m = vmaxq_f64(x, y);
+            const float64x2_t diff = vnegq_f64(vabsq_f64(vsubq_f64(x, y)));
+            return vbslq_f64(same_inf, x, vaddq_f64(m, tensorplay::tpsleef::log1p(tensorplay::tpsleef::exp(diff))));
+        }
+        case BOp::LogAddExp2: {
+            const float64x2_t inf = vdupq_n_f64(std::numeric_limits<double>::infinity());
+            const uint64x2_t same_inf = vandq_u64(vceqq_f64(x, y), vceqq_f64(vabsq_f64(x), inf));
+            const float64x2_t m = vmaxq_f64(x, y);
+            const float64x2_t diff = vnegq_f64(vabsq_f64(vsubq_f64(x, y)));
+            const float64x2_t inv_ln2 = vdupq_n_f64(1.44269504088896340736);
+            return vbslq_f64(same_inf, x, vfmaq_f64(m, tensorplay::tpsleef::log1p(tensorplay::tpsleef::exp2(diff)), inv_ln2));
+        }
+        case BOp::Fmod: return tensorplay::tpsleef::fmod(x, y);
+        case BOp::Remainder: {
+            const float64x2_t mod = tensorplay::tpsleef::fmod(x, y);
+            const float64x2_t zero = vdupq_n_f64(0.0);
+            const uint64x2_t mixed = veorq_u64(vcltq_f64(y, zero), vcltq_f64(mod, zero));
+            const uint64x2_t nz = vbicq_u64(vdupq_n_u64(~uint64_t(0)), vceqq_f64(mod, zero));
+            return vbslq_f64(vandq_u64(nz, mixed), vaddq_f64(mod, y), mod);
+        }
+        case BOp::CopySign: {
+            const uint64x2_t sign = vdupq_n_u64(0x8000000000000000ULL);
+            return vreinterpretq_f64_u64(vbslq_u64(sign, vreinterpretq_u64_f64(y), vreinterpretq_u64_f64(x)));
+        }
+        case BOp::Maximum: return vmaxq_f64(x, y);
+        case BOp::Minimum: return vminq_f64(x, y);
+        case BOp::Pow: return tensorplay::tpsleef::pow(x, y);
+        case BOp::TruncDiv: return vrndq_f64(vdivq_f64(x, y));
+        case BOp::Xlogy: {
+            const float64x2_t zero = vdupq_n_f64(0.0);
+            const float64x2_t prod = vmulq_f64(x, tensorplay::tpsleef::log(y));
+            const float64x2_t r = vbslq_f64(vceqq_f64(x, zero), zero, prod);
+            return vbslq_f64(vceqq_f64(y, y), r, y);
+        }
+        case BOp::FloorDiv: {
+            const float64x2_t q = vdivq_f64(x, y);
+            const float64x2_t mod = tensorplay::tpsleef::fmod(x, y);
+            const float64x2_t zero = vdupq_n_f64(0.0);
+            const uint64x2_t b_zero = vceqq_f64(y, zero);
+            const float64x2_t d = vdivq_f64(vsubq_f64(x, mod), y);
+            const float64x2_t fd = vrndmq_f64(d);
+            const uint64x2_t nz = vbicq_u64(vdupq_n_u64(~uint64_t(0)), vceqq_f64(mod, zero));
+            const uint64x2_t need_sub = vandq_u64(nz, veorq_u64(vcltq_f64(mod, zero), vcltq_f64(y, zero)));
+            const float64x2_t nz_res = vbslq_f64(need_sub, vsubq_f64(fd, vdupq_n_f64(1.0)), fd);
+            const uint64x2_t sign = vdupq_n_u64(0x8000000000000000ULL);
+            const float64x2_t z_res = vreinterpretq_f64_u64(vbslq_u64(sign, vreinterpretq_u64_f64(q), vreinterpretq_u64_f64(zero)));
+            const float64x2_t res = vbslq_f64(vceqq_f64(d, zero), z_res, nz_res);
+            return vbslq_f64(b_zero, q, res);
+        }
+    }
+    return x;
+}
+
+template <BOp op>
+static void f64_chunk_neon(const double* a, const double* b, double* d,
+                           int64_t begin, int64_t end) {
+    int64_t i = begin;
+    for (; i + 4 <= end; i += 4) {
+        vst1q_f64(d + i,     neon_eval_binary_f64(op, vld1q_f64(a + i),     vld1q_f64(b + i)));
+        vst1q_f64(d + i + 2, neon_eval_binary_f64(op, vld1q_f64(a + i + 2), vld1q_f64(b + i + 2)));
+    }
+    for (; i + 2 <= end; i += 2) {
+        vst1q_f64(d + i, neon_eval_binary_f64(op, vld1q_f64(a + i), vld1q_f64(b + i)));
+    }
+    for (; i < end; ++i) d[i] = scalar_f64_neon(op, a[i], b[i]);
+}
+
+#endif  // TP_VECBINARY_SLEEF / TP_VECBINARY_NEON
 
 }  // namespace vecbinary
 }  // namespace cpu

@@ -12,6 +12,8 @@
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(_M_X64)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 #if defined(_MSC_VER)
@@ -751,7 +753,225 @@ inline void gn_bwd_plane_f32_256(const float* x, const float* dy, float* out,
     }
 }
 
-#endif  // __x86_64__
+#elif defined(__aarch64__)
+
+inline void stats_f32_neon(const float* x, int64_t n, float eps,
+                           float* mean_out, float* rstd_out) {
+    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
+    float32x4_t q0 = vdupq_n_f32(0.0f), q1 = q0, q2 = q0, q3 = q0;
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const float32x4_t v0 = vld1q_f32(x + i);
+        const float32x4_t v1 = vld1q_f32(x + i + 4);
+        const float32x4_t v2 = vld1q_f32(x + i + 8);
+        const float32x4_t v3 = vld1q_f32(x + i + 12);
+        s0 = vaddq_f32(s0, v0);
+        s1 = vaddq_f32(s1, v1);
+        s2 = vaddq_f32(s2, v2);
+        s3 = vaddq_f32(s3, v3);
+        q0 = vfmaq_f32(q0, v0, v0);
+        q1 = vfmaq_f32(q1, v1, v1);
+        q2 = vfmaq_f32(q2, v2, v2);
+        q3 = vfmaq_f32(q3, v3, v3);
+    }
+    s0 = vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3));
+    q0 = vaddq_f32(vaddq_f32(q0, q1), vaddq_f32(q2, q3));
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t v = vld1q_f32(x + i);
+        s0 = vaddq_f32(s0, v);
+        q0 = vfmaq_f32(q0, v, v);
+    }
+    float sum = vaddvq_f32(s0);
+    float sq = vaddvq_f32(q0);
+    for (; i < n; ++i) { const float v = x[i]; sum += v; sq += v * v; }
+    const float inv_n = 1.0f / static_cast<float>(n);
+    const float mean = sum * inv_n;
+    const float var = sq * inv_n - mean * mean;
+    *mean_out = mean;
+    *rstd_out = 1.0f / std::sqrt(var + eps);
+}
+
+template <bool HW, bool HB>
+inline void apply_f32_neon(const float* in, float* out, int64_t n,
+                           float mean, float rstd, const float* w, const float* b) {
+    const float32x4_t vr = vdupq_n_f32(rstd);
+    const float32x4_t vshift = vdupq_n_f32(-mean * rstd);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        float32x4_t v0 = vfmaq_f32(vshift, vld1q_f32(in + i), vr);
+        float32x4_t v1 = vfmaq_f32(vshift, vld1q_f32(in + i + 4), vr);
+        float32x4_t v2 = vfmaq_f32(vshift, vld1q_f32(in + i + 8), vr);
+        float32x4_t v3 = vfmaq_f32(vshift, vld1q_f32(in + i + 12), vr);
+        if constexpr (HW && HB) {
+            v0 = vfmaq_f32(vld1q_f32(b + i), v0, vld1q_f32(w + i));
+            v1 = vfmaq_f32(vld1q_f32(b + i + 4), v1, vld1q_f32(w + i + 4));
+            v2 = vfmaq_f32(vld1q_f32(b + i + 8), v2, vld1q_f32(w + i + 8));
+            v3 = vfmaq_f32(vld1q_f32(b + i + 12), v3, vld1q_f32(w + i + 12));
+        } else {
+            if constexpr (HW) {
+                v0 = vmulq_f32(v0, vld1q_f32(w + i));
+                v1 = vmulq_f32(v1, vld1q_f32(w + i + 4));
+                v2 = vmulq_f32(v2, vld1q_f32(w + i + 8));
+                v3 = vmulq_f32(v3, vld1q_f32(w + i + 12));
+            }
+            if constexpr (HB) {
+                v0 = vaddq_f32(v0, vld1q_f32(b + i));
+                v1 = vaddq_f32(v1, vld1q_f32(b + i + 4));
+                v2 = vaddq_f32(v2, vld1q_f32(b + i + 8));
+                v3 = vaddq_f32(v3, vld1q_f32(b + i + 12));
+            }
+        }
+        vst1q_f32(out + i, v0);
+        vst1q_f32(out + i + 4, v1);
+        vst1q_f32(out + i + 8, v2);
+        vst1q_f32(out + i + 12, v3);
+    }
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t v = vfmaq_f32(vshift, vld1q_f32(in + i), vr);
+        if constexpr (HW && HB) v = vfmaq_f32(vld1q_f32(b + i), v, vld1q_f32(w + i));
+        else {
+            if constexpr (HW) v = vmulq_f32(v, vld1q_f32(w + i));
+            if constexpr (HB) v = vaddq_f32(v, vld1q_f32(b + i));
+        }
+        vst1q_f32(out + i, v);
+    }
+    for (; i < n; ++i) {
+        float t = (in[i] - mean) * rstd;
+        if constexpr (HW) t *= w[i];
+        if constexpr (HB) t += b[i];
+        out[i] = t;
+    }
+}
+
+template <bool HW, bool HB>
+inline void apply_group_f32_neon(const float* in, float* out,
+                                 int64_t channels, int64_t spatial,
+                                 float mean, float rstd,
+                                 const float* w, const float* b) {
+    for (int64_t c = 0; c < channels; ++c) {
+        const float wc = HW ? w[c] : 1.0f;
+        const float bc = HB ? b[c] : 0.0f;
+        const float scale = rstd * wc;
+        const float shift = bc - scale * mean;
+        const float32x4_t vscale = vdupq_n_f32(scale);
+        const float32x4_t vshift = vdupq_n_f32(shift);
+        const float* ip = in + c * spatial;
+        float* op = out + c * spatial;
+        int64_t s = 0;
+        for (; s + 16 <= spatial; s += 16) {
+            vst1q_f32(op + s, vfmaq_f32(vshift, vld1q_f32(ip + s), vscale));
+            vst1q_f32(op + s + 4, vfmaq_f32(vshift, vld1q_f32(ip + s + 4), vscale));
+            vst1q_f32(op + s + 8, vfmaq_f32(vshift, vld1q_f32(ip + s + 8), vscale));
+            vst1q_f32(op + s + 12, vfmaq_f32(vshift, vld1q_f32(ip + s + 12), vscale));
+        }
+        for (; s + 4 <= spatial; s += 4) {
+            vst1q_f32(op + s, vfmaq_f32(vshift, vld1q_f32(ip + s), vscale));
+        }
+        for (; s < spatial; ++s) op[s] = ip[s] * scale + shift;
+    }
+}
+
+inline void stats_f64_neon(const double* x, int64_t n, double eps,
+                           double* mean_out, double* rstd_out) {
+    float64x2_t s0 = vdupq_n_f64(0.0), s1 = s0;
+    float64x2_t q0 = vdupq_n_f64(0.0), q1 = q0;
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const float64x2_t v0 = vld1q_f64(x + i);
+        const float64x2_t v1 = vld1q_f64(x + i + 2);
+        s0 = vaddq_f64(s0, v0);
+        s1 = vaddq_f64(s1, v1);
+        q0 = vfmaq_f64(q0, v0, v0);
+        q1 = vfmaq_f64(q1, v1, v1);
+    }
+    s0 = vaddq_f64(s0, s1);
+    q0 = vaddq_f64(q0, q1);
+    double sum = vaddvq_f64(s0), sq = vaddvq_f64(q0);
+    for (; i < n; ++i) { const double v = x[i]; sum += v; sq += v * v; }
+    const double mean = sum / static_cast<double>(n);
+    const double var = sq / static_cast<double>(n) - mean * mean;
+    *mean_out = mean;
+    *rstd_out = 1.0 / std::sqrt(var + eps);
+}
+
+template <bool HW, bool HB>
+inline void apply_f64_neon(const double* in, double* out, int64_t n,
+                           double mean, double rstd, const double* w, const double* b) {
+    const float64x2_t vm = vdupq_n_f64(mean);
+    const float64x2_t vr = vdupq_n_f64(rstd);
+    int64_t i = 0;
+    for (; i + 2 <= n; i += 2) {
+        float64x2_t v = vmulq_f64(vsubq_f64(vld1q_f64(in + i), vm), vr);
+        if constexpr (HW) v = vmulq_f64(v, vld1q_f64(w + i));
+        if constexpr (HB) v = vaddq_f64(v, vld1q_f64(b + i));
+        vst1q_f64(out + i, v);
+    }
+    for (; i < n; ++i) {
+        double t = (in[i] - mean) * rstd;
+        if constexpr (HW) t *= w[i];
+        if constexpr (HB) t += b[i];
+        out[i] = t;
+    }
+}
+
+inline void plane_affine_f32_neon(const float* in, float* out, int64_t n, float a, float b) {
+    const float32x4_t va = vdupq_n_f32(a), vb = vdupq_n_f32(b);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        vst1q_f32(out + i, vfmaq_f32(vb, vld1q_f32(in + i), va));
+        vst1q_f32(out + i + 4, vfmaq_f32(vb, vld1q_f32(in + i + 4), va));
+        vst1q_f32(out + i + 8, vfmaq_f32(vb, vld1q_f32(in + i + 8), va));
+        vst1q_f32(out + i + 12, vfmaq_f32(vb, vld1q_f32(in + i + 12), va));
+    }
+    for (; i + 4 <= n; i += 4) vst1q_f32(out + i, vfmaq_f32(vb, vld1q_f32(in + i), va));
+    for (; i < n; ++i) out[i] = in[i] * a + b;
+}
+
+inline void acc_stats_f64_neon(const float* p, int64_t n, double& s, double& q) {
+    float64x2_t s0 = vdupq_n_f64(0.0), s1 = s0;
+    float64x2_t q0 = vdupq_n_f64(0.0), q1 = q0;
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t vf = vld1q_f32(p + i);
+        const float64x2_t d0 = vcvt_f64_f32(vget_low_f32(vf));
+        const float64x2_t d1 = vcvt_high_f64_f32(vf);
+        s0 = vaddq_f64(s0, d0);
+        s1 = vaddq_f64(s1, d1);
+        q0 = vfmaq_f64(q0, d0, d0);
+        q1 = vfmaq_f64(q1, d1, d1);
+    }
+    s += vaddvq_f64(vaddq_f64(s0, s1));
+    q += vaddvq_f64(vaddq_f64(q0, q1));
+    for (; i < n; ++i) { const double v = static_cast<double>(p[i]); s += v; q += v * v; }
+}
+
+inline void acc_dot2_f64_neon(const float* dy, const float* x, int64_t n,
+                              double& s, double& d) {
+    float64x2_t s0 = vdupq_n_f64(0.0), s1 = s0;
+    float64x2_t d0 = vdupq_n_f64(0.0), d1 = d0;
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t yf = vld1q_f32(dy + i);
+        const float32x4_t xf = vld1q_f32(x + i);
+        const float64x2_t y0 = vcvt_f64_f32(vget_low_f32(yf));
+        const float64x2_t y1 = vcvt_high_f64_f32(yf);
+        const float64x2_t x0 = vcvt_f64_f32(vget_low_f32(xf));
+        const float64x2_t x1 = vcvt_high_f64_f32(xf);
+        s0 = vaddq_f64(s0, y0);
+        s1 = vaddq_f64(s1, y1);
+        d0 = vfmaq_f64(d0, y0, x0);
+        d1 = vfmaq_f64(d1, y1, x1);
+    }
+    s += vaddvq_f64(vaddq_f64(s0, s1));
+    d += vaddvq_f64(vaddq_f64(d0, d1));
+    for (; i < n; ++i) {
+        const double y = static_cast<double>(dy[i]);
+        s += y;
+        d += y * static_cast<double>(x[i]);
+    }
+}
+
+#endif  // __x86_64__ / __aarch64__
 
 // ---------------------------------------------------------------------------
 // Width-agnostic entries for the row primitives.  A call site uses these so it
@@ -764,6 +984,9 @@ inline void stats_f32(const float* x, int64_t n, float eps,
 #if defined(__x86_64__) || defined(_M_X64)
     if (avx512_ok()) { stats_f32_512(x, n, eps, mean_out, rstd_out); return; }
     if (avx2_ok()) { stats_f32_256(x, n, eps, mean_out, rstd_out); return; }
+#elif defined(__aarch64__)
+    stats_f32_neon(x, n, eps, mean_out, rstd_out);
+    return;
 #endif
     float sum = 0.f, sq = 0.f;
     for (int64_t i = 0; i < n; ++i) {
@@ -783,6 +1006,9 @@ inline void apply_f32(const float* in, float* out, int64_t n,
 #if defined(__x86_64__) || defined(_M_X64)
     if (avx512_ok()) { apply_f32_512<HW, HB>(in, out, n, mean, rstd, w, b); return; }
     if (avx2_ok()) { apply_f32_256<HW, HB>(in, out, n, mean, rstd, w, b); return; }
+#elif defined(__aarch64__)
+    apply_f32_neon<HW, HB>(in, out, n, mean, rstd, w, b);
+    return;
 #endif
     for (int64_t i = 0; i < n; ++i) {
         float t = (in[i] - mean) * rstd;
@@ -813,6 +1039,10 @@ inline void apply_group_f32(const float* in, float* out,
         apply_group_f32_256<HW, HB>(in, out, channels, spatial, mean, rstd, w, b);
         return;
     }
+#elif defined(__aarch64__)
+    (void)stream;
+    apply_group_f32_neon<HW, HB>(in, out, channels, spatial, mean, rstd, w, b);
+    return;
 #endif
     for (int64_t c = 0; c < channels; ++c) {
         const float wc = HW ? w[c] : 1.0f;
@@ -833,6 +1063,9 @@ inline void stats_f64(const double* x, int64_t n, double eps,
 #if defined(__x86_64__) || defined(_M_X64)
     if (avx512_ok()) { stats_f64_512(x, n, eps, mean_out, rstd_out); return; }
     if (avx2_ok()) { stats_f64_256(x, n, eps, mean_out, rstd_out); return; }
+#elif defined(__aarch64__)
+    stats_f64_neon(x, n, eps, mean_out, rstd_out);
+    return;
 #endif
     double sum = 0.0, sq = 0.0;
     for (int64_t i = 0; i < n; ++i) {
@@ -852,6 +1085,9 @@ inline void apply_f64(const double* in, double* out, int64_t n,
 #if defined(__x86_64__) || defined(_M_X64)
     if (avx512_ok()) { apply_f64_512<HW, HB>(in, out, n, mean, rstd, w, b); return; }
     if (avx2_ok()) { apply_f64_256<HW, HB>(in, out, n, mean, rstd, w, b); return; }
+#elif defined(__aarch64__)
+    apply_f64_neon<HW, HB>(in, out, n, mean, rstd, w, b);
+    return;
 #endif
     for (int64_t i = 0; i < n; ++i) {
         double t = (in[i] - mean) * rstd;
@@ -866,6 +1102,9 @@ inline void plane_affine_f32(const float* in, float* out, int64_t n, float a, fl
 #if defined(__x86_64__) || defined(_M_X64)
     if (avx512_ok()) { plane_affine_f32_512(in, out, n, a, b); return; }
     if (avx2_ok()) { plane_affine_f32_256(in, out, n, a, b); return; }
+#elif defined(__aarch64__)
+    plane_affine_f32_neon(in, out, n, a, b);
+    return;
 #endif
     for (int64_t i = 0; i < n; ++i) out[i] = in[i] * a + b;
 }
@@ -874,6 +1113,9 @@ inline void acc_stats_f64(const float* p, int64_t n, double& s, double& q) {
 #if defined(__x86_64__) || defined(_M_X64)
     if (avx512_ok()) { acc_stats_f64_512(p, n, s, q); return; }
     if (avx2_ok()) { acc_stats_f64_256(p, n, s, q); return; }
+#elif defined(__aarch64__)
+    acc_stats_f64_neon(p, n, s, q);
+    return;
 #endif
     for (int64_t i = 0; i < n; ++i) {
         const double v = static_cast<double>(p[i]);
@@ -887,6 +1129,9 @@ inline void acc_dot2_f64(const float* dy, const float* x, int64_t n,
 #if defined(__x86_64__) || defined(_M_X64)
     if (avx512_ok()) { acc_dot2_f64_512(dy, x, n, s, d); return; }
     if (avx2_ok()) { acc_dot2_f64_256(dy, x, n, s, d); return; }
+#elif defined(__aarch64__)
+    acc_dot2_f64_neon(dy, x, n, s, d);
+    return;
 #endif
     for (int64_t i = 0; i < n; ++i) {
         const double y = static_cast<double>(dy[i]);
