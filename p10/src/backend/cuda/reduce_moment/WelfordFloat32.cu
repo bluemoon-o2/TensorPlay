@@ -578,96 +578,184 @@ bool can_use_two_pass_variance(
 using DoubleMoment = WelfordData<double, int64_t>;
 using DoubleMomentOps = WelfordOps<double, float, int64_t>;
 
+// Out-of-line double-precision fallbacks keep the hot FP32 single-pass loop
+// free of FP64 division calls and register bloat.
+__device__ __noinline__ DoubleMoment welford_full_float_vec4_fallback_warp(
+        const float4* __restrict__ vecs, int32_t n4, int32_t tid_global,
+        int32_t stride, DoubleMomentOps dops) {
+    DoubleMoment value{};
+    for (int32_t i = tid_global; i < n4; i += stride) {
+        const float4 v = vecs[i];
+        value = dops.reduce(value, v.x, 0);
+        value = dops.reduce(value, v.y, 0);
+        value = dops.reduce(value, v.z, 0);
+        value = dops.reduce(value, v.w, 0);
+    }
+    constexpr int warp_size = reduction::kWarpSize;
+    for (int offset = warp_size / 2; offset > 0; offset >>= 1) {
+        value = dops.combine(
+            value, reduction::reduce_warp_shuffle_down(value, TP_WARP_MASK, offset));
+    }
+    return value;
+}
+
+__device__ __noinline__ DoubleMoment welford_full_float_vec4_tail(
+        DoubleMoment value, const float* __restrict__ input,
+        int32_t start, int32_t end, DoubleMomentOps dops) {
+    // Accumulate tail from a fresh accumulator so combine-produced .n == -1
+    // is never passed into dops.reduce (which computes new_n = acc.n + 1).
+    DoubleMoment tail{};
+    for (int32_t i = start; i < end; ++i) {
+        tail = dops.reduce(tail, input[i], 0);
+    }
+    return dops.combine(value, tail);
+}
+
+__device__ __noinline__ DoubleMoment welford_full_float_vec4_combine_array(
+        const DoubleMoment* items, int count, DoubleMomentOps dops) {
+    DoubleMoment acc{};
+    for (int i = 0; i < count; ++i) {
+        acc = dops.combine(acc, items[i]);
+    }
+    return acc;
+}
+
 // Single-pass vectorized whole-tensor variance/std/var_mean reduction.
-// Each thread accumulates shifted (sum_d, sum_d2) in pure FP32 around its
-// first element with zero divisions inside the loop (preserving full mantissa
-// accuracy on large-offset inputs like 1e6+randn). Before merging in double,
-// a cancellation/finiteness guard falls back to serial double Welford for any
-// thread whose chunk experienced extreme outliers or non-finite values.
-__global__ void __launch_bounds__(256)
+// Each warp shares one reference element and accumulates shifted (sum_d, sum_d2)
+// in pure FP32 with zero divisions inside the loop or warp reduction (full
+// mantissa precision on large-offset inputs such as 1e6+randn). Only lane 0
+// converts to double and validates finiteness, subnormal underflow, and
+// cancellation; rare outliers/non-finites/subnormals dispatch to out-of-line
+// double Welford without any host sync.
+__global__ void __launch_bounds__(256, 4)
 welford_full_float_vec4_stage1_kernel(
-        const float* __restrict__ input, int64_t n, int64_t n4,
+        const float* __restrict__ input, int32_t n, int32_t n4,
         DoubleMomentOps dops, DoubleMoment* __restrict__ partials) {
     constexpr int warp_size = reduction::kWarpSize;
-    __shared__ DoubleMoment warp_moments[256 / warp_size];
+    constexpr int num_warps = 256 / warp_size;
+    __shared__ DoubleMoment warp_moments[num_warps];
+
     const auto* vecs = reinterpret_cast<const float4*>(input);
-    const int64_t tid_global =
-        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    const int32_t tid_global =
+        static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+    const int32_t stride = 256 * static_cast<int32_t>(gridDim.x);
+    const int lane = static_cast<int>(threadIdx.x) & (warp_size - 1);
+    const int warp = static_cast<int>(threadIdx.x) / warp_size;
 
-    float ref = 0.0f;
-    float sum_d = 0.0f;
-    float sum_d2 = 0.0f;
-    int64_t t_n = 0;
+    const bool has0 = tid_global < n4;
+    const unsigned mask = __ballot_sync(TP_WARP_MASK, has0);
+    DoubleMoment wval{};
+    if (mask != 0u) {
+        const float4 v0 = has0 ? vecs[tid_global] : make_float4(0.f, 0.f, 0.f, 0.f);
+        const int first_lane = __ffs(mask) - 1;
+        const float ref = __shfl_sync(TP_WARP_MASK, v0.x, first_lane);
 
-    if (tid_global < n4) {
-        const float4 v0 = vecs[tid_global];
-        ref = v0.x;
-        const float d1 = v0.y - ref;
-        const float d2 = v0.z - ref;
-        const float d3 = v0.w - ref;
-        sum_d = (d1 + d2) + d3;
-        sum_d2 = fmaf(d1, d1, fmaf(d2, d2, d3 * d3));
-        t_n = 4;
-        for (int64_t i = tid_global + stride; i < n4; i += stride) {
-            const float4 v = vecs[i];
-            const float x0 = v.x - ref;
-            const float x1 = v.y - ref;
-            const float x2 = v.z - ref;
-            const float x3 = v.w - ref;
-            sum_d += (x0 + x1) + (x2 + x3);
-            sum_d2 = fmaf(x0, x0, fmaf(x1, x1, fmaf(x2, x2, fmaf(x3, x3, sum_d2))));
-            t_n += 4;
-        }
-    }
+        float sum_d = 0.0f;
+        float sum_d2_a = 0.0f;
+        float sum_d2_b = 0.0f;
+        int32_t t_n = 0;
 
-    DoubleMoment value{};
-    if (t_n > 0) {
-        const double sd = static_cast<double>(sum_d);
-        const double sd2 = static_cast<double>(sum_d2);
-        const double nf = static_cast<double>(t_n);
-        const double mean_shift = sd / nf;
-        const double shift_sq = sd * mean_shift;
-        const double m2 = sd2 - shift_sq;
-        const bool ok =
-            isfinite(ref) && isfinite(sum_d) && isfinite(sum_d2) &&
-            isfinite(m2) && m2 >= 0.0 &&
-            (sum_d2 > 0.0f || ref == 0.0f || fabsf(ref) >= 1e-15f) &&
-            fabs(shift_sq) <= 100.0 * fmax(m2, 1e-30);
-        if (ok) {
-            value = {static_cast<double>(ref) + mean_shift, m2, t_n, nf};
-        } else {
-            for (int64_t i = tid_global; i < n4; i += stride) {
+        if (has0) {
+            const float d0 = v0.x - ref;
+            const float d1 = v0.y - ref;
+            const float d2 = v0.z - ref;
+            const float d3 = v0.w - ref;
+            sum_d = (d0 + d1) + (d2 + d3);
+            sum_d2_a = fmaf(d0, d0, d1 * d1);
+            sum_d2_b = fmaf(d2, d2, d3 * d3);
+            t_n = 4;
+            #pragma unroll 4
+            for (int32_t i = tid_global + stride; i < n4; i += stride) {
                 const float4 v = vecs[i];
-                value = dops.reduce(value, v.x, 0);
-                value = dops.reduce(value, v.y, 0);
-                value = dops.reduce(value, v.z, 0);
-                value = dops.reduce(value, v.w, 0);
+                const float x0 = v.x - ref;
+                const float x1 = v.y - ref;
+                const float x2 = v.z - ref;
+                const float x3 = v.w - ref;
+                sum_d += (x0 + x1) + (x2 + x3);
+                sum_d2_a = fmaf(x0, x0, fmaf(x1, x1, sum_d2_a));
+                sum_d2_b = fmaf(x2, x2, fmaf(x3, x3, sum_d2_b));
+                t_n += 4;
             }
         }
-    }
+        float sum_d2 = sum_d2_a + sum_d2_b;
+        #pragma unroll
+        for (int offset = warp_size / 2; offset > 0; offset >>= 1) {
+            sum_d += __shfl_down_sync(TP_WARP_MASK, sum_d, offset);
+            sum_d2 += __shfl_down_sync(TP_WARP_MASK, sum_d2, offset);
+            t_n += __shfl_down_sync(TP_WARP_MASK, t_n, offset);
+        }
 
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        for (int64_t i = n4 * 4; i < n; ++i) {
-            value = dops.reduce(value, input[i], 0);
+        int warp_ok = 1;
+        if (lane == 0) {
+            const double sd = static_cast<double>(sum_d);
+            const double sd2 = static_cast<double>(sum_d2);
+            const double nf = static_cast<double>(t_n);
+            const double mean_shift = sd / nf;
+            const double shift_sq = sd * mean_shift;
+            const double m2 = sd2 - shift_sq;
+            const bool ok =
+                isfinite(ref) && isfinite(sum_d) && isfinite(sum_d2) &&
+                isfinite(m2) && m2 >= 0.0 &&
+                (sum_d2 > 0.0f || fabsf(ref) >= 1e-15f) &&
+                fabs(shift_sq) <= 100.0 * fmax(m2, 1e-300);
+            if (ok) {
+                wval = {static_cast<double>(ref) + mean_shift, m2,
+                        static_cast<int64_t>(t_n), nf};
+            } else {
+                warp_ok = 0;
+            }
+        }
+        warp_ok = __shfl_sync(TP_WARP_MASK, warp_ok, 0);
+        if (warp_ok == 0) {
+            wval = welford_full_float_vec4_fallback_warp(
+                vecs, n4, tid_global, stride, dops);
         }
     }
 
-    const int lane = threadIdx.x % warp_size;
-    const int warp = threadIdx.x / warp_size;
-    for (int offset = warp_size / 2; offset > 0; offset >>= 1) {
-        value = dops.combine(
-            value, reduction::reduce_warp_shuffle_down(value, TP_WARP_MASK, offset));
+    if (lane == 0) {
+        if (blockIdx.x == 0 && warp == 0 && n4 * 4 < n) {
+            wval = welford_full_float_vec4_tail(wval, input, n4 * 4, n, dops);
+        }
+        warp_moments[warp] = wval;
     }
-    if (lane == 0) warp_moments[warp] = value;
     __syncthreads();
-    if (warp != 0) return;
-    value = lane < (256 / warp_size) ? warp_moments[lane] : DoubleMoment{};
-    for (int offset = warp_size / 2; offset > 0; offset >>= 1) {
-        value = dops.combine(
-            value, reduction::reduce_warp_shuffle_down(value, TP_WARP_MASK, offset));
+    if (warp != 0 || lane != 0) return;
+
+    double r = 0.0;
+    bool has_r = false;
+    double sd = 0.0;
+    double sm2 = 0.0;
+    double sn = 0.0;
+    bool ok = true;
+    #pragma unroll
+    for (int k = 0; k < num_warps; ++k) {
+        const DoubleMoment p = warp_moments[k];
+        if (p.nf <= 0.0) continue;
+        if (!has_r) {
+            r = p.mean;
+            has_r = true;
+        }
+        const double d = p.mean - r;
+        const double nd = p.nf * d;
+        sd += nd;
+        sm2 += p.m2 + nd * d;
+        sn += p.nf;
+        ok = ok && isfinite(p.mean) && isfinite(p.m2) && p.m2 >= 0.0 &&
+             isfinite(sd) && isfinite(sm2);
     }
-    if (lane == 0) partials[blockIdx.x] = value;
+    DoubleMoment out{};
+    if (has_r) {
+        const double ms = sd / sn;
+        const double ssq = sd * ms;
+        const double m2 = sm2 - ssq;
+        if (ok && isfinite(r) && isfinite(m2) && m2 >= 0.0 &&
+            fabs(ssq) <= 100.0 * fmax(m2, 1e-300)) {
+            out = {r + ms, m2, -1, sn};
+        } else {
+            out = welford_full_float_vec4_combine_array(warp_moments, num_warps, dops);
+        }
+    }
+    partials[blockIdx.x] = out;
 }
 
 __global__ void __launch_bounds__(256)
@@ -676,26 +764,74 @@ welford_full_float_vec4_stage2_kernel(
         DoubleMomentOps dops, float* __restrict__ moment,
         float* __restrict__ mean) {
     constexpr int warp_size = reduction::kWarpSize;
-    __shared__ DoubleMoment warp_moments[256 / warp_size];
-    DoubleMoment value{};
+    constexpr int num_warps = 256 / warp_size;
+    __shared__ double s_sd[num_warps];
+    __shared__ double s_sm2[num_warps];
+    __shared__ double s_sn[num_warps];
+    __shared__ int s_ok[num_warps];
+
+    const DoubleMoment p0 = partials[0];
+    const double r = p0.mean;
+    int ok = (p0.nf > 0.0 && isfinite(r)) ? 1 : 0;
+    double sd = 0.0;
+    double sm2 = 0.0;
+    double sn = 0.0;
+
     for (int i = threadIdx.x; i < count; i += 256) {
-        value = dops.combine(value, partials[i]);
+        const DoubleMoment p = partials[i];
+        if (p.nf <= 0.0) continue;
+        const double d = p.mean - r;
+        const double nd = p.nf * d;
+        sd += nd;
+        sm2 += p.m2 + nd * d;
+        sn += p.nf;
+        ok &= (isfinite(p.mean) && isfinite(p.m2) && p.m2 >= 0.0 &&
+               isfinite(sd) && isfinite(sm2)) ? 1 : 0;
     }
-    const int lane = threadIdx.x % warp_size;
-    const int warp = threadIdx.x / warp_size;
+
+    const int lane = static_cast<int>(threadIdx.x) & (warp_size - 1);
+    const int warp = static_cast<int>(threadIdx.x) / warp_size;
+    #pragma unroll
     for (int offset = warp_size / 2; offset > 0; offset >>= 1) {
-        value = dops.combine(
-            value, reduction::reduce_warp_shuffle_down(value, TP_WARP_MASK, offset));
-    }
-    if (lane == 0) warp_moments[warp] = value;
-    __syncthreads();
-    if (warp != 0) return;
-    value = lane < (256 / warp_size) ? warp_moments[lane] : DoubleMoment{};
-    for (int offset = warp_size / 2; offset > 0; offset >>= 1) {
-        value = dops.combine(
-            value, reduction::reduce_warp_shuffle_down(value, TP_WARP_MASK, offset));
+        sd += reduction::reduce_warp_shuffle_down(sd, TP_WARP_MASK, offset);
+        sm2 += reduction::reduce_warp_shuffle_down(sm2, TP_WARP_MASK, offset);
+        sn += reduction::reduce_warp_shuffle_down(sn, TP_WARP_MASK, offset);
+        ok &= reduction::reduce_warp_shuffle_down(ok, TP_WARP_MASK, offset);
     }
     if (lane == 0) {
+        s_sd[warp] = sd;
+        s_sm2[warp] = sm2;
+        s_sn[warp] = sn;
+        s_ok[warp] = ok;
+    }
+    __syncthreads();
+    if (warp != 0) return;
+
+    sd = lane < num_warps ? s_sd[lane] : 0.0;
+    sm2 = lane < num_warps ? s_sm2[lane] : 0.0;
+    sn = lane < num_warps ? s_sn[lane] : 0.0;
+    ok = lane < num_warps ? s_ok[lane] : 1;
+    #pragma unroll
+    for (int offset = num_warps / 2; offset > 0; offset >>= 1) {
+        sd += reduction::reduce_warp_shuffle_down(sd, TP_WARP_MASK, offset);
+        sm2 += reduction::reduce_warp_shuffle_down(sm2, TP_WARP_MASK, offset);
+        sn += reduction::reduce_warp_shuffle_down(sn, TP_WARP_MASK, offset);
+        ok &= reduction::reduce_warp_shuffle_down(ok, TP_WARP_MASK, offset);
+    }
+    if (lane == 0) {
+        DoubleMoment value{};
+        if (ok != 0 && sn > 0.0) {
+            const double ms = sd / sn;
+            const double ssq = sd * ms;
+            const double m2 = sm2 - ssq;
+            if (isfinite(m2) && m2 >= 0.0 && fabs(ssq) <= 100.0 * fmax(m2, 1e-300)) {
+                value = {r + ms, m2, -1, sn};
+            } else {
+                value = welford_full_float_vec4_combine_array(partials, count, dops);
+            }
+        } else {
+            value = welford_full_float_vec4_combine_array(partials, count, dops);
+        }
         *moment = dops.project(value);
         if (mean != nullptr) *mean = dops.project_second(value);
     }
@@ -704,7 +840,9 @@ welford_full_float_vec4_stage2_kernel(
 bool can_use_full_float_vec4(const Tensor& self, const ReductionSpec& spec) {
     constexpr int64_t min_elements = 16 * reduction::kMaxReduceThreads;
     return self.dtype() == DType::Float32 && self.is_contiguous() &&
-           spec.reduced_numel == self.numel() && self.numel() > min_elements &&
+           spec.reduced_numel == self.numel() &&
+           self.numel() > min_elements &&
+           self.numel() <= std::numeric_limits<int32_t>::max() &&
            (reinterpret_cast<uintptr_t>(self.data_ptr<float>()) & 15u) == 0u;
 }
 
@@ -714,10 +852,21 @@ Tensor welford_full_float_vec4(
     const auto shape = reduction_output_shape(input, spec, keepdim);
     Tensor moment = Tensor::empty(shape, DType::Float32, input.device());
     if (mean != nullptr) *mean = Tensor::empty(shape, DType::Float32, input.device());
-    const int64_t n = input.numel();
-    const int64_t n4 = n >> 2;
+    const int32_t n = static_cast<int32_t>(input.numel());
+    const int32_t n4 = n >> 2;
+    const int dev = currentDevice();
+    static thread_local int cached_dev = -1;
+    static thread_local int sm_count = 0;
+    if (cached_dev != dev || sm_count == 0) {
+        checkCuda(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev),
+                  "welford multiprocessor count");
+        cached_dev = dev;
+    }
+    const int max_blocks = std::min<int>(std::max<int>(sm_count * 4, 1), 1024);
     const int blocks = static_cast<int>(
-        std::min<int64_t>(std::max<int64_t>((n4 + 256 * 4 - 1) / (256 * 4), 1), 256));
+        std::min<int64_t>(
+            std::max<int64_t>((static_cast<int64_t>(n4) + 256 * 8 - 1) / (256 * 8), 1),
+            max_blocks));
     const DoubleMomentOps dops{static_cast<double>(correction), take_sqrt};
     const auto stream = getCurrentCUDAStream().stream();
     const int64_t partial_bytes = static_cast<int64_t>(blocks) * sizeof(DoubleMoment);
