@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 #include <vector>
 #include <tuple>
+#include <climits>
 #include <cmath>
 #include <limits>
 #include <type_traits>
@@ -701,6 +702,184 @@ __global__ __launch_bounds__(256) void grid_sampler_3d_backward_kernel(
 
 }  // namespace
 
+template <typename T>
+__device__ __forceinline__ T gs_ldg(const T* p) {
+    if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>) {
+        return __ldg(p);
+    } else {
+        return *p;
+    }
+}
+
+// Fast 2D bilinear forward kernel using 32-bit index arithmetic and read-only
+// cached loads.
+template <typename storage_t, typename compute_t>
+__global__ void grid_sampler_2d_bilinear_i32_kernel(
+        const int32_t nthreads,
+        const storage_t* __restrict__ input,
+        const storage_t* __restrict__ grid,
+        storage_t* __restrict__ output,
+        const int32_t C, const int32_t inp_H, const int32_t inp_W,
+        const int32_t out_H, const int32_t out_W,
+        const int padding_mode, const bool align_corners) {
+    const int32_t out_vol = out_H * out_W;
+    const int32_t inp_vol = inp_H * inp_W;
+    for (int32_t index = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         index < nthreads; index += static_cast<int32_t>(blockDim.x) * gridDim.x) {
+        const int32_t n = index / out_vol;
+        const int32_t rem = index - n * out_vol;
+        const int32_t h = rem / out_W;
+        const int32_t w = rem - h * out_W;
+        const storage_t* grid_ptr_NHW = grid + static_cast<int64_t>(index) * 2;
+
+        const compute_t ix = compute_source_index<compute_t>(
+            static_cast<compute_t>(gs_ldg(grid_ptr_NHW)), inp_W, padding_mode, align_corners);
+        const compute_t iy = compute_source_index<compute_t>(
+            static_cast<compute_t>(gs_ldg(grid_ptr_NHW + 1)), inp_H, padding_mode, align_corners);
+
+        const int32_t ix_nw = static_cast<int32_t>(::floorf(static_cast<float>(ix)));
+        const int32_t iy_nw = static_cast<int32_t>(::floorf(static_cast<float>(iy)));
+        const int32_t ix_ne = ix_nw + 1;
+        const int32_t iy_sw = iy_nw + 1;
+
+        const compute_t tx = ix - static_cast<compute_t>(ix_nw);
+        const compute_t ty = iy - static_cast<compute_t>(iy_nw);
+        const compute_t omtx = compute_t(1) - tx;
+        const compute_t omty = compute_t(1) - ty;
+        const compute_t nw = omtx * omty;
+        const compute_t ne = tx * omty;
+        const compute_t sw = omtx * ty;
+        const compute_t se = tx * ty;
+
+        const bool in_n = (iy_nw >= 0 && iy_nw < inp_H);
+        const bool in_s = (iy_sw >= 0 && iy_sw < inp_H);
+        const bool in_w = (ix_nw >= 0 && ix_nw < inp_W);
+        const bool in_e = (ix_ne >= 0 && ix_ne < inp_W);
+        const bool b_nw = in_n && in_w;
+        const bool b_ne = in_n && in_e;
+        const bool b_sw = in_s && in_w;
+        const bool b_se = in_s && in_e;
+
+        const int32_t off_nw = iy_nw * inp_W + ix_nw;
+        const int32_t off_ne = off_nw + 1;
+        const int32_t off_sw = off_nw + inp_W;
+        const int32_t off_se = off_sw + 1;
+
+        const storage_t* inp_ptr_N = input + static_cast<int64_t>(n) * C * inp_vol;
+        storage_t* out_ptr_NHW = output + static_cast<int64_t>(n) * C * out_vol + rem;
+
+        for (int32_t c = 0; c < C; ++c) {
+            const storage_t* inp_ptr_NC = inp_ptr_N + static_cast<int64_t>(c) * inp_vol;
+            compute_t acc = compute_t(0);
+            if (b_nw) acc += static_cast<compute_t>(gs_ldg(inp_ptr_NC + off_nw)) * nw;
+            if (b_ne) acc += static_cast<compute_t>(gs_ldg(inp_ptr_NC + off_ne)) * ne;
+            if (b_sw) acc += static_cast<compute_t>(gs_ldg(inp_ptr_NC + off_sw)) * sw;
+            if (b_se) acc += static_cast<compute_t>(gs_ldg(inp_ptr_NC + off_se)) * se;
+            out_ptr_NHW[static_cast<int64_t>(c) * out_vol] = static_cast<storage_t>(acc);
+        }
+    }
+}
+
+// Backward 2D bilinear kernel accumulating grad_input in compute_t (float for
+// Half/BFloat16), avoiding 16-bit atomicCAS/L2 rounding & saturation errors.
+template <typename storage_t, typename compute_t>
+__global__ void grid_sampler_2d_bilinear_bwd_acc_kernel(
+        const int64_t nthreads,
+        const storage_t* __restrict__ grad_output,
+        const storage_t* __restrict__ input,
+        const storage_t* __restrict__ grid,
+        compute_t* __restrict__ grad_input_acc,
+        storage_t* __restrict__ grad_grid,
+        const int64_t C, const int64_t inp_H, const int64_t inp_W,
+        const int64_t out_H, const int64_t out_W,
+        const int padding_mode, const bool align_corners,
+        const bool need_gi, const bool need_gg) {
+    const int64_t out_vol = out_H * out_W;
+    const int64_t inp_vol = inp_H * inp_W;
+    for (int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         index < nthreads; index += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        const int64_t n = index / out_vol;
+        const int64_t rem = index - n * out_vol;
+        const storage_t* grid_ptr_NHW = grid + index * 2;
+
+        compute_t gix_mult, giy_mult;
+        const compute_t ix = compute_source_index_set_grad<compute_t>(
+            static_cast<compute_t>(grid_ptr_NHW[0]), inp_W, padding_mode, align_corners, &gix_mult);
+        const compute_t iy = compute_source_index_set_grad<compute_t>(
+            static_cast<compute_t>(grid_ptr_NHW[1]), inp_H, padding_mode, align_corners, &giy_mult);
+
+        const int64_t ix_nw = static_cast<int64_t>(::floorf(static_cast<float>(ix)));
+        const int64_t iy_nw = static_cast<int64_t>(::floorf(static_cast<float>(iy)));
+        const int64_t ix_ne = ix_nw + 1;
+        const int64_t iy_sw = iy_nw + 1;
+
+        const compute_t tx = ix - static_cast<compute_t>(ix_nw);
+        const compute_t ty = iy - static_cast<compute_t>(iy_nw);
+        const compute_t omtx = compute_t(1) - tx;
+        const compute_t omty = compute_t(1) - ty;
+        const compute_t nw = omtx * omty;
+        const compute_t ne = tx * omty;
+        const compute_t sw = omtx * ty;
+        const compute_t se = tx * ty;
+
+        const bool in_n = (iy_nw >= 0 && iy_nw < inp_H);
+        const bool in_s = (iy_sw >= 0 && iy_sw < inp_H);
+        const bool in_w = (ix_nw >= 0 && ix_nw < inp_W);
+        const bool in_e = (ix_ne >= 0 && ix_ne < inp_W);
+        const bool b_nw = in_n && in_w;
+        const bool b_ne = in_n && in_e;
+        const bool b_sw = in_s && in_w;
+        const bool b_se = in_s && in_e;
+
+        const int64_t off_nw = iy_nw * inp_W + ix_nw;
+        const int64_t off_ne = off_nw + 1;
+        const int64_t off_sw = off_nw + inp_W;
+        const int64_t off_se = off_sw + 1;
+
+        const storage_t* inp_ptr_N = input + n * C * inp_vol;
+        compute_t gix = 0, giy = 0;
+        for (int64_t c = 0; c < C; ++c) {
+            const compute_t gOut = static_cast<compute_t>(
+                grad_output[(n * C + c) * out_vol + rem]);
+            if (need_gi) {
+                compute_t* gInp_NC = grad_input_acc + (n * C + c) * inp_vol;
+                if (b_nw) atomicAdd(gInp_NC + off_nw, nw * gOut);
+                if (b_ne) atomicAdd(gInp_NC + off_ne, ne * gOut);
+                if (b_sw) atomicAdd(gInp_NC + off_sw, sw * gOut);
+                if (b_se) atomicAdd(gInp_NC + off_se, se * gOut);
+            }
+            if (need_gg) {
+                const storage_t* inp_NC = inp_ptr_N + c * inp_vol;
+                if (b_nw) {
+                    const compute_t v = static_cast<compute_t>(inp_NC[off_nw]);
+                    gix -= v * omty * gOut;
+                    giy -= v * omtx * gOut;
+                }
+                if (b_ne) {
+                    const compute_t v = static_cast<compute_t>(inp_NC[off_ne]);
+                    gix += v * omty * gOut;
+                    giy -= v * tx * gOut;
+                }
+                if (b_sw) {
+                    const compute_t v = static_cast<compute_t>(inp_NC[off_sw]);
+                    gix -= v * ty * gOut;
+                    giy += v * omtx * gOut;
+                }
+                if (b_se) {
+                    const compute_t v = static_cast<compute_t>(inp_NC[off_se]);
+                    gix += v * ty * gOut;
+                    giy += v * tx * gOut;
+                }
+            }
+        }
+        if (need_gg) {
+            storage_t* gGrid_ptr_NHW = grad_grid + index * 2;
+            gGrid_ptr_NHW[0] = static_cast<storage_t>(gix_mult * gix);
+            gGrid_ptr_NHW[1] = static_cast<storage_t>(giy_mult * giy);
+        }
+    }
+}
+
 template <typename storage_t, typename compute_t>
 static Tensor grid_sampler_2d_cuda_impl(const Tensor& input, const Tensor& grid,
                                         int interpolation_mode, int padding_mode,
@@ -716,6 +895,21 @@ static Tensor grid_sampler_2d_cuda_impl(const Tensor& input, const Tensor& grid,
     if (nthreads == 0) return output;
     dim3 block(kThreads);
     dim3 grid_dim(gs_grid_blocks(nthreads, kThreads));
+    if constexpr (std::is_same_v<compute_t, float>) {
+        if (interpolation_mode == Interp::Bilinear &&
+            nthreads <= INT32_MAX && inp_H * inp_W <= INT32_MAX &&
+            out_H * out_W <= INT32_MAX && C <= INT32_MAX) {
+            grid_sampler_2d_bilinear_i32_kernel<storage_t, compute_t>
+                <<<grid_dim, block, 0, getCurrentCUDAStream().stream()>>>(
+                    static_cast<int32_t>(nthreads),
+                    input.data_ptr<storage_t>(), grid.data_ptr<storage_t>(),
+                    output.data_ptr<storage_t>(),
+                    static_cast<int32_t>(C), static_cast<int32_t>(inp_H),
+                    static_cast<int32_t>(inp_W), static_cast<int32_t>(out_H),
+                    static_cast<int32_t>(out_W), padding_mode, align_corners);
+            return output;
+        }
+    }
     grid_sampler_2d_kernel<storage_t, compute_t><<<grid_dim, block, 0, getCurrentCUDAStream().stream()>>>(
         nthreads, input.data_ptr<storage_t>(), grid.data_ptr<storage_t>(),
         output.data_ptr<storage_t>(), C, inp_H, inp_W, out_H, out_W,
@@ -737,13 +931,39 @@ static std::tuple<Tensor, Tensor> grid_sampler_2d_backward_cuda_impl(
     const bool need_gi = output_mask.size() > 0 && output_mask[0];
     const bool need_gg = output_mask.size() > 1 && output_mask[1];
 
+    const int64_t nthreads = N * out_H * out_W;
+    if constexpr (std::is_same_v<compute_t, float> &&
+                  !std::is_same_v<storage_t, float>) {
+        if (interpolation_mode == Interp::Bilinear && nthreads > 0) {
+            Tensor gi_acc = need_gi
+                ? Tensor::zeros({N, C, inp_H, inp_W}, DType::Float32, input.device())
+                : Tensor();
+            Tensor grad_grid = need_gg
+                ? Tensor::empty({N, out_H, out_W, 2}, grid.dtype(), grid.device())
+                : Tensor::zeros({N, out_H, out_W, 2}, grid.dtype(), grid.device());
+            dim3 block(kThreads);
+            dim3 grid_dim(gs_grid_blocks(nthreads, kThreads));
+            grid_sampler_2d_bilinear_bwd_acc_kernel<storage_t, float>
+                <<<grid_dim, block, 0, getCurrentCUDAStream().stream()>>>(
+                    nthreads, grad_output.data_ptr<storage_t>(),
+                    input.data_ptr<storage_t>(), grid.data_ptr<storage_t>(),
+                    need_gi ? gi_acc.data_ptr<float>() : nullptr,
+                    need_gg ? grad_grid.data_ptr<storage_t>() : nullptr,
+                    C, inp_H, inp_W, out_H, out_W,
+                    padding_mode, align_corners, need_gi, need_gg);
+            Tensor grad_input = need_gi
+                ? gi_acc.to(input.dtype())
+                : Tensor::empty({N, C, inp_H, inp_W}, input.dtype(), input.device());
+            return {grad_input, grad_grid};
+        }
+    }
+
     Tensor grad_input = need_gi
         ? Tensor::zeros({N, C, inp_H, inp_W}, input.dtype(), input.device())
         : Tensor::empty({N, C, inp_H, inp_W}, input.dtype(), input.device());
     Tensor grad_grid = need_gg
         ? Tensor::empty({N, out_H, out_W, 2}, grid.dtype(), grid.device())
         : Tensor::zeros({N, out_H, out_W, 2}, grid.dtype(), grid.device());
-    const int64_t nthreads = N * out_H * out_W;
     if (nthreads == 0) return {grad_input, grad_grid};
     dim3 block(kThreads);
     dim3 grid_dim(gs_grid_blocks(nthreads, kThreads));

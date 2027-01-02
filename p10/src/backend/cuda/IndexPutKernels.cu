@@ -729,10 +729,99 @@ Tensor& index_put_impl_cuda(Tensor& self,
     return self;
 }
 
+template <typename storage_t>
+__global__ void put_inplace_flat_kernel(int64_t n_idx, int64_t n_src,
+                                        int64_t self_numel,
+                                        storage_t* dst,
+                                        const int64_t* __restrict__ idx,
+                                        const storage_t* __restrict__ src) {
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t k = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         k < n_idx; k += stride) {
+        int64_t i = idx[k];
+        index_put_check_bounds(i, self_numel);
+        if (i < 0) i += self_numel;
+        const int64_t s = (n_src == n_idx) ? k : (k % n_src);
+        dst[i] = src[s];
+    }
+}
+
+Tensor& put_inplace_cuda(Tensor& self, const Tensor& index,
+                         const Tensor& source, bool accumulate) {
+    if (index.dtype() != DType::Int64) {
+        TP_THROW(RuntimeError,
+                 "put_(): Expected a long tensor for index, but got ",
+                 toString(index.dtype()));
+    }
+    if (self.dtype() != source.dtype()) {
+        TP_THROW(RuntimeError,
+                 "put_(): expected self and source to have the same dtype");
+    }
+    const int64_t n_idx = index.numel();
+    const int64_t n_src = source.numel();
+    if (n_src == 0 && n_idx != 0) {
+        TP_THROW(IndexError,
+                 "put_(): Expected source to have at least one element");
+    }
+    if (self.numel() == 0 && n_idx != 0) {
+        TP_THROW(IndexError,
+                 "put_(): Tried to put elements into an empty tensor");
+    }
+    if (n_idx == 0) return self;
+    const void* self_storage = self.unsafeGetTensorImpl()->storage().data();
+    const bool same_storage =
+        self_storage == source.unsafeGetTensorImpl()->storage().data() ||
+        self_storage == index.unsafeGetTensorImpl()->storage().data();
+    if (!self.is_contiguous() || same_storage) {
+        tpx::ops::copy_(self, tpx::ops::put(self, index, source, accumulate));
+        return self;
+    }
+    Tensor idx_c = index.is_contiguous() ? index : index.contiguous();
+    Tensor src_c = source.is_contiguous() ? source : source.contiguous();
+    if (accumulate) {
+        Tensor flat = self.view({-1});
+        Tensor idx_f = idx_c.view({-1});
+        Tensor src_f = src_c.view({-1});
+        if (n_src < n_idx) {
+            const int64_t reps = (n_idx + n_src - 1) / n_src;
+            src_f = tpx::ops::slice(tpx::ops::tile(src_f, {reps}), 0, 0, n_idx);
+        }
+        tpx::ops::index_add_(flat, 0, idx_f, src_f);
+        return self;
+    }
+    const int64_t itemsize = static_cast<int64_t>(self.itemsize());
+    const unsigned blocks = static_cast<unsigned>(
+        std::min<int64_t>((n_idx + kThreads - 1) / kThreads, 65535));
+    const auto stream = getCurrentCUDAStream().stream();
+#define TP_PUT_FLAT_CASE(BYTES)                                               \
+    case BYTES:                                                               \
+        put_inplace_flat_kernel<typename PutStorage<BYTES>::type>             \
+            <<<blocks, kThreads, 0, stream>>>(                                \
+                n_idx, n_src, self.numel(),                                   \
+                static_cast<typename PutStorage<BYTES>::type*>(self.data_ptr()), \
+                idx_c.data_ptr<int64_t>(),                                    \
+                static_cast<const typename PutStorage<BYTES>::type*>(         \
+                    src_c.data_ptr()));                                       \
+        CUDA_CHECK(cudaGetLastError());                                       \
+        return self;
+    switch (itemsize) {
+        TP_PUT_FLAT_CASE(1)
+        TP_PUT_FLAT_CASE(2)
+        TP_PUT_FLAT_CASE(4)
+        TP_PUT_FLAT_CASE(8)
+        TP_PUT_FLAT_CASE(16)
+        default: break;
+    }
+#undef TP_PUT_FLAT_CASE
+    tpx::ops::copy_(self, tpx::ops::put(self, index, source, accumulate));
+    return self;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(CUDA, IndexPutKernels) {
     m.impl("_index_put_impl_", index_put_impl_cuda);
+    m.impl("put_", put_inplace_cuda);
 }
 
 } // namespace cuda

@@ -7,6 +7,7 @@
 
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -294,10 +295,69 @@ bool try_launch_div_vec_pool(const Tensor& input, Tensor& output,
     return true;
 }
 
+// Specialized 1D-row pooling kernel (isizeH == 1 && osizeH == 1, e.g.
+// adaptive_avg_pool1d): packs 256 threads along (plane, ow) with zero idle
+// rows and 32-bit index math.
+template <typename T, typename M>
+__global__ void adaptive_avg_pool_row_fwd_kernel(
+    const T* __restrict__ input,
+    T* __restrict__ output,
+    int32_t planes,
+    int32_t isizeW,
+    int32_t osizeW) {
+    const int32_t total = planes * osizeW;
+    const int32_t stride = static_cast<int32_t>(blockDim.x) * gridDim.x;
+    for (int32_t idx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total; idx += stride) {
+        const int32_t plane = idx / osizeW;
+        const int32_t ow = idx - plane * osizeW;
+        const int32_t w_start = static_cast<int32_t>(
+            (static_cast<int64_t>(ow) * isizeW) / osizeW);
+        const int32_t w_end = static_cast<int32_t>(
+            (static_cast<int64_t>(ow + 1) * isizeW + osizeW - 1) / osizeW);
+        const T* row = input + static_cast<int64_t>(plane) * isizeW;
+        M sum = M(0);
+        for (int32_t iw = w_start; iw < w_end; ++iw) {
+            sum += static_cast<M>(row[iw]);
+        }
+        output[idx] = static_cast<T>(sum / static_cast<M>(w_end - w_start));
+    }
+}
+
+template <typename T, typename M>
+__global__ void adaptive_avg_pool2d_div_bwd_kernel(
+    const T* __restrict__ grad_output,
+    T* __restrict__ grad_input,
+    int32_t total_in,
+    int32_t H_in,
+    int32_t W_in,
+    int32_t H_out,
+    int32_t W_out,
+    int32_t kH,
+    int32_t kW,
+    M inv_area) {
+    const int32_t stride = static_cast<int32_t>(blockDim.x) * gridDim.x;
+    const int32_t in_plane = H_in * W_in;
+    const int32_t out_plane = H_out * W_out;
+    for (int32_t idx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total_in; idx += stride) {
+        const int32_t plane = idx / in_plane;
+        const int32_t rem = idx - plane * in_plane;
+        const int32_t ih = rem / W_in;
+        const int32_t iw = rem - ih * W_in;
+        const int32_t oh = ih / kH;
+        const int32_t ow = iw / kW;
+        const int64_t out_idx =
+            static_cast<int64_t>(plane) * out_plane + oh * W_out + ow;
+        grad_input[idx] =
+            static_cast<T>(static_cast<M>(grad_output[out_idx]) * inv_area);
+    }
+}
+
 template <typename T, typename M>
 __global__ void adaptive_avg_pool2d_backward_kernel(
-    const T* grad_output,
-    T* grad_input,
+    const T* __restrict__ grad_output,
+    T* __restrict__ grad_input,
     int64_t N,
     int64_t C,
     int64_t H_in,
@@ -308,23 +368,31 @@ __global__ void adaptive_avg_pool2d_backward_kernel(
     int64_t input_elements = N * C * H_in * W_in;
     if (input_index >= input_elements) return;
 
-    int64_t iw = input_index % W_in;
-    int64_t ih = (input_index / W_in) % H_in;
-    int64_t c = (input_index / (W_in * H_in)) % C;
-    int64_t n = input_index / (W_in * H_in * C);
+    const int64_t iw = input_index % W_in;
+    const int64_t ih = (input_index / W_in) % H_in;
+    const int64_t plane = input_index / (W_in * H_in);
 
+    // Exact inverse of [floor(o * in / out), ceil((o + 1) * in / out)).
+    int64_t oh_start = (ih * H_out) / H_in;
+    int64_t oh_end = ((ih + 1) * H_out + H_in - 1) / H_in;
+    if (oh_start < 0) oh_start = 0;
+    if (oh_end > H_out) oh_end = H_out;
+    int64_t ow_start = (iw * W_out) / W_in;
+    int64_t ow_end = ((iw + 1) * W_out + W_in - 1) / W_in;
+    if (ow_start < 0) ow_start = 0;
+    if (ow_end > W_out) ow_end = W_out;
+
+    const T* go_plane = grad_output + plane * H_out * W_out;
     M value = M(0);
-    for (int64_t h = 0; h < H_out; ++h) {
-        int64_t h_start = (h * H_in) / H_out;
-        int64_t h_end = ((h + 1) * H_in + H_out - 1) / H_out;
-        if (ih < h_start || ih >= h_end) continue;
-        for (int64_t w = 0; w < W_out; ++w) {
-            int64_t w_start = (w * W_in) / W_out;
-            int64_t w_end = ((w + 1) * W_in + W_out - 1) / W_out;
-            if (iw < w_start || iw >= w_end) continue;
-            int64_t output_index = ((n * C + c) * H_out + h) * W_out + w;
-            M area = static_cast<M>((h_end - h_start) * (w_end - w_start));
-            value += static_cast<M>(grad_output[output_index]) / area;
+    for (int64_t h = oh_start; h < oh_end; ++h) {
+        const int64_t h_start = (h * H_in) / H_out;
+        const int64_t h_end = ((h + 1) * H_in + H_out - 1) / H_out;
+        const int64_t kh = h_end - h_start;
+        for (int64_t w = ow_start; w < ow_end; ++w) {
+            const int64_t w_start = (w * W_in) / W_out;
+            const int64_t w_end = ((w + 1) * W_in + W_out - 1) / W_out;
+            const M area = static_cast<M>(kh * (w_end - w_start));
+            value += static_cast<M>(go_plane[h * W_out + w]) / area;
         }
     }
     grad_input[input_index] = static_cast<T>(value);
@@ -470,6 +538,54 @@ Tensor adaptive_avg_pool2d_cuda(const Tensor& input,
         }
         return output;
     }
+    if (isizeH == 1 && H_out == 1 &&
+        planes * W_out <= INT32_MAX && isizeW <= INT32_MAX) {
+        const int64_t total_row = planes * W_out;
+        const int threads_row = 256;
+        const unsigned blocks_row = static_cast<unsigned>(
+            (total_row + threads_row - 1) / threads_row);
+        switch (input.dtype()) {
+            case DType::Float32:
+                adaptive_avg_pool_row_fwd_kernel<float, float>
+                    <<<blocks_row, threads_row, 0, stream>>>(
+                        input_contig.data_ptr<float>(), output.data_ptr<float>(),
+                        static_cast<int32_t>(planes), static_cast<int32_t>(isizeW),
+                        static_cast<int32_t>(W_out));
+                break;
+            case DType::Float64:
+                adaptive_avg_pool_row_fwd_kernel<double, double>
+                    <<<blocks_row, threads_row, 0, stream>>>(
+                        input_contig.data_ptr<double>(), output.data_ptr<double>(),
+                        static_cast<int32_t>(planes), static_cast<int32_t>(isizeW),
+                        static_cast<int32_t>(W_out));
+                break;
+            case DType::Float16:
+                adaptive_avg_pool_row_fwd_kernel<tensorplay::Half, float>
+                    <<<blocks_row, threads_row, 0, stream>>>(
+                        input_contig.data_ptr<tensorplay::Half>(),
+                        output.data_ptr<tensorplay::Half>(),
+                        static_cast<int32_t>(planes), static_cast<int32_t>(isizeW),
+                        static_cast<int32_t>(W_out));
+                break;
+            case DType::BFloat16:
+                adaptive_avg_pool_row_fwd_kernel<tensorplay::BFloat16, float>
+                    <<<blocks_row, threads_row, 0, stream>>>(
+                        input_contig.data_ptr<tensorplay::BFloat16>(),
+                        output.data_ptr<tensorplay::BFloat16>(),
+                        static_cast<int32_t>(planes), static_cast<int32_t>(isizeW),
+                        static_cast<int32_t>(W_out));
+                break;
+            default:
+                TP_THROW(NotImplementedError,
+                         "adaptive_avg_pool2d CUDA supports Float32/Float64/Float16/BFloat16 only");
+        }
+        cudaError_t row_err = cudaGetLastError();
+        if (row_err != cudaSuccess) {
+            TP_THROW(RuntimeError,
+                     std::string("adaptive_avg_pool2d CUDA: ") + cudaGetErrorString(row_err));
+        }
+        return output;
+    }
     dim3 threads(32, 8);
     int64_t h_blocks = (H_out + static_cast<int64_t>(threads.y) - 1) / threads.y;
     dim3 blocks(static_cast<unsigned>(planes * h_blocks));
@@ -536,6 +652,70 @@ Tensor adaptive_avg_pool2d_backward_cuda(const Tensor& grad_output,
     if (elements == 0) return grad_input;
     int threads = 256;
     int blocks = static_cast<int>((elements + threads - 1) / threads);
+    const int64_t H_in = input.size(2), W_in = input.size(3);
+    const int64_t H_out = grad_output.size(2), W_out = grad_output.size(3);
+    const bool exact_div =
+        H_out > 0 && W_out > 0 && (H_in % H_out == 0) && (W_in % W_out == 0) &&
+        elements <= INT32_MAX;
+    const auto stream = getCurrentCUDAStream().stream();
+    if (exact_div) {
+        const int32_t kH = static_cast<int32_t>(H_in / H_out);
+        const int32_t kW = static_cast<int32_t>(W_in / W_out);
+        const double inv_area_d = 1.0 / (static_cast<double>(kH) * static_cast<double>(kW));
+        const float inv_area_f = static_cast<float>(inv_area_d);
+        switch (input.dtype()) {
+            case DType::Float32:
+                adaptive_avg_pool2d_div_bwd_kernel<float, float>
+                    <<<blocks, threads, 0, stream>>>(
+                        grad_output_contig.data_ptr<float>(),
+                        grad_input.data_ptr<float>(),
+                        static_cast<int32_t>(elements),
+                        static_cast<int32_t>(H_in), static_cast<int32_t>(W_in),
+                        static_cast<int32_t>(H_out), static_cast<int32_t>(W_out),
+                        kH, kW, inv_area_f);
+                break;
+            case DType::Float64:
+                adaptive_avg_pool2d_div_bwd_kernel<double, double>
+                    <<<blocks, threads, 0, stream>>>(
+                        grad_output_contig.data_ptr<double>(),
+                        grad_input.data_ptr<double>(),
+                        static_cast<int32_t>(elements),
+                        static_cast<int32_t>(H_in), static_cast<int32_t>(W_in),
+                        static_cast<int32_t>(H_out), static_cast<int32_t>(W_out),
+                        kH, kW, inv_area_d);
+                break;
+            case DType::Float16:
+                adaptive_avg_pool2d_div_bwd_kernel<tensorplay::Half, float>
+                    <<<blocks, threads, 0, stream>>>(
+                        grad_output_contig.data_ptr<tensorplay::Half>(),
+                        grad_input.data_ptr<tensorplay::Half>(),
+                        static_cast<int32_t>(elements),
+                        static_cast<int32_t>(H_in), static_cast<int32_t>(W_in),
+                        static_cast<int32_t>(H_out), static_cast<int32_t>(W_out),
+                        kH, kW, inv_area_f);
+                break;
+            case DType::BFloat16:
+                adaptive_avg_pool2d_div_bwd_kernel<tensorplay::BFloat16, float>
+                    <<<blocks, threads, 0, stream>>>(
+                        grad_output_contig.data_ptr<tensorplay::BFloat16>(),
+                        grad_input.data_ptr<tensorplay::BFloat16>(),
+                        static_cast<int32_t>(elements),
+                        static_cast<int32_t>(H_in), static_cast<int32_t>(W_in),
+                        static_cast<int32_t>(H_out), static_cast<int32_t>(W_out),
+                        kH, kW, inv_area_f);
+                break;
+            default:
+                TP_THROW(NotImplementedError,
+                         "adaptive_avg_pool2d_backward CUDA supports Float32/Float64/Float16/BFloat16 only");
+        }
+        cudaError_t div_bwd_err = cudaGetLastError();
+        if (div_bwd_err != cudaSuccess) {
+            TP_THROW(RuntimeError,
+                     std::string("adaptive_avg_pool2d_backward CUDA: ") +
+                         cudaGetErrorString(div_bwd_err));
+        }
+        return grad_input;
+    }
     switch (input.dtype()) {
         case DType::Float32:
             adaptive_avg_pool2d_backward_kernel<float, float>

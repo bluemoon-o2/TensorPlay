@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cstdint>
 #include <iterator>
 #include <limits>
@@ -411,6 +412,81 @@ void launch_avg_pool3d_forward(const Tensor& input, Tensor& output,
     }
 }
 
+// Gather backward for non-overlapping zero-padding avg_pool3d (e.g. k2s2):
+// zero atomics and zero pre-zeroing of grad_input.
+template <typename scalar_t, typename acc_t>
+__global__ void avg_pool3d_nonoverlap_bwd_kernel(
+    int32_t total_in, const scalar_t* __restrict__ grad_output,
+    scalar_t* __restrict__ grad_input,
+    int32_t input_d, int32_t input_h, int32_t input_w,
+    int32_t output_d, int32_t output_h, int32_t output_w,
+    int32_t kD, int32_t kH, int32_t kW,
+    int32_t sD, int32_t sH, int32_t sW,
+    acc_t inv_div) {
+    const int32_t in_hw = input_h * input_w;
+    const int32_t in_vol = input_d * in_hw;
+    const int32_t out_hw = output_h * output_w;
+    const int32_t out_vol = output_d * out_hw;
+    const int32_t step = static_cast<int32_t>(blockDim.x) * gridDim.x;
+    for (int32_t idx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total_in; idx += step) {
+        const int32_t nc = idx / in_vol;
+        const int32_t rem0 = idx - nc * in_vol;
+        const int32_t d = rem0 / in_hw;
+        const int32_t rem1 = rem0 - d * in_hw;
+        const int32_t h = rem1 / input_w;
+        const int32_t w = rem1 - h * input_w;
+        const int32_t od = d / sD;
+        const int32_t oh = h / sH;
+        const int32_t ow = w / sW;
+        const bool hit =
+            (d - od * sD < kD) && (h - oh * sH < kH) && (w - ow * sW < kW) &&
+            od < output_d && oh < output_h && ow < output_w;
+        if (hit) {
+            const int64_t out_idx =
+                static_cast<int64_t>(nc) * out_vol + od * out_hw + oh * output_w + ow;
+            grad_input[idx] =
+                static_cast<scalar_t>(static_cast<acc_t>(grad_output[out_idx]) * inv_div);
+        } else {
+            grad_input[idx] = scalar_t(0);
+        }
+    }
+}
+
+template <typename scalar_t>
+void launch_avg_pool3d_nonoverlap_backward(
+    const Tensor& grad_output, Tensor& grad_input, const Pool3dParams& params,
+    int64_t divisor_val) {
+    using acc_t = typename PoolAccum<scalar_t>::type;
+    const int64_t total_in = grad_input.numel();
+    if (total_in == 0) return;
+    const int64_t blocks = std::min<int64_t>((total_in + 255) / 256, 65535);
+    const acc_t inv_div = static_cast<acc_t>(1.0 / static_cast<double>(divisor_val));
+    avg_pool3d_nonoverlap_bwd_kernel<scalar_t, acc_t>
+        <<<static_cast<unsigned>(blocks), 256, 0, getCurrentCUDAStream().stream()>>>(
+            static_cast<int32_t>(total_in), grad_output.data_ptr<scalar_t>(),
+            grad_input.data_ptr<scalar_t>(),
+            static_cast<int32_t>(grad_input.size(-3)),
+            static_cast<int32_t>(grad_input.size(-2)),
+            static_cast<int32_t>(grad_input.size(-1)),
+            static_cast<int32_t>(grad_output.size(-3)),
+            static_cast<int32_t>(grad_output.size(-2)),
+            static_cast<int32_t>(grad_output.size(-1)),
+            static_cast<int32_t>(params.kernel[0]),
+            static_cast<int32_t>(params.kernel[1]),
+            static_cast<int32_t>(params.kernel[2]),
+            static_cast<int32_t>(params.stride[0]),
+            static_cast<int32_t>(params.stride[1]),
+            static_cast<int32_t>(params.stride[2]),
+            inv_div);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) {
+        TP_THROW(RuntimeError,
+                 std::string("avg_pool3d_backward CUDA kernel: ") +
+                 cudaGetErrorString(error));
+    }
+}
+
 template <typename scalar_t>
 void launch_avg_pool3d_backward(const Tensor& grad_output, Tensor& grad_input,
                                 const Pool3dParams& params, bool ceil_mode,
@@ -521,6 +597,38 @@ Tensor avg_pool3d_backward_native_cuda(
         TP_THROW(ValueError, "avg_pool3d_backward: grad_output has invalid shape");
     }
     Tensor grad_output_c = grad_output.is_contiguous() ? grad_output : grad_output.contiguous();
+    const bool non_overlap =
+        !ceil_mode &&
+        params.padding[0] == 0 && params.padding[1] == 0 && params.padding[2] == 0 &&
+        params.stride[0] >= params.kernel[0] &&
+        params.stride[1] >= params.kernel[1] &&
+        params.stride[2] >= params.kernel[2] &&
+        input.numel() <= INT32_MAX;
+    if (non_overlap) {
+        Tensor grad_input = Tensor::empty(
+            static_cast<std::vector<int64_t>>(input.shape()), input.dtype(), input.device());
+        const int64_t div_val = divisor_override.has_value()
+            ? *divisor_override
+            : (params.kernel[0] * params.kernel[1] * params.kernel[2]);
+        switch (input.dtype()) {
+            case DType::Float32:
+                launch_avg_pool3d_nonoverlap_backward<float>(grad_output_c, grad_input, params, div_val);
+                break;
+            case DType::Float64:
+                launch_avg_pool3d_nonoverlap_backward<double>(grad_output_c, grad_input, params, div_val);
+                break;
+            case DType::Float16:
+                launch_avg_pool3d_nonoverlap_backward<tensorplay::Half>(grad_output_c, grad_input, params, div_val);
+                break;
+            case DType::BFloat16:
+                launch_avg_pool3d_nonoverlap_backward<tensorplay::BFloat16>(grad_output_c, grad_input, params, div_val);
+                break;
+            default:
+                TP_THROW(NotImplementedError,
+                         "avg_pool3d_backward CUDA supports Float32/Float64/Float16/BFloat16 only");
+        }
+        return grad_input;
+    }
     Tensor grad_input = Tensor::zeros(
         static_cast<std::vector<int64_t>>(input.shape()), input.dtype(), input.device());
     switch (input.dtype()) {

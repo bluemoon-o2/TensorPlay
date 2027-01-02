@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <iterator>
@@ -266,6 +267,24 @@ void launch_max_pool3d_wi_fwd(
 }
 
 template <typename T>
+__global__ void max_pool_wi_bwd_noatomic_kernel(
+    int32_t out_spatial, int64_t in_plane,
+    const T* __restrict__ grad_output, const int64_t* __restrict__ indices,
+    T* __restrict__ grad_input) {
+    const int64_t nc = static_cast<int64_t>(blockIdx.y);
+    const int64_t out_base = nc * out_spatial;
+    const int64_t in_base = nc * in_plane;
+    const int32_t stride = static_cast<int32_t>(blockDim.x) * gridDim.x;
+    for (int32_t o = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         o < out_spatial; o += stride) {
+        const int64_t idx = indices[out_base + o];
+        if (idx >= 0) {
+            grad_input[in_base + idx] = grad_output[out_base + o];
+        }
+    }
+}
+
+template <typename T>
 __global__ void max_pool_wi_bwd_kernel(
     int64_t total, int64_t out_spatial, int64_t in_plane,
     const T* __restrict__ grad_output, const int64_t* __restrict__ indices,
@@ -424,11 +443,49 @@ Tensor max_pool3d_with_indices_backward_cuda(
     const Tensor idx = indices_opt->contiguous();
     Tensor grad_input = Tensor::zeros_like(input);
     const int64_t total = go.numel();
+    const int64_t nc_total = go.size(0) * go.size(1);
     const int64_t out_spatial = go.size(2) * go.size(3) * go.size(4);
     const int64_t in_plane = input.size(2) * input.size(3) * input.size(4);
+    const auto ks = pool_expand_param(kernel_size, "max_pool3d kernel_size", 3, 1);
+    const auto st = pool_expand_param(
+        stride.empty() ? ks : stride, "max_pool3d stride", 3, ks[0]);
+    const auto dl = pool_expand_param(dilation, "max_pool3d dilation", 3, 1);
+    const bool non_overlap =
+        (ks[0] - 1) * dl[0] + 1 <= st[0] &&
+        (ks[1] - 1) * dl[1] + 1 <= st[1] &&
+        (ks[2] - 1) * dl[2] + 1 <= st[2] &&
+        nc_total >= 1 && nc_total <= 65535 &&
+        out_spatial >= 1 && out_spatial <= INT32_MAX;
     const int threads = 256;
     const int64_t blocks = pool_grid_blocks(total, threads);
     const auto stream = getCurrentCUDAStream().stream();
+    if (non_overlap) {
+        const unsigned plane_blocks = static_cast<unsigned>(
+            std::min<int64_t>((out_spatial + threads - 1) / threads, 65535));
+        const dim3 grid_noat(plane_blocks, static_cast<unsigned>(nc_total));
+        switch (input.dtype()) {
+            POOL_CUDA_DISPATCH(float, Float32,
+                max_pool_wi_bwd_noatomic_kernel<float><<<grid_noat, threads, 0, stream>>>(
+                    static_cast<int32_t>(out_spatial), in_plane, go.data_ptr<float>(),
+                    idx.data_ptr<int64_t>(), grad_input.data_ptr<float>()))
+            POOL_CUDA_DISPATCH(double, Float64,
+                max_pool_wi_bwd_noatomic_kernel<double><<<grid_noat, threads, 0, stream>>>(
+                    static_cast<int32_t>(out_spatial), in_plane, go.data_ptr<double>(),
+                    idx.data_ptr<int64_t>(), grad_input.data_ptr<double>()))
+            POOL_CUDA_DISPATCH(tensorplay::Half, Float16,
+                (max_pool_wi_bwd_noatomic_kernel<tensorplay::Half><<<grid_noat, threads, 0, stream>>>(
+                    static_cast<int32_t>(out_spatial), in_plane, go.data_ptr<tensorplay::Half>(),
+                    idx.data_ptr<int64_t>(), grad_input.data_ptr<tensorplay::Half>())))
+            POOL_CUDA_DISPATCH(tensorplay::BFloat16, BFloat16,
+                (max_pool_wi_bwd_noatomic_kernel<tensorplay::BFloat16><<<grid_noat, threads, 0, stream>>>(
+                    static_cast<int32_t>(out_spatial), in_plane, go.data_ptr<tensorplay::BFloat16>(),
+                    idx.data_ptr<int64_t>(), grad_input.data_ptr<tensorplay::BFloat16>())))
+            default:
+                TP_THROW(NotImplementedError,
+                         "max_pool3d_with_indices_backward CUDA supports Float32/Float64/Float16/BFloat16 only");
+        }
+        return grad_input;
+    }
     switch (input.dtype()) {
         POOL_CUDA_DISPATCH(float, Float32,
             max_pool_wi_bwd_kernel<float><<<blocks, threads, 0, stream>>>(

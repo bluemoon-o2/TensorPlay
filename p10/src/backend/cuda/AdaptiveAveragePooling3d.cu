@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <string>
 #include <type_traits>
@@ -173,17 +174,64 @@ void launch_adaptive_avg_pool3d_forward(const Tensor& input, Tensor& output,
     }
 }
 
+template <typename scalar_t, typename acc_t>
+__global__ void adaptive_avg_pool3d_div_bwd_kernel(
+    int32_t total, const scalar_t* __restrict__ grad_output,
+    scalar_t* __restrict__ grad_input,
+    int32_t input_d, int32_t input_h, int32_t input_w,
+    int32_t output_d, int32_t output_h, int32_t output_w,
+    int32_t kD, int32_t kH, int32_t kW, acc_t inv_vol) {
+    const int32_t in_hw = input_h * input_w;
+    const int32_t in_vol = input_d * in_hw;
+    const int32_t out_hw = output_h * output_w;
+    const int32_t out_vol = output_d * out_hw;
+    const int32_t step = static_cast<int32_t>(blockDim.x) * gridDim.x;
+    for (int32_t index = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         index < total; index += step) {
+        const int32_t nc = index / in_vol;
+        const int32_t rem0 = index - nc * in_vol;
+        const int32_t id = rem0 / in_hw;
+        const int32_t rem1 = rem0 - id * in_hw;
+        const int32_t ih = rem1 / input_w;
+        const int32_t iw = rem1 - ih * input_w;
+        const int32_t od = id / kD;
+        const int32_t oh = ih / kH;
+        const int32_t ow = iw / kW;
+        const int64_t out_idx =
+            static_cast<int64_t>(nc) * out_vol + od * out_hw + oh * output_w + ow;
+        grad_input[index] =
+            static_cast<scalar_t>(static_cast<acc_t>(grad_output[out_idx]) * inv_vol);
+    }
+}
+
 template <typename scalar_t>
 void launch_adaptive_avg_pool3d_backward(const Tensor& grad_output, Tensor& grad_input) {
     using acc_t = typename PoolAccum<scalar_t>::type;
     const int64_t total = grad_input.numel();
     if (total == 0) return;
     const int64_t blocks = std::min<int64_t>((total + 255) / 256, 65535);
-    adaptive_avg_pool3d_backward_kernel<scalar_t, acc_t>
-        <<<static_cast<unsigned>(blocks), 256, 0, getCurrentCUDAStream().stream()>>>(
-            total, grad_output.data_ptr<scalar_t>(), grad_input.data_ptr<scalar_t>(),
-            grad_input.size(-3), grad_input.size(-2), grad_input.size(-1),
-            grad_output.size(-3), grad_output.size(-2), grad_output.size(-1));
+    const int64_t id = grad_input.size(-3), ih = grad_input.size(-2), iw = grad_input.size(-1);
+    const int64_t od = grad_output.size(-3), oh = grad_output.size(-2), ow = grad_output.size(-1);
+    if (od > 0 && oh > 0 && ow > 0 && id % od == 0 && ih % oh == 0 && iw % ow == 0 &&
+        total <= INT32_MAX) {
+        const int32_t kD = static_cast<int32_t>(id / od);
+        const int32_t kH = static_cast<int32_t>(ih / oh);
+        const int32_t kW = static_cast<int32_t>(iw / ow);
+        const acc_t inv_vol = static_cast<acc_t>(
+            1.0 / (static_cast<double>(kD) * static_cast<double>(kH) * static_cast<double>(kW)));
+        adaptive_avg_pool3d_div_bwd_kernel<scalar_t, acc_t>
+            <<<static_cast<unsigned>(blocks), 256, 0, getCurrentCUDAStream().stream()>>>(
+                static_cast<int32_t>(total), grad_output.data_ptr<scalar_t>(),
+                grad_input.data_ptr<scalar_t>(),
+                static_cast<int32_t>(id), static_cast<int32_t>(ih), static_cast<int32_t>(iw),
+                static_cast<int32_t>(od), static_cast<int32_t>(oh), static_cast<int32_t>(ow),
+                kD, kH, kW, inv_vol);
+    } else {
+        adaptive_avg_pool3d_backward_kernel<scalar_t, acc_t>
+            <<<static_cast<unsigned>(blocks), 256, 0, getCurrentCUDAStream().stream()>>>(
+                total, grad_output.data_ptr<scalar_t>(), grad_input.data_ptr<scalar_t>(),
+                id, ih, iw, od, oh, ow);
+    }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) {
         TP_THROW(RuntimeError,
@@ -238,7 +286,7 @@ Tensor adaptive_avg_pool3d_backward_native_cuda(const Tensor& grad_output,
                  "adaptive_avg_pool3d_backward: grad_output has invalid shape");
     }
     Tensor grad_output_c = grad_output.is_contiguous() ? grad_output : grad_output.contiguous();
-    Tensor grad_input = Tensor::zeros(
+    Tensor grad_input = Tensor::empty(
         static_cast<std::vector<int64_t>>(input.shape()), input.dtype(), input.device());
     switch (input.dtype()) {
         case DType::Float32:

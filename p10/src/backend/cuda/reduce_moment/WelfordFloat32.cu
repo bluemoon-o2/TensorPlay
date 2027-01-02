@@ -579,11 +579,11 @@ using DoubleMoment = WelfordData<double, int64_t>;
 using DoubleMomentOps = WelfordOps<double, float, int64_t>;
 
 // Single-pass vectorized whole-tensor variance/std/var_mean reduction.
-// Each thread keeps a shifted float4 Welford state around its first element
-// (preserving full mantissa accuracy on large-offset inputs like 1e6+randn
-// without double ALU in the inner loop) and promotes to DoubleMoment before
-// warp/block/stage-2 merging. Any non-finite chunk falls back to serial double
-// Welford for the remainder of that thread's slice.
+// Each thread accumulates shifted (sum_d, sum_d2) in pure FP32 around its
+// first element with zero divisions inside the loop (preserving full mantissa
+// accuracy on large-offset inputs like 1e6+randn). Before merging in double,
+// a cancellation/finiteness guard falls back to serial double Welford for any
+// thread whose chunk experienced extreme outliers or non-finite values.
 __global__ void __launch_bounds__(256)
 welford_full_float_vec4_stage1_kernel(
         const float* __restrict__ input, int64_t n, int64_t n4,
@@ -596,78 +596,55 @@ welford_full_float_vec4_stage1_kernel(
     const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
 
     float ref = 0.0f;
-    float t_mean = 0.0f;
-    float t_m2 = 0.0f;
+    float sum_d = 0.0f;
+    float sum_d2 = 0.0f;
     int64_t t_n = 0;
-    bool use_fallback = false;
-    DoubleMoment fallback{};
 
-    for (int64_t i = tid_global; i < n4; i += stride) {
-        const float4 v = vecs[i];
-        if (!use_fallback) {
-            if (t_n == 0) {
-                ref = v.x;
-            }
+    if (tid_global < n4) {
+        const float4 v0 = vecs[tid_global];
+        ref = v0.x;
+        const float d1 = v0.y - ref;
+        const float d2 = v0.z - ref;
+        const float d3 = v0.w - ref;
+        sum_d = (d1 + d2) + d3;
+        sum_d2 = fmaf(d1, d1, fmaf(d2, d2, d3 * d3));
+        t_n = 4;
+        for (int64_t i = tid_global + stride; i < n4; i += stride) {
+            const float4 v = vecs[i];
             const float x0 = v.x - ref;
             const float x1 = v.y - ref;
             const float x2 = v.z - ref;
             const float x3 = v.w - ref;
-            const float cm = 0.25f * ((x0 + x1) + (x2 + x3));
-            const float d0 = x0 - cm;
-            const float d1 = x1 - cm;
-            const float d2 = x2 - cm;
-            const float d3 = x3 - cm;
-            const float cm2 = fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, d3 * d3)));
-            if (isfinite(ref) && isfinite(cm) && isfinite(cm2)) {
-                if (t_n == 0) {
-                    t_mean = cm;
-                    t_m2 = cm2;
-                    t_n = 4;
-                } else {
-                    const float delta = cm - t_mean;
-                    const int64_t new_n = t_n + 4;
-                    const float corr = delta * (4.0f / static_cast<float>(new_n));
-                    const float next_mean = t_mean + corr;
-                    const float next_m2 =
-                        fmaf(delta * corr, static_cast<float>(t_n), t_m2 + cm2);
-                    if (isfinite(next_mean) && isfinite(next_m2)) {
-                        t_mean = next_mean;
-                        t_m2 = next_m2;
-                        t_n = new_n;
-                        continue;
-                    }
-                    use_fallback = true;
-                    fallback = {static_cast<double>(ref) + static_cast<double>(t_mean),
-                                static_cast<double>(t_m2),
-                                t_n,
-                                static_cast<double>(t_n)};
-                }
-            } else {
-                use_fallback = true;
-                fallback = t_n == 0
-                    ? DoubleMoment{}
-                    : DoubleMoment{static_cast<double>(ref) + static_cast<double>(t_mean),
-                                   static_cast<double>(t_m2),
-                                   t_n,
-                                   static_cast<double>(t_n)};
-            }
-        }
-        if (use_fallback) {
-            fallback = dops.reduce(fallback, v.x, 0);
-            fallback = dops.reduce(fallback, v.y, 0);
-            fallback = dops.reduce(fallback, v.z, 0);
-            fallback = dops.reduce(fallback, v.w, 0);
+            sum_d += (x0 + x1) + (x2 + x3);
+            sum_d2 = fmaf(x0, x0, fmaf(x1, x1, fmaf(x2, x2, fmaf(x3, x3, sum_d2))));
+            t_n += 4;
         }
     }
 
-    DoubleMoment value = use_fallback
-        ? fallback
-        : (t_n == 0
-               ? DoubleMoment{}
-               : DoubleMoment{static_cast<double>(ref) + static_cast<double>(t_mean),
-                              static_cast<double>(t_m2),
-                              t_n,
-                              static_cast<double>(t_n)});
+    DoubleMoment value{};
+    if (t_n > 0) {
+        const double sd = static_cast<double>(sum_d);
+        const double sd2 = static_cast<double>(sum_d2);
+        const double nf = static_cast<double>(t_n);
+        const double mean_shift = sd / nf;
+        const double shift_sq = sd * mean_shift;
+        const double m2 = sd2 - shift_sq;
+        const bool ok =
+            isfinite(ref) && isfinite(sum_d) && isfinite(sum_d2) &&
+            isfinite(m2) && m2 >= 0.0 &&
+            fabs(shift_sq) <= 100.0 * fmax(m2, 1e-30);
+        if (ok) {
+            value = {static_cast<double>(ref) + mean_shift, m2, t_n, nf};
+        } else {
+            for (int64_t i = tid_global; i < n4; i += stride) {
+                const float4 v = vecs[i];
+                value = dops.reduce(value, v.x, 0);
+                value = dops.reduce(value, v.y, 0);
+                value = dops.reduce(value, v.z, 0);
+                value = dops.reduce(value, v.w, 0);
+            }
+        }
+    }
 
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         for (int64_t i = n4 * 4; i < n; ++i) {

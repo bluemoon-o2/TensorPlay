@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <climits>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -975,6 +976,89 @@ Tensor pixel_shuffle_cuda(const Tensor& self, int64_t upscale_factor) {
     return out;
 }
 
+// Fast block-uniform pixel_unshuffle for r == 2 on 2-byte / 4-byte elements:
+// each thread reads two adjacent r=2 input values as one pair and writes the
+// corresponding output entry with zero 64-bit divisions.
+template <typename ElemT, typename PairT>
+__global__ void pixel_unshuffle_r2_fast_kernel(
+        const PairT* __restrict__ src, ElemT* __restrict__ dst,
+        int32_t C_in, int32_t H, int32_t W) {
+    const int32_t hw = H * W;
+    const int32_t idx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= hw) return;
+    const int32_t out_c = static_cast<int32_t>(blockIdx.y);
+    const int32_t batch = static_cast<int32_t>(blockIdx.z);
+    const int32_t in_c = out_c >> 2;
+    const int32_t sub = out_c & 3;
+    const int32_t sub_h = sub >> 1;
+    const int32_t sub_w = sub & 1;
+    const int32_t oh = idx / W;
+    const int32_t ow = idx - oh * W;
+    const int64_t in_row =
+        ((static_cast<int64_t>(batch) * C_in + in_c) * (static_cast<int64_t>(H) * 2) +
+         (oh * 2 + sub_h)) * W + ow;
+    const PairT pair = src[in_row];
+    const ElemT* parts = reinterpret_cast<const ElemT*>(&pair);
+    const int64_t out_idx =
+        (static_cast<int64_t>(batch) * (static_cast<int64_t>(C_in) * 4) + out_c) * hw + idx;
+    dst[out_idx] = parts[sub_w];
+}
+
+// Fast plane-copy channel_shuffle in 16-byte units (zero divisions, uniform
+// input channel per block).
+__global__ void channel_shuffle_plane_vec16_kernel(
+        const uint4* __restrict__ src, uint4* __restrict__ dst,
+        int32_t C, int32_t groups, int32_t cg, int32_t cells) {
+    const int32_t c_idx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c_idx >= cells) return;
+    const int32_t out_c = static_cast<int32_t>(blockIdx.y);
+    const int32_t batch = static_cast<int32_t>(blockIdx.z);
+    const int32_t pos = out_c / groups;
+    const int32_t grp = out_c - pos * groups;
+    const int32_t in_c = grp * cg + pos;
+    const int64_t base = static_cast<int64_t>(batch) * C;
+    dst[(base + out_c) * cells + c_idx] = src[(base + in_c) * cells + c_idx];
+}
+
+// Pair-packed r == 2 pixel_unshuffle for 2-byte/4-byte elements that writes 8
+// (u16) or 4 (u32) contiguous output columns per thread via one 16-byte store.
+template <typename ElemT, typename VecT, int kOutVec>
+__global__ void pixel_unshuffle_r2_vec16_kernel(
+        const ElemT* __restrict__ src, uint4* __restrict__ dst,
+        int32_t C_in, int32_t H, int32_t W_vec) {
+    const int32_t hw_vec = H * W_vec;
+    const int32_t idx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= hw_vec) return;
+    const int32_t out_c = static_cast<int32_t>(blockIdx.y);
+    const int32_t batch = static_cast<int32_t>(blockIdx.z);
+    const int32_t in_c = out_c >> 2;
+    const int32_t sub = out_c & 3;
+    const int32_t sub_h = sub >> 1;
+    const int32_t sub_w = sub & 1;
+    const int32_t oh = idx / W_vec;
+    const int32_t owv = idx - oh * W_vec;
+    const int32_t in_W = W_vec * kOutVec * 2;
+    const ElemT* row = src +
+        ((static_cast<int64_t>(batch) * C_in + in_c) * (static_cast<int64_t>(H) * 2) +
+         (oh * 2 + sub_h)) * in_W + owv * kOutVec * 2;
+    const uint4* rvec = reinterpret_cast<const uint4*>(row);
+    const uint4 lo = rvec[0];
+    const uint4 hi = rvec[1];
+    const ElemT* plo = reinterpret_cast<const ElemT*>(&lo);
+    const ElemT* phi = reinterpret_cast<const ElemT*>(&hi);
+    uint4 out_v;
+    ElemT* pout = reinterpret_cast<ElemT*>(&out_v);
+    constexpr int kHalf = kOutVec / 2;
+#pragma unroll
+    for (int i = 0; i < kHalf; ++i) {
+        pout[i] = plo[i * 2 + sub_w];
+        pout[kHalf + i] = phi[i * 2 + sub_w];
+    }
+    const int64_t out_idx =
+        (static_cast<int64_t>(batch) * (static_cast<int64_t>(C_in) * 4) + out_c) * hw_vec + idx;
+    dst[out_idx] = out_v;
+}
+
 Tensor pixel_unshuffle_cuda(const Tensor& self, int64_t downscale_factor) {
     if (self.dim() < 3) {
         TP_THROW(RuntimeError, "pixel_unshuffle expects input to have at least 3 dimensions, but got input with ",
@@ -999,6 +1083,65 @@ Tensor pixel_unshuffle_cuda(const Tensor& self, int64_t downscale_factor) {
     Tensor sc = self.contiguous();
     const int64_t input_height = self.size(-2);
     const int64_t input_width = self.size(-1);
+    const int64_t batch_total = sc.numel() / (C * input_height * input_width);
+    const int64_t out_C = C * factor_squared;
+    const int64_t esz = static_cast<int64_t>(self.itemsize());
+    if (r == 2 && (esz == 2 || esz == 4) &&
+        batch_total >= 1 && batch_total <= 65535 &&
+        out_C >= 1 && out_C <= 65535 &&
+        (reinterpret_cast<uintptr_t>(sc.data_ptr()) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(out.data_ptr()) & 15u) == 0u) {
+        const int64_t kOutVec = 16 / esz;
+        const auto stream = getCurrentCUDAStream().stream();
+        if (W % kOutVec == 0) {
+            const int64_t W_vec = W / kOutVec;
+            const int64_t hw_vec = H * W_vec;
+            if (hw_vec <= INT32_MAX) {
+                const dim3 grid(static_cast<unsigned>((hw_vec + 255) / 256),
+                                static_cast<unsigned>(out_C),
+                                static_cast<unsigned>(batch_total));
+                if (esz == 2) {
+                    pixel_unshuffle_r2_vec16_kernel<uint16_t, uint4, 8>
+                        <<<grid, 256, 0, stream>>>(
+                            static_cast<const uint16_t*>(sc.data_ptr()),
+                            static_cast<uint4*>(out.data_ptr()),
+                            static_cast<int32_t>(C), static_cast<int32_t>(H),
+                            static_cast<int32_t>(W_vec));
+                } else {
+                    pixel_unshuffle_r2_vec16_kernel<uint32_t, uint4, 4>
+                        <<<grid, 256, 0, stream>>>(
+                            static_cast<const uint32_t*>(sc.data_ptr()),
+                            static_cast<uint4*>(out.data_ptr()),
+                            static_cast<int32_t>(C), static_cast<int32_t>(H),
+                            static_cast<int32_t>(W_vec));
+                }
+                CUDA_CHECK(cudaGetLastError());
+                return out;
+            }
+        }
+        if (H * W <= INT32_MAX) {
+            const dim3 grid(static_cast<unsigned>((H * W + 255) / 256),
+                            static_cast<unsigned>(out_C),
+                            static_cast<unsigned>(batch_total));
+            if (esz == 2) {
+                pixel_unshuffle_r2_fast_kernel<uint16_t, uint32_t>
+                    <<<grid, 256, 0, stream>>>(
+                        static_cast<const uint32_t*>(sc.data_ptr()),
+                        static_cast<uint16_t*>(out.data_ptr()),
+                        static_cast<int32_t>(C), static_cast<int32_t>(H),
+                        static_cast<int32_t>(W));
+            } else {
+                pixel_unshuffle_r2_fast_kernel<uint32_t, uint2>
+                    <<<grid, 256, 0, stream>>>(
+                        static_cast<const uint2*>(sc.data_ptr()),
+                        static_cast<uint32_t*>(out.data_ptr()),
+                        static_cast<int32_t>(C), static_cast<int32_t>(H),
+                        static_cast<int32_t>(W));
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return out;
+        }
+    }
 #define TP_PU(ctype, name_) \
     case DType::name_: { \
         const ctype* source = sc.data_ptr<ctype>(); \
@@ -1047,6 +1190,27 @@ Tensor channel_shuffle_cuda(const Tensor& self, int64_t groups) {
     Tensor out = Tensor::empty(shape_of(self), self.dtype(), self.device());
     int64_t n = self.numel();
     if (n == 0) return out;
+    const int64_t batch_size = self.size(0);
+    const int64_t plane_bytes = inner * static_cast<int64_t>(self.itemsize());
+    if (batch_size >= 1 && batch_size <= 65535 && C >= 1 && C <= 65535 &&
+        plane_bytes >= 16 && (plane_bytes % 16 == 0) &&
+        (reinterpret_cast<uintptr_t>(sc.data_ptr()) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(out.data_ptr()) & 15u) == 0u) {
+        const int64_t cells = plane_bytes / 16;
+        if (cells <= INT32_MAX) {
+            const dim3 grid(static_cast<unsigned>((cells + 255) / 256),
+                            static_cast<unsigned>(C),
+                            static_cast<unsigned>(batch_size));
+            channel_shuffle_plane_vec16_kernel
+                <<<grid, 256, 0, getCurrentCUDAStream().stream()>>>(
+                    static_cast<const uint4*>(sc.data_ptr()),
+                    static_cast<uint4*>(out.data_ptr()),
+                    static_cast<int32_t>(C), static_cast<int32_t>(groups),
+                    static_cast<int32_t>(cg), static_cast<int32_t>(cells));
+            CUDA_CHECK(cudaGetLastError());
+            return out;
+        }
+    }
 #define TP_CS(ctype, name_) \
     case DType::name_: { \
         const ctype* source = sc.data_ptr<ctype>(); \
