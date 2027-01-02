@@ -71,11 +71,11 @@ __global__ void minmax_reduce_kernel(int64_t n, const T* x, T* min_out,
 }
 
 // Vectorized form of the minmax reduction for 8-byte values: each thread
-// folds four 16-byte loads per grid stride into min/max updates, so the
-// input is read with a quarter of the load instructions of the scalar loop
-// and several loads stay in flight per thread.  Requires the base pointer to
-// be 16-byte aligned; the caller picks this kernel only when that holds, and
-// the scalar kernel remains the fallback.
+// folds four 16-byte loads (`longlong2`, 8 values total) per grid stride into
+// min/max updates, so the input is read with fewer load instructions than the
+// scalar loop and several loads stay in flight per thread.  Requires the base
+// pointer to be 16-byte aligned; the caller picks this kernel only when that
+// holds, and the scalar kernel remains the fallback.
 template <typename T>
 __global__ void minmax_reduce_vec_kernel(int64_t n, const T* x, T* min_out,
                                          T* max_out) {
@@ -83,27 +83,24 @@ __global__ void minmax_reduce_vec_kernel(int64_t n, const T* x, T* min_out,
     T local_min = std::numeric_limits<T>::max();
     T local_max = std::numeric_limits<T>::lowest();
     if constexpr (sizeof(T) == 8) {
-        const long4* x4 = reinterpret_cast<const long4*>(x);
-        const int64_t n4 = n / 4;
-        for (int64_t base = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
-             base < n4; base += nthreads * 4) {
+        const longlong2* x2 = reinterpret_cast<const longlong2*>(x);
+        const int64_t n2 = n / 2;
+        for (int64_t base = static_cast<int64_t>(blockIdx.x) * blockDim.x * 4 +
+                            threadIdx.x;
+             base < n2; base += nthreads * 4) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int64_t at = base + static_cast<int64_t>(j) * blockDim.x;
-                if (at < n4) {
-                    const long4 v = x4[at];
+                if (at < n2) {
+                    const longlong2 v = x2[at];
                     local_min = ::min(local_min, static_cast<T>(v.x));
                     local_min = ::min(local_min, static_cast<T>(v.y));
-                    local_min = ::min(local_min, static_cast<T>(v.z));
-                    local_min = ::min(local_min, static_cast<T>(v.w));
                     local_max = ::max(local_max, static_cast<T>(v.x));
                     local_max = ::max(local_max, static_cast<T>(v.y));
-                    local_max = ::max(local_max, static_cast<T>(v.z));
-                    local_max = ::max(local_max, static_cast<T>(v.w));
                 }
             }
         }
-        const int64_t tail = n4 * 4;
+        const int64_t tail = n2 * 2;
         for (int64_t i = tail + static_cast<int64_t>(threadIdx.x); i < n;
              i += static_cast<int64_t>(blockDim.x)) {
             local_min = ::min(local_min, x[i]);
@@ -324,11 +321,12 @@ Tensor bincount_cuda(const Tensor& self, const std::optional<Tensor>& weights_op
     Tensor partial = Tensor::empty({partial_blocks * 2}, DType::Int64, self.device());
     Tensor bounds_d = Tensor::empty({2}, DType::Int64, self.device());
     const int64_t* xp = inp.data_ptr<int64_t>();
-    const bool aligned16 = (reinterpret_cast<uintptr_t>(xp) & 0xf) == 0;
+    const bool aligned16 =
+        (reinterpret_cast<uintptr_t>(xp) & (alignof(longlong2) - 1)) == 0;
     if (aligned16) {
-        const int64_t n4 = n / 4;
+        const int64_t n2 = n / 2;
         const int64_t vec_blocks =
-            (n4 + kThreads * 4 - 1) / (kThreads * 4);
+            (n2 + kThreads * 4 - 1) / (kThreads * 4);
         partial_blocks = std::min<int64_t>(
             std::max<int64_t>(vec_blocks, 1), 4096);
         minmax_reduce_vec_kernel<int64_t>

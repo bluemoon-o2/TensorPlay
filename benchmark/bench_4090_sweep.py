@@ -256,11 +256,11 @@ def family_index(dtype, budget):
     pidx2 = to_tp(idx2, tp.int64)
     case("index", "index_select 32768 from 4096",
          lambda: px.index_select(1, pidx2),
-         lambda: torch.index_select(x, 1, idx2), bw(rows * 4 * es * 2),
+         lambda: torch.index_select(x, 1, idx2), nbytes=rows * rows * 4 * es,
          budget=budget)
     case("index", "gather dim=-1 8192x4096",
          lambda: px.gather(-1, pidx2.reshape(rows, 4)),
-         lambda: x.gather(-1, idx2.reshape(rows, 4)), bw(rows * 4 * es * 2),
+         lambda: x.gather(-1, idx2.reshape(rows, 4)), nbytes=rows * 4 * es * 2,
          budget=budget)
     del x, px
     torch.cuda.empty_cache()

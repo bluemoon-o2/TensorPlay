@@ -370,11 +370,55 @@ __global__ void scatter_contig_kernel(int64_t idx_dim_size, int64_t idx_inner,
     }
 }
 
+template <typename T, typename IndexT>
+__global__ void __launch_bounds__(kThreads)
+scatter_add_lastdim_smem_kernel(int64_t idx_dim_size, int64_t self_dim_size,
+                                T* d, const IndexT* __restrict__ ip,
+                                const T* vp) {
+    extern __shared__ float smem[];
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    const int64_t src_base = row * idx_dim_size;
+    const int64_t dst_base = row * self_dim_size;
+    for (int64_t b = threadIdx.x; b < self_dim_size; b += blockDim.x) {
+        smem[b] = 0.0f;
+    }
+    __syncthreads();
+    for (int64_t k = threadIdx.x; k < idx_dim_size; k += blockDim.x) {
+        int64_t iv = static_cast<int64_t>(ip[src_base + k]);
+        if (iv < 0) iv += self_dim_size;
+        if (iv >= 0 && iv < self_dim_size) {
+            atomicAdd(&smem[iv], static_cast<float>(vp[src_base + k]));
+        }
+    }
+    __syncthreads();
+    for (int64_t b = threadIdx.x; b < self_dim_size; b += blockDim.x) {
+        const float acc = smem[b];
+        if (acc != 0.0f) {
+            d[dst_base + b] =
+                static_cast<T>(static_cast<float>(d[dst_base + b]) + acc);
+        }
+    }
+}
+
 template <typename IndexT, typename T, bool Add>
 void launch_scatter_typed(bool contig, int64_t total_idx, int64_t outer,
                           int64_t idx_dim_size, int64_t idx_inner,
                           int64_t self_dim_size, int64_t self_inner,
                           T* d, const IndexT* ip, const T* vp, cudaStream_t stream) {
+    if constexpr (Add && (std::is_same_v<T, float> ||
+                          std::is_same_v<T, Half> ||
+                          std::is_same_v<T, BFloat16>)) {
+        if (idx_inner == 1 && self_inner == 1 && idx_dim_size >= 64 &&
+            self_dim_size >= 1 && self_dim_size <= 4096 &&
+            outer >= 1 && outer <= 2147483647) {
+            const size_t smem_bytes =
+                static_cast<size_t>(self_dim_size) * sizeof(float);
+            scatter_add_lastdim_smem_kernel<T, IndexT>
+                <<<static_cast<unsigned>(outer), kThreads, smem_bytes, stream>>>(
+                    idx_dim_size, self_dim_size, d, ip, vp);
+            return;
+        }
+    }
     if (contig) {
         // Prefer one block per row for narrow rows, and cap the per-thread
         // strip so wide rows still spread over many blocks.

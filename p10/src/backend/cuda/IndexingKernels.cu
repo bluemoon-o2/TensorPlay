@@ -183,6 +183,58 @@ __global__ void index_select_tail4_kernel(int64_t cells, int64_t row,
     d[o * cells + c] = cell;
 }
 
+// Trailing-dimension select for 2-byte elements (e.g. fp16/bf16): eight
+// output columns pack into one 16-byte store, and each thread reuses the same
+// validated index octuple across OuterTile consecutive rows to cut index
+// loads and range checks.
+template <typename IndexT, int OuterTile>
+__global__ void index_select_tail8_u16_kernel(int64_t cells, int64_t row,
+                                              int64_t outer,
+                                              const uint16_t* __restrict__ s,
+                                              const IndexT* __restrict__ ip,
+                                              uint4* __restrict__ d) {
+    const int64_t c = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= cells) return;
+    const int64_t base = c * 8;
+    int64_t iv[8];
+    if constexpr (sizeof(IndexT) == 4) {
+        const int4 v0 = *reinterpret_cast<const int4*>(ip + base);
+        const int4 v1 = *reinterpret_cast<const int4*>(ip + base + 4);
+        iv[0] = v0.x; iv[1] = v0.y; iv[2] = v0.z; iv[3] = v0.w;
+        iv[4] = v1.x; iv[5] = v1.y; iv[6] = v1.z; iv[7] = v1.w;
+    } else {
+        const longlong2 l0 = *reinterpret_cast<const longlong2*>(ip + base);
+        const longlong2 l1 = *reinterpret_cast<const longlong2*>(ip + base + 2);
+        const longlong2 l2 = *reinterpret_cast<const longlong2*>(ip + base + 4);
+        const longlong2 l3 = *reinterpret_cast<const longlong2*>(ip + base + 6);
+        iv[0] = l0.x; iv[1] = l0.y; iv[2] = l1.x; iv[3] = l1.y;
+        iv[4] = l2.x; iv[5] = l2.y; iv[6] = l3.x; iv[7] = l3.y;
+    }
+#pragma unroll
+    for (int k = 0; k < 8; ++k) { TP_INDEX_RANGE_GUARD(iv[k], row); }
+    const int64_t o0 = static_cast<int64_t>(blockIdx.y) * OuterTile;
+#pragma unroll
+    for (int r = 0; r < OuterTile; ++r) {
+        const int64_t o = o0 + r;
+        if (o >= outer) break;
+        const uint16_t* src = s + o * row;
+        const uint32_t p0 = __ldg(src + iv[0]);
+        const uint32_t p1 = __ldg(src + iv[1]);
+        const uint32_t p2 = __ldg(src + iv[2]);
+        const uint32_t p3 = __ldg(src + iv[3]);
+        const uint32_t p4 = __ldg(src + iv[4]);
+        const uint32_t p5 = __ldg(src + iv[5]);
+        const uint32_t p6 = __ldg(src + iv[6]);
+        const uint32_t p7 = __ldg(src + iv[7]);
+        uint4 cell;
+        cell.x = p0 | (p1 << 16);
+        cell.y = p2 | (p3 << 16);
+        cell.z = p4 | (p5 << 16);
+        cell.w = p6 | (p7 << 16);
+        tp_stcs(d + o * cells + c, cell);
+    }
+}
+
 // Trailing-dimension select for every other element width: one output element
 // per thread, still without any coordinate division.
 template <typename T, typename IndexT>
@@ -211,6 +263,23 @@ template <typename IndexT> void launch_index_select_tail(
             cells, row, static_cast<const uint32_t*>(self.data_ptr()),
             index.data_ptr<IndexT>(), static_cast<uint4*>(result.data_ptr()));
         return;
+    }
+    if (isz == 2 && n_idx > 0 && n_idx % 8 == 0 && outer > 0 &&
+        (reinterpret_cast<uintptr_t>(index.data_ptr()) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(result.data_ptr()) & 15u) == 0u) {
+        constexpr int kOuterTile = 4;
+        const int64_t cells = n_idx / 8;
+        const int64_t outer_blocks = (outer + kOuterTile - 1) / kOuterTile;
+        if (outer_blocks <= 65535) {
+            const unsigned blocks = static_cast<unsigned>(
+                (cells + kTailThreads - 1) / kTailThreads);
+            index_select_tail8_u16_kernel<IndexT, kOuterTile><<<
+                dim3(blocks, static_cast<unsigned>(outer_blocks)),
+                kTailThreads, 0, stream>>>(
+                cells, row, outer, static_cast<const uint16_t*>(self.data_ptr()),
+                index.data_ptr<IndexT>(), static_cast<uint4*>(result.data_ptr()));
+            return;
+        }
     }
 #define TP_IST_CASE(ctype, name) \
     case DType::name: { \

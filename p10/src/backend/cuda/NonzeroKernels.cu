@@ -2,7 +2,9 @@
 #include "Complex.h"
 #include "GPUPrimitives.cuh"
 
+#include <cstdint>
 #include <numeric>
+#include <type_traits>
 
 namespace tensorplay {
 namespace cuda {
@@ -11,10 +13,10 @@ namespace cuda {
 namespace {
 
 constexpr int kNonzeroThreads = 256;
-// A tile is the unit of parallel work: every block reduces and scans one tile.
-// Tiles hold one element per thread, so both phases spread over the widest
-// grid the input allows and the tile table costs one int64 per 256 elements.
-constexpr int kNonzeroItems = 1;
+// A tile holds four contiguous elements per thread so 4-byte types issue a
+// single 16-byte load per thread in both passes and the tile count/scan table
+// shrinks 4x relative to one element per thread.
+constexpr int kNonzeroItems = 4;
 constexpr int kInlineNonzeroScanTiles = 256;
 constexpr int kNonzeroFillBlockCap = 4096;
 constexpr int64_t kSmallNonzeroCapacity = 16 * 1024;
@@ -37,15 +39,48 @@ __device__ void write_coordinate(Index index, const NonzeroShape& shape,
 }
 
 template <typename T, int Items>
+__device__ __forceinline__ int load_nonzero_flags(
+        const T* input, int64_t begin, int64_t count, bool vec_ok,
+        int (&flags)[Items]) {
+    if constexpr (Items == 4 && std::is_same_v<T, float>) {
+        if (vec_ok && begin + 3 < count) {
+            const float4 v = *reinterpret_cast<const float4*>(input + begin);
+            flags[0] = (v.x != 0.0f);
+            flags[1] = (v.y != 0.0f);
+            flags[2] = (v.z != 0.0f);
+            flags[3] = (v.w != 0.0f);
+            return flags[0] + flags[1] + flags[2] + flags[3];
+        }
+    } else if constexpr (Items == 4 && std::is_integral_v<T> && sizeof(T) == 4) {
+        if (vec_ok && begin + 3 < count) {
+            const uint4 v = *reinterpret_cast<const uint4*>(input + begin);
+            flags[0] = (v.x != 0u);
+            flags[1] = (v.y != 0u);
+            flags[2] = (v.z != 0u);
+            flags[3] = (v.w != 0u);
+            return flags[0] + flags[1] + flags[2] + flags[3];
+        }
+    }
+    int found = 0;
+#pragma unroll
+    for (int item = 0; item < Items; ++item) {
+        const int64_t index = begin + item;
+        const int nz = index < count && input[index] != T(0);
+        flags[item] = nz;
+        found += nz;
+    }
+    return found;
+}
+
+template <typename T, int Items>
 __global__ void count_nonzero_tiles(const T* input, int64_t count, int64_t* tile_counts) {
     using BlockReduce = cub::BlockReduce<int, kNonzeroThreads>;
     __shared__ typename BlockReduce::TempStorage storage;
-    const int64_t begin = static_cast<int64_t>(blockIdx.x) * (kNonzeroThreads * Items);
-    int found = 0;
-    for (int item = 0; item < Items; ++item) {
-        const int64_t index = begin + threadIdx.x + item * kNonzeroThreads;
-        found += index < count && input[index] != T(0);
-    }
+    const int64_t begin = static_cast<int64_t>(blockIdx.x) * (kNonzeroThreads * Items) +
+                          static_cast<int64_t>(threadIdx.x) * Items;
+    const bool vec_ok = (reinterpret_cast<uintptr_t>(input) & 15u) == 0u;
+    int flags[Items];
+    const int found = load_nonzero_flags<T, Items>(input, begin, count, vec_ok, flags);
     const int total = BlockReduce(storage).Sum(found);
     if (threadIdx.x == 0) tile_counts[blockIdx.x] = total;
 }
@@ -99,14 +134,11 @@ __global__ void write_nonzero_tiles(
         using BlockScan = cub::BlockScan<int, kNonzeroThreads, cub::BLOCK_SCAN_WARP_SCANS>;
         __shared__ typename BlockScan::TempStorage storage;
         const int64_t begin = static_cast<int64_t>(blockIdx.x) * (kNonzeroThreads * Items) +
-                              threadIdx.x * Items;
+                              static_cast<int64_t>(threadIdx.x) * Items;
+        const bool vec_ok = (reinterpret_cast<uintptr_t>(input) & 15u) == 0u;
         int flags[Items];
         int ranks[Items];
-#pragma unroll
-        for (int item = 0; item < Items; ++item) {
-            const int64_t index = begin + item;
-            flags[item] = index < count && input[index] != T(0);
-        }
+        load_nonzero_flags<T, Items>(input, begin, count, vec_ok, flags);
         int total = 0;
         BlockScan(storage).ExclusiveSum(flags, ranks, total);
         if constexpr (SingleTile) matches = total;
@@ -232,7 +264,7 @@ Tensor nonzero_fused_typed(const Tensor& input, const NonzeroShape& shape,
     // reads the count back.
     Tensor buffer = Tensor::empty({count * shape.rank}, DType::Int64, input.device());
     Tensor total = Tensor::empty({1}, DType::Int64, input.device());
-    write_nonzero_tiles<T, kNonzeroItems, true, true><<<1, kNonzeroThreads, 0, stream.stream()>>>(
+    write_nonzero_tiles<T, 1, true, true><<<1, kNonzeroThreads, 0, stream.stream()>>>(
         input.const_data_ptr<T>(), count, shape, count, 1, nullptr, nullptr, 0,
         shape.rank != 0 ? buffer.data_ptr<int64_t>() : nullptr, total.data_ptr<int64_t>());
     checkCuda(cudaGetLastError(), "nonzero single tile");
@@ -268,7 +300,7 @@ void nonzero_static_typed(const Tensor& input, const NonzeroShape& shape,
     const T* values = input.const_data_ptr<T>();
     int64_t* indices = out.data_ptr<int64_t>();
     if (count <= kNonzeroThreads && limit <= kNonzeroThreads) {
-        write_nonzero_tiles<T, kNonzeroItems, true><<<1, kNonzeroThreads, 0, stream>>>(
+        write_nonzero_tiles<T, 1, true><<<1, kNonzeroThreads, 0, stream>>>(
             values, count, shape, limit, 1, nullptr, nullptr, fill_value, indices);
         checkCuda(cudaGetLastError(), "nonzero_static tile scan");
         return;
