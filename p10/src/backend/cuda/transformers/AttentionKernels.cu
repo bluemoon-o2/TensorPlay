@@ -5541,6 +5541,12 @@ cudnn_attention_forward_cuda(
     if (try_cudnn_sdpa_forward(query, key, value, attn_bias, compute_logsumexp,
                                dropout_p, is_causal, scale, out, lse, seed,
                                offset)) {
+      if (!seed.defined()) {
+        seed = Tensor::zeros({}, DType::Int64, query.device());
+      }
+      if (!offset.defined()) {
+        offset = Tensor::zeros({}, DType::Int64, query.device());
+      }
       return {out,
               lse,
               Tensor(),

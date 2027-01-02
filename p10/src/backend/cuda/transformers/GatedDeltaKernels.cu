@@ -8,6 +8,7 @@
 #include "GatedDeltaKernels.h"
 #include "BFloat16.h"
 #include "CUDARuntime.h"
+#include "CUDNNAttention.h"
 #include "CudaGemm.h"
 #include "Dispatcher.h"
 #include "Exception.h"
@@ -1845,13 +1846,29 @@ Tensor sdpa_decode_gqa_cuda_body(const Tensor& query,
     else TP_THROW(RuntimeError, "_sdpa_decode_gqa: unsupported attn_mask dtype");
   }
 
+  const int64_t G = Hq / Hkv;
+  if ((!attn_mask.has_value() || !attn_mask->defined()) &&
+      (dt == DType::BFloat16 || dt == DType::Float16) &&
+      G >= 4 && Tk >= 512 && B * Hkv >= 16 &&
+      can_use_cudnn_sdpa(query, key, value, std::nullopt, 0.0,
+                         /*is_causal=*/false, /*enable_gqa=*/G > 1,
+                         /*debug=*/false)) {
+    Tensor out_cudnn, lse_unused, seed_unused, offset_unused;
+    if (try_cudnn_sdpa_forward(query, key, value, std::nullopt,
+                               /*compute_logsumexp=*/false, 0.0,
+                               /*is_causal=*/false, scale_opt,
+                               out_cudnn, lse_unused, seed_unused,
+                               offset_unused)) {
+      return out_cudnn;
+    }
+  }
+
   Tensor out = Tensor::empty({B, Hq, 1, D}, dt, query.device());
   if (B == 0 || Hq == 0) return out;
 
   const float scale = scale_opt.has_value()
                           ? static_cast<float>(*scale_opt)
                           : (1.0f / sqrtf(static_cast<float>(D)));
-  const int64_t G = Hq / Hkv;
   const int g_chunk_sz = (G <= 2) ? 2 : ((G <= 4) ? 4 : ((G <= 6) ? 6 : 8));
   const int64_t num_g_chunks = (G + g_chunk_sz - 1) / g_chunk_sz;
   const int64_t base_blocks = B * Hkv * num_g_chunks;
@@ -1866,17 +1883,18 @@ Tensor sdpa_decode_gqa_cuda_body(const Tensor& query,
     num_splits = std::max(1, std::min(16, std::min(max_by_tk, target)));
   }
 
-  Tensor partial_out, partial_m, partial_l;
+  Tensor split_scratch;
   float* po_ptr = nullptr;
   float* pm_ptr = nullptr;
   float* pl_ptr = nullptr;
   if (num_splits > 1) {
-    partial_out = Tensor::empty({B * Hq, num_splits, D}, DType::Float32, query.device());
-    partial_m = Tensor::empty({B * Hq, num_splits}, DType::Float32, query.device());
-    partial_l = Tensor::empty({B * Hq, num_splits}, DType::Float32, query.device());
-    po_ptr = partial_out.data_ptr<float>();
-    pm_ptr = partial_m.data_ptr<float>();
-    pl_ptr = partial_l.data_ptr<float>();
+    const int64_t out_elems = B * Hq * num_splits * D;
+    const int64_t stat_elems = B * Hq * num_splits;
+    split_scratch = Tensor::empty(
+        {out_elems + 2 * stat_elems}, DType::Float32, query.device());
+    po_ptr = split_scratch.data_ptr<float>();
+    pm_ptr = po_ptr + out_elems;
+    pl_ptr = pm_ptr + stat_elems;
   }
 
   const unsigned grid = static_cast<unsigned>(base_blocks * num_splits);

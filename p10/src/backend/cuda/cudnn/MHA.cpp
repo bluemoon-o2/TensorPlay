@@ -4,6 +4,7 @@
 #include "Context.h"
 #include "CUDAContext.h"
 #include "CUDAGenerator.h"
+#include "CUDAGraph.h"
 #include "CUDARuntime.h"
 #include "Exception.h"
 #include "Tensor.h"
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <limits>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -297,25 +299,163 @@ std::array<int64_t, 4> to_arr4(const std::vector<int64_t>& v) {
   return a;
 }
 
+inline std::array<int64_t, 4> tensor_dims_arr4(const Tensor& t) {
+  std::array<int64_t, 4> a{0, 0, 0, 0};
+  const int64_t nd = std::min<int64_t>(4, t.dim());
+  for (int64_t i = 0; i < nd; ++i) a[static_cast<size_t>(i)] = t.size(i);
+  return a;
+}
+
+inline std::array<int64_t, 4> tensor_strides_fixed_arr4(
+    const Tensor& t, const std::array<int64_t, 4>& sizes) {
+  std::array<int64_t, 4> s{0, 0, 0, 0};
+  const int nd = static_cast<int>(std::min<int64_t>(4, t.dim()));
+  for (int d = 0; d < nd; ++d) s[static_cast<size_t>(d)] = t.stride(d);
+  for (int d = nd - 1; d >= 0; --d) {
+    if (sizes[static_cast<size_t>(d)] == 1 && s[static_cast<size_t>(d)] == 0) {
+      int64_t stride = 1;
+      for (int d2 = d + 1; d2 < nd; ++d2) {
+        stride *= std::max<int64_t>(sizes[static_cast<size_t>(d2)], 1);
+      }
+      s[static_cast<size_t>(d)] = stride;
+    }
+  }
+  return s;
+}
+
+inline std::vector<int64_t> arr4_to_vec(const std::array<int64_t, 4>& a) {
+  return {a[0], a[1], a[2], a[3]};
+}
+
+constexpr int kMaxCachedUserUids = 16;
+
+struct CachedMhaGraph {
+  std::shared_ptr<fe::graph::Graph> graph;
+  int64_t workspace_size = 0;
+  std::array<int64_t, kMaxCachedUserUids> user_uids{};
+  int n_user = 0;
+};
+
+inline std::shared_ptr<CachedMhaGraph> wrap_cached_mha_graph(
+    std::shared_ptr<fe::graph::Graph> graph) {
+  if (!graph) return nullptr;
+  auto cached = std::make_shared<CachedMhaGraph>();
+  cached->graph = std::move(graph);
+  int64_t ws = 0;
+  if (cached->graph->get_workspace_size(ws).is_bad()) {
+    return nullptr;
+  }
+  cached->workspace_size = ws;
+  if (cached->graph->varpack_prep_state->prepared.load(
+          std::memory_order_acquire)) {
+    const auto& tpl = cached->graph->varpack_template;
+    const size_t n = tpl.user_slots.size();
+    if (n > 0 && n <= static_cast<size_t>(kMaxCachedUserUids)) {
+      bool ok = true;
+      for (size_t i = 0; i < n; ++i) {
+        const int slot = tpl.user_slots[i];
+        if (slot < 0 || static_cast<size_t>(slot) >= tpl.all_uids.size()) {
+          ok = false;
+          break;
+        }
+        cached->user_uids[i] = tpl.all_uids[static_cast<size_t>(slot)];
+      }
+      if (ok) cached->n_user = static_cast<int>(n);
+    }
+  }
+  return cached;
+}
+
+// Persistent per-(device, stream) scratch buffer for cuDNN SDPA plans, avoiding
+// allocator lock/free traffic on every call.  Graphs requesting more than the
+// cap allocate transiently so peak memory stays bounded; during CUDA graph
+// capture we never allocate inside a graph-private pool.
+constexpr size_t kMhaSharedWorkspaceBytes = 16 * 1024 * 1024;
+
+inline void* mha_shared_workspace(int device, int64_t bytes,
+                                  DataPtr& fallback_owner) {
+  if (bytes <= 0) return nullptr;
+  const size_t need = static_cast<size_t>(bytes);
+  if (need > kMhaSharedWorkspaceBytes) {
+    fallback_owner = getAllocator(DeviceType::CUDA)->allocate(need);
+    return fallback_owner.get();
+  }
+  struct Entry {
+    Tensor buf;
+    void* ptr = nullptr;
+    size_t size = 0;
+  };
+  static std::mutex ws_mu;
+  static auto* table = new std::map<std::pair<int, void*>, Entry>();
+  const bool capturing = tensorplay::cuda::isCapturing();
+  void* key_stream = capturing ? nullptr : getCurrentCUDAStream().stream();
+  std::lock_guard<std::mutex> lock(ws_mu);
+  auto& entry = (*table)[{device, key_stream}];
+  if (entry.size < need) {
+    if (capturing) {
+      for (const auto& kv : *table) {
+        if (kv.first.first == device && kv.second.size >= need &&
+            kv.second.ptr != nullptr) {
+          return kv.second.ptr;
+        }
+      }
+      fallback_owner = getAllocator(DeviceType::CUDA)->allocate(need);
+      return fallback_owner.get();
+    }
+    entry.buf = Tensor({static_cast<int64_t>(kMhaSharedWorkspaceBytes)},
+                       DType::UInt8, Device(DeviceType::CUDA, device));
+    entry.ptr = entry.buf.data_ptr();
+    entry.size = kMhaSharedWorkspaceBytes;
+  }
+  return entry.ptr;
+}
+
 class MhaGraphLruCache {
  public:
   static constexpr size_t kMaxEntries = 512;
+  static constexpr size_t kL1Entries = 8;
 
   struct Entry {
     // nullptr represents a negative-cached unsupported graph configuration.
-    std::shared_ptr<fe::graph::Graph> graph;
+    std::shared_ptr<CachedMhaGraph> graph;
     bool found = false;
   };
 
+  struct L1Slot {
+    bool valid = false;
+    MhaGraphKey key;
+    std::shared_ptr<CachedMhaGraph> graph;
+  };
+
+  static std::array<L1Slot, kL1Entries>& l1() {
+    thread_local std::array<L1Slot, kL1Entries> slots{};
+    return slots;
+  }
+
+  static size_t l1_index(const MhaGraphKey& key) {
+    return MhaGraphKeyHash{}(key) & (kL1Entries - 1);
+  }
+
   Entry lookup(const MhaGraphKey& key) {
+    auto& slot = l1()[l1_index(key)];
+    if (slot.valid && slot.key == key) {
+      return {slot.graph, true};
+    }
     std::lock_guard<std::mutex> lock(mu_);
     auto it = map_.find(key);
     if (it == map_.end()) return {nullptr, false};
     lru_.splice(lru_.begin(), lru_, it->second);
+    slot.valid = true;
+    slot.key = key;
+    slot.graph = it->second->second;
     return {it->second->second, true};
   }
 
-  void insert(const MhaGraphKey& key, std::shared_ptr<fe::graph::Graph> graph) {
+  void insert(const MhaGraphKey& key, std::shared_ptr<CachedMhaGraph> graph) {
+    auto& slot = l1()[l1_index(key)];
+    slot.valid = true;
+    slot.key = key;
+    slot.graph = graph;
     std::lock_guard<std::mutex> lock(mu_);
     auto it = map_.find(key);
     if (it != map_.end()) {
@@ -332,7 +472,7 @@ class MhaGraphLruCache {
   }
 
  private:
-  using ListNode = std::pair<MhaGraphKey, std::shared_ptr<fe::graph::Graph>>;
+  using ListNode = std::pair<MhaGraphKey, std::shared_ptr<CachedMhaGraph>>;
   std::mutex mu_;
   std::list<ListNode> lru_;
   std::unordered_map<MhaGraphKey, std::list<ListNode>::iterator, MhaGraphKeyHash>
@@ -789,34 +929,8 @@ bool try_cudnn_sdpa_forward(
     philox_offset = Tensor::full(
         {}, Scalar(static_cast<int64_t>(offset_val)), DType::Int64, q.device());
   } else {
-    philox_seed = Tensor::zeros({}, DType::Int64, q.device());
-    philox_offset = Tensor::zeros({}, DType::Int64, q.device());
-  }
-
-  const std::vector<int64_t> q_dims = tensor_dims(q);
-  const std::vector<int64_t> k_dims = tensor_dims(k);
-  const std::vector<int64_t> v_dims = tensor_dims(v);
-  const std::vector<int64_t> o_dims = tensor_dims(out);
-  const std::vector<int64_t> q_strides =
-      fix_size_one_strides(q_dims, tensor_strides(q));
-  const std::vector<int64_t> k_strides =
-      fix_size_one_strides(k_dims, tensor_strides(k));
-  const std::vector<int64_t> v_strides =
-      fix_size_one_strides(v_dims, tensor_strides(v));
-  const std::vector<int64_t> o_strides =
-      fix_size_one_strides(o_dims, tensor_strides(out));
-
-  std::vector<int64_t> bias_dims;
-  std::vector<int64_t> bias_strides;
-  if (bias_opt.has_value()) {
-    bias_dims = tensor_dims(*bias_opt);
-    bias_strides = fix_size_one_strides(bias_dims, tensor_strides(*bias_opt));
-  }
-  std::vector<int64_t> lse_dims;
-  std::vector<int64_t> lse_strides;
-  if (compute_logsumexp) {
-    lse_dims = tensor_dims(lse);
-    lse_strides = fix_size_one_strides(lse_dims, tensor_strides(lse));
+    philox_seed = Tensor();
+    philox_offset = Tensor();
   }
 
   MhaGraphKey cache_key;
@@ -829,67 +943,126 @@ bool try_cudnn_sdpa_forward(
   cache_key.is_causal = is_causal;
   cache_key.return_lse = compute_logsumexp;
   cache_key.dropout_bits = double_to_bits(dropout_p);
-  cache_key.q_dim = to_arr4(q_dims);
-  cache_key.q_stride = to_arr4(q_strides);
-  cache_key.k_dim = to_arr4(k_dims);
-  cache_key.k_stride = to_arr4(k_strides);
-  cache_key.v_dim = to_arr4(v_dims);
-  cache_key.v_stride = to_arr4(v_strides);
-  cache_key.o_dim = to_arr4(o_dims);
-  cache_key.o_stride = to_arr4(o_strides);
+  cache_key.q_dim = tensor_dims_arr4(q);
+  cache_key.q_stride = tensor_strides_fixed_arr4(q, cache_key.q_dim);
+  cache_key.k_dim = tensor_dims_arr4(k);
+  cache_key.k_stride = tensor_strides_fixed_arr4(k, cache_key.k_dim);
+  cache_key.v_dim = tensor_dims_arr4(v);
+  cache_key.v_stride = tensor_strides_fixed_arr4(v, cache_key.v_dim);
+  cache_key.o_dim = tensor_dims_arr4(out);
+  cache_key.o_stride = tensor_strides_fixed_arr4(out, cache_key.o_dim);
   if (bias_opt.has_value()) {
-    cache_key.bias_dim = to_arr4(bias_dims);
-    cache_key.bias_stride = to_arr4(bias_strides);
+    cache_key.bias_dim = tensor_dims_arr4(*bias_opt);
+    cache_key.bias_stride =
+        tensor_strides_fixed_arr4(*bias_opt, cache_key.bias_dim);
   }
   if (compute_logsumexp) {
-    cache_key.lse_dim = to_arr4(lse_dims);
-    cache_key.lse_stride = to_arr4(lse_strides);
+    cache_key.lse_dim = tensor_dims_arr4(lse);
+    cache_key.lse_stride =
+        tensor_strides_fixed_arr4(lse, cache_key.lse_dim);
   }
 
   cudnnHandle_t handle = CUDAContext::getCudnnHandle();
   auto cached = mha_graph_cache().lookup(cache_key);
-  std::shared_ptr<fe::graph::Graph> graph = cached.graph;
+  std::shared_ptr<CachedMhaGraph> entry = cached.graph;
   if (!cached.found) {
-    graph = build_forward_graph(
-        handle, io_dtype, q_dims, q_strides, k_dims, k_strides, v_dims,
-        v_strides, o_dims, o_strides, bias_opt.has_value(), bias_fe_dtype,
+    std::vector<int64_t> bias_dims, bias_strides, lse_dims, lse_strides;
+    if (bias_opt.has_value()) {
+      bias_dims = arr4_to_vec(cache_key.bias_dim);
+      bias_strides = arr4_to_vec(cache_key.bias_stride);
+    }
+    if (compute_logsumexp) {
+      lse_dims = arr4_to_vec(cache_key.lse_dim);
+      lse_strides = arr4_to_vec(cache_key.lse_stride);
+    }
+    auto built = build_forward_graph(
+        handle, io_dtype, arr4_to_vec(cache_key.q_dim),
+        arr4_to_vec(cache_key.q_stride), arr4_to_vec(cache_key.k_dim),
+        arr4_to_vec(cache_key.k_stride), arr4_to_vec(cache_key.v_dim),
+        arr4_to_vec(cache_key.v_stride), arr4_to_vec(cache_key.o_dim),
+        arr4_to_vec(cache_key.o_stride), bias_opt.has_value(), bias_fe_dtype,
         bias_dims, bias_strides, compute_logsumexp, lse_dims, lse_strides,
         is_causal, dropout_p, fe::DataType_t::INT64);
-    mha_graph_cache().insert(cache_key, graph);
+    entry = wrap_cached_mha_graph(std::move(built));
+    mha_graph_cache().insert(cache_key, entry);
   }
-  if (!graph) return false;
+  if (!entry || !entry->graph) return false;
 
   float scaling_factor =
       static_cast<float>(scale.value_or(1.0 / std::sqrt(static_cast<double>(d_qk))));
-  std::unordered_map<int64_t, void*> variant_pack = {
-      {kUidQ, const_cast<void*>(q.data_ptr())},
-      {kUidK, const_cast<void*>(k.data_ptr())},
-      {kUidV, const_cast<void*>(v.data_ptr())},
-      {kUidO, out.data_ptr()},
-      {kUidScale, &scaling_factor},
-  };
-  if (compute_logsumexp) {
-    variant_pack[kUidLse] = lse.data_ptr();
-  }
-  if (bias_opt.has_value()) {
-    variant_pack[kUidBias] = const_cast<void*>(bias_opt->data_ptr());
-  }
-  if (dropout_p > 0.0) {
-    variant_pack[kUidSeed] = philox_seed.data_ptr();
-    variant_pack[kUidOffset] = philox_offset.data_ptr();
-  }
+  DataPtr workspace_owner;
+  void* ws_ptr =
+      mha_shared_workspace(dev_idx, entry->workspace_size, workspace_owner);
 
-  int64_t workspace_size = 0;
-  if (graph->get_workspace_size(workspace_size).is_bad()) return false;
-  DataPtr workspace;
-  void* ws_ptr = nullptr;
-  if (workspace_size > 0) {
-    workspace = getAllocator(DeviceType::CUDA)->allocate(
-        static_cast<size_t>(workspace_size));
-    ws_ptr = workspace.get();
+  fe::error_t exec_err;
+  if (entry->n_user > 0) {
+    void* user_ptrs[kMaxCachedUserUids];
+    bool mapped = true;
+    for (int i = 0; i < entry->n_user; ++i) {
+      switch (entry->user_uids[static_cast<size_t>(i)]) {
+        case kUidQ: user_ptrs[i] = const_cast<void*>(q.data_ptr()); break;
+        case kUidK: user_ptrs[i] = const_cast<void*>(k.data_ptr()); break;
+        case kUidV: user_ptrs[i] = const_cast<void*>(v.data_ptr()); break;
+        case kUidO: user_ptrs[i] = out.data_ptr(); break;
+        case kUidScale: user_ptrs[i] = &scaling_factor; break;
+        case kUidLse:
+          if (!compute_logsumexp) { mapped = false; break; }
+          user_ptrs[i] = lse.data_ptr();
+          break;
+        case kUidBias:
+          if (!bias_opt.has_value()) { mapped = false; break; }
+          user_ptrs[i] = const_cast<void*>(bias_opt->data_ptr());
+          break;
+        case kUidSeed:
+          if (dropout_p <= 0.0) { mapped = false; break; }
+          user_ptrs[i] = philox_seed.data_ptr();
+          break;
+        case kUidOffset:
+          if (dropout_p <= 0.0) { mapped = false; break; }
+          user_ptrs[i] = philox_offset.data_ptr();
+          break;
+        default: mapped = false; break;
+      }
+      if (!mapped) break;
+    }
+    if (mapped) {
+      exec_err = entry->graph->execute(handle, user_ptrs, entry->n_user, ws_ptr);
+    } else {
+      std::unordered_map<int64_t, void*> variant_pack = {
+          {kUidQ, const_cast<void*>(q.data_ptr())},
+          {kUidK, const_cast<void*>(k.data_ptr())},
+          {kUidV, const_cast<void*>(v.data_ptr())},
+          {kUidO, out.data_ptr()},
+          {kUidScale, &scaling_factor},
+      };
+      if (compute_logsumexp) variant_pack[kUidLse] = lse.data_ptr();
+      if (bias_opt.has_value()) {
+        variant_pack[kUidBias] = const_cast<void*>(bias_opt->data_ptr());
+      }
+      if (dropout_p > 0.0) {
+        variant_pack[kUidSeed] = philox_seed.data_ptr();
+        variant_pack[kUidOffset] = philox_offset.data_ptr();
+      }
+      exec_err = entry->graph->execute(handle, variant_pack, ws_ptr);
+    }
+  } else {
+    std::unordered_map<int64_t, void*> variant_pack = {
+        {kUidQ, const_cast<void*>(q.data_ptr())},
+        {kUidK, const_cast<void*>(k.data_ptr())},
+        {kUidV, const_cast<void*>(v.data_ptr())},
+        {kUidO, out.data_ptr()},
+        {kUidScale, &scaling_factor},
+    };
+    if (compute_logsumexp) variant_pack[kUidLse] = lse.data_ptr();
+    if (bias_opt.has_value()) {
+      variant_pack[kUidBias] = const_cast<void*>(bias_opt->data_ptr());
+    }
+    if (dropout_p > 0.0) {
+      variant_pack[kUidSeed] = philox_seed.data_ptr();
+      variant_pack[kUidOffset] = philox_offset.data_ptr();
+    }
+    exec_err = entry->graph->execute(handle, variant_pack, ws_ptr);
   }
-
-  auto exec_err = graph->execute(handle, variant_pack, ws_ptr);
   if (exec_err.is_bad()) {
     TP_THROW(RuntimeError, "cuDNN SDPA forward execution failed: ",
              exec_err.get_message());
@@ -1024,38 +1197,6 @@ bool try_cudnn_sdpa_backward(
   dK = Tensor::empty({b, h_kv, s_kv, d_qk}, k.dtype(), k.device());
   dV = Tensor::empty({b, h_kv, s_kv, d_v}, v.dtype(), v.device());
 
-  const std::vector<int64_t> q_dims = tensor_dims(q);
-  const std::vector<int64_t> k_dims = tensor_dims(k);
-  const std::vector<int64_t> v_dims = tensor_dims(v);
-  const std::vector<int64_t> o_dims = tensor_dims(o);
-  const std::vector<int64_t> lse_dims = tensor_dims(lse);
-
-  const std::vector<int64_t> q_strides =
-      fix_size_one_strides(q_dims, tensor_strides(q));
-  const std::vector<int64_t> k_strides =
-      fix_size_one_strides(k_dims, tensor_strides(k));
-  const std::vector<int64_t> v_strides =
-      fix_size_one_strides(v_dims, tensor_strides(v));
-  const std::vector<int64_t> o_strides =
-      fix_size_one_strides(o_dims, tensor_strides(o));
-  const std::vector<int64_t> do_strides =
-      fix_size_one_strides(o_dims, tensor_strides(dO));
-  const std::vector<int64_t> dq_strides =
-      fix_size_one_strides(q_dims, tensor_strides(dQ));
-  const std::vector<int64_t> dk_strides =
-      fix_size_one_strides(k_dims, tensor_strides(dK));
-  const std::vector<int64_t> dv_strides =
-      fix_size_one_strides(v_dims, tensor_strides(dV));
-  const std::vector<int64_t> lse_strides =
-      fix_size_one_strides(lse_dims, tensor_strides(lse));
-
-  std::vector<int64_t> bias_dims;
-  std::vector<int64_t> bias_strides;
-  if (bias_opt.has_value()) {
-    bias_dims = tensor_dims(*bias_opt);
-    bias_strides = fix_size_one_strides(bias_dims, tensor_strides(*bias_opt));
-  }
-
   MhaGraphKey cache_key;
   cache_key.device_index = dev_idx;
   cache_key.is_backward = true;
@@ -1065,71 +1206,134 @@ bool try_cudnn_sdpa_backward(
   cache_key.is_causal = is_causal;
   cache_key.return_lse = true;
   cache_key.dropout_bits = double_to_bits(dropout_p);
-  cache_key.q_dim = to_arr4(q_dims);
-  cache_key.q_stride = to_arr4(q_strides);
-  cache_key.k_dim = to_arr4(k_dims);
-  cache_key.k_stride = to_arr4(k_strides);
-  cache_key.v_dim = to_arr4(v_dims);
-  cache_key.v_stride = to_arr4(v_strides);
-  cache_key.o_dim = to_arr4(o_dims);
-  cache_key.o_stride = to_arr4(o_strides);
-  cache_key.lse_dim = to_arr4(lse_dims);
-  cache_key.lse_stride = to_arr4(lse_strides);
-  cache_key.do_stride = to_arr4(do_strides);
-  cache_key.dq_stride = to_arr4(dq_strides);
-  cache_key.dk_stride = to_arr4(dk_strides);
-  cache_key.dv_stride = to_arr4(dv_strides);
+  cache_key.q_dim = tensor_dims_arr4(q);
+  cache_key.q_stride = tensor_strides_fixed_arr4(q, cache_key.q_dim);
+  cache_key.k_dim = tensor_dims_arr4(k);
+  cache_key.k_stride = tensor_strides_fixed_arr4(k, cache_key.k_dim);
+  cache_key.v_dim = tensor_dims_arr4(v);
+  cache_key.v_stride = tensor_strides_fixed_arr4(v, cache_key.v_dim);
+  cache_key.o_dim = tensor_dims_arr4(o);
+  cache_key.o_stride = tensor_strides_fixed_arr4(o, cache_key.o_dim);
+  cache_key.lse_dim = tensor_dims_arr4(lse);
+  cache_key.lse_stride = tensor_strides_fixed_arr4(lse, cache_key.lse_dim);
+  cache_key.do_stride = tensor_strides_fixed_arr4(dO, cache_key.o_dim);
+  cache_key.dq_stride = tensor_strides_fixed_arr4(dQ, cache_key.q_dim);
+  cache_key.dk_stride = tensor_strides_fixed_arr4(dK, cache_key.k_dim);
+  cache_key.dv_stride = tensor_strides_fixed_arr4(dV, cache_key.v_dim);
   if (bias_opt.has_value()) {
-    cache_key.bias_dim = to_arr4(bias_dims);
-    cache_key.bias_stride = to_arr4(bias_strides);
+    cache_key.bias_dim = tensor_dims_arr4(*bias_opt);
+    cache_key.bias_stride =
+        tensor_strides_fixed_arr4(*bias_opt, cache_key.bias_dim);
   }
 
   cudnnHandle_t handle = CUDAContext::getCudnnHandle();
   auto cached = mha_graph_cache().lookup(cache_key);
-  std::shared_ptr<fe::graph::Graph> graph = cached.graph;
+  std::shared_ptr<CachedMhaGraph> entry = cached.graph;
   if (!cached.found) {
-    graph = build_backward_graph(
-        handle, io_dtype, q_dims, q_strides, k_dims, k_strides, v_dims,
-        v_strides, o_dims, o_strides, do_strides, dq_strides, dk_strides,
-        dv_strides, lse_dims, lse_strides, bias_opt.has_value(), bias_fe_dtype,
+    std::vector<int64_t> bias_dims, bias_strides;
+    if (bias_opt.has_value()) {
+      bias_dims = arr4_to_vec(cache_key.bias_dim);
+      bias_strides = arr4_to_vec(cache_key.bias_stride);
+    }
+    auto built = build_backward_graph(
+        handle, io_dtype, arr4_to_vec(cache_key.q_dim),
+        arr4_to_vec(cache_key.q_stride), arr4_to_vec(cache_key.k_dim),
+        arr4_to_vec(cache_key.k_stride), arr4_to_vec(cache_key.v_dim),
+        arr4_to_vec(cache_key.v_stride), arr4_to_vec(cache_key.o_dim),
+        arr4_to_vec(cache_key.o_stride), arr4_to_vec(cache_key.do_stride),
+        arr4_to_vec(cache_key.dq_stride), arr4_to_vec(cache_key.dk_stride),
+        arr4_to_vec(cache_key.dv_stride), arr4_to_vec(cache_key.lse_dim),
+        arr4_to_vec(cache_key.lse_stride), bias_opt.has_value(), bias_fe_dtype,
         bias_dims, bias_strides, is_causal, dropout_p, seed_fe_dtype);
-    mha_graph_cache().insert(cache_key, graph);
+    entry = wrap_cached_mha_graph(std::move(built));
+    mha_graph_cache().insert(cache_key, entry);
   }
-  if (!graph) return false;
+  if (!entry || !entry->graph) return false;
 
   float scaling_factor =
       static_cast<float>(scale.value_or(1.0 / std::sqrt(static_cast<double>(d_qk))));
-  std::unordered_map<int64_t, void*> variant_pack = {
-      {kUidQ, const_cast<void*>(q.data_ptr())},
-      {kUidK, const_cast<void*>(k.data_ptr())},
-      {kUidV, const_cast<void*>(v.data_ptr())},
-      {kUidO, const_cast<void*>(o.data_ptr())},
-      {kUidDO, const_cast<void*>(dO.data_ptr())},
-      {kUidLse, const_cast<void*>(lse.data_ptr())},
-      {kUidDQ, dQ.data_ptr()},
-      {kUidDK, dK.data_ptr()},
-      {kUidDV, dV.data_ptr()},
-      {kUidScale, &scaling_factor},
-  };
-  if (bias_opt.has_value()) {
-    variant_pack[kUidBias] = const_cast<void*>(bias_opt->data_ptr());
-  }
-  if (dropout_p > 0.0) {
-    variant_pack[kUidSeed] = seed_dev.data_ptr();
-    variant_pack[kUidOffset] = offset_dev.data_ptr();
-  }
+  DataPtr workspace_owner;
+  void* ws_ptr =
+      mha_shared_workspace(dev_idx, entry->workspace_size, workspace_owner);
 
-  int64_t workspace_size = 0;
-  if (graph->get_workspace_size(workspace_size).is_bad()) return false;
-  DataPtr workspace;
-  void* ws_ptr = nullptr;
-  if (workspace_size > 0) {
-    workspace = getAllocator(DeviceType::CUDA)->allocate(
-        static_cast<size_t>(workspace_size));
-    ws_ptr = workspace.get();
+  fe::error_t exec_err;
+  if (entry->n_user > 0) {
+    void* user_ptrs[kMaxCachedUserUids];
+    bool mapped = true;
+    for (int i = 0; i < entry->n_user; ++i) {
+      switch (entry->user_uids[static_cast<size_t>(i)]) {
+        case kUidQ: user_ptrs[i] = const_cast<void*>(q.data_ptr()); break;
+        case kUidK: user_ptrs[i] = const_cast<void*>(k.data_ptr()); break;
+        case kUidV: user_ptrs[i] = const_cast<void*>(v.data_ptr()); break;
+        case kUidO: user_ptrs[i] = const_cast<void*>(o.data_ptr()); break;
+        case kUidDO: user_ptrs[i] = const_cast<void*>(dO.data_ptr()); break;
+        case kUidLse: user_ptrs[i] = const_cast<void*>(lse.data_ptr()); break;
+        case kUidDQ: user_ptrs[i] = dQ.data_ptr(); break;
+        case kUidDK: user_ptrs[i] = dK.data_ptr(); break;
+        case kUidDV: user_ptrs[i] = dV.data_ptr(); break;
+        case kUidScale: user_ptrs[i] = &scaling_factor; break;
+        case kUidBias:
+          if (!bias_opt.has_value()) { mapped = false; break; }
+          user_ptrs[i] = const_cast<void*>(bias_opt->data_ptr());
+          break;
+        case kUidSeed:
+          if (dropout_p <= 0.0) { mapped = false; break; }
+          user_ptrs[i] = seed_dev.data_ptr();
+          break;
+        case kUidOffset:
+          if (dropout_p <= 0.0) { mapped = false; break; }
+          user_ptrs[i] = offset_dev.data_ptr();
+          break;
+        default: mapped = false; break;
+      }
+      if (!mapped) break;
+    }
+    if (mapped) {
+      exec_err = entry->graph->execute(handle, user_ptrs, entry->n_user, ws_ptr);
+    } else {
+      std::unordered_map<int64_t, void*> variant_pack = {
+          {kUidQ, const_cast<void*>(q.data_ptr())},
+          {kUidK, const_cast<void*>(k.data_ptr())},
+          {kUidV, const_cast<void*>(v.data_ptr())},
+          {kUidO, const_cast<void*>(o.data_ptr())},
+          {kUidDO, const_cast<void*>(dO.data_ptr())},
+          {kUidLse, const_cast<void*>(lse.data_ptr())},
+          {kUidDQ, dQ.data_ptr()},
+          {kUidDK, dK.data_ptr()},
+          {kUidDV, dV.data_ptr()},
+          {kUidScale, &scaling_factor},
+      };
+      if (bias_opt.has_value()) {
+        variant_pack[kUidBias] = const_cast<void*>(bias_opt->data_ptr());
+      }
+      if (dropout_p > 0.0) {
+        variant_pack[kUidSeed] = seed_dev.data_ptr();
+        variant_pack[kUidOffset] = offset_dev.data_ptr();
+      }
+      exec_err = entry->graph->execute(handle, variant_pack, ws_ptr);
+    }
+  } else {
+    std::unordered_map<int64_t, void*> variant_pack = {
+        {kUidQ, const_cast<void*>(q.data_ptr())},
+        {kUidK, const_cast<void*>(k.data_ptr())},
+        {kUidV, const_cast<void*>(v.data_ptr())},
+        {kUidO, const_cast<void*>(o.data_ptr())},
+        {kUidDO, const_cast<void*>(dO.data_ptr())},
+        {kUidLse, const_cast<void*>(lse.data_ptr())},
+        {kUidDQ, dQ.data_ptr()},
+        {kUidDK, dK.data_ptr()},
+        {kUidDV, dV.data_ptr()},
+        {kUidScale, &scaling_factor},
+    };
+    if (bias_opt.has_value()) {
+      variant_pack[kUidBias] = const_cast<void*>(bias_opt->data_ptr());
+    }
+    if (dropout_p > 0.0) {
+      variant_pack[kUidSeed] = seed_dev.data_ptr();
+      variant_pack[kUidOffset] = offset_dev.data_ptr();
+    }
+    exec_err = entry->graph->execute(handle, variant_pack, ws_ptr);
   }
-
-  auto exec_err = graph->execute(handle, variant_pack, ws_ptr);
   if (exec_err.is_bad()) {
     TP_THROW(RuntimeError, "cuDNN SDPA backward execution failed: ",
              exec_err.get_message());
