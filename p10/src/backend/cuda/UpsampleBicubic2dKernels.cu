@@ -13,7 +13,9 @@
 #include "tensorplay/ops/TPXOpsGenerated.h"
 #include "Atomic.cuh"
 #include "OutWrite.h"
+#include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace tensorplay {
 namespace cuda {
@@ -34,7 +36,9 @@ __global__ void upsample_bicubic2d_out_frame(
     const int64_t output_x = index % output_width;
     const int64_t output_y = index / output_width;
 
-    if (input_height == output_height && input_width == output_width) {
+    if (input_height == output_height && input_width == output_width &&
+        height_scale == static_cast<accscalar_t>(1) &&
+        width_scale == static_cast<accscalar_t>(1)) {
         for (int64_t n = 0; n < batchsize; n++) {
             for (int64_t c = 0; c < channels; c++) {
                 odata[(n * channels + c) * output_height * output_width + output_y * output_width + output_x] =
@@ -97,7 +101,9 @@ __global__ void upsample_bicubic2d_backward_out_frame(
     const int64_t output_x = index % output_width;
     const int64_t output_y = index / output_width;
 
-    if (input_height == output_height && input_width == output_width) {
+    if (input_height == output_height && input_width == output_width &&
+        height_scale == static_cast<accscalar_t>(1) &&
+        width_scale == static_cast<accscalar_t>(1)) {
         for (int64_t n = 0; n < batchsize; n++) {
             for (int64_t c = 0; c < channels; ++c) {
                 idata[(n * channels + c) * input_height * input_width + output_y * input_width + output_x] +=
@@ -145,17 +151,151 @@ __global__ void upsample_bicubic2d_backward_out_frame(
 // Public entry points
 // ---------------------------------------------------------------------------
 
+// Typed cubic weights that stay in accscalar_t (no double literals in float paths).
+template <typename accscalar_t>
+__device__ __forceinline__ void cubic_coeffs_typed(accscalar_t coeffs[4], accscalar_t t) {
+    const accscalar_t A = static_cast<accscalar_t>(-0.75);
+    const accscalar_t one = static_cast<accscalar_t>(1);
+    const accscalar_t two = static_cast<accscalar_t>(2);
+    const accscalar_t three = static_cast<accscalar_t>(3);
+    const accscalar_t four = static_cast<accscalar_t>(4);
+    const accscalar_t five = static_cast<accscalar_t>(5);
+    const accscalar_t eight = static_cast<accscalar_t>(8);
+    const accscalar_t x0 = t + one;
+    const accscalar_t x1 = t;
+    const accscalar_t x2 = one - t;
+    const accscalar_t x3 = x2 + one;
+    coeffs[0] = ((A * x0 - five * A) * x0 + eight * A) * x0 - four * A;
+    coeffs[1] = ((A + two) * x1 - (A + three)) * x1 * x1 + one;
+    coeffs[2] = ((A + two) * x2 - (A + three)) * x2 * x2 + one;
+    coeffs[3] = ((A * x3 - five * A) * x3 + eight * A) * x3 - four * A;
+}
+
+template <typename accscalar_t, typename scalar_t>
+__global__ void upsample_bicubic2d_fwd_parallel_kernel(
+    const accscalar_t height_scale, const accscalar_t width_scale,
+    const bool align_corners, const bool same_size_unit_scale,
+    const scalar_t* __restrict__ idata, scalar_t* __restrict__ odata,
+    const int64_t nc_total,
+    const int input_height, const int input_width,
+    const int output_height, const int output_width) {
+    constexpr int kC = 4;
+    const int output_x = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                         static_cast<int>(threadIdx.x);
+    const int output_y = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.y) +
+                         static_cast<int>(threadIdx.y);
+    if (output_x >= output_width || output_y >= output_height) return;
+
+    const int64_t plane_in = static_cast<int64_t>(input_height) * input_width;
+    const int64_t plane_out = static_cast<int64_t>(output_height) * output_width;
+    const int64_t out_off = static_cast<int64_t>(output_y) * output_width + output_x;
+    const int64_t z_total = (nc_total + kC - 1) / kC;
+
+    if (same_size_unit_scale) {
+        for (int64_t z = static_cast<int64_t>(blockIdx.z); z < z_total;
+             z += static_cast<int64_t>(gridDim.z)) {
+            const int64_t nc0 = z * kC;
+#pragma unroll
+            for (int m = 0; m < kC; ++m) {
+                const int64_t nc = nc0 + m;
+                if (nc < nc_total) {
+                    odata[nc * plane_out + out_off] = idata[nc * plane_in + out_off];
+                }
+            }
+        }
+        return;
+    }
+
+    const accscalar_t real_x = area_pixel_compute_source_index(
+        width_scale, static_cast<int64_t>(output_x), align_corners, /*cubic=*/true);
+    const int in_x = static_cast<int>(floor(real_x));
+    const accscalar_t t_x = real_x - static_cast<accscalar_t>(in_x);
+
+    const accscalar_t real_y = area_pixel_compute_source_index(
+        height_scale, static_cast<int64_t>(output_y), align_corners, /*cubic=*/true);
+    const int in_y = static_cast<int>(floor(real_y));
+    const accscalar_t t_y = real_y - static_cast<accscalar_t>(in_y);
+
+    accscalar_t cx[4], cy[4];
+    cubic_coeffs_typed<accscalar_t>(cx, t_x);
+    cubic_coeffs_typed<accscalar_t>(cy, t_y);
+
+    int row_off[4], ax[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int yk = max(min(in_y - 1 + k, input_height - 1), 0);
+        const int xk = max(min(in_x - 1 + k, input_width - 1), 0);
+        row_off[k] = yk * input_width;
+        ax[k] = xk;
+    }
+
+    for (int64_t z = static_cast<int64_t>(blockIdx.z); z < z_total;
+         z += static_cast<int64_t>(gridDim.z)) {
+        const int64_t nc0 = z * kC;
+        for (int m = 0; m < kC; ++m) {
+            const int64_t nc = nc0 + m;
+            if (nc >= nc_total) break;
+            const scalar_t* iplane = idata + nc * plane_in;
+            accscalar_t acc = accscalar_t(0);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const scalar_t* irow = iplane + row_off[r];
+                const accscalar_t row_val =
+                    cx[0] * static_cast<accscalar_t>(irow[ax[0]]) +
+                    cx[1] * static_cast<accscalar_t>(irow[ax[1]]) +
+                    cx[2] * static_cast<accscalar_t>(irow[ax[2]]) +
+                    cx[3] * static_cast<accscalar_t>(irow[ax[3]]);
+                acc += cy[r] * row_val;
+            }
+            odata[nc * plane_out + out_off] = static_cast<scalar_t>(acc);
+        }
+    }
+}
+
 Tensor upsample_bicubic2d_cuda(const Tensor& self, const std::vector<int64_t>& output_size, bool align_corners, std::optional<double> scales_h, std::optional<double> scales_w) {
     Tensor in = self.is_contiguous() ? self : self.contiguous();
     Tensor result = Tensor::empty(out_shape(in, output_size), in.dtype(), in.device());
     const int64_t batchsize = in.size(0), channels = in.size(1);
     const int64_t input_height = in.size(2), input_width = in.size(3);
     const int64_t output_height = output_size[0], output_width = output_size[1];
-    if (in.numel() == 0) return result;
+    if (in.numel() == 0 || output_height == 0 || output_width == 0) return result;
+    const int64_t nc_total = batchsize * channels;
+    const auto stream = getCurrentCUDAStream().stream();
+    const bool fit_i32 =
+        input_height <= std::numeric_limits<int>::max() &&
+        input_width <= std::numeric_limits<int>::max() &&
+        output_height <= std::numeric_limits<int>::max() &&
+        output_width <= std::numeric_limits<int>::max() &&
+        input_height * input_width <= std::numeric_limits<int>::max();
+    if (fit_i32) {
+        const bool same_size_unit_scale =
+            input_height == output_height && input_width == output_width &&
+            integer_scale_matches(scales_h, input_height, output_height) &&
+            integer_scale_matches(scales_w, input_width, output_width);
+        const dim3 block(32, 8);
+        const int64_t z_total = (nc_total + 3) / 4;
+        const dim3 grid(
+            static_cast<unsigned>((output_width + 31) / 32),
+            static_cast<unsigned>((output_height + 7) / 8),
+            static_cast<unsigned>(std::min<int64_t>(z_total, 65535)));
+        UP_DISPATCH(in, {
+            upsample_bicubic2d_fwd_parallel_kernel<accscalar_t, scalar_t>
+                <<<grid, block, 0, stream>>>(
+                    area_pixel_compute_scale_h<accscalar_t>(input_height, output_height, align_corners, scales_h),
+                    area_pixel_compute_scale_h<accscalar_t>(input_width, output_width, align_corners, scales_w),
+                    align_corners, same_size_unit_scale,
+                    in.data_ptr<scalar_t>(), result.data_ptr<scalar_t>(),
+                    nc_total,
+                    static_cast<int>(input_height), static_cast<int>(input_width),
+                    static_cast<int>(output_height), static_cast<int>(output_width));
+        });
+        CUDA_CHECK(cudaGetLastError());
+        return result;
+    }
     UP_DISPATCH(in, {
         dim3 block, grid;
         launch_dims(output_height * output_width, block, grid);
-        upsample_bicubic2d_out_frame<accscalar_t, scalar_t><<<grid, block, 0, getCurrentCUDAStream().stream()>>>(
+        upsample_bicubic2d_out_frame<accscalar_t, scalar_t><<<grid, block, 0, stream>>>(
             output_height * output_width,
             area_pixel_compute_scale_h<accscalar_t>(input_height, output_height, align_corners, scales_h),
             area_pixel_compute_scale_h<accscalar_t>(input_width, output_width, align_corners, scales_w),

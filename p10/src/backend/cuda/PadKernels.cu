@@ -343,6 +343,135 @@ bool pad_last_two_dims(const Tensor& src, Tensor& out, const PadPlan& p,
     return cudaGetLastError() == cudaSuccess;
 }
 
+// Three padded dimensions (volumes): each thread writes one 16-byte packet of
+// the output using precomputed unsigned dividers for W/H/D instead of 64-bit
+// per-element divisions, and copies W-interior packets directly.
+template <typename T>
+__global__ void pad_last_three_dim_plan_kernel(const T* __restrict__ src,
+                                               T* __restrict__ dst,
+                                               int64_t total,
+                                               unsigned w_out, unsigned h_out, unsigned d_out,
+                                               unsigned w_in, unsigned h_in, unsigned d_in,
+                                               int left_w, int left_h, int left_d,
+                                               int mode,
+                                               detail::IntDividerU32 w_out_div,
+                                               detail::IntDividerU32 h_out_div,
+                                               detail::IntDividerU32 d_out_div) {
+    constexpr int kPacket = 16 / sizeof(T);
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t packets = (total + kPacket - 1) / kPacket;
+    const bool nonneg_pad = (left_w >= 0 && left_h >= 0 && left_d >= 0);
+    const unsigned lw = static_cast<unsigned>(left_w);
+    const int64_t plane_in = static_cast<int64_t>(h_in) * w_in;
+    const int64_t vol_in = static_cast<int64_t>(d_in) * plane_in;
+    auto row_at = [&](unsigned row_index) {
+        const detail::DivModU32 pdm = h_out_div.divmod(row_index);
+        const detail::DivModU32 ddm = d_out_div.divmod(pdm.div);
+        const int64_t sd = pad_map_coord(ddm.mod, left_d, d_in, mode);
+        const int64_t sh = pad_map_coord(pdm.mod, left_h, h_in, mode);
+        return src + static_cast<int64_t>(ddm.div) * vol_in + sd * plane_in + sh * w_in;
+    };
+    for (int64_t k = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         k < packets; k += step) {
+        const unsigned first = static_cast<unsigned>(k * kPacket);
+        const int64_t remain = total - static_cast<int64_t>(first);
+        if (remain <= 0) continue;
+        const int keep = remain < kPacket ? static_cast<int>(remain) : kPacket;
+        const detail::DivModU32 row_dm = w_out_div.divmod(first);
+        unsigned row_index = row_dm.div;
+        const unsigned col_start = row_dm.mod;
+        if (keep == kPacket && col_start + kPacket <= w_out) {
+            const T* row = row_at(row_index);
+            if (nonneg_pad && col_start >= lw && w_in >= kPacket &&
+                col_start - lw <= w_in - kPacket) {
+                const T* in_ptr = row + (col_start - lw);
+                if ((reinterpret_cast<uintptr_t>(in_ptr) & 15u) == 0) {
+                    tp_stcs(reinterpret_cast<uint4*>(dst + first),
+                            *reinterpret_cast<const uint4*>(in_ptr));
+                    continue;
+                }
+                __align__(16) T packet[kPacket];
+#pragma unroll
+                for (int t = 0; t < kPacket; ++t) packet[t] = in_ptr[t];
+                tp_stcs(reinterpret_cast<uint4*>(dst + first),
+                        *reinterpret_cast<const uint4*>(packet));
+                continue;
+            }
+            __align__(16) T packet[kPacket];
+#pragma unroll
+            for (int t = 0; t < kPacket; ++t) {
+                packet[t] = row[pad_map_coord(col_start + t, left_w, w_in, mode)];
+            }
+            tp_stcs(reinterpret_cast<uint4*>(dst + first),
+                    *reinterpret_cast<const uint4*>(packet));
+            continue;
+        }
+        const T* row = row_at(row_index);
+        __align__(16) T packet[kPacket];
+        unsigned col = col_start;
+        int t = 0;
+        while (t < keep) {
+            if (col == w_out) {
+                ++row_index;
+                row = row_at(row_index);
+                col = 0;
+            }
+            packet[t++] = row[pad_map_coord(col, left_w, w_in, mode)];
+            ++col;
+        }
+        if (keep == kPacket) {
+            tp_stcs(reinterpret_cast<uint4*>(dst + first),
+                    *reinterpret_cast<const uint4*>(packet));
+        } else {
+            for (int q = 0; q < keep; ++q) dst[first + q] = packet[q];
+        }
+    }
+}
+
+bool pad_last_three_dims(const Tensor& src, Tensor& out, const PadPlan& p,
+                         int mode) {
+    if (p.ndim < 3 || !src.is_contiguous() || !out.is_contiguous()) return false;
+    for (int i = 3; i < p.k_padded; ++i) {
+        if (p.pad_pairs[2 * i] != 0 || p.pad_pairs[2 * i + 1] != 0) return false;
+    }
+    if (out.numel() >= (int64_t(1) << 31)) return false;
+    if ((reinterpret_cast<uintptr_t>(out.data_ptr()) & 15u) != 0) return false;
+    const int64_t es = static_cast<int64_t>(src.itemsize());
+    if (es != 1 && es != 2 && es != 4 && es != 8) return false;
+    const int64_t total = out.numel();
+    const int64_t packets = (total + 16 / es - 1) / (16 / es);
+    constexpr int kThreads = 256;
+    const int64_t blocks = (packets + kThreads - 1) / kThreads;
+    const unsigned grid = static_cast<unsigned>(std::min<int64_t>(blocks, 65535));
+    const unsigned w_out = static_cast<unsigned>(p.dst_sizes[p.ndim - 1]);
+    const unsigned h_out = static_cast<unsigned>(p.dst_sizes[p.ndim - 2]);
+    const unsigned d_out = static_cast<unsigned>(p.dst_sizes[p.ndim - 3]);
+    if (w_out == 0 || h_out == 0 || d_out == 0) return false;
+    const detail::IntDividerU32 w_out_div(w_out);
+    const detail::IntDividerU32 h_out_div(h_out);
+    const detail::IntDividerU32 d_out_div(d_out);
+    const unsigned w_in = static_cast<unsigned>(p.src_sizes[p.ndim - 1]);
+    const unsigned h_in = static_cast<unsigned>(p.src_sizes[p.ndim - 2]);
+    const unsigned d_in = static_cast<unsigned>(p.src_sizes[p.ndim - 3]);
+    const int left_w = p.pad_pairs[0];
+    const int left_h = p.k_padded >= 2 ? p.pad_pairs[2] : 0;
+    const int left_d = p.k_padded >= 3 ? p.pad_pairs[4] : 0;
+    const cudaStream_t stream = getCurrentCUDAStream().stream();
+#define TP_PAD_THREE_DIMS(ctype) \
+    pad_last_three_dim_plan_kernel<ctype><<<grid, kThreads, 0, stream>>>( \
+        static_cast<const ctype*>(src.data_ptr()), static_cast<ctype*>(out.data_ptr()), \
+        total, w_out, h_out, d_out, w_in, h_in, d_in, left_w, left_h, left_d, mode, \
+        w_out_div, h_out_div, d_out_div)
+    switch (es) {
+        case 1: TP_PAD_THREE_DIMS(uint8_t); break;
+        case 2: TP_PAD_THREE_DIMS(uint16_t); break;
+        case 4: TP_PAD_THREE_DIMS(uint32_t); break;
+        default: TP_PAD_THREE_DIMS(uint64_t); break;
+    }
+#undef TP_PAD_THREE_DIMS
+    return cudaGetLastError() == cudaSuccess;
+}
+
 Tensor pad_mode_forward(const Tensor& self, const std::vector<int64_t>& pad, int mode) {
     CUDAGuard guard(self.device());
     Tensor src = self.is_contiguous() ? self : self.contiguous();
@@ -359,6 +488,7 @@ Tensor pad_mode_forward(const Tensor& self, const std::vector<int64_t>& pad, int
     if (total == 0) return out;
     const auto stream = getCurrentCUDAStream().stream();
     if (pad_last_two_dims(src, out, p, mode)) return out;
+    if (pad_last_three_dims(src, out, p, mode)) return out;
     // Padding moves element bit patterns without arithmetic. Dispatch by
     // storage width to preserve integer codes and floating payloads exactly.
     switch (elementSize(src.dtype())) {

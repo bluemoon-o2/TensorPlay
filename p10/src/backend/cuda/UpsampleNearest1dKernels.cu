@@ -14,7 +14,9 @@
 #include "tensorplay/ops/TPXOpsGenerated.h"
 #include "Atomic.cuh"
 #include "OutWrite.h"
+#include "IntegerDivider.cuh"
 #include <cmath>
+#include <limits>
 
 namespace tensorplay {
 namespace cuda {
@@ -72,21 +74,58 @@ Tensor upsample_nearest1d_cuda(const Tensor& self, const std::vector<int64_t>& o
     return result;
 }
 
+template <typename accscalar_t, typename scalar_t>
+__global__ void upsample_nearest1d_backward_flat_kernel(
+    const scalar_t* __restrict__ grad_o,
+    const int64_t total,
+    const int64_t src_dim_w,
+    const detail::IntDividerU32 dst_w_div,
+    scalar_t* __restrict__ grad_i,
+    float width_scale) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const detail::DivModU32 dm = dst_w_div.divmod(static_cast<uint32_t>(idx));
+    const int dst_x = static_cast<int>(dm.mod);
+    const int64_t nc = static_cast<int64_t>(dm.div);
+    const int src_x = nearest_neighbor_bw_compute_source_index(
+        width_scale, dst_x, static_cast<int>(src_dim_w));
+    const int src_x_up = nearest_neighbor_bw_compute_source_index(
+        width_scale, dst_x + 1, static_cast<int>(src_dim_w));
+    const scalar_t* row = grad_o + nc * src_dim_w;
+    accscalar_t grad = 0;
+    for (int x = src_x; x < src_x_up; ++x) {
+        grad += static_cast<accscalar_t>(row[x]);
+    }
+    grad_i[idx] = static_cast<scalar_t>(grad);
+}
+
 Tensor upsample_nearest1d_backward_cuda(const Tensor& grad_output, const std::vector<int64_t>& output_size, const std::vector<int64_t>& input_size, std::optional<double> scales) {
     Tensor go = grad_output.is_contiguous() ? grad_output : grad_output.contiguous();
     Tensor grad_input = Tensor::empty(grad_input_shape(go, input_size), go.dtype(), go.device());
     const int64_t dim_b = go.size(0), dim_c = go.size(1);
     const int64_t W2 = output_size[0], W1 = input_size[2];
     if (go.numel() == 0 || W2 == 0 || W1 == 0) return grad_input;
+    const int64_t total = dim_b * dim_c * W1;
     UP_NEAREST_DISPATCH(go, {
-        // zeroed buffer is already scalar_t so accumulate via an accscalar
-        // staging is unnecessary for f32/f64 (accscalar_t == scalar_t).
-        dim3 block, grid;
-        launch_dims(dim_c * W1, block, grid);
-        upsample_nearest1d_backward_out_frame<accscalar_t, scalar_t><<<grid, block, 0, getCurrentCUDAStream().stream()>>>(
-            go.data_ptr<scalar_t>(), dim_b, dim_c, W2, W1,
-            grad_input.data_ptr<scalar_t>(),
-            compute_scales_value_backwards_h<accscalar_t>(scales, W2, W1));
+        const float w_scale =
+            compute_scales_value_backwards_h<accscalar_t>(scales, W2, W1);
+        if (total <= std::numeric_limits<int32_t>::max() &&
+            W1 <= std::numeric_limits<int32_t>::max()) {
+            dim3 block, grid;
+            launch_dims(total, block, grid);
+            const detail::IntDividerU32 dst_w_div(static_cast<uint32_t>(W1));
+            upsample_nearest1d_backward_flat_kernel<accscalar_t, scalar_t>
+                <<<grid, block, 0, getCurrentCUDAStream().stream()>>>(
+                    go.data_ptr<scalar_t>(), total, W2, dst_w_div,
+                    grad_input.data_ptr<scalar_t>(), w_scale);
+        } else {
+            dim3 block, grid;
+            launch_dims(dim_c * W1, block, grid);
+            upsample_nearest1d_backward_out_frame<accscalar_t, scalar_t>
+                <<<grid, block, 0, getCurrentCUDAStream().stream()>>>(
+                    go.data_ptr<scalar_t>(), dim_b, dim_c, W2, W1,
+                    grad_input.data_ptr<scalar_t>(), w_scale);
+        }
     });
     CUDA_CHECK(cudaGetLastError());
     return grad_input;

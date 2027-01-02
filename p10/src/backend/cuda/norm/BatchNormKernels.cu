@@ -2408,9 +2408,28 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_cuda(
     bool training,
     double eps) {
 #ifdef USE_CUDNN
+    // Route qualifying contiguous NCHW Float32 training backward through the
+    // native vec16 kernels instead of cuDNN (which pays descriptor setup and
+    // slower reduction kernels on sm_86); channels-last and general shapes stay
+    // on cuDNN.
+    const bool f32_vec16_ok =
+        training && grad_output.dtype() == DType::Float32 &&
+        input.dtype() == DType::Float32 && !is_channel_last_4d(input) &&
+        input.is_contiguous() && grad_output.is_contiguous() &&
+        input.dim() >= 3 && input.size(0) > 0 && input.size(1) > 0 &&
+        input.size(0) <= std::numeric_limits<int32_t>::max() &&
+        input.size(1) <= 65535 &&
+        ((input.numel() / (input.size(0) * input.size(1))) % 4 == 0) &&
+        ((input.numel() / (input.size(0) * input.size(1))) / 4) <=
+            std::numeric_limits<int32_t>::max() &&
+        (((reinterpret_cast<uintptr_t>(input.data_ptr()) |
+           reinterpret_cast<uintptr_t>(grad_output.data_ptr())) & 15u) == 0) &&
+        (!defined(weight) ||
+         (weight->dtype() == DType::Float32 && weight->is_contiguous() &&
+          weight->numel() == input.size(1)));
     // cuDNN's backward differentiates through batch statistics, so it only
     // answers for training mode.
-    if (training && grad_output.dtype() == DType::Float32 &&
+    if (training && grad_output.dtype() == DType::Float32 && !f32_vec16_ok &&
         cudnn_serves(input, weight, std::nullopt, running_mean, running_var,
                      training, eps, /*allow_fp16=*/false)) {
         return batch_norm_backward_cudnn(grad_output, input, weight, running_mean,

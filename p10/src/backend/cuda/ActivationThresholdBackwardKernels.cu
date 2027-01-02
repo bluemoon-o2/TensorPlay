@@ -10,6 +10,7 @@
 #include "Exception.h"
 #include "CUDAComplex.cuh"
 #include "CUDALoops.cuh"
+#include "PackedPointwise.cuh"
 #include "CUDNNUtils.h"
 #ifdef USE_CUDNN
 #include <cudnn.h>
@@ -24,8 +25,42 @@ namespace cuda {
 template <typename T>
 inline void run_threshold_backward_iter(TensorIteratorBase& iter, T threshold) {
     gpu_kernel(iter, [threshold] __host__ __device__(T output_value, T grad_value) -> T {
-        return output_value > threshold ? grad_value : T(0);
+        return output_value <= threshold ? T(0) : grad_value;
     });
+}
+
+template <typename T>
+inline void launch_threshold_backward_fast(const Tensor& output_cast,
+                                           const Tensor& grad_output,
+                                           Tensor& grad_input,
+                                           T threshold) {
+    if constexpr (std::is_same_v<T, Half> || std::is_same_v<T, BFloat16>) {
+        const float thr_f = static_cast<float>(threshold);
+        if (packed_pointwise_destination(output_cast, grad_output, grad_input)) {
+            launch_packed_binary(
+                output_cast, grad_output, grad_input,
+                [thr_f] __host__ __device__(T o, T g) -> T {
+                    return static_cast<float>(o) <= thr_f ? static_cast<T>(0.0f) : g;
+                });
+            return;
+        }
+    } else if (packed_pointwise_destination(output_cast, grad_output, grad_input)) {
+        launch_packed_binary(
+            output_cast, grad_output, grad_input,
+            [threshold] __host__ __device__(T o, T g) -> T {
+                return o <= threshold ? T(0) : g;
+            });
+        return;
+    }
+    TensorIterator iter = TensorIteratorConfig()
+        .set_check_mem_overlap(false)
+        .check_all_same_dtype(true)
+        .resize_outputs(false)
+        .add_output(grad_input)
+        .add_const_input(output_cast)
+        .add_const_input(grad_output)
+        .build();
+    run_threshold_backward_iter<T>(iter, threshold);
 }
 
 Tensor threshold_backward_kernel(const Tensor& grad_output, const Tensor& output, const Scalar& threshold) {
@@ -47,27 +82,22 @@ Tensor threshold_backward_kernel(const Tensor& grad_output, const Tensor& output
     Tensor output_cast = output.dtype() == grad_output.dtype()
         ? output
         : output.to(grad_output.dtype());
-    TensorIterator iter = TensorIteratorConfig()
-        .set_check_mem_overlap(false)
-        .check_all_same_dtype(true)
-        .resize_outputs(false)
-        .add_output(grad_input)
-        .add_const_input(output_cast)
-        .add_const_input(grad_output)
-        .build();
-
     switch (grad_output.dtype()) {
         case DType::Float32:
-            run_threshold_backward_iter<float>(iter, threshold.to<float>());
+            launch_threshold_backward_fast<float>(
+                output_cast, grad_output, grad_input, threshold.to<float>());
             break;
         case DType::Float64:
-            run_threshold_backward_iter<double>(iter, threshold.to<double>());
+            launch_threshold_backward_fast<double>(
+                output_cast, grad_output, grad_input, threshold.to<double>());
             break;
         case DType::Float16:
-            run_threshold_backward_iter<Half>(iter, threshold.to<Half>());
+            launch_threshold_backward_fast<Half>(
+                output_cast, grad_output, grad_input, threshold.to<Half>());
             break;
         case DType::BFloat16:
-            run_threshold_backward_iter<BFloat16>(iter, threshold.to<BFloat16>());
+            launch_threshold_backward_fast<BFloat16>(
+                output_cast, grad_output, grad_input, threshold.to<BFloat16>());
             break;
         default:
             TP_THROW(NotImplementedError,

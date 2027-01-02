@@ -15,7 +15,11 @@
 #include "tensorplay/ops/TPXOpsGenerated.h"
 #include "Atomic.cuh"
 #include "OutWrite.h"
+#include "IntegerDivider.cuh"
+#include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <limits>
 
 namespace tensorplay {
 namespace cuda {
@@ -88,6 +92,82 @@ __global__ void upsample_nearest3d_backward_out_frame(
 // UpSampleTrilinear3d.cu *_out_frame
 // ===========================================================================
 
+template <typename scalar_t>
+__device__ __forceinline__ void store_pair2(scalar_t* dst, scalar_t v) {
+    if constexpr (sizeof(scalar_t) == 2) {
+        uint16_t bits;
+        memcpy(&bits, &v, sizeof(bits));
+        const uint32_t packed = static_cast<uint32_t>(bits) | (static_cast<uint32_t>(bits) << 16);
+        *reinterpret_cast<uint32_t*>(dst) = packed;
+    } else if constexpr (sizeof(scalar_t) == 4) {
+        uint32_t bits;
+        memcpy(&bits, &v, sizeof(bits));
+        uint2 packed{bits, bits};
+        *reinterpret_cast<uint2*>(dst) = packed;
+    } else {
+        dst[0] = v;
+        dst[1] = v;
+    }
+}
+
+template <typename scalar_t>
+__global__ void upsample_nearest3d_2x_kernel(
+    const scalar_t* __restrict__ idata, scalar_t* __restrict__ odata,
+    const int64_t in_total,
+    const detail::IntDividerU32 w1_div,
+    const detail::IntDividerU32 h1_div,
+    const detail::IntDividerU32 d1_div,
+    const int64_t depth2, const int64_t height2, const int64_t width2) {
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t plane_out = height2 * width2;
+    const int64_t vol_out = depth2 * plane_out;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < in_total; idx += step) {
+        const detail::DivModU32 dw = w1_div.divmod(static_cast<uint32_t>(idx));
+        const detail::DivModU32 dh = h1_div.divmod(dw.div);
+        const detail::DivModU32 dd = d1_div.divmod(dh.div);
+        const scalar_t v = idata[idx];
+        scalar_t* base = odata +
+            static_cast<int64_t>(dd.div) * vol_out +
+            static_cast<int64_t>(dd.mod) * 2 * plane_out +
+            static_cast<int64_t>(dh.mod) * 2 * width2 +
+            static_cast<int64_t>(dw.mod) * 2;
+        store_pair2(base, v);
+        store_pair2(base + width2, v);
+        store_pair2(base + plane_out, v);
+        store_pair2(base + plane_out + width2, v);
+    }
+}
+
+template <typename scalar_t>
+__global__ void upsample_nearest3d_fastdiv_kernel(
+    const scalar_t* __restrict__ idata, scalar_t* __restrict__ odata,
+    const int64_t total,
+    const detail::IntDividerU32 w2_div,
+    const detail::IntDividerU32 h2_div,
+    const detail::IntDividerU32 d2_div,
+    const int depth1, const int height1, const int width1,
+    const float depth_scale, const float height_scale, const float width_scale) {
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t plane1 = static_cast<int64_t>(height1) * width1;
+    const int64_t vol1 = static_cast<int64_t>(depth1) * plane1;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total; idx += step) {
+        const detail::DivModU32 dw = w2_div.divmod(static_cast<uint32_t>(idx));
+        const detail::DivModU32 dh = h2_div.divmod(dw.div);
+        const detail::DivModU32 dd = d2_div.divmod(dh.div);
+        const int d1 = nearest_neighbor_compute_source_index(
+            depth_scale, static_cast<int>(dd.mod), depth1);
+        const int h1 = nearest_neighbor_compute_source_index(
+            height_scale, static_cast<int>(dh.mod), height1);
+        const int w1 = nearest_neighbor_compute_source_index(
+            width_scale, static_cast<int>(dw.mod), width1);
+        odata[idx] = idata[static_cast<int64_t>(dd.div) * vol1 +
+                           static_cast<int64_t>(d1) * plane1 +
+                           static_cast<int64_t>(h1) * width1 + w1];
+    }
+}
+
 Tensor upsample_nearest3d_cuda(const Tensor& self, const std::vector<int64_t>& output_size, std::optional<double> scales_d, std::optional<double> scales_h, std::optional<double> scales_w) {
     if (self.impl()->quantizer()) return quant::resize_cuda(self, output_size, {scales_d, scales_h, scales_w}, false, false, false);
     Tensor in = self.is_contiguous() ? self : self.contiguous();
@@ -95,11 +175,61 @@ Tensor upsample_nearest3d_cuda(const Tensor& self, const std::vector<int64_t>& o
     const int64_t N = in.size(0), C = in.size(1);
     const int64_t D1 = in.size(2), H1 = in.size(3), W1 = in.size(4);
     const int64_t D2 = output_size[0], H2 = output_size[1], W2 = output_size[2];
-    if (in.numel() == 0) return result;
+    if (in.numel() == 0 || D2 == 0 || H2 == 0 || W2 == 0) return result;
+    const int64_t in_total = N * C * D1 * H1 * W1;
+    const int64_t out_total = N * C * D2 * H2 * W2;
+    const auto stream = getCurrentCUDAStream().stream();
+    const bool exact_2x =
+        D2 == 2 * D1 && H2 == 2 * H1 && W2 == 2 * W1 &&
+        integer_scale_matches(scales_d, D1, D2) &&
+        integer_scale_matches(scales_h, H1, H2) &&
+        integer_scale_matches(scales_w, W1, W2) &&
+        in_total <= std::numeric_limits<int32_t>::max() &&
+        D1 <= std::numeric_limits<int32_t>::max() &&
+        H1 <= std::numeric_limits<int32_t>::max() &&
+        W1 <= std::numeric_limits<int32_t>::max();
+    if (exact_2x) {
+        const detail::IntDividerU32 w1_div(static_cast<uint32_t>(W1));
+        const detail::IntDividerU32 h1_div(static_cast<uint32_t>(H1));
+        const detail::IntDividerU32 d1_div(static_cast<uint32_t>(D1));
+        const unsigned grid = static_cast<unsigned>(
+            std::min<int64_t>((in_total + 255) / 256, 65535));
+        UP_NEAREST_DISPATCH(in, {
+            if ((reinterpret_cast<uintptr_t>(result.data_ptr<scalar_t>()) &
+                 (sizeof(scalar_t) == 8 ? 7u : (2 * sizeof(scalar_t) - 1))) == 0) {
+                upsample_nearest3d_2x_kernel<scalar_t><<<grid, 256, 0, stream>>>(
+                    in.data_ptr<scalar_t>(), result.data_ptr<scalar_t>(),
+                    in_total, w1_div, h1_div, d1_div, D2, H2, W2);
+                CUDA_CHECK(cudaGetLastError());
+                return result;
+            }
+        });
+    }
+    if (out_total <= std::numeric_limits<int32_t>::max() &&
+        D2 <= std::numeric_limits<int32_t>::max() &&
+        H2 <= std::numeric_limits<int32_t>::max() &&
+        W2 <= std::numeric_limits<int32_t>::max()) {
+        const detail::IntDividerU32 w2_div(static_cast<uint32_t>(W2));
+        const detail::IntDividerU32 h2_div(static_cast<uint32_t>(H2));
+        const detail::IntDividerU32 d2_div(static_cast<uint32_t>(D2));
+        const unsigned grid = static_cast<unsigned>(
+            std::min<int64_t>((out_total + 255) / 256, 65535));
+        UP_NEAREST_DISPATCH(in, {
+            upsample_nearest3d_fastdiv_kernel<scalar_t><<<grid, 256, 0, stream>>>(
+                in.data_ptr<scalar_t>(), result.data_ptr<scalar_t>(),
+                out_total, w2_div, h2_div, d2_div,
+                static_cast<int>(D1), static_cast<int>(H1), static_cast<int>(W1),
+                compute_scales_value_h<accscalar_t>(scales_d, D1, D2),
+                compute_scales_value_h<accscalar_t>(scales_h, H1, H2),
+                compute_scales_value_h<accscalar_t>(scales_w, W1, W2));
+        });
+        CUDA_CHECK(cudaGetLastError());
+        return result;
+    }
     UP_NEAREST_DISPATCH(in, {
         dim3 block, grid;
-        launch_dims(N * C * D2 * H2 * W2, block, grid);
-        upsample_nearest3d_out_frame<scalar_t><<<grid, block, 0, getCurrentCUDAStream().stream()>>>(
+        launch_dims(out_total, block, grid);
+        upsample_nearest3d_out_frame<scalar_t><<<grid, block, 0, stream>>>(
             in.data_ptr<scalar_t>(), result.data_ptr<scalar_t>(), N * C, D1, H1, W1, D2, H2, W2,
             compute_scales_value_h<accscalar_t>(scales_d, D1, D2), compute_scales_value_h<accscalar_t>(scales_h, H1, H2),
             compute_scales_value_h<accscalar_t>(scales_w, W1, W2));

@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <tuple>
@@ -39,6 +40,7 @@
 #include <vector>
 #include "Atomic.cuh"
 #include "OutWrite.h"
+#include "StreamingAccess.cuh"
 
 namespace tensorplay {
 namespace cuda {
@@ -341,8 +343,536 @@ __global__ void mse_grad_kernel_t(int64_t n, const T* x, const T* t,
     int64_t st = static_cast<int64_t>(blockDim.x) * gridDim.x;
     for (; i < n; i += st) {
         const T d = x[i] - t[i];
-        o[i] = norm * 2.0 * d * g[i];
+        o[i] = norm * T(2) * d * g[i];
     }
+}
+
+// ---------------------------------------------------------------------------
+// Native-dtype 16B vectorized loss helpers (avoid fp16/bf16 <-> fp32 copies
+// and avoid materializing a full-tensor buffer for a scalar grad_output).
+// ---------------------------------------------------------------------------
+
+inline bool loss_is_f16_bf16_f32(DType dt) {
+    return dt == DType::Float32 || dt == DType::Float16 || dt == DType::BFloat16;
+}
+
+inline unsigned loss_vec_grid(int64_t spans) {
+    return static_cast<unsigned>(
+        std::min<int64_t>((spans + kThreads - 1) / kThreads, 65535));
+}
+
+template <typename A>
+__device__ __forceinline__ A loss_block_sum(A acc, A* warp_partials) {
+#if defined(USE_ROCM)
+    constexpr unsigned long long kMask = 0xffffffffffffffffull;
+#else
+    constexpr unsigned kMask = 0xffffffffu;
+#endif
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(kMask, acc, offset);
+    }
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    if (lane == 0) warp_partials[warp] = acc;
+    __syncthreads();
+    if (warp == 0) {
+        A total = (lane < kLossReduceBlock / 32) ? warp_partials[lane] : A(0);
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            total += __shfl_down_sync(kMask, total, offset);
+        }
+        return total;
+    }
+    return A(0);
+}
+
+template <typename A, typename OutT>
+__global__ void loss_finish_partials_to_t_kernel(int64_t count,
+                                                 const A* __restrict__ partials,
+                                                 OutT* __restrict__ out,
+                                                 double scale) {
+    __shared__ A warp_partials[kLossReduceBlock / 32];
+    A acc = A(0);
+    for (int64_t i = threadIdx.x; i < count; i += kLossReduceBlock) {
+        acc += partials[i];
+    }
+    const A total = loss_block_sum(acc, warp_partials);
+    if (threadIdx.x == 0) {
+        out[0] = static_cast<OutT>(total * static_cast<A>(scale));
+    }
+}
+
+template <typename T, typename Op>
+__global__ void loss_fwd_native_partial_kernel(int64_t n,
+                                               const T* __restrict__ x,
+                                               const T* __restrict__ t,
+                                               float* __restrict__ partials,
+                                               Op op) {
+    __shared__ float warp_partials[kLossReduceBlock / 32];
+    constexpr int kSpan = static_cast<int>(16 / sizeof(T));
+    const int64_t stride = static_cast<int64_t>(kLossReduceBlock) * gridDim.x;
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(t)) & 15u) == 0;
+    float acc = 0.0f;
+    if (aligned) {
+        const int64_t spans = n / kSpan;
+        const uint4* xs = reinterpret_cast<const uint4*>(x);
+        const uint4* ts = reinterpret_cast<const uint4*>(t);
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * kLossReduceBlock +
+                         threadIdx.x;
+             i < spans; i += stride) {
+            const uint4 xv = tp_ldcs(xs + i);
+            const uint4 tv = tp_ldcs(ts + i);
+            const T* xp = reinterpret_cast<const T*>(&xv);
+            const T* tp = reinterpret_cast<const T*>(&tv);
+#pragma unroll
+            for (int k = 0; k < kSpan; ++k) {
+                acc += op(static_cast<float>(xp[k]), static_cast<float>(tp[k]));
+            }
+        }
+        for (int64_t i = spans * kSpan +
+                         static_cast<int64_t>(blockIdx.x) * kLossReduceBlock +
+                         threadIdx.x;
+             i < n; i += stride) {
+            acc += op(static_cast<float>(x[i]), static_cast<float>(t[i]));
+        }
+    } else {
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * kLossReduceBlock +
+                         threadIdx.x;
+             i < n; i += stride) {
+            acc += op(static_cast<float>(x[i]), static_cast<float>(t[i]));
+        }
+    }
+    const float total = loss_block_sum(acc, warp_partials);
+    if (threadIdx.x == 0) partials[blockIdx.x] = total;
+}
+
+template <typename T, typename Op>
+__global__ void loss_fwd_native_elem_kernel(int64_t n,
+                                            const T* __restrict__ x,
+                                            const T* __restrict__ t,
+                                            T* __restrict__ o,
+                                            Op op) {
+    constexpr int kSpan = static_cast<int>(16 / sizeof(T));
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(t) |
+          reinterpret_cast<uintptr_t>(o)) & 15u) == 0;
+    if (aligned) {
+        const int64_t spans = n / kSpan;
+        const uint4* xs = reinterpret_cast<const uint4*>(x);
+        const uint4* ts = reinterpret_cast<const uint4*>(t);
+        uint4* os = reinterpret_cast<uint4*>(o);
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < spans; i += stride) {
+            const uint4 xv = tp_ldcs(xs + i);
+            const uint4 tv = tp_ldcs(ts + i);
+            const T* xp = reinterpret_cast<const T*>(&xv);
+            const T* tp = reinterpret_cast<const T*>(&tv);
+            __align__(16) T out_pack[kSpan];
+#pragma unroll
+            for (int k = 0; k < kSpan; ++k) {
+                out_pack[k] = static_cast<T>(
+                    op(static_cast<float>(xp[k]), static_cast<float>(tp[k])));
+            }
+            tp_stcs(os + i, *reinterpret_cast<const uint4*>(out_pack));
+        }
+        for (int64_t i = spans * kSpan +
+                         static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < n; i += stride) {
+            o[i] = static_cast<T>(
+                op(static_cast<float>(x[i]), static_cast<float>(t[i])));
+        }
+    } else {
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < n; i += stride) {
+            o[i] = static_cast<T>(
+                op(static_cast<float>(x[i]), static_cast<float>(t[i])));
+        }
+    }
+}
+
+template <typename T, bool ScalarGrad, typename Op>
+__global__ void loss_bwd_native_vec_kernel(int64_t n,
+                                           const T* __restrict__ x,
+                                           const T* __restrict__ t,
+                                           const T* __restrict__ g,
+                                           T* __restrict__ o,
+                                           Op op) {
+    constexpr int kSpan = static_cast<int>(16 / sizeof(T));
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    const float g_scalar = ScalarGrad ? static_cast<float>(g[0]) : 0.0f;
+    const uintptr_t g_align = ScalarGrad ? 0u : reinterpret_cast<uintptr_t>(g);
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(t) |
+          reinterpret_cast<uintptr_t>(o) | g_align) & 15u) == 0;
+    if (aligned) {
+        const int64_t spans = n / kSpan;
+        const uint4* xs = reinterpret_cast<const uint4*>(x);
+        const uint4* ts = reinterpret_cast<const uint4*>(t);
+        const uint4* gs = ScalarGrad ? nullptr : reinterpret_cast<const uint4*>(g);
+        uint4* os = reinterpret_cast<uint4*>(o);
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < spans; i += stride) {
+            const uint4 xv = tp_ldcs(xs + i);
+            const uint4 tv = tp_ldcs(ts + i);
+            const T* xp = reinterpret_cast<const T*>(&xv);
+            const T* tp = reinterpret_cast<const T*>(&tv);
+            uint4 gv_pack;
+            const T* gp = nullptr;
+            if constexpr (!ScalarGrad) {
+                gv_pack = tp_ldcs(gs + i);
+                gp = reinterpret_cast<const T*>(&gv_pack);
+            }
+            __align__(16) T out_pack[kSpan];
+#pragma unroll
+            for (int k = 0; k < kSpan; ++k) {
+                const float gv = ScalarGrad ? g_scalar : static_cast<float>(gp[k]);
+                out_pack[k] = static_cast<T>(
+                    op(static_cast<float>(xp[k]), static_cast<float>(tp[k]), gv));
+            }
+            tp_stcs(os + i, *reinterpret_cast<const uint4*>(out_pack));
+        }
+        for (int64_t i = spans * kSpan +
+                         static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < n; i += stride) {
+            const float gv = ScalarGrad ? g_scalar : static_cast<float>(g[i]);
+            o[i] = static_cast<T>(
+                op(static_cast<float>(x[i]), static_cast<float>(t[i]), gv));
+        }
+    } else {
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < n; i += stride) {
+            const float gv = ScalarGrad ? g_scalar : static_cast<float>(g[i]);
+            o[i] = static_cast<T>(
+                op(static_cast<float>(x[i]), static_cast<float>(t[i]), gv));
+        }
+    }
+}
+
+template <typename T, bool HasW>
+__global__ void bce_fwd_native_partial_kernel(int64_t n,
+                                              const T* __restrict__ x,
+                                              const T* __restrict__ t,
+                                              const T* __restrict__ w,
+                                              float* __restrict__ partials) {
+    __shared__ float warp_partials[kLossReduceBlock / 32];
+    constexpr int kSpan = static_cast<int>(16 / sizeof(T));
+    const int64_t stride = static_cast<int64_t>(kLossReduceBlock) * gridDim.x;
+    const uintptr_t w_align = HasW ? reinterpret_cast<uintptr_t>(w) : 0u;
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(t) |
+          w_align) & 15u) == 0;
+    auto bce_one = [](float xv, float tv) -> float {
+#if defined(__ILUVATAR__)
+        if (!(xv >= 0.0f && xv <= 1.0f)) __trap();
+        if (!(tv >= 0.0f && tv <= 1.0f)) __trap();
+#else
+        assert(xv >= 0.0f && xv <= 1.0f &&
+               "all elements of input should be between 0 and 1");
+        assert(tv >= 0.0f && tv <= 1.0f &&
+               "all elements of target should be between 0 and 1");
+#endif
+        const float lx = ::fmaxf(::logf(xv), -100.0f);
+        const float l1x = ::fmaxf(::log1pf(-xv), -100.0f);
+        return (tv - 1.0f) * l1x - tv * lx;
+    };
+    float acc = 0.0f;
+    if (aligned) {
+        const int64_t spans = n / kSpan;
+        const uint4* xs = reinterpret_cast<const uint4*>(x);
+        const uint4* ts = reinterpret_cast<const uint4*>(t);
+        const uint4* ws = HasW ? reinterpret_cast<const uint4*>(w) : nullptr;
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * kLossReduceBlock +
+                         threadIdx.x;
+             i < spans; i += stride) {
+            const uint4 xv = tp_ldcs(xs + i);
+            const uint4 tv = tp_ldcs(ts + i);
+            const T* xp = reinterpret_cast<const T*>(&xv);
+            const T* tp = reinterpret_cast<const T*>(&tv);
+            uint4 wv_pack;
+            const T* wp = nullptr;
+            if constexpr (HasW) {
+                wv_pack = tp_ldcs(ws + i);
+                wp = reinterpret_cast<const T*>(&wv_pack);
+            }
+#pragma unroll
+            for (int k = 0; k < kSpan; ++k) {
+                float v = bce_one(static_cast<float>(xp[k]), static_cast<float>(tp[k]));
+                if constexpr (HasW) v *= static_cast<float>(wp[k]);
+                acc += v;
+            }
+        }
+        for (int64_t i = spans * kSpan +
+                         static_cast<int64_t>(blockIdx.x) * kLossReduceBlock +
+                         threadIdx.x;
+             i < n; i += stride) {
+            float v = bce_one(static_cast<float>(x[i]), static_cast<float>(t[i]));
+            if constexpr (HasW) v *= static_cast<float>(w[i]);
+            acc += v;
+        }
+    } else {
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * kLossReduceBlock +
+                         threadIdx.x;
+             i < n; i += stride) {
+            float v = bce_one(static_cast<float>(x[i]), static_cast<float>(t[i]));
+            if constexpr (HasW) v *= static_cast<float>(w[i]);
+            acc += v;
+        }
+    }
+    const float total = loss_block_sum(acc, warp_partials);
+    if (threadIdx.x == 0) partials[blockIdx.x] = total;
+}
+
+template <typename T, bool HasW>
+__global__ void bce_fwd_native_elem_kernel(int64_t n,
+                                           const T* __restrict__ x,
+                                           const T* __restrict__ t,
+                                           const T* __restrict__ w,
+                                           T* __restrict__ o) {
+    constexpr int kSpan = static_cast<int>(16 / sizeof(T));
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    const uintptr_t w_align = HasW ? reinterpret_cast<uintptr_t>(w) : 0u;
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(t) |
+          reinterpret_cast<uintptr_t>(o) | w_align) & 15u) == 0;
+    auto bce_one = [](float xv, float tv) -> float {
+#if defined(__ILUVATAR__)
+        if (!(xv >= 0.0f && xv <= 1.0f)) __trap();
+        if (!(tv >= 0.0f && tv <= 1.0f)) __trap();
+#else
+        assert(xv >= 0.0f && xv <= 1.0f &&
+               "all elements of input should be between 0 and 1");
+        assert(tv >= 0.0f && tv <= 1.0f &&
+               "all elements of target should be between 0 and 1");
+#endif
+        const float lx = ::fmaxf(::logf(xv), -100.0f);
+        const float l1x = ::fmaxf(::log1pf(-xv), -100.0f);
+        return (tv - 1.0f) * l1x - tv * lx;
+    };
+    if (aligned) {
+        const int64_t spans = n / kSpan;
+        const uint4* xs = reinterpret_cast<const uint4*>(x);
+        const uint4* ts = reinterpret_cast<const uint4*>(t);
+        const uint4* ws = HasW ? reinterpret_cast<const uint4*>(w) : nullptr;
+        uint4* os = reinterpret_cast<uint4*>(o);
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < spans; i += stride) {
+            const uint4 xv = tp_ldcs(xs + i);
+            const uint4 tv = tp_ldcs(ts + i);
+            const T* xp = reinterpret_cast<const T*>(&xv);
+            const T* tp = reinterpret_cast<const T*>(&tv);
+            uint4 wv_pack;
+            const T* wp = nullptr;
+            if constexpr (HasW) {
+                wv_pack = tp_ldcs(ws + i);
+                wp = reinterpret_cast<const T*>(&wv_pack);
+            }
+            __align__(16) T out_pack[kSpan];
+#pragma unroll
+            for (int k = 0; k < kSpan; ++k) {
+                float v = bce_one(static_cast<float>(xp[k]), static_cast<float>(tp[k]));
+                if constexpr (HasW) v *= static_cast<float>(wp[k]);
+                out_pack[k] = static_cast<T>(v);
+            }
+            tp_stcs(os + i, *reinterpret_cast<const uint4*>(out_pack));
+        }
+        for (int64_t i = spans * kSpan +
+                         static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < n; i += stride) {
+            float v = bce_one(static_cast<float>(x[i]), static_cast<float>(t[i]));
+            if constexpr (HasW) v *= static_cast<float>(w[i]);
+            o[i] = static_cast<T>(v);
+        }
+    } else {
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < n; i += stride) {
+            float v = bce_one(static_cast<float>(x[i]), static_cast<float>(t[i]));
+            if constexpr (HasW) v *= static_cast<float>(w[i]);
+            o[i] = static_cast<T>(v);
+        }
+    }
+}
+
+template <typename T, bool ScalarGrad, bool HasW>
+__global__ void bce_bwd_native_vec_kernel(int64_t n,
+                                          const T* __restrict__ x,
+                                          const T* __restrict__ t,
+                                          const T* __restrict__ g,
+                                          const T* __restrict__ w,
+                                          float norm,
+                                          T* __restrict__ o) {
+    constexpr int kSpan = static_cast<int>(16 / sizeof(T));
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    const float g_scalar = ScalarGrad ? static_cast<float>(g[0]) : 0.0f;
+    const uintptr_t g_align = ScalarGrad ? 0u : reinterpret_cast<uintptr_t>(g);
+    const uintptr_t w_align = HasW ? reinterpret_cast<uintptr_t>(w) : 0u;
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(t) |
+          reinterpret_cast<uintptr_t>(o) | g_align | w_align) & 15u) == 0;
+    if (aligned) {
+        const int64_t spans = n / kSpan;
+        const uint4* xs = reinterpret_cast<const uint4*>(x);
+        const uint4* ts = reinterpret_cast<const uint4*>(t);
+        const uint4* gs = ScalarGrad ? nullptr : reinterpret_cast<const uint4*>(g);
+        const uint4* ws = HasW ? reinterpret_cast<const uint4*>(w) : nullptr;
+        uint4* os = reinterpret_cast<uint4*>(o);
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < spans; i += stride) {
+            const uint4 xv = tp_ldcs(xs + i);
+            const uint4 tv = tp_ldcs(ts + i);
+            const T* xp = reinterpret_cast<const T*>(&xv);
+            const T* tp = reinterpret_cast<const T*>(&tv);
+            uint4 gv_pack, wv_pack;
+            const T* gp = nullptr;
+            const T* wp = nullptr;
+            if constexpr (!ScalarGrad) {
+                gv_pack = tp_ldcs(gs + i);
+                gp = reinterpret_cast<const T*>(&gv_pack);
+            }
+            if constexpr (HasW) {
+                wv_pack = tp_ldcs(ws + i);
+                wp = reinterpret_cast<const T*>(&wv_pack);
+            }
+            __align__(16) T out_pack[kSpan];
+#pragma unroll
+            for (int k = 0; k < kSpan; ++k) {
+                const float xf = static_cast<float>(xp[k]);
+                const float tf = static_cast<float>(tp[k]);
+                const float gv = ScalarGrad ? g_scalar : static_cast<float>(gp[k]);
+                const float denom = ::fmaxf(xf * (1.0f - xf), 1e-12f);
+                float v = gv * (xf - tf) / denom;
+                if constexpr (HasW) v *= static_cast<float>(wp[k]);
+                out_pack[k] = static_cast<T>(norm * v);
+            }
+            tp_stcs(os + i, *reinterpret_cast<const uint4*>(out_pack));
+        }
+        for (int64_t i = spans * kSpan +
+                         static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < n; i += stride) {
+            const float xf = static_cast<float>(x[i]);
+            const float tf = static_cast<float>(t[i]);
+            const float gv = ScalarGrad ? g_scalar : static_cast<float>(g[i]);
+            const float denom = ::fmaxf(xf * (1.0f - xf), 1e-12f);
+            float v = gv * (xf - tf) / denom;
+            if constexpr (HasW) v *= static_cast<float>(w[i]);
+            o[i] = static_cast<T>(norm * v);
+        }
+    } else {
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < n; i += stride) {
+            const float xf = static_cast<float>(x[i]);
+            const float tf = static_cast<float>(t[i]);
+            const float gv = ScalarGrad ? g_scalar : static_cast<float>(g[i]);
+            const float denom = ::fmaxf(xf * (1.0f - xf), 1e-12f);
+            float v = gv * (xf - tf) / denom;
+            if constexpr (HasW) v *= static_cast<float>(w[i]);
+            o[i] = static_cast<T>(norm * v);
+        }
+    }
+}
+
+template <typename Op>
+bool launch_loss_fwd_native(const Tensor& input, const Tensor& target,
+                            int64_t reduction, Op op, Tensor& result_out) {
+    if (input.dtype() != target.dtype() || !loss_is_f16_bf16_f32(input.dtype())) {
+        return false;
+    }
+    if (input.sizes() != target.sizes()) return false;
+    const Tensor xc = input.is_contiguous() ? input : input.contiguous();
+    const Tensor tc = target.is_contiguous() ? target : target.contiguous();
+    const int64_t n = xc.numel();
+    const auto stream = getCurrentCUDAStream().stream();
+    if (reduction != 0) {
+        if (n == 0) return false;
+        const double scale =
+            (reduction == 1) ? 1.0 / static_cast<double>(n) : 1.0;
+        const int64_t blocks = std::min<int64_t>(
+            (n + kLossReduceBlock - 1) / kLossReduceBlock, kLossReduceMaxBlocks);
+        Tensor partials = Tensor::empty({blocks}, DType::Float32, xc.device());
+        result_out = Tensor::empty({}, xc.dtype(), xc.device());
+#define TP_LAUNCH_LFWD_RED(CT)                                                \
+        loss_fwd_native_partial_kernel<CT>                                    \
+            <<<static_cast<unsigned>(blocks), kLossReduceBlock, 0, stream>>>( \
+                n, xc.data_ptr<CT>(), tc.data_ptr<CT>(),                      \
+                partials.data_ptr<float>(), op);                              \
+        CUDA_CHECK(cudaGetLastError());                                       \
+        loss_finish_partials_to_t_kernel<float, CT>                           \
+            <<<1, kLossReduceBlock, 0, stream>>>(                             \
+                blocks, partials.data_ptr<float>(), result_out.data_ptr<CT>(),\
+                scale);                                                       \
+        CUDA_CHECK(cudaGetLastError());
+        switch (xc.dtype()) {
+            case DType::Float32: { TP_LAUNCH_LFWD_RED(float); break; }
+            case DType::Float16: { TP_LAUNCH_LFWD_RED(tensorplay::Half); break; }
+            case DType::BFloat16: { TP_LAUNCH_LFWD_RED(tensorplay::BFloat16); break; }
+            default: return false;
+        }
+#undef TP_LAUNCH_LFWD_RED
+        return true;
+    }
+    result_out = Tensor::empty(shape_of(xc), xc.dtype(), xc.device());
+    if (n == 0) return true;
+#define TP_LAUNCH_LFWD_EL(CT)                                                 \
+    {                                                                         \
+        constexpr int kSpan = static_cast<int>(16 / sizeof(CT));              \
+        const unsigned grid = loss_vec_grid((n + kSpan - 1) / kSpan);         \
+        loss_fwd_native_elem_kernel<CT><<<grid, kThreads, 0, stream>>>(       \
+            n, xc.data_ptr<CT>(), tc.data_ptr<CT>(), result_out.data_ptr<CT>(), op); \
+    }
+    switch (xc.dtype()) {
+        case DType::Float32: { TP_LAUNCH_LFWD_EL(float); break; }
+        case DType::Float16: { TP_LAUNCH_LFWD_EL(tensorplay::Half); break; }
+        case DType::BFloat16: { TP_LAUNCH_LFWD_EL(tensorplay::BFloat16); break; }
+        default: return false;
+    }
+#undef TP_LAUNCH_LFWD_EL
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+template <typename Op>
+bool launch_loss_bwd_native(const Tensor& grad_output, const Tensor& input,
+                            const Tensor& target, Op op, Tensor& result_out) {
+    if (input.dtype() != target.dtype() || grad_output.dtype() != input.dtype() ||
+        !loss_is_f16_bf16_f32(input.dtype())) {
+        return false;
+    }
+    if (input.sizes() != target.sizes()) return false;
+    const bool scalar_grad = (grad_output.numel() == 1);
+    if (!scalar_grad && grad_output.sizes() != input.sizes()) return false;
+    const Tensor xc = input.is_contiguous() ? input : input.contiguous();
+    const Tensor tc = target.is_contiguous() ? target : target.contiguous();
+    const Tensor gc = (scalar_grad || grad_output.is_contiguous())
+        ? grad_output : grad_output.contiguous();
+    result_out = Tensor::empty(shape_of(xc), xc.dtype(), xc.device());
+    const int64_t n = xc.numel();
+    if (n == 0) return true;
+    const auto stream = getCurrentCUDAStream().stream();
+#define TP_LAUNCH_LBWD(CT)                                                    \
+    {                                                                         \
+        constexpr int kSpan = static_cast<int>(16 / sizeof(CT));              \
+        const unsigned grid = loss_vec_grid((n + kSpan - 1) / kSpan);         \
+        if (scalar_grad) {                                                    \
+            loss_bwd_native_vec_kernel<CT, true><<<grid, kThreads, 0, stream>>>(\
+                n, xc.data_ptr<CT>(), tc.data_ptr<CT>(), gc.data_ptr<CT>(),   \
+                result_out.data_ptr<CT>(), op);                               \
+        } else {                                                              \
+            loss_bwd_native_vec_kernel<CT, false><<<grid, kThreads, 0, stream>>>(\
+                n, xc.data_ptr<CT>(), tc.data_ptr<CT>(), gc.data_ptr<CT>(),   \
+                result_out.data_ptr<CT>(), op);                               \
+        }                                                                     \
+    }
+    switch (xc.dtype()) {
+        case DType::Float32: { TP_LAUNCH_LBWD(float); break; }
+        case DType::Float16: { TP_LAUNCH_LBWD(tensorplay::Half); break; }
+        case DType::BFloat16: { TP_LAUNCH_LBWD(tensorplay::BFloat16); break; }
+        default: return false;
+    }
+#undef TP_LAUNCH_LBWD
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 template <typename T>
@@ -840,6 +1370,18 @@ Tensor mse_loss_cuda(const Tensor& input, const Tensor& target,
 
 Tensor mse_loss_backward_cuda(const Tensor& grad_output, const Tensor& input,
                               const Tensor& target, int64_t reduction) {
+    const int64_t n_in = input.numel();
+    const float norm_f =
+        reduction == 1 && n_in > 0 ? 2.0f / static_cast<float>(n_in) : 2.0f;
+    Tensor fast_out;
+    if (launch_loss_bwd_native(
+            grad_output, input, target,
+            [norm_f] __host__ __device__(float x, float t, float g) -> float {
+                return norm_f * (x - t) * g;
+            },
+            fast_out)) {
+        return fast_out;
+    }
     const DType acc = loss_accumulate_dtype(input.dtype());
     auto pr = pair_dev(input, target, acc);
     // The kernels read grad linearly: materialize its broadcast (the
@@ -882,6 +1424,20 @@ Tensor smooth_l1_loss_cuda(const Tensor& input, const Tensor& target,
         TP_THROW(ValueError,
                  "smooth_l1_loss does not support negative values for beta.");
     }
+    if (reduction != 0 && reduction != 1 && reduction != 2) {
+        TP_THROW(ValueError, "Invalid reduction mode");
+    }
+    const float fb = static_cast<float>(beta);
+    Tensor fast_out;
+    if (launch_loss_fwd_native(
+            input, target, reduction,
+            [fb] __host__ __device__(float x, float t) -> float {
+                const float d = ::fabsf(x - t);
+                return d < fb ? 0.5f * d * d / fb : d - 0.5f * fb;
+            },
+            fast_out)) {
+        return fast_out;
+    }
     const DType acc = loss_accumulate_dtype(input.dtype());
     auto pr = pair_dev(input, target, acc);
     Tensor elems = Tensor::empty(shape_of(pr.first), acc, input.device());
@@ -917,6 +1473,25 @@ Tensor smooth_l1_loss_backward_cuda(const Tensor& grad_output,
     if (beta < 0) {
         TP_THROW(ValueError,
                  "smooth_l1_loss does not support negative values for beta.");
+    }
+    const int64_t n_in = input.numel();
+    const float norm_f =
+        reduction == 1 && n_in > 0 ? 1.0f / static_cast<float>(n_in) : 1.0f;
+    const float fb = static_cast<float>(beta);
+    Tensor fast_out;
+    if (launch_loss_bwd_native(
+            grad_output, input, target,
+            [norm_f, fb] __host__ __device__(float x, float t, float g) -> float {
+                const float d = x - t;
+                if (fb == 0.0f) {
+                    return d > 0.0f ? norm_f * g : (d < 0.0f ? -norm_f * g : 0.0f);
+                }
+                if (d < -fb) return -norm_f * g;
+                if (d > fb) return norm_f * g;
+                return norm_f * d * g / fb;
+            },
+            fast_out)) {
+        return fast_out;
     }
     const DType acc = loss_accumulate_dtype(input.dtype());
     auto pr = pair_dev(input, target, acc);
@@ -962,6 +1537,20 @@ Tensor huber_loss_cuda(const Tensor& input, const Tensor& target,
         TP_THROW(ValueError,
                  "huber_loss does not support non-positive values for delta.");
     }
+    if (reduction != 0 && reduction != 1 && reduction != 2) {
+        TP_THROW(ValueError, "Invalid reduction mode");
+    }
+    const float fd = static_cast<float>(delta);
+    Tensor fast_out;
+    if (launch_loss_fwd_native(
+            input, target, reduction,
+            [fd] __host__ __device__(float x, float t) -> float {
+                const float d = ::fabsf(x - t);
+                return d < fd ? 0.5f * d * d : fd * (d - 0.5f * fd);
+            },
+            fast_out)) {
+        return fast_out;
+    }
     const DType acc = loss_accumulate_dtype(input.dtype());
     auto pr = pair_dev(input, target, acc);
     Tensor elems = Tensor::empty(shape_of(pr.first), acc, input.device());
@@ -994,6 +1583,22 @@ Tensor huber_loss_cuda(const Tensor& input, const Tensor& target,
 Tensor huber_loss_backward_cuda(const Tensor& grad_output,
                                 const Tensor& input, const Tensor& target,
                                 int64_t reduction, double delta) {
+    const int64_t n_in = input.numel();
+    const float norm_f =
+        reduction == 1 && n_in > 0 ? 1.0f / static_cast<float>(n_in) : 1.0f;
+    const float fd = static_cast<float>(delta);
+    Tensor fast_out;
+    if (launch_loss_bwd_native(
+            grad_output, input, target,
+            [norm_f, fd] __host__ __device__(float x, float t, float g) -> float {
+                const float d = x - t;
+                if (d < -fd) return -norm_f * g * fd;
+                if (d > fd) return norm_f * g * fd;
+                return norm_f * d * g;
+            },
+            fast_out)) {
+        return fast_out;
+    }
     const DType acc = loss_accumulate_dtype(input.dtype());
     auto pr = pair_dev(input, target, acc);
     // The kernels read grad linearly: materialize its broadcast.
@@ -1039,9 +1644,91 @@ Tensor binary_cross_entropy_cuda(const Tensor& input, const Tensor& target,
         TP_THROW(NotImplementedError,
                  "binary_cross_entropy CUDA supports floating dtypes only");
     }
+    if (reduction != 0 && reduction != 1 && reduction != 2) {
+        TP_THROW(ValueError, "Invalid reduction mode");
+    }
+    const bool has_w = weight_opt.has_value() && weight_opt->defined();
+    const bool fast_ok =
+        input.dtype() == target.dtype() &&
+        loss_is_f16_bf16_f32(input.dtype()) &&
+        input.sizes() == target.sizes() &&
+        (!has_w || (weight_opt->dtype() == input.dtype() &&
+                    weight_opt->sizes() == input.sizes()));
+    if (fast_ok) {
+        const Tensor xc = input.is_contiguous() ? input : input.contiguous();
+        const Tensor tc = target.is_contiguous() ? target : target.contiguous();
+        const Tensor wc = has_w
+            ? (weight_opt->is_contiguous() ? *weight_opt : weight_opt->contiguous())
+            : Tensor();
+        const int64_t n = xc.numel();
+        const auto stream = getCurrentCUDAStream().stream();
+        if (reduction != 0 && n > 0) {
+            const double scale =
+                (reduction == 1) ? 1.0 / static_cast<double>(n) : 1.0;
+            const int64_t blocks = std::min<int64_t>(
+                (n + kLossReduceBlock - 1) / kLossReduceBlock, kLossReduceMaxBlocks);
+            Tensor partials = Tensor::empty({blocks}, DType::Float32, xc.device());
+            Tensor res = Tensor::empty({}, xc.dtype(), xc.device());
+#define TP_LAUNCH_BCE_FWD_RED(CT)                                             \
+            if (has_w) {                                                      \
+                bce_fwd_native_partial_kernel<CT, true>                       \
+                    <<<static_cast<unsigned>(blocks), kLossReduceBlock, 0, stream>>>(\
+                        n, xc.data_ptr<CT>(), tc.data_ptr<CT>(),              \
+                        wc.data_ptr<CT>(), partials.data_ptr<float>());       \
+            } else {                                                          \
+                bce_fwd_native_partial_kernel<CT, false>                      \
+                    <<<static_cast<unsigned>(blocks), kLossReduceBlock, 0, stream>>>(\
+                        n, xc.data_ptr<CT>(), tc.data_ptr<CT>(),              \
+                        nullptr, partials.data_ptr<float>());                 \
+            }                                                                 \
+            CUDA_CHECK(cudaGetLastError());                                   \
+            loss_finish_partials_to_t_kernel<float, CT>                       \
+                <<<1, kLossReduceBlock, 0, stream>>>(                         \
+                    blocks, partials.data_ptr<float>(), res.data_ptr<CT>(),   \
+                    scale);                                                   \
+            CUDA_CHECK(cudaGetLastError());
+            switch (xc.dtype()) {
+                case DType::Float32: { TP_LAUNCH_BCE_FWD_RED(float); break; }
+                case DType::Float16: { TP_LAUNCH_BCE_FWD_RED(tensorplay::Half); break; }
+                case DType::BFloat16: { TP_LAUNCH_BCE_FWD_RED(tensorplay::BFloat16); break; }
+                default: break;
+            }
+#undef TP_LAUNCH_BCE_FWD_RED
+            return res;
+        }
+        if (reduction == 0) {
+            Tensor res = Tensor::empty(shape_of(xc), xc.dtype(), xc.device());
+            if (n > 0) {
+#define TP_LAUNCH_BCE_FWD_EL(CT)                                              \
+                {                                                             \
+                    constexpr int kSpan = static_cast<int>(16 / sizeof(CT));  \
+                    const unsigned grid = loss_vec_grid((n + kSpan - 1) / kSpan); \
+                    if (has_w) {                                              \
+                        bce_fwd_native_elem_kernel<CT, true>                  \
+                            <<<grid, kThreads, 0, stream>>>(                  \
+                                n, xc.data_ptr<CT>(), tc.data_ptr<CT>(),      \
+                                wc.data_ptr<CT>(), res.data_ptr<CT>());       \
+                    } else {                                                  \
+                        bce_fwd_native_elem_kernel<CT, false>                 \
+                            <<<grid, kThreads, 0, stream>>>(                  \
+                                n, xc.data_ptr<CT>(), tc.data_ptr<CT>(),      \
+                                nullptr, res.data_ptr<CT>());                 \
+                    }                                                         \
+                }
+                switch (xc.dtype()) {
+                    case DType::Float32: { TP_LAUNCH_BCE_FWD_EL(float); break; }
+                    case DType::Float16: { TP_LAUNCH_BCE_FWD_EL(tensorplay::Half); break; }
+                    case DType::BFloat16: { TP_LAUNCH_BCE_FWD_EL(tensorplay::BFloat16); break; }
+                    default: break;
+                }
+#undef TP_LAUNCH_BCE_FWD_EL
+                CUDA_CHECK(cudaGetLastError());
+            }
+            return res;
+        }
+    }
     const DType acc = loss_accumulate_dtype(input.dtype());
     auto pr = pair_dev(input, target, acc);
-    const bool has_w = weight_opt.has_value() && weight_opt->defined();
     Tensor w;
     if (has_w) {
         w = weight_opt->expand(shape_of(pr.first)).contiguous().to(acc);
@@ -1072,6 +1759,71 @@ Tensor binary_cross_entropy_backward_cuda(const Tensor& grad_output,
                                           const Tensor& target,
                                           const std::optional<Tensor>& weight_opt,
                                           int64_t reduction) {
+    const bool has_w_fast = weight_opt.has_value() && weight_opt->defined();
+    const bool scalar_grad = (grad_output.numel() == 1);
+    const bool fast_ok =
+        input.dtype() == target.dtype() &&
+        grad_output.dtype() == input.dtype() &&
+        loss_is_f16_bf16_f32(input.dtype()) &&
+        input.sizes() == target.sizes() &&
+        (scalar_grad || grad_output.sizes() == input.sizes()) &&
+        (!has_w_fast || (weight_opt->dtype() == input.dtype() &&
+                         weight_opt->sizes() == input.sizes()));
+    if (fast_ok) {
+        const Tensor xc = input.is_contiguous() ? input : input.contiguous();
+        const Tensor tc = target.is_contiguous() ? target : target.contiguous();
+        const Tensor gc = (scalar_grad || grad_output.is_contiguous())
+            ? grad_output : grad_output.contiguous();
+        const Tensor wc = has_w_fast
+            ? (weight_opt->is_contiguous() ? *weight_opt : weight_opt->contiguous())
+            : Tensor();
+        Tensor out = Tensor::empty(shape_of(xc), xc.dtype(), xc.device());
+        const int64_t n = out.numel();
+        if (n > 0) {
+            const float norm =
+                reduction == 1 ? 1.0f / static_cast<float>(n) : 1.0f;
+            const auto stream = getCurrentCUDAStream().stream();
+#define TP_LAUNCH_BCE_BWD(CT)                                                 \
+            {                                                                 \
+                constexpr int kSpan = static_cast<int>(16 / sizeof(CT));      \
+                const unsigned grid = loss_vec_grid((n + kSpan - 1) / kSpan); \
+                if (scalar_grad && has_w_fast) {                              \
+                    bce_bwd_native_vec_kernel<CT, true, true>                 \
+                        <<<grid, kThreads, 0, stream>>>(                      \
+                            n, xc.data_ptr<CT>(), tc.data_ptr<CT>(),          \
+                            gc.data_ptr<CT>(), wc.data_ptr<CT>(), norm,       \
+                            out.data_ptr<CT>());                              \
+                } else if (scalar_grad) {                                     \
+                    bce_bwd_native_vec_kernel<CT, true, false>                \
+                        <<<grid, kThreads, 0, stream>>>(                      \
+                            n, xc.data_ptr<CT>(), tc.data_ptr<CT>(),          \
+                            gc.data_ptr<CT>(), nullptr, norm,                 \
+                            out.data_ptr<CT>());                              \
+                } else if (has_w_fast) {                                      \
+                    bce_bwd_native_vec_kernel<CT, false, true>                \
+                        <<<grid, kThreads, 0, stream>>>(                      \
+                            n, xc.data_ptr<CT>(), tc.data_ptr<CT>(),          \
+                            gc.data_ptr<CT>(), wc.data_ptr<CT>(), norm,       \
+                            out.data_ptr<CT>());                              \
+                } else {                                                      \
+                    bce_bwd_native_vec_kernel<CT, false, false>               \
+                        <<<grid, kThreads, 0, stream>>>(                      \
+                            n, xc.data_ptr<CT>(), tc.data_ptr<CT>(),          \
+                            gc.data_ptr<CT>(), nullptr, norm,                 \
+                            out.data_ptr<CT>());                              \
+                }                                                             \
+            }
+            switch (xc.dtype()) {
+                case DType::Float32: { TP_LAUNCH_BCE_BWD(float); break; }
+                case DType::Float16: { TP_LAUNCH_BCE_BWD(tensorplay::Half); break; }
+                case DType::BFloat16: { TP_LAUNCH_BCE_BWD(tensorplay::BFloat16); break; }
+                default: break;
+            }
+#undef TP_LAUNCH_BCE_BWD
+            CUDA_CHECK(cudaGetLastError());
+        }
+        return out;
+    }
     const DType acc = loss_accumulate_dtype(input.dtype());
     auto pr = pair_dev(input, target, acc);
     // The kernels read grad linearly: materialize its broadcast.
