@@ -16,6 +16,7 @@
 #include "Atomic.cuh"
 #include "OutWrite.h"
 #include "IntegerDivider.cuh"
+#include "StreamingAccess.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -238,17 +239,167 @@ Tensor upsample_nearest3d_cuda(const Tensor& self, const std::vector<int64_t>& o
     return result;
 }
 
+template <typename scalar_t>
+__device__ __forceinline__ void load_pair2(const scalar_t* src, scalar_t& a, scalar_t& b) {
+    if constexpr (sizeof(scalar_t) == 2) {
+        const uint32_t packed = *reinterpret_cast<const uint32_t*>(src);
+        const uint16_t lo = static_cast<uint16_t>(packed & 0xffffu);
+        const uint16_t hi = static_cast<uint16_t>(packed >> 16);
+        memcpy(&a, &lo, sizeof(a));
+        memcpy(&b, &hi, sizeof(b));
+    } else if constexpr (sizeof(scalar_t) == 4) {
+        const uint2 packed = *reinterpret_cast<const uint2*>(src);
+        memcpy(&a, &packed.x, sizeof(a));
+        memcpy(&b, &packed.y, sizeof(b));
+    } else {
+        a = src[0];
+        b = src[1];
+    }
+}
+
+template <typename accscalar_t, typename scalar_t>
+__global__ void upsample_nearest3d_bwd_2x_kernel(
+    const scalar_t* __restrict__ grad_o,
+    scalar_t* __restrict__ grad_i,
+    const int64_t in_total,
+    const detail::IntDividerU32 w1_div,
+    const detail::IntDividerU32 h1_div,
+    const detail::IntDividerU32 d1_div,
+    const int64_t depth2, const int64_t height2, const int64_t width2) {
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t plane_out = height2 * width2;
+    const int64_t vol_out = depth2 * plane_out;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < in_total; idx += step) {
+        const detail::DivModU32 dw = w1_div.divmod(static_cast<uint32_t>(idx));
+        const detail::DivModU32 dh = h1_div.divmod(dw.div);
+        const detail::DivModU32 dd = d1_div.divmod(dh.div);
+        const scalar_t* base = grad_o +
+            static_cast<int64_t>(dd.div) * vol_out +
+            static_cast<int64_t>(dd.mod) * 2 * plane_out +
+            static_cast<int64_t>(dh.mod) * 2 * width2 +
+            static_cast<int64_t>(dw.mod) * 2;
+        scalar_t v0, v1, v2, v3, v4, v5, v6, v7;
+        load_pair2(base, v0, v1);
+        load_pair2(base + width2, v2, v3);
+        load_pair2(base + plane_out, v4, v5);
+        load_pair2(base + plane_out + width2, v6, v7);
+        const accscalar_t s =
+            (static_cast<accscalar_t>(v0) + static_cast<accscalar_t>(v1)) +
+            (static_cast<accscalar_t>(v2) + static_cast<accscalar_t>(v3)) +
+            (static_cast<accscalar_t>(v4) + static_cast<accscalar_t>(v5)) +
+            (static_cast<accscalar_t>(v6) + static_cast<accscalar_t>(v7));
+        grad_i[idx] = static_cast<scalar_t>(s);
+    }
+}
+
+template <typename accscalar_t, typename scalar_t>
+__global__ void upsample_nearest3d_bwd_fastdiv_kernel(
+    const scalar_t* __restrict__ grad_o,
+    scalar_t* __restrict__ grad_i,
+    const int64_t in_total,
+    const detail::IntDividerU32 w1_div,
+    const detail::IntDividerU32 h1_div,
+    const detail::IntDividerU32 d1_div,
+    const int64_t src_dim_d, const int64_t src_dim_h, const int64_t src_dim_w,
+    const float depth_scale, const float height_scale, const float width_scale) {
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t src_plane = src_dim_h * src_dim_w;
+    const int64_t src_vol = src_dim_d * src_plane;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < in_total; idx += step) {
+        const detail::DivModU32 dw = w1_div.divmod(static_cast<uint32_t>(idx));
+        const detail::DivModU32 dh = h1_div.divmod(dw.div);
+        const detail::DivModU32 dd = d1_div.divmod(dh.div);
+        const int dst_t = static_cast<int>(dd.mod);
+        const int dst_y = static_cast<int>(dh.mod);
+        const int dst_x = static_cast<int>(dw.mod);
+        const int src_t = nearest_neighbor_bw_compute_source_index(
+            depth_scale, dst_t, static_cast<int>(src_dim_d));
+        const int src_t_up = nearest_neighbor_bw_compute_source_index(
+            depth_scale, dst_t + 1, static_cast<int>(src_dim_d));
+        const int src_y = nearest_neighbor_bw_compute_source_index(
+            height_scale, dst_y, static_cast<int>(src_dim_h));
+        const int src_y_up = nearest_neighbor_bw_compute_source_index(
+            height_scale, dst_y + 1, static_cast<int>(src_dim_h));
+        const int src_x = nearest_neighbor_bw_compute_source_index(
+            width_scale, dst_x, static_cast<int>(src_dim_w));
+        const int src_x_up = nearest_neighbor_bw_compute_source_index(
+            width_scale, dst_x + 1, static_cast<int>(src_dim_w));
+        const scalar_t* base = grad_o + static_cast<int64_t>(dd.div) * src_vol;
+        accscalar_t grad = 0;
+        for (int t = src_t; t < src_t_up; ++t) {
+            const scalar_t* tbase = base + static_cast<int64_t>(t) * src_plane;
+            for (int y = src_y; y < src_y_up; ++y) {
+                const scalar_t* ybase = tbase + static_cast<int64_t>(y) * src_dim_w;
+                for (int x = src_x; x < src_x_up; ++x) {
+                    grad += static_cast<accscalar_t>(ybase[x]);
+                }
+            }
+        }
+        grad_i[idx] = static_cast<scalar_t>(grad);
+    }
+}
+
 Tensor upsample_nearest3d_backward_cuda(const Tensor& grad_output, const std::vector<int64_t>& output_size, const std::vector<int64_t>& input_size, std::optional<double> scales_d, std::optional<double> scales_h, std::optional<double> scales_w) {
     Tensor go = grad_output.is_contiguous() ? grad_output : grad_output.contiguous();
     Tensor grad_input = Tensor::empty(grad_input_shape(go, input_size), go.dtype(), go.device());
     const int64_t dim_b = go.size(0), dim_c = go.size(1);
     const int64_t D2 = output_size[0], H2 = output_size[1], W2 = output_size[2];
     const int64_t D1 = input_size[2], H1 = input_size[3], W1 = input_size[4];
-    if (go.numel() == 0) return grad_input;
+    if (go.numel() == 0 || D1 * H1 * W1 == 0) return grad_input;
+    const int64_t in_total = dim_b * dim_c * D1 * H1 * W1;
+    const auto stream = getCurrentCUDAStream().stream();
+    const bool fit_i32 =
+        in_total <= std::numeric_limits<int32_t>::max() &&
+        D1 <= std::numeric_limits<int32_t>::max() &&
+        H1 <= std::numeric_limits<int32_t>::max() &&
+        W1 <= std::numeric_limits<int32_t>::max();
+    if (fit_i32) {
+        const bool exact_2x =
+            D2 == 2 * D1 && H2 == 2 * H1 && W2 == 2 * W1 &&
+            integer_scale_matches(scales_d, D1, D2) &&
+            integer_scale_matches(scales_h, H1, H2) &&
+            integer_scale_matches(scales_w, W1, W2);
+        const detail::IntDividerU32 w1_div(static_cast<uint32_t>(W1));
+        const detail::IntDividerU32 h1_div(static_cast<uint32_t>(H1));
+        const detail::IntDividerU32 d1_div(static_cast<uint32_t>(D1));
+        const unsigned grid = static_cast<unsigned>(
+            std::min<int64_t>((in_total + 255) / 256, 65535));
+        if (exact_2x) {
+            bool launched = false;
+            UP_NEAREST_DISPATCH(go, {
+                const uintptr_t align_mask =
+                    sizeof(scalar_t) == 8 ? 7u : (2 * sizeof(scalar_t) - 1);
+                if ((reinterpret_cast<uintptr_t>(go.data_ptr<scalar_t>()) & align_mask) == 0) {
+                    upsample_nearest3d_bwd_2x_kernel<accscalar_t, scalar_t>
+                        <<<grid, 256, 0, stream>>>(
+                            go.data_ptr<scalar_t>(), grad_input.data_ptr<scalar_t>(),
+                            in_total, w1_div, h1_div, d1_div, D2, H2, W2);
+                    launched = true;
+                }
+            });
+            if (launched) {
+                CUDA_CHECK(cudaGetLastError());
+                return grad_input;
+            }
+        }
+        UP_NEAREST_DISPATCH(go, {
+            upsample_nearest3d_bwd_fastdiv_kernel<accscalar_t, scalar_t>
+                <<<grid, 256, 0, stream>>>(
+                    go.data_ptr<scalar_t>(), grad_input.data_ptr<scalar_t>(),
+                    in_total, w1_div, h1_div, d1_div, D2, H2, W2,
+                    compute_scales_value_backwards_h<accscalar_t>(scales_d, D2, D1),
+                    compute_scales_value_backwards_h<accscalar_t>(scales_h, H2, H1),
+                    compute_scales_value_backwards_h<accscalar_t>(scales_w, W2, W1));
+        });
+        CUDA_CHECK(cudaGetLastError());
+        return grad_input;
+    }
     UP_NEAREST_DISPATCH(go, {
         dim3 block, grid;
         launch_dims(dim_c * D1 * H1 * W1, block, grid);
-        upsample_nearest3d_backward_out_frame<accscalar_t, scalar_t><<<grid, block, 0, getCurrentCUDAStream().stream()>>>(
+        upsample_nearest3d_backward_out_frame<accscalar_t, scalar_t><<<grid, block, 0, stream>>>(
             go.data_ptr<scalar_t>(), dim_b, dim_c, D2, H2, W2, D1, H1, W1,
             grad_input.data_ptr<scalar_t>(),
             compute_scales_value_backwards_h<accscalar_t>(scales_d, D2, D1), compute_scales_value_backwards_h<accscalar_t>(scales_h, H2, H1),

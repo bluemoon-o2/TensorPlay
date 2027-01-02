@@ -3177,19 +3177,28 @@ __global__ void sdpa_fwd_scores_softmax_reg_f32_vec4_kernel(
   const bool finite_max = isfinite(m_loc);
   const float max_log2 = m_loc * kLog2e;
   float l_loc = 0.f;
-  auto exp_step = [&](float sc) {
-    return finite_max
-               ? ((sc == -INFINITY) ? 0.f : exp2f(fmaf(sc, kLog2e, -max_log2)))
-               : expf(sc - m_loc);
-  };
-  for (int i = 0; i < n_vals; ++i) {
-    float4 p;
-    p.x = exp_step(vals[i].x);
-    p.y = exp_step(vals[i].y);
-    p.z = exp_step(vals[i].z);
-    p.w = exp_step(vals[i].w);
-    vals[i] = p;
-    l_loc += (p.x + p.y) + (p.z + p.w);
+  if (finite_max) {
+    for (int i = 0; i < n_vals; ++i) {
+      float4 p;
+      const float4 vv = vals[i];
+      p.x = (vv.x == -INFINITY) ? 0.f : exp2f(fmaf(vv.x, kLog2e, -max_log2));
+      p.y = (vv.y == -INFINITY) ? 0.f : exp2f(fmaf(vv.y, kLog2e, -max_log2));
+      p.z = (vv.z == -INFINITY) ? 0.f : exp2f(fmaf(vv.z, kLog2e, -max_log2));
+      p.w = (vv.w == -INFINITY) ? 0.f : exp2f(fmaf(vv.w, kLog2e, -max_log2));
+      vals[i] = p;
+      l_loc += (p.x + p.y) + (p.z + p.w);
+    }
+  } else {
+    for (int i = 0; i < n_vals; ++i) {
+      float4 p;
+      const float4 vv = vals[i];
+      p.x = expf(vv.x - m_loc);
+      p.y = expf(vv.y - m_loc);
+      p.z = expf(vv.z - m_loc);
+      p.w = expf(vv.w - m_loc);
+      vals[i] = p;
+      l_loc += (p.x + p.y) + (p.z + p.w);
+    }
   }
   #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
@@ -3441,18 +3450,10 @@ bool try_sdpa_fp32_gemm_forward_cuda(
         const int64_t total_rows = ch * q_len_half;
         const unsigned blocks = static_cast<unsigned>(
             (total_rows + kWarpsPerBlock - 1) / kWarpsPerBlock);
-        if (k_len <= 512 && (k_len & 3) == 0) {
-          sdpa_fwd_scores_softmax_reg_f32_vec4_kernel<0><<<blocks, kThreads, 0, stream>>>(
-              reinterpret_cast<float4*>(scores.data_ptr<float>()), lse_ch,
-              total_rows, bh0, Hq, 1, q_len_half, q0, Tq, k_len >> 2, true,
-              nullptr, 0, 0, 0);
-        } else {
-          // Offset q_row_offset through lse_ch/total_rows fallback for non-512
-          // split halves.
-          sdpa_fwd_scores_softmax_f32_kernel<0><<<blocks, kThreads, 0, stream>>>(
-              scores.data_ptr<float>(), lse_ch ? (lse_ch + q0) : nullptr,
-              total_rows, bh0, Hq, 1, q_len_half, k_len, true, nullptr, 0, 0, 0, 0);
-        }
+        sdpa_fwd_scores_softmax_reg_f32_vec4_kernel<0><<<blocks, kThreads, 0, stream>>>(
+            reinterpret_cast<float4*>(scores.data_ptr<float>()), lse_ch,
+            total_rows, bh0, Hq, 1, q_len_half, q0, Tq, k_len >> 2, true,
+            nullptr, 0, 0, 0);
         TP_CUDA_CHECK(cudaGetLastError());
         gemm_strided_batched_3d_window(scores, v_use, o_use, ch, q_len_half, D,
                                        k_len, mtk_h, tkd, tqd, k_len, D,
