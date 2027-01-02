@@ -575,12 +575,194 @@ bool can_use_two_pass_variance(
 
 } // namespace
 
+using DoubleMoment = WelfordData<double, int64_t>;
+using DoubleMomentOps = WelfordOps<double, float, int64_t>;
+
+// Single-pass vectorized whole-tensor variance/std/var_mean reduction.
+// Each thread keeps a shifted float4 Welford state around its first element
+// (preserving full mantissa accuracy on large-offset inputs like 1e6+randn
+// without double ALU in the inner loop) and promotes to DoubleMoment before
+// warp/block/stage-2 merging. Any non-finite chunk falls back to serial double
+// Welford for the remainder of that thread's slice.
+__global__ void __launch_bounds__(256)
+welford_full_float_vec4_stage1_kernel(
+        const float* __restrict__ input, int64_t n, int64_t n4,
+        DoubleMomentOps dops, DoubleMoment* __restrict__ partials) {
+    constexpr int warp_size = reduction::kWarpSize;
+    __shared__ DoubleMoment warp_moments[256 / warp_size];
+    const auto* vecs = reinterpret_cast<const float4*>(input);
+    const int64_t tid_global =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+
+    float ref = 0.0f;
+    float t_mean = 0.0f;
+    float t_m2 = 0.0f;
+    int64_t t_n = 0;
+    bool use_fallback = false;
+    DoubleMoment fallback{};
+
+    for (int64_t i = tid_global; i < n4; i += stride) {
+        const float4 v = vecs[i];
+        if (!use_fallback) {
+            if (t_n == 0) {
+                ref = v.x;
+            }
+            const float x0 = v.x - ref;
+            const float x1 = v.y - ref;
+            const float x2 = v.z - ref;
+            const float x3 = v.w - ref;
+            const float cm = 0.25f * ((x0 + x1) + (x2 + x3));
+            const float d0 = x0 - cm;
+            const float d1 = x1 - cm;
+            const float d2 = x2 - cm;
+            const float d3 = x3 - cm;
+            const float cm2 = fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, d3 * d3)));
+            if (isfinite(ref) && isfinite(cm) && isfinite(cm2)) {
+                if (t_n == 0) {
+                    t_mean = cm;
+                    t_m2 = cm2;
+                    t_n = 4;
+                } else {
+                    const float delta = cm - t_mean;
+                    const int64_t new_n = t_n + 4;
+                    const float corr = delta * (4.0f / static_cast<float>(new_n));
+                    const float next_mean = t_mean + corr;
+                    const float next_m2 =
+                        fmaf(delta * corr, static_cast<float>(t_n), t_m2 + cm2);
+                    if (isfinite(next_mean) && isfinite(next_m2)) {
+                        t_mean = next_mean;
+                        t_m2 = next_m2;
+                        t_n = new_n;
+                        continue;
+                    }
+                    use_fallback = true;
+                    fallback = {static_cast<double>(ref) + static_cast<double>(t_mean),
+                                static_cast<double>(t_m2),
+                                t_n,
+                                static_cast<double>(t_n)};
+                }
+            } else {
+                use_fallback = true;
+                fallback = t_n == 0
+                    ? DoubleMoment{}
+                    : DoubleMoment{static_cast<double>(ref) + static_cast<double>(t_mean),
+                                   static_cast<double>(t_m2),
+                                   t_n,
+                                   static_cast<double>(t_n)};
+            }
+        }
+        if (use_fallback) {
+            fallback = dops.reduce(fallback, v.x, 0);
+            fallback = dops.reduce(fallback, v.y, 0);
+            fallback = dops.reduce(fallback, v.z, 0);
+            fallback = dops.reduce(fallback, v.w, 0);
+        }
+    }
+
+    DoubleMoment value = use_fallback
+        ? fallback
+        : (t_n == 0
+               ? DoubleMoment{}
+               : DoubleMoment{static_cast<double>(ref) + static_cast<double>(t_mean),
+                              static_cast<double>(t_m2),
+                              t_n,
+                              static_cast<double>(t_n)});
+
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        for (int64_t i = n4 * 4; i < n; ++i) {
+            value = dops.reduce(value, input[i], 0);
+        }
+    }
+
+    const int lane = threadIdx.x % warp_size;
+    const int warp = threadIdx.x / warp_size;
+    for (int offset = warp_size / 2; offset > 0; offset >>= 1) {
+        value = dops.combine(
+            value, reduction::reduce_warp_shuffle_down(value, TP_WARP_MASK, offset));
+    }
+    if (lane == 0) warp_moments[warp] = value;
+    __syncthreads();
+    if (warp != 0) return;
+    value = lane < (256 / warp_size) ? warp_moments[lane] : DoubleMoment{};
+    for (int offset = warp_size / 2; offset > 0; offset >>= 1) {
+        value = dops.combine(
+            value, reduction::reduce_warp_shuffle_down(value, TP_WARP_MASK, offset));
+    }
+    if (lane == 0) partials[blockIdx.x] = value;
+}
+
+__global__ void __launch_bounds__(256)
+welford_full_float_vec4_stage2_kernel(
+        const DoubleMoment* __restrict__ partials, int count,
+        DoubleMomentOps dops, float* __restrict__ moment,
+        float* __restrict__ mean) {
+    constexpr int warp_size = reduction::kWarpSize;
+    __shared__ DoubleMoment warp_moments[256 / warp_size];
+    DoubleMoment value{};
+    for (int i = threadIdx.x; i < count; i += 256) {
+        value = dops.combine(value, partials[i]);
+    }
+    const int lane = threadIdx.x % warp_size;
+    const int warp = threadIdx.x / warp_size;
+    for (int offset = warp_size / 2; offset > 0; offset >>= 1) {
+        value = dops.combine(
+            value, reduction::reduce_warp_shuffle_down(value, TP_WARP_MASK, offset));
+    }
+    if (lane == 0) warp_moments[warp] = value;
+    __syncthreads();
+    if (warp != 0) return;
+    value = lane < (256 / warp_size) ? warp_moments[lane] : DoubleMoment{};
+    for (int offset = warp_size / 2; offset > 0; offset >>= 1) {
+        value = dops.combine(
+            value, reduction::reduce_warp_shuffle_down(value, TP_WARP_MASK, offset));
+    }
+    if (lane == 0) {
+        *moment = dops.project(value);
+        if (mean != nullptr) *mean = dops.project_second(value);
+    }
+}
+
+bool can_use_full_float_vec4(const Tensor& self, const ReductionSpec& spec) {
+    constexpr int64_t min_elements = 16 * reduction::kMaxReduceThreads;
+    return self.dtype() == DType::Float32 && self.is_contiguous() &&
+           spec.reduced_numel == self.numel() && self.numel() > min_elements &&
+           (reinterpret_cast<uintptr_t>(self.data_ptr<float>()) & 15u) == 0u;
+}
+
+Tensor welford_full_float_vec4(
+        const Tensor& input, const ReductionSpec& spec, bool keepdim,
+        int64_t correction, bool take_sqrt, Tensor* mean = nullptr) {
+    const auto shape = reduction_output_shape(input, spec, keepdim);
+    Tensor moment = Tensor::empty(shape, DType::Float32, input.device());
+    if (mean != nullptr) *mean = Tensor::empty(shape, DType::Float32, input.device());
+    const int64_t n = input.numel();
+    const int64_t n4 = n >> 2;
+    const int blocks = static_cast<int>(
+        std::min<int64_t>(std::max<int64_t>((n4 + 256 * 4 - 1) / (256 * 4), 1), 256));
+    const DoubleMomentOps dops{static_cast<double>(correction), take_sqrt};
+    const auto stream = getCurrentCUDAStream().stream();
+    const int64_t partial_bytes = static_cast<int64_t>(blocks) * sizeof(DoubleMoment);
+    Tensor partials = Tensor::empty({partial_bytes}, DType::UInt8, input.device());
+    auto* partials_ptr = reinterpret_cast<DoubleMoment*>(partials.data_ptr());
+    welford_full_float_vec4_stage1_kernel<<<blocks, 256, 0, stream>>>(
+        input.data_ptr<float>(), n, n4, dops, partials_ptr);
+    welford_full_float_vec4_stage2_kernel<<<1, 256, 0, stream>>>(
+        partials_ptr, blocks, dops, moment.data_ptr<float>(),
+        mean == nullptr ? nullptr : mean->data_ptr<float>());
+    checkCuda(cudaGetLastError(), "CUDA vectorized full moment reduction launch");
+    return moment;
+}
+
 Tensor welford_kernel_float32(
         const Tensor& self, const std::vector<int64_t>& dim, bool keepdim,
         int64_t correction, bool take_sqrt) {
     const ReductionSpec spec = make_reduction_spec(self, dim);
     if (use_single_block_moments(self, spec)) {
         return welford_full_float(self, spec, keepdim, correction, take_sqrt);
+    }
+    if (can_use_full_float_vec4(self, spec)) {
+        return welford_full_float_vec4(self, spec, keepdim, correction, take_sqrt);
     }
     RowMomentPlan rows;
     if (plan_row_moments(self, spec, rows)) {
@@ -600,6 +782,11 @@ std::tuple<Tensor, Tensor> welford_var_mean_kernel_float32(
     if (use_single_block_moments(self, spec)) {
         Tensor mean;
         Tensor moment = welford_full_float(self, spec, keepdim, correction, take_sqrt, &mean);
+        return {moment, mean};
+    }
+    if (can_use_full_float_vec4(self, spec)) {
+        Tensor mean;
+        Tensor moment = welford_full_float_vec4(self, spec, keepdim, correction, take_sqrt, &mean);
         return {moment, mean};
     }
     RowMomentPlan rows;

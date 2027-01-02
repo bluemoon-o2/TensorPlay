@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace tensorplay {
@@ -45,6 +46,38 @@ __global__ void searchsorted_kernel(int64_t n, int64_t seq_len, bool right,
             if (go_right) lo = mid + 1; else hi = mid;
         }
         rp[i] = static_cast<OutT>(lo - base);
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ T ss_ldg(const T* p) {
+    if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double> ||
+                  std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t> ||
+                  std::is_same_v<T, uint32_t> || std::is_same_v<T, uint64_t>) {
+        return __ldg(p);
+    } else {
+        return *p;
+    }
+}
+
+template <typename T, typename OutT, bool Right>
+__global__ void searchsorted_1d_i32_kernel(int n, int seq_len,
+                                           const T* __restrict__ sp,
+                                           const T* __restrict__ vp,
+                                           OutT* __restrict__ rp) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += blockDim.x * gridDim.x) {
+        const T v = ss_ldg(vp + i);
+        int lo = 0;
+        int hi = seq_len;
+        while (lo < hi) {
+            const int mid = lo + ((hi - lo) >> 1);
+            const T sv = ss_ldg(sp + mid);
+            const bool go_right = Right ? !(sv > v) : !(sv >= v);
+            lo = go_right ? (mid + 1) : lo;
+            hi = go_right ? hi : mid;
+        }
+        rp[i] = static_cast<OutT>(lo);
     }
 }
 
@@ -158,14 +191,49 @@ void searchsorted_impl_cuda(const Tensor& seq_f, const Tensor& vals_f,
             return;
         }
         const unsigned blocks = static_cast<unsigned>(
+            std::min<int64_t>((n + kThreads - 1) / kThreads, 2048));
+        if (is_1d_boundaries && n <= INT32_MAX && seq_len <= INT32_MAX) {
+            if (out_int32) {
+                if (right) {
+                    searchsorted_1d_i32_kernel<T, int32_t, true>
+                        <<<blocks, kThreads, 0, stream>>>(
+                            static_cast<int>(n), static_cast<int>(seq_len),
+                            seq.data_ptr<T>(), vals.data_ptr<T>(),
+                            static_cast<int32_t*>(result.data_ptr()));
+                } else {
+                    searchsorted_1d_i32_kernel<T, int32_t, false>
+                        <<<blocks, kThreads, 0, stream>>>(
+                            static_cast<int>(n), static_cast<int>(seq_len),
+                            seq.data_ptr<T>(), vals.data_ptr<T>(),
+                            static_cast<int32_t*>(result.data_ptr()));
+                }
+            } else {
+                if (right) {
+                    searchsorted_1d_i32_kernel<T, int64_t, true>
+                        <<<blocks, kThreads, 0, stream>>>(
+                            static_cast<int>(n), static_cast<int>(seq_len),
+                            seq.data_ptr<T>(), vals.data_ptr<T>(),
+                            static_cast<int64_t*>(result.data_ptr()));
+                } else {
+                    searchsorted_1d_i32_kernel<T, int64_t, false>
+                        <<<blocks, kThreads, 0, stream>>>(
+                            static_cast<int>(n), static_cast<int>(seq_len),
+                            seq.data_ptr<T>(), vals.data_ptr<T>(),
+                            static_cast<int64_t*>(result.data_ptr()));
+                }
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        const unsigned blocks_fallback = static_cast<unsigned>(
             (n + kThreads - 1) / kThreads);
         if (out_int32) {
-            searchsorted_kernel<T, int32_t><<<blocks, kThreads, 0, stream>>>(
+            searchsorted_kernel<T, int32_t><<<blocks_fallback, kThreads, 0, stream>>>(
                 n, seq_len, right, idim_in, is_1d_boundaries,
                 seq.data_ptr<T>(), vals.data_ptr<T>(),
                 static_cast<int32_t*>(result.data_ptr()));
         } else {
-            searchsorted_kernel<T, int64_t><<<blocks, kThreads, 0, stream>>>(
+            searchsorted_kernel<T, int64_t><<<blocks_fallback, kThreads, 0, stream>>>(
                 n, seq_len, right, idim_in, is_1d_boundaries,
                 seq.data_ptr<T>(), vals.data_ptr<T>(),
                 static_cast<int64_t*>(result.data_ptr()));
