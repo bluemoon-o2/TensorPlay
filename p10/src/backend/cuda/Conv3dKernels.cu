@@ -4,6 +4,7 @@
 #include "Context.h"
 #include "Exception.h"
 #include "CUDAContext.h"
+#include "CUDAGraph.h"
 #include "CUDARuntime.h"
 #include "CUDNNUtils.h"
 #include "Allocator.h"
@@ -19,6 +20,7 @@ namespace fe = cudnn_frontend;
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -62,6 +64,59 @@ struct ConvBwdAlgo {
 static std::unordered_map<std::string, ConvBwdAlgo> g_conv3d_algo_cache;
 static std::mutex g_conv3d_cache_mutex;
 static constexpr size_t kConvAutotuneWorkspaceCap = 512ULL * 1024 * 1024;
+static constexpr size_t kConv3dSharedWorkspaceBytes = 64ULL * 1024 * 1024;
+
+// Fixed-size per-(device, stream) scratch buffer up to 64 MiB for 3-D conv
+// execution, eliminating per-call caching-allocator locking while keeping
+// graph-captured workspace pointers stable.
+static void* conv3d_shared_workspace(int device, size_t bytes, bool* borrowed) {
+    *borrowed = false;
+    if (bytes == 0 || bytes > kConv3dSharedWorkspaceBytes) return nullptr;
+    struct Entry {
+        Tensor buf;
+        void* ptr = nullptr;
+        size_t size = 0;
+    };
+    static std::mutex ws_mutex;
+    static auto* table = new std::map<std::pair<int, void*>, Entry>();
+    const bool capturing = tensorplay::cuda::isCapturing();
+    void* key_stream = capturing ? nullptr : getCurrentCUDAStream().stream();
+    static thread_local int t_last_dev = -1;
+    static thread_local void* t_last_stream = nullptr;
+    static thread_local void* t_last_ptr = nullptr;
+    static thread_local size_t t_last_size = 0;
+    if (!capturing && device == t_last_dev && key_stream == t_last_stream &&
+        t_last_ptr != nullptr && bytes <= t_last_size) {
+        *borrowed = true;
+        return t_last_ptr;
+    }
+    std::lock_guard<std::mutex> lock(ws_mutex);
+    auto& entry = (*table)[{device, key_stream}];
+    if (entry.size == 0) {
+        if (capturing) {
+            for (const auto& kv : *table) {
+                if (kv.first.first == device && kv.second.size >= bytes &&
+                    kv.second.ptr != nullptr) {
+                    *borrowed = true;
+                    return kv.second.ptr;
+                }
+            }
+            return nullptr;
+        }
+        entry.buf = Tensor({static_cast<int64_t>(kConv3dSharedWorkspaceBytes)},
+                           DType::UInt8, Device(DeviceType::CUDA, device));
+        entry.ptr = entry.buf.data_ptr();
+        entry.size = kConv3dSharedWorkspaceBytes;
+    }
+    if (!capturing) {
+        t_last_dev = device;
+        t_last_stream = key_stream;
+        t_last_ptr = entry.ptr;
+        t_last_size = entry.size;
+    }
+    *borrowed = true;
+    return entry.ptr;
+}
 
 inline bool conv_autotune_enabled() {
     return tensorplay::globalContext().cudnnBenchmark() &&
@@ -319,6 +374,8 @@ inline bool conv3d_run_v8(const Tensor& input, const Tensor& weight,
     static std::unordered_map<Conv3dFwdKey, std::shared_ptr<fe::ExecutionPlan>,
                               Conv3dFwdKeyHash> g_conv3d_plan_cache;
     static std::mutex g_conv3d_plan_mutex;
+    static thread_local std::unordered_map<Conv3dFwdKey, std::shared_ptr<fe::ExecutionPlan>,
+                                           Conv3dFwdKeyHash> t_conv3d_plan_cache;
 
     const cudnnDataType_t dtype = to_cudnn_data_type(input.dtype());
     const cudnnDataType_t compute = to_cudnn_compute_type(input.dtype());
@@ -343,10 +400,16 @@ inline bool conv3d_run_v8(const Tensor& input, const Tensor& weight,
 
     cudnnHandle_t handle = CUDAContext::getCudnnHandle();
     std::shared_ptr<fe::ExecutionPlan> plan;
-    {
+    auto t_it = t_conv3d_plan_cache.find(key);
+    if (t_it != t_conv3d_plan_cache.end()) {
+        plan = t_it->second;
+    } else {
         std::lock_guard<std::mutex> lock(g_conv3d_plan_mutex);
         auto it = g_conv3d_plan_cache.find(key);
-        if (it != g_conv3d_plan_cache.end()) plan = it->second;
+        if (it != g_conv3d_plan_cache.end()) {
+            plan = it->second;
+            t_conv3d_plan_cache.emplace(key, plan);
+        }
         if (!plan) {
             const std::array<int64_t, 5> x_dim{N, C, D, H, W};
             const std::array<int64_t, 5> w_dim{K, C / groups, kD, kH, kW};
@@ -467,16 +530,24 @@ inline bool conv3d_run_v8(const Tensor& input, const Tensor& weight,
                 return false;
             }
             g_conv3d_plan_cache[key] = plan;
+            t_conv3d_plan_cache[key] = plan;
         }
     }
 
     const size_t workspace_size = plan->getWorkspaceSize();
-    auto workspace = getAllocator(DeviceType::CUDA)->allocate(
-        workspace_size ? workspace_size : 1, input.device());
+    bool ws_borrowed = false;
+    void* ws_ptr = conv3d_shared_workspace(
+        static_cast<int>(input.device().index()), workspace_size, &ws_borrowed);
+    DataPtr temp_ws;
+    if (workspace_size > 0 && !ws_borrowed) {
+        temp_ws = getAllocator(DeviceType::CUDA)->allocate(
+            workspace_size, input.device());
+        ws_ptr = temp_ws.get();
+    }
     void* data_ptrs[3] = {input.data_ptr(), weight.data_ptr(), out.data_ptr()};
     int64_t uids[3] = {'x', 'w', 'y'};
     auto variant_pack = fe::VariantPackBuilder()
-                            .setWorkspacePointer(workspace_size ? workspace.get() : nullptr)
+                            .setWorkspacePointer(workspace_size ? ws_ptr : nullptr)
                             .setDataPointers(3, data_ptrs)
                             .setUids(3, uids)
                             .build();
@@ -608,8 +679,16 @@ Tensor conv3d_cuda(const Tensor& input, const Tensor& weight, const Tensor& bias
         return ConvBwdAlgo{static_cast<int>(perf[chosen].algo), workspace_size};
     });
 
-    auto workspace = getAllocator(DeviceType::CUDA)->allocate(
-        algo_entry.workspace_size ? algo_entry.workspace_size : 1, input_c.device());
+    bool ws_borrowed = false;
+    void* ws_ptr = conv3d_shared_workspace(
+        static_cast<int>(input_c.device().index()), algo_entry.workspace_size,
+        &ws_borrowed);
+    DataPtr temp_ws;
+    if (algo_entry.workspace_size > 0 && !ws_borrowed) {
+        temp_ws = getAllocator(DeviceType::CUDA)->allocate(
+            algo_entry.workspace_size, input_c.device());
+        ws_ptr = temp_ws.get();
+    }
 
     float alpha = 1.0f, beta = 0.0f;
     double alpha_d = 1.0, beta_d = 0.0;
@@ -619,7 +698,8 @@ Tensor conv3d_cuda(const Tensor& input, const Tensor& weight, const Tensor& bias
     CUDNN_CHECK(cudnnConvolutionForward(handle, alpha_p, x_desc, input_c.data_ptr(),
                                         w_desc, weight_c.data_ptr(), conv_desc,
                                         static_cast<cudnnConvolutionFwdAlgo_t>(algo_entry.algorithm),
-                                        workspace.get(), algo_entry.workspace_size, beta_p,
+                                        algo_entry.workspace_size ? ws_ptr : nullptr,
+                                        algo_entry.workspace_size, beta_p,
                                         y_desc, out.data_ptr()));
     conv3d_add_bias(handle, out, bias);
     return out;
@@ -706,8 +786,16 @@ Tensor conv3d_grad_input_cuda(const Tensor& grad_output, const Tensor& input, co
         return ConvBwdAlgo{static_cast<int>(perf[chosen].algo), workspace_size};
     });
 
-    auto workspace = getAllocator(DeviceType::CUDA)->allocate(
-        algo_entry.workspace_size ? algo_entry.workspace_size : 1, input_c.device());
+    bool ws_borrowed = false;
+    void* ws_ptr = conv3d_shared_workspace(
+        static_cast<int>(input_c.device().index()), algo_entry.workspace_size,
+        &ws_borrowed);
+    DataPtr temp_ws;
+    if (algo_entry.workspace_size > 0 && !ws_borrowed) {
+        temp_ws = getAllocator(DeviceType::CUDA)->allocate(
+            algo_entry.workspace_size, input_c.device());
+        ws_ptr = temp_ws.get();
+    }
 
     float alpha = 1.0f, beta = 0.0f;
     double alpha_d = 1.0, beta_d = 0.0;
@@ -717,7 +805,8 @@ Tensor conv3d_grad_input_cuda(const Tensor& grad_output, const Tensor& input, co
     CUDNN_CHECK(cudnnConvolutionBackwardData(handle, alpha_p, w_desc, weight_c.data_ptr(),
                                              dy_desc, grad_output_c.data_ptr(), conv_desc,
                                              static_cast<cudnnConvolutionBwdDataAlgo_t>(algo_entry.algorithm),
-                                             workspace.get(), algo_entry.workspace_size,
+                                             algo_entry.workspace_size ? ws_ptr : nullptr,
+                                             algo_entry.workspace_size,
                                              beta_p, dx_desc, grad_input.data_ptr()));
     return grad_input;
 #else
@@ -804,8 +893,16 @@ Tensor conv3d_grad_weight_cuda(const Tensor& grad_output, const Tensor& input, c
         return ConvBwdAlgo{static_cast<int>(perf[chosen].algo), workspace_size};
     });
 
-    auto workspace = getAllocator(DeviceType::CUDA)->allocate(
-        algo_entry.workspace_size ? algo_entry.workspace_size : 1, input_c.device());
+    bool ws_borrowed = false;
+    void* ws_ptr = conv3d_shared_workspace(
+        static_cast<int>(input_c.device().index()), algo_entry.workspace_size,
+        &ws_borrowed);
+    DataPtr temp_ws;
+    if (algo_entry.workspace_size > 0 && !ws_borrowed) {
+        temp_ws = getAllocator(DeviceType::CUDA)->allocate(
+            algo_entry.workspace_size, input_c.device());
+        ws_ptr = temp_ws.get();
+    }
 
     float alpha = 1.0f, beta = 0.0f;
     double alpha_d = 1.0, beta_d = 0.0;
@@ -815,7 +912,8 @@ Tensor conv3d_grad_weight_cuda(const Tensor& grad_output, const Tensor& input, c
     CUDNN_CHECK(cudnnConvolutionBackwardFilter(handle, alpha_p, x_desc, input_c.data_ptr(),
                                                dy_desc, grad_output_c.data_ptr(), conv_desc,
                                                static_cast<cudnnConvolutionBwdFilterAlgo_t>(algo_entry.algorithm),
-                                               workspace.get(), algo_entry.workspace_size,
+                                               algo_entry.workspace_size ? ws_ptr : nullptr,
+                                               algo_entry.workspace_size,
                                                beta_p, dw_desc, grad_weight.data_ptr()));
     return grad_weight;
 #else

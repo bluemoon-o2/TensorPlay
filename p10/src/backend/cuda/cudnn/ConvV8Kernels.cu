@@ -334,6 +334,177 @@ static void* conv_shared_workspace(int device, size_t bytes, bool* borrowed) {
     *borrowed = true;
     return entry.ptr;
 }
+
+// Shared plan picker for 2-D backward-data, backward-filter, and transposed
+// convolution graphs: combines learned heuristics with a reserved slice of
+// instant-tree configs (tag-deduplicated) and times candidates with median-of-
+// three sampling before committing to the cached plan.
+static std::shared_ptr<fe::ExecutionPlan> pick_conv_v8_plan(
+    cudnnHandle_t handle,
+    int device,
+    fe::OperationGraph& op_graph,
+    cudnnDataType_t dtype,
+    bool allow_heur_b,
+    bool tune,
+    size_t candidate_limit,
+    void** data_ptrs,
+    int64_t* uids,
+    int num_tensors) {
+    const bool deterministic = tensorplay::globalContext().deterministicAlgorithms();
+    const bool allow_tf32 = tensorplay::globalContext().allowTF32CuDNN();
+    auto filter_usable = [&](fe::EngineConfigList& from) {
+        fe::EngineConfigList kept;
+        auto drop = [=](cudnnBackendDescriptor_t c) {
+            if (deterministic &&
+                fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC>(c)) {
+                return true;
+            }
+            if (fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_DOWN_CONVERT_INPUTS>(c)) {
+                return true;
+            }
+            if (dtype == CUDNN_DATA_FLOAT && !allow_tf32 &&
+                fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_TENSOR_CORE>(c)) {
+                return true;
+            }
+            return false;
+        };
+        fe::filter(from, kept, drop);
+        return kept;
+    };
+
+    fe::EngineConfigList engine_configs;
+#if defined(CUDNN_HEUR_MODE_B) && !defined(USE_METAX)
+    if (tune && allow_heur_b) {
+        engine_configs = query_heuristics_configs(op_graph, CUDNN_HEUR_MODE_B);
+    }
+#endif
+    if (engine_configs.empty()) {
+        engine_configs = query_heuristics_configs(op_graph, CUDNN_HEUR_MODE_INSTANT);
+    }
+#if defined(CUDNN_HEUR_MODE_A)
+    if (engine_configs.empty()) {
+        engine_configs = query_heuristics_configs(op_graph, CUDNN_HEUR_MODE_A);
+    }
+#endif
+    if (engine_configs.empty()) {
+        engine_configs = query_heuristics_configs(op_graph, CUDNN_HEUR_MODE_FALLBACK);
+    }
+    if (engine_configs.empty()) return nullptr;
+
+    auto filtered = filter_usable(engine_configs);
+    fe::EngineConfigList instant_filtered;
+#if defined(CUDNN_HEUR_MODE_B) && !defined(USE_METAX)
+    if (tune && allow_heur_b) {
+        auto instant_cfgs = query_heuristics_configs(op_graph, CUDNN_HEUR_MODE_INSTANT);
+        instant_filtered = filter_usable(instant_cfgs);
+    }
+#endif
+    if (filtered.empty()) {
+        auto plain = query_heuristics_configs(op_graph, CUDNN_HEUR_MODE_FALLBACK);
+        filtered = filter_usable(plain);
+    }
+    if (filtered.empty()) filtered = engine_configs;
+
+    auto build_plan = [&](const auto& ec) {
+        return std::make_shared<fe::ExecutionPlan>(
+            fe::ExecutionPlanBuilder()
+                .setHandle(handle)
+                .setEngineConfig(ec)
+                .build());
+    };
+    if (!tune || (filtered.size() == 1 && instant_filtered.empty())) {
+        for (auto& ec : filtered) {
+            try {
+                return build_plan(ec);
+            } catch (...) {
+            }
+        }
+        auto plain = query_heuristics_configs(op_graph, CUDNN_HEUR_MODE_FALLBACK);
+        auto plain_usable = filter_usable(plain);
+        for (auto& ec : plain_usable) {
+            try {
+                return build_plan(ec);
+            } catch (...) {
+            }
+        }
+        return nullptr;
+    }
+
+    const size_t workspace_limit = conv_workspace_limit();
+    std::vector<std::shared_ptr<fe::ExecutionPlan>> candidates;
+    std::unordered_set<std::string> seen_tags;
+    std::shared_ptr<fe::ExecutionPlan> smallest;
+    auto remember_smallest = [&](std::shared_ptr<fe::ExecutionPlan> p) {
+        if (!smallest || p->getWorkspaceSize() < smallest->getWorkspaceSize()) {
+            smallest = std::move(p);
+        }
+    };
+    auto append_unique = [&](fe::EngineConfigList& list, size_t cap) {
+        size_t added = 0;
+        for (auto& ec : list) {
+            if (added >= cap) break;
+            try {
+                auto candidate = build_plan(ec);
+                const std::string tag = candidate->getTag();
+                if (!seen_tags.insert(tag).second) continue;
+                if (candidate->getWorkspaceSize() <= workspace_limit) {
+                    candidates.push_back(std::move(candidate));
+                    ++added;
+                } else {
+                    remember_smallest(std::move(candidate));
+                }
+            } catch (...) {
+            }
+        }
+    };
+    append_unique(filtered, candidate_limit);
+    if (!instant_filtered.empty()) {
+        constexpr size_t kInstantReserve = 8;
+        append_unique(instant_filtered, kInstantReserve);
+    }
+    if (candidates.empty()) return smallest;
+    if (candidates.size() == 1) return candidates[0];
+
+    const std::string ranked_head = candidates.front()->getTag();
+    size_t max_ws = 0;
+    for (auto& cand : candidates) {
+        max_ws = std::max(max_ws, static_cast<size_t>(cand->getWorkspaceSize()));
+    }
+    bool ws_borrowed = false;
+    void* ws_ptr = conv_shared_workspace(device, max_ws, &ws_borrowed);
+    DataPtr temp_ws;
+    if (max_ws > 0 && !ws_borrowed) {
+        temp_ws = getAllocator(DeviceType::CUDA)->allocate(max_ws);
+        ws_ptr = temp_ws.get();
+    }
+    fe::executionPlans_t plans;
+    plans.reserve(candidates.size());
+    for (auto& cand : candidates) plans.push_back(std::move(*cand));
+    auto variant_pack = fe::VariantPackBuilder()
+                            .setWorkspacePointer(max_ws ? ws_ptr : nullptr)
+                            .setDataPointers(num_tensors, data_ptrs)
+                            .setUids(num_tensors, uids)
+                            .build();
+    constexpr uint64_t kConvBenchmarkPlanLimit = 10000;
+    auto timed = fe::time_sorted_plan<
+        fe::CudnnFindSamplingTechnique::CUDNN_FIND_SAMPLE_MEDIAN_OF_THREE>(
+        handle, std::move(plans), variant_pack, kConvBenchmarkPlanLimit);
+    if (timed.empty()) return nullptr;
+    const fe::ExecutionPlan* chosen = &timed.front();
+    float head_time = 0.0f;
+    const fe::ExecutionPlan* head_plan = nullptr;
+    for (auto& p : timed) {
+        if (p.getTag() == ranked_head) {
+            head_time = p.getExecutionTime();
+            head_plan = &p;
+            break;
+        }
+    }
+    if (head_plan != nullptr && chosen->getExecutionTime() > 0.995f * head_time) {
+        chosen = head_plan;
+    }
+    return std::make_shared<fe::ExecutionPlan>(*chosen);
+}
 #endif
 
 static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const Tensor& bias, const std::vector<int64_t>& stride_arg, const std::vector<int64_t>& padding_arg, const std::vector<int64_t>& dilation_arg, int64_t groups, bool fused_relu, Tensor out_provided = {}) {
@@ -1026,10 +1197,11 @@ static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const 
         Tensor bias_c = bias.is_contiguous() ? bias : bias.contiguous();
         Tensor bias_4d = bias_c.reshape({1, K, 1, 1});
         bool added = false;
-        if ((out.dtype() == DType::Float16 || out.dtype() == DType::BFloat16) &&
-            (bias_c.dtype() == DType::Float32 ||
-             bias_c.dtype() == DType::Float16 ||
-             bias_c.dtype() == DType::BFloat16)) {
+        if ((out.dtype() == DType::Float32 && bias_c.dtype() == DType::Float32) ||
+            ((out.dtype() == DType::Float16 || out.dtype() == DType::BFloat16) &&
+             (bias_c.dtype() == DType::Float32 ||
+              bias_c.dtype() == DType::Float16 ||
+              bias_c.dtype() == DType::BFloat16))) {
             added = add_channel_broadcast_inplace_cuda(out, bias_4d);
         }
         if (!added) {
@@ -1169,6 +1341,7 @@ Tensor conv_transpose2d_cudnn_v8(const Tensor& input, const Tensor& weight,
     };
     static std::unordered_map<TKey, std::shared_ptr<fe::ExecutionPlan>, TKeyHash> g_t_cache;
     static std::mutex g_t_mutex;
+    static thread_local std::unordered_map<TKey, std::shared_ptr<fe::ExecutionPlan>, TKeyHash> t_t_cache;
 
     const bool allow_tf32 = tensorplay::globalContext().allowTF32CuDNN();
     const bool deterministic = tensorplay::globalContext().deterministicAlgorithms();
@@ -1184,13 +1357,24 @@ Tensor conv_transpose2d_cudnn_v8(const Tensor& input, const Tensor& weight,
              deterministic,
              dy_stride, w_stride, dx_stride};
     cudnnHandle_t handle = CUDAContext::getCudnnHandle();
+    const bool benchmark_plan = conv_autotune_enabled();
+    const bool time_candidates =
+        !tensorplay::cuda::isCapturing() &&
+        (benchmark_plan || conv_large_enough_to_tune(N, K, C, R, S, OH, OW, groups));
+    constexpr size_t kConvFirstUseLimit = 16;
+    constexpr size_t kConvBenchmarkLimit = 10000;
+    const size_t candidate_limit = benchmark_plan ? kConvBenchmarkLimit : kConvFirstUseLimit;
 
     std::shared_ptr<fe::ExecutionPlan> plan;
-    {
+    auto t_it = t_t_cache.find(key);
+    if (t_it != t_t_cache.end()) {
+        plan = t_it->second;
+    } else {
         std::lock_guard<std::mutex> guard(g_t_mutex);
         auto it = g_t_cache.find(key);
         if (it != g_t_cache.end()) {
             plan = it->second;
+            t_t_cache.emplace(key, plan);
         } else try {
             const int64_t dy_align = alignment_of(input.data_ptr());
             const int64_t w_align = alignment_of(weight.data_ptr());
@@ -1245,49 +1429,15 @@ Tensor conv_transpose2d_cudnn_v8(const Tensor& input, const Tensor& weight,
                                 .setHandle(handle)
                                 .setOperationGraph(ops.size(), ops.data())
                                 .build();
-            auto heuristics = fe::EngineHeuristicsBuilder()
-                                  .setOperationGraph(op_graph)
-                                  .setHeurMode(CUDNN_HEUR_MODE_INSTANT)
-                                  .build();
-            auto engine_configs = query_engine_configs(heuristics);
-            auto drop = [=](cudnnBackendDescriptor_t c) {
-                if (deterministic &&
-                    fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC>(c)) {
-                    return true;
-                }
-                if (fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_DOWN_CONVERT_INPUTS>(c)) {
-                    return true;
-                }
-                if (dtype == CUDNN_DATA_FLOAT && !allow_tf32 &&
-                    fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_TENSOR_CORE>(c)) {
-                    return true;
-                }
-                return false;
-            };
-            fe::EngineConfigList kept;
-            fe::filter(engine_configs, kept, drop);
-            if (kept.empty()) {
-                // The instant list can hold tensor-core engines only; the
-                // fallback list carries the plain ones float32 without TF32
-                // needs.
-                auto plain_heuristics = fe::EngineHeuristicsBuilder()
-                                            .setOperationGraph(op_graph)
-                                            .setHeurMode(CUDNN_HEUR_MODE_FALLBACK)
-                                            .build();
-                fe::EngineConfigList plain = query_engine_configs(plain_heuristics);
-                fe::filter(plain, kept, drop);
-            }
-            if (kept.empty()) kept = engine_configs;
-            for (auto& ec : kept) {
-                try {
-                    plan = std::make_shared<fe::ExecutionPlan>(
-                        fe::ExecutionPlanBuilder().setHandle(handle).setEngineConfig(ec).build());
-                    break;
-                } catch (...) {
-                }
-            }
+            void* tune_ptrs[3] = {input.data_ptr(), weight.data_ptr(), out.data_ptr()};
+            int64_t tune_uids[3] = {'x', 'w', 'y'};
+            plan = pick_conv_v8_plan(
+                handle, static_cast<int>(input.device().index()), op_graph, dtype,
+                groups == 1 && dilation[0] == 1 && dilation[1] == 1,
+                time_candidates, candidate_limit, tune_ptrs, tune_uids, 3);
             if (!plan) return Tensor();
             g_t_cache.emplace(key, plan);
+            t_t_cache.emplace(key, plan);
         } catch (...) {
             // A formulation this library version refuses must not fail the
             // call; the caller has a second implementation to fall back on.
@@ -1447,6 +1597,7 @@ Tensor conv2d_grad_input_cudnn_v8(const Tensor& grad_output, const Tensor& input
     };
     static std::unordered_map<BKey, std::shared_ptr<fe::ExecutionPlan>, BKeyHash> g_bwd_cache;
     static std::mutex g_bwd_mutex;
+    static thread_local std::unordered_map<BKey, std::shared_ptr<fe::ExecutionPlan>, BKeyHash> t_bwd_cache;
 
     const bool allow_tf32 = tensorplay::globalContext().allowTF32CuDNN();
     const bool deterministic = tensorplay::globalContext().deterministicAlgorithms();
@@ -1457,13 +1608,24 @@ Tensor conv2d_grad_input_cudnn_v8(const Tensor& grad_output, const Tensor& input
              deterministic,
              dy_stride, w_stride, dx_stride};
     cudnnHandle_t handle = CUDAContext::getCudnnHandle();
+    const bool benchmark_plan = conv_autotune_enabled();
+    const bool time_candidates =
+        !tensorplay::cuda::isCapturing() &&
+        (benchmark_plan || conv_large_enough_to_tune(N, K, C, R, S, OH, OW, groups));
+    constexpr size_t kConvFirstUseLimit = 16;
+    constexpr size_t kConvBenchmarkLimit = 10000;
+    const size_t candidate_limit = benchmark_plan ? kConvBenchmarkLimit : kConvFirstUseLimit;
 
     std::shared_ptr<fe::ExecutionPlan> plan;
-    {
+    auto t_it = t_bwd_cache.find(key);
+    if (t_it != t_bwd_cache.end()) {
+        plan = t_it->second;
+    } else {
         std::lock_guard<std::mutex> guard(g_bwd_mutex);
         auto it = g_bwd_cache.find(key);
         if (it != g_bwd_cache.end()) {
             plan = it->second;
+            t_bwd_cache.emplace(key, plan);
         } else try {
             const int64_t dy_align = alignment_of(grad_output.data_ptr());
             const int64_t w_align = alignment_of(weight.data_ptr());
@@ -1515,49 +1677,15 @@ Tensor conv2d_grad_input_cudnn_v8(const Tensor& grad_output, const Tensor& input
                                 .setHandle(handle)
                                 .setOperationGraph(ops.size(), ops.data())
                                 .build();
-            auto heuristics = fe::EngineHeuristicsBuilder()
-                                  .setOperationGraph(op_graph)
-                                  .setHeurMode(CUDNN_HEUR_MODE_INSTANT)
-                                  .build();
-            auto engine_configs = query_engine_configs(heuristics);
-            auto drop = [=](cudnnBackendDescriptor_t c) {
-                if (deterministic &&
-                    fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC>(c)) {
-                    return true;
-                }
-                if (fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_DOWN_CONVERT_INPUTS>(c)) {
-                    return true;
-                }
-                if (dtype == CUDNN_DATA_FLOAT && !allow_tf32 &&
-                    fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_TENSOR_CORE>(c)) {
-                    return true;
-                }
-                return false;
-            };
-            fe::EngineConfigList kept;
-            fe::filter(engine_configs, kept, drop);
-            if (kept.empty()) {
-                // The instant list can hold tensor-core engines only; the
-                // fallback list carries the plain ones float32 without TF32
-                // needs.
-                auto plain_heuristics = fe::EngineHeuristicsBuilder()
-                                            .setOperationGraph(op_graph)
-                                            .setHeurMode(CUDNN_HEUR_MODE_FALLBACK)
-                                            .build();
-                fe::EngineConfigList plain = query_engine_configs(plain_heuristics);
-                fe::filter(plain, kept, drop);
-            }
-            if (kept.empty()) kept = engine_configs;
-            for (auto& ec : kept) {
-                try {
-                    plan = std::make_shared<fe::ExecutionPlan>(
-                        fe::ExecutionPlanBuilder().setHandle(handle).setEngineConfig(ec).build());
-                    break;
-                } catch (...) {
-                }
-            }
+            void* tune_ptrs[3] = {grad_output.data_ptr(), weight.data_ptr(), out.data_ptr()};
+            int64_t tune_uids[3] = {'x', 'w', 'y'};
+            plan = pick_conv_v8_plan(
+                handle, static_cast<int>(input.device().index()), op_graph, dtype,
+                groups == 1 && dilation[0] == 1 && dilation[1] == 1,
+                time_candidates, candidate_limit, tune_ptrs, tune_uids, 3);
             if (!plan) return Tensor();
             g_bwd_cache.emplace(key, plan);
+            t_bwd_cache.emplace(key, plan);
         } catch (...) {
             // A formulation this library version refuses must not fail the
             // call; the caller has a second implementation to fall back on.
@@ -1704,6 +1832,7 @@ Tensor conv2d_grad_weight_cudnn_v8(const Tensor& grad_output, const Tensor& inpu
     };
     static std::unordered_map<WKey, std::shared_ptr<fe::ExecutionPlan>, WKeyHash> g_w_cache;
     static std::mutex g_w_mutex;
+    static thread_local std::unordered_map<WKey, std::shared_ptr<fe::ExecutionPlan>, WKeyHash> t_w_cache;
 
     const bool allow_tf32 = tensorplay::globalContext().allowTF32CuDNN();
     const bool deterministic = tensorplay::globalContext().deterministicAlgorithms();
@@ -1714,13 +1843,24 @@ Tensor conv2d_grad_weight_cudnn_v8(const Tensor& grad_output, const Tensor& inpu
              deterministic,
              x_stride, dy_stride, dw_stride};
     cudnnHandle_t handle = CUDAContext::getCudnnHandle();
+    const bool benchmark_plan = conv_autotune_enabled();
+    const bool time_candidates =
+        !tensorplay::cuda::isCapturing() &&
+        (benchmark_plan || conv_large_enough_to_tune(N, K, C, R, S, OH, OW, groups));
+    constexpr size_t kConvFirstUseLimit = 16;
+    constexpr size_t kConvBenchmarkLimit = 10000;
+    const size_t candidate_limit = benchmark_plan ? kConvBenchmarkLimit : kConvFirstUseLimit;
 
     std::shared_ptr<fe::ExecutionPlan> plan;
-    {
+    auto t_it = t_w_cache.find(key);
+    if (t_it != t_w_cache.end()) {
+        plan = t_it->second;
+    } else {
         std::lock_guard<std::mutex> guard(g_w_mutex);
         auto it = g_w_cache.find(key);
         if (it != g_w_cache.end()) {
             plan = it->second;
+            t_w_cache.emplace(key, plan);
         } else try {
             const int64_t x_align = alignment_of(input.data_ptr());
             const int64_t dy_align = alignment_of(grad_output.data_ptr());
@@ -1772,49 +1912,15 @@ Tensor conv2d_grad_weight_cudnn_v8(const Tensor& grad_output, const Tensor& inpu
                                 .setHandle(handle)
                                 .setOperationGraph(ops.size(), ops.data())
                                 .build();
-            auto heuristics = fe::EngineHeuristicsBuilder()
-                                  .setOperationGraph(op_graph)
-                                  .setHeurMode(CUDNN_HEUR_MODE_INSTANT)
-                                  .build();
-            auto engine_configs = query_engine_configs(heuristics);
-            auto drop = [=](cudnnBackendDescriptor_t c) {
-                if (deterministic &&
-                    fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC>(c)) {
-                    return true;
-                }
-                if (fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_DOWN_CONVERT_INPUTS>(c)) {
-                    return true;
-                }
-                if (dtype == CUDNN_DATA_FLOAT && !allow_tf32 &&
-                    fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_TENSOR_CORE>(c)) {
-                    return true;
-                }
-                return false;
-            };
-            fe::EngineConfigList kept;
-            fe::filter(engine_configs, kept, drop);
-            if (kept.empty()) {
-                // The instant list can hold tensor-core engines only; the
-                // fallback list carries the plain ones float32 without TF32
-                // needs.
-                auto plain_heuristics = fe::EngineHeuristicsBuilder()
-                                            .setOperationGraph(op_graph)
-                                            .setHeurMode(CUDNN_HEUR_MODE_FALLBACK)
-                                            .build();
-                fe::EngineConfigList plain = query_engine_configs(plain_heuristics);
-                fe::filter(plain, kept, drop);
-            }
-            if (kept.empty()) kept = engine_configs;
-            for (auto& ec : kept) {
-                try {
-                    plan = std::make_shared<fe::ExecutionPlan>(
-                        fe::ExecutionPlanBuilder().setHandle(handle).setEngineConfig(ec).build());
-                    break;
-                } catch (...) {
-                }
-            }
+            void* tune_ptrs[3] = {input.data_ptr(), grad_output.data_ptr(), out.data_ptr()};
+            int64_t tune_uids[3] = {'x', 'y', 'w'};
+            plan = pick_conv_v8_plan(
+                handle, static_cast<int>(input.device().index()), op_graph, dtype,
+                groups == 1 && dilation[0] == 1 && dilation[1] == 1,
+                time_candidates, candidate_limit, tune_ptrs, tune_uids, 3);
             if (!plan) return Tensor();
             g_w_cache.emplace(key, plan);
+            t_w_cache.emplace(key, plan);
         } catch (...) {
             return Tensor();
         }

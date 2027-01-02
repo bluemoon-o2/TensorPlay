@@ -19,6 +19,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -35,6 +36,11 @@ bool try_batched_gemv(const Tensor& self, const Tensor& other, Tensor& result,
                       int64_t batch_size, int64_t M, int64_t N, int64_t K,
                       long long stride_a, long long stride_b,
                       long long stride_c, double alpha, double beta);
+bool try_half_gemv_rows_bias(const Tensor& self, const Tensor& other,
+                             const Tensor& bias, Tensor& result, double alpha);
+bool try_batched_gemv_bias(const Tensor& self, const Tensor& other,
+                           const Tensor& bias, Tensor& result,
+                           int64_t N, int64_t K, double alpha);
 
 #define CUBLAS_CHECK(condition) \
   do { \
@@ -406,7 +412,7 @@ int gemm_autotune_hit_threshold() {
                 return static_cast<int>(val);
             }
         }
-        return 4;
+        return 2;
     }();
     return threshold;
 }
@@ -559,7 +565,7 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
     // fallback if top-1 wants split-K workspace); hot shapes that reach
     // micro-autotuning lazily fetch the full candidate set.
     constexpr int kMaxCandidates = 64;
-    constexpr double kMinAutotuneMacs = 2147483648.0;  // 2G MACs
+    constexpr double kMinAutotuneMacs = 536870912.0;  // 512M MACs
     const double macs =
         static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
     const int req_candidates =
@@ -601,14 +607,13 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
             plan->capture_best = static_cast<int>(i);
         }
     }
-    if (plan->capture_best > 0) {
-        std::swap(plan->candidates[0], plan->candidates[static_cast<size_t>(plan->capture_best)]);
-        plan->capture_best = 0;
-    }
+    // Keep candidates in cuBLASLt heuristic order so eager calls can use
+    // candidates[0] (including split-K with the persistent shared workspace),
+    // while capture_best points to the first capture-safe candidate.
 #if !defined(USE_ROCM)
-    if (!tunable_on && plan->capture_best == 0 && !plan->candidates.empty()) {
+    if (!tunable_on && plan->capture_best >= 0 && !plan->candidates.empty()) {
         AlgoBucketEntry entry;
-        entry.algo = plan->candidates[0].algo;
+        entry.algo = plan->candidates[static_cast<size_t>(plan->capture_best)].algo;
         entry.heuristic_top_needs_workspace = plan->heuristic_top_needs_workspace;
         entry.use_classic = false;
         algo_bucket_cache()[bucket_key] = entry;
@@ -1153,6 +1158,20 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
             return;
         }
     }
+    // Single-row GEMV with fused bias epilogue (M=1, beta=0, bias vector).
+    if (has_bias && accum == nullptr && beta == 0.0 && !self_kept_transposed &&
+        M == 1 && pinned_blas == BlasBackend::Default &&
+        result.is_contiguous() && bias != nullptr) {
+        if (other_transposed && half_dtype &&
+            try_half_gemv_rows_bias(self_contig, other, *bias, result, alpha)) {
+            return;
+        }
+        if (!other_transposed && (half_dtype || dtype == DType::Float32) &&
+            try_batched_gemv_bias(self_contig, other_contig, *bias, result,
+                                  N, K, alpha)) {
+            return;
+        }
+    }
     // Keep tiny half/bf16 shapes (below 64^3 MACs) and explicit "cublas" pins
     // on classic cublasGemmEx to avoid per-shape autotune overhead on unit-test
     // sizes; real model BF16/FP16 GEMMs route through the cuBLASLt empirical
@@ -1255,7 +1274,7 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
     const bool capturing_now = tensorplay::cuda::isCapturing();
     const double gemm_macs =
         static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
-    constexpr double kMinAutotuneMacs = 2147483648.0;  // 2G MACs
+    constexpr double kMinAutotuneMacs = 536870912.0;  // 512M MACs
     // When cuBLASLt's top heuristic candidate wanted split-K / workspace (and
     // was therefore demoted to a slower non-split-K fallback for capture
     // safety), route small or graph-captured plain GEMMs through classic
@@ -1363,13 +1382,21 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
                     getCurrentCUDAStream().stream());
             };
             cudaStream_t stream = getCurrentCUDAStream().stream();
-            // Two-stage screening: time 1 sample per candidate to filter up to
-            // 64 configs quickly, then re-time the top 6 eager candidates and
-            // top 2 capture-safe candidates with 2-3 samples for stability.
+            // Two-stage screening: cap the screen set proportionally to MACs
+            // so huge GEMMs avoid sustained thermal throttling during tuning,
+            // then run interleaved round-robin Stage-2 timing (tracking min ms)
+            // with heuristic[0] and classic always included for fair comparison.
+            const size_t screen_limit =
+                (gemm_macs >= 100e9)
+                    ? std::min<size_t>(16, plan->candidates.size())
+                    : ((gemm_macs >= 50e9)
+                           ? std::min<size_t>(24, plan->candidates.size())
+                           : plan->candidates.size());
             std::vector<std::pair<double, int>> eager_screen;
             std::vector<std::pair<double, int>> cap_screen;
-            eager_screen.reserve(plan->candidates.size());
-            for (size_t c = 0; c < plan->candidates.size(); ++c) {
+            eager_screen.reserve(screen_limit);
+            bool heur0_screened = false;
+            for (size_t c = 0; c < screen_limit; ++c) {
                 const size_t c_ws = plan->candidates[c].workspaceSize;
                 const bool cap_safe =
                     is_capture_safe_lt_algo(plan->candidates[c].algo, c_ws);
@@ -1380,6 +1407,7 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
                                                   plan->candidates[c].algo,
                                                   1, stream);
                 if (ms < 0.0) continue;
+                if (c == 0) heur0_screened = true;
                 eager_screen.emplace_back(ms, static_cast<int>(c));
                 if (cap_safe) {
                     cap_screen.emplace_back(ms, static_cast<int>(c));
@@ -1387,67 +1415,125 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
             }
             std::sort(eager_screen.begin(), eager_screen.end());
             std::sort(cap_screen.begin(), cap_screen.end());
-            const int kTrials = 3;
-            int best_eager = -1;
-            double best_eager_ms = std::numeric_limits<double>::infinity();
-            int best_capture = -1;
-            double best_capture_ms = std::numeric_limits<double>::infinity();
+            const size_t eager_keep = (gemm_macs >= 100e9) ? 3 : 6;
+            const size_t cap_keep = (gemm_macs >= 100e9) ? 1 : 2;
             std::vector<int> finalists;
-            finalists.reserve(8);
-            for (size_t i = 0; i < std::min<size_t>(6, eager_screen.size()); ++i) {
-                finalists.push_back(eager_screen[i].second);
+            finalists.reserve(eager_keep + cap_keep + 1);
+            if (heur0_screened) {
+                finalists.push_back(0);
             }
-            for (size_t i = 0; i < std::min<size_t>(2, cap_screen.size()); ++i) {
+            for (size_t i = 0; i < std::min(eager_keep, eager_screen.size()); ++i) {
+                const int idx = eager_screen[i].second;
+                if (std::find(finalists.begin(), finalists.end(), idx) == finalists.end()) {
+                    finalists.push_back(idx);
+                }
+            }
+            for (size_t i = 0; i < std::min(cap_keep, cap_screen.size()); ++i) {
                 const int idx = cap_screen[i].second;
                 if (std::find(finalists.begin(), finalists.end(), idx) == finalists.end()) {
                     finalists.push_back(idx);
                 }
             }
-            for (int idx : finalists) {
+            const bool test_classic =
+                !has_bias && pinned_blas != BlasBackend::Cublaslt &&
+                !plan->candidates.empty() &&
+                (dtype == DType::Float32 || dtype == DType::Float64 || half_dtype);
+            auto exec_classic = [&]() {
+                return cublasGemmEx(
+                    CUDAContext::getCublasHandle(),
+                    other_transposed ? CUBLAS_OP_T : CUBLAS_OP_N,
+                    self_kept_transposed ? CUBLAS_OP_T : CUBLAS_OP_N,
+                    static_cast<int>(N), static_cast<int>(M),
+                    static_cast<int>(K), alpha_ptr,
+                    a_ptr, to_cublas_type(dtype),
+                    static_cast<int>(other_transposed ? K : N),
+                    b_ptr, to_cublas_type(dtype),
+                    static_cast<int>(self_kept_transposed ? M : K),
+                    beta_ptr,
+                    result.data_ptr(), to_cublas_type(dtype),
+                    static_cast<int>(N),
+                    to_compute_type(dtype),
+                    half_dtype ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT);
+            };
+            bool classic_ok = test_classic && (exec_classic() == CUBLAS_STATUS_SUCCESS);
+            const int kTrials = 3;
+            std::vector<double> finalist_min_ms(
+                finalists.size(), std::numeric_limits<double>::infinity());
+            double classic_min_ms = std::numeric_limits<double>::infinity();
+            cudaEvent_t ev_start = nullptr, ev_end = nullptr;
+            cudaEventCreate(&ev_start);
+            cudaEventCreate(&ev_end);
+            for (int round = 0; round < kTrials; ++round) {
+                const bool rev = (round & 1) != 0;
+                auto run_classic_sample = [&]() {
+                    if (!classic_ok) return;
+                    cudaEventRecord(ev_start, stream);
+                    const cublasStatus_t st = exec_classic();
+                    cudaEventRecord(ev_end, stream);
+                    cudaEventSynchronize(ev_end);
+                    if (st == CUBLAS_STATUS_SUCCESS) {
+                        float ms = 0.0f;
+                        cudaEventElapsedTime(&ms, ev_start, ev_end);
+                        classic_min_ms = std::min(classic_min_ms, static_cast<double>(ms));
+                    } else {
+                        classic_ok = false;
+                    }
+                };
+                if (rev) run_classic_sample();
+                for (size_t k = 0; k < finalists.size(); ++k) {
+                    const size_t fi = rev ? (finalists.size() - 1 - k) : k;
+                    const auto& cand =
+                        plan->candidates[static_cast<size_t>(finalists[fi])];
+                    cudaEventRecord(ev_start, stream);
+                    const cublasStatus_t st = exec_with_algo(cand.algo);
+                    cudaEventRecord(ev_end, stream);
+                    cudaEventSynchronize(ev_end);
+                    if (st == CUBLAS_STATUS_SUCCESS) {
+                        float ms = 0.0f;
+                        cudaEventElapsedTime(&ms, ev_start, ev_end);
+                        finalist_min_ms[fi] = std::min(
+                            finalist_min_ms[fi], static_cast<double>(ms));
+                    }
+                }
+                if (!rev) run_classic_sample();
+            }
+            cudaEventDestroy(ev_start);
+            cudaEventDestroy(ev_end);
+            int best_eager = -1;
+            double best_eager_ms = std::numeric_limits<double>::infinity();
+            int best_capture = -1;
+            double best_capture_ms = std::numeric_limits<double>::infinity();
+            double heur0_ms = std::numeric_limits<double>::infinity();
+            for (size_t fi = 0; fi < finalists.size(); ++fi) {
+                const double ms = finalist_min_ms[fi];
+                if (!std::isfinite(ms)) continue;
+                const int idx = finalists[fi];
+                if (idx == 0) heur0_ms = ms;
                 const auto& cand = plan->candidates[static_cast<size_t>(idx)];
                 const bool cap_safe =
                     is_capture_safe_lt_algo(cand.algo, cand.workspaceSize);
-                const double avg = timeLtCandidate(exec_with_algo, cand.algo,
-                                                   kTrials, stream);
-                if (avg < 0.0) continue;
-                if (avg < best_eager_ms) {
-                    best_eager_ms = avg;
+                if (ms < best_eager_ms) {
+                    best_eager_ms = ms;
                     best_eager = idx;
                 }
-                if (cap_safe && avg < best_capture_ms) {
-                    best_capture_ms = avg;
+                if (cap_safe && ms < best_capture_ms) {
+                    best_capture_ms = ms;
                     best_capture = idx;
                 }
             }
+            // Only replace cuBLASLt's top-ranked heuristic choice when another
+            // candidate wins by more than 1% in interleaved measurement.
+            if (std::isfinite(heur0_ms) && best_eager != 0 &&
+                best_eager_ms >= 0.99 * heur0_ms) {
+                best_eager = 0;
+                best_eager_ms = heur0_ms;
+            }
             plan->eager_best = best_eager;
             plan->capture_best = best_capture;
-            // The classic API ranks the same kernel family differently.  When
-            // it is measurably faster on these exact operands (and no separate
-            // accum buffer would force an extra copy), the plan keeps classic
-            // instead of the Lt winner.
-            if (!has_bias && pinned_blas != BlasBackend::Cublaslt &&
-                !plan->candidates.empty() &&
-                (dtype == DType::Float32 || dtype == DType::Float64 || half_dtype)) {
-                auto exec_classic = [&](const cublasLtMatmulAlgo_t&) {
-                    return cublasGemmEx(
-                        CUDAContext::getCublasHandle(),
-                        other_transposed ? CUBLAS_OP_T : CUBLAS_OP_N,
-                        self_kept_transposed ? CUBLAS_OP_T : CUBLAS_OP_N,
-                        static_cast<int>(N), static_cast<int>(M),
-                        static_cast<int>(K), alpha_ptr,
-                        a_ptr, to_cublas_type(dtype),
-                        static_cast<int>(other_transposed ? K : N),
-                        b_ptr, to_cublas_type(dtype),
-                        static_cast<int>(self_kept_transposed ? M : K),
-                        beta_ptr,
-                        result.data_ptr(), to_cublas_type(dtype),
-                        static_cast<int>(N),
-                        to_compute_type(dtype),
-                        half_dtype ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT);
-                };
-                const double classic_ms = timeLtCandidate(
-                    exec_classic, plan->candidates[0].algo, kTrials, stream);
-                plan->use_classic = classic_ms >= 0.0 && classic_ms < best_eager_ms;
+            if (test_classic) {
+                plan->use_classic =
+                    std::isfinite(classic_min_ms) &&
+                    classic_min_ms < 0.99 * best_eager_ms;
             }
             plan->autotuned = true;
         }
@@ -1494,17 +1580,27 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
     void* ws_ptr = nullptr;
     size_t ws_bytes = 0;
     if (run_algo == nullptr) {
-        const int target_idx = (!capturing_now && plan->eager_best >= 0)
-                                   ? plan->eager_best
-                                   : plan->capture_best;
+        int target_idx =
+            (!capturing_now && plan->eager_best >= 0)
+                ? plan->eager_best
+                : ((!capturing_now && !plan->candidates.empty() &&
+                    (has_bias || !plan->heuristic_top_needs_workspace ||
+                     gemm_macs >= kMinAutotuneMacs))
+                       ? 0
+                       : plan->capture_best);
         if (target_idx >= 0 &&
             static_cast<size_t>(target_idx) < plan->candidates.size()) {
             const auto& cand = plan->candidates[static_cast<size_t>(target_idx)];
-            run_algo = &cand.algo;
             if (cand.workspaceSize > 0) {
                 ws_ptr = shared_workspace(plan->device, cand.workspaceSize);
-                ws_bytes = ws_ptr != nullptr ? cand.workspaceSize : 0;
+                if (ws_ptr == nullptr && plan->capture_best >= 0 &&
+                    plan->capture_best != target_idx) {
+                    target_idx = plan->capture_best;
+                } else {
+                    ws_bytes = ws_ptr != nullptr ? cand.workspaceSize : 0;
+                }
             }
+            run_algo = &plan->candidates[static_cast<size_t>(target_idx)].algo;
         } else if (!has_bias) {
             if (accum != nullptr) {
                 result.copy_(*accum);
@@ -1818,28 +1914,28 @@ bool try_batched_lt_gemm(const Tensor& self_3d, const Tensor& other_3d,
         };
         std::vector<std::pair<double, int>> screen;
         screen.reserve(plan->candidates.size());
+        bool heur0_screened = false;
         for (size_t c = 0; c < plan->candidates.size(); ++c) {
             const size_t c_ws = plan->candidates[c].workspaceSize;
             if (c_ws > 0 && (tune_ws == nullptr || c_ws > max_ws)) continue;
             const double ms = timeLtCandidate(exec_lt, plan->candidates[c].algo,
                                               1, stream);
-            if (ms >= 0.0) screen.emplace_back(ms, static_cast<int>(c));
-        }
-        std::sort(screen.begin(), screen.end());
-        int best = -1;
-        double best_ms = std::numeric_limits<double>::infinity();
-        const int kTrials = 3;
-        for (size_t i = 0; i < std::min<size_t>(8, screen.size()); ++i) {
-            const int idx = screen[i].second;
-            const double avg = timeLtCandidate(
-                exec_lt, plan->candidates[static_cast<size_t>(idx)].algo,
-                kTrials, stream);
-            if (avg >= 0.0 && avg < best_ms) {
-                best_ms = avg;
-                best = idx;
+            if (ms >= 0.0) {
+                if (c == 0) heur0_screened = true;
+                screen.emplace_back(ms, static_cast<int>(c));
             }
         }
-        auto exec_classic = [&](const cublasLtMatmulAlgo_t&) {
+        std::sort(screen.begin(), screen.end());
+        std::vector<int> finalists;
+        finalists.reserve(9);
+        if (heur0_screened) finalists.push_back(0);
+        for (size_t i = 0; i < std::min<size_t>(8, screen.size()); ++i) {
+            const int idx = screen[i].second;
+            if (std::find(finalists.begin(), finalists.end(), idx) == finalists.end()) {
+                finalists.push_back(idx);
+            }
+        }
+        auto exec_classic = [&]() {
             return cublasGemmStridedBatchedEx(
                 CUDAContext::getCublasHandle(),
                 trans_first, trans_second,
@@ -1852,10 +1948,60 @@ bool try_batched_lt_gemm(const Tensor& self_3d, const Tensor& other_3d,
                 static_cast<int>(batch_size), compute_type,
                 CUBLAS_GEMM_DEFAULT_TENSOR_OP);
         };
-        const double classic_ms =
-            timeLtCandidate(exec_classic, plan->candidates[0].algo, kTrials, stream);
+        bool classic_ok = (exec_classic() == CUBLAS_STATUS_SUCCESS);
+        const int kTrials = 3;
+        std::vector<double> finalist_min_ms(
+            finalists.size(), std::numeric_limits<double>::infinity());
+        double classic_min_ms = std::numeric_limits<double>::infinity();
+        cudaEvent_t ev_start = nullptr, ev_end = nullptr;
+        cudaEventCreate(&ev_start);
+        cudaEventCreate(&ev_end);
+        for (int round = 0; round < kTrials; ++round) {
+            const bool rev = (round & 1) != 0;
+            auto run_classic_sample = [&]() {
+                if (!classic_ok) return;
+                cudaEventRecord(ev_start, stream);
+                const cublasStatus_t st = exec_classic();
+                cudaEventRecord(ev_end, stream);
+                cudaEventSynchronize(ev_end);
+                if (st == CUBLAS_STATUS_SUCCESS) {
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, ev_start, ev_end);
+                    classic_min_ms = std::min(classic_min_ms, static_cast<double>(ms));
+                } else {
+                    classic_ok = false;
+                }
+            };
+            if (rev) run_classic_sample();
+            for (size_t k = 0; k < finalists.size(); ++k) {
+                const size_t fi = rev ? (finalists.size() - 1 - k) : k;
+                cudaEventRecord(ev_start, stream);
+                const cublasStatus_t st = exec_lt(
+                    plan->candidates[static_cast<size_t>(finalists[fi])].algo);
+                cudaEventRecord(ev_end, stream);
+                cudaEventSynchronize(ev_end);
+                if (st == CUBLAS_STATUS_SUCCESS) {
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, ev_start, ev_end);
+                    finalist_min_ms[fi] = std::min(
+                        finalist_min_ms[fi], static_cast<double>(ms));
+                }
+            }
+            if (!rev) run_classic_sample();
+        }
+        cudaEventDestroy(ev_start);
+        cudaEventDestroy(ev_end);
+        int best = -1;
+        double best_ms = std::numeric_limits<double>::infinity();
+        for (size_t fi = 0; fi < finalists.size(); ++fi) {
+            if (finalist_min_ms[fi] < best_ms) {
+                best_ms = finalist_min_ms[fi];
+                best = finalists[fi];
+            }
+        }
         plan->autotuned = true;
-        if (best < 0 || (classic_ms >= 0.0 && classic_ms <= best_ms)) {
+        if (best < 0 ||
+            (std::isfinite(classic_min_ms) && best_ms >= 0.99 * classic_min_ms)) {
             plan->use_classic = true;
             return false;
         }

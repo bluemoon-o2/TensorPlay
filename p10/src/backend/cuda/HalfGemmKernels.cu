@@ -174,13 +174,14 @@ __device__ __forceinline__ float dot_u4_f32<BFloat16>(uint4 wp, uint4 xp, float 
 
 // Rows kernel: one block per weight row; K must be a multiple of 8 so every
 // row base stays 16-byte aligned (gated by the host launcher).
-template <typename storage_t>
+template <typename storage_t, bool HAS_BIAS = false>
 __global__ void __launch_bounds__(kHalfGemvThreads)
 half_gemv_rows_kernel(storage_t* __restrict__ out,
                       const storage_t* __restrict__ w,
                       const storage_t* __restrict__ x,
                       int64_t K, int64_t rows, int batch,
-                      float alpha, float beta, int wave_size) {
+                      float alpha, float beta, int wave_size,
+                      const storage_t* __restrict__ bias = nullptr) {
     __shared__ float scratch[kHalfGemvThreads / 32 * kHalfGemvMaxBatch];
     const int64_t n = static_cast<int64_t>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -214,7 +215,12 @@ half_gemv_rows_kernel(storage_t* __restrict__ out,
         acc[0] += acc[1];
         TP_HALF_GEMV_BLOCK_SUM(acc, 1, scratch, wave_size);
         if (tid == 0) {
-            half_gemv_store<storage_t>(out + n, scratch[0], alpha, beta);
+            if (HAS_BIAS) {
+                out[n] = storage_t(alpha * scratch[0] +
+                                   static_cast<float>(bias[n]));
+            } else {
+                half_gemv_store<storage_t>(out + n, scratch[0], alpha, beta);
+            }
         }
         return;
     }
@@ -241,13 +247,14 @@ half_gemv_rows_kernel(storage_t* __restrict__ out,
 // pack into whole 16-byte packets (K < 8 or K not a multiple of 8): identical
 // block-per-row decomposition and fp32 accumulate, unit-stride element walk,
 // no alignment requirement.
-template <typename storage_t>
+template <typename storage_t, bool HAS_BIAS = false>
 __global__ void __launch_bounds__(kHalfGemvThreads)
 half_gemv_rows_generic_kernel(storage_t* __restrict__ out,
                               const storage_t* __restrict__ w,
                               const storage_t* __restrict__ x,
                               int64_t K, int64_t rows, int batch,
-                              float alpha, float beta, int wave_size) {
+                              float alpha, float beta, int wave_size,
+                              const storage_t* __restrict__ bias = nullptr) {
     __shared__ float scratch[kHalfGemvThreads / 32 * kHalfGemvMaxBatch];
     const int64_t n = static_cast<int64_t>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -274,7 +281,12 @@ half_gemv_rows_generic_kernel(storage_t* __restrict__ out,
         acc[0] += acc[1];
         TP_HALF_GEMV_BLOCK_SUM(acc, 1, scratch, wave_size);
         if (tid == 0) {
-            half_gemv_store<storage_t>(out + n, scratch[0], alpha, beta);
+            if (HAS_BIAS) {
+                out[n] = storage_t(alpha * scratch[0] +
+                                   static_cast<float>(bias[n]));
+            } else {
+                half_gemv_store<storage_t>(out + n, scratch[0], alpha, beta);
+            }
         }
         return;
     }
@@ -416,6 +428,19 @@ __device__ __forceinline__ void store_vec_f32(
     *dst = out_v;
 }
 
+template <typename storage_t, typename VectorT, int VecElems>
+__device__ __forceinline__ void store_vec_bias_f32(
+    VectorT* dst, const float* total, float alpha, VectorT bias_v) {
+    VectorT out_v;
+    storage_t* out_s = reinterpret_cast<storage_t*>(&out_v);
+    const storage_t* bias_s = reinterpret_cast<const storage_t*>(&bias_v);
+#pragma unroll
+    for (int e = 0; e < VecElems; ++e) {
+        out_s[e] = storage_t(alpha * total[e] + static_cast<float>(bias_s[e]));
+    }
+    *dst = out_v;
+}
+
 template <typename storage_t>
 __device__ __forceinline__ float ldg_elem_f32(const storage_t* p) {
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(USE_ROCM) && !defined(USE_DCU)
@@ -431,7 +456,8 @@ __device__ __forceinline__ float ldg_elem_f32(const storage_t* p) {
 // via warp shuffles plus 1 KiB of shared memory (single kernel, deterministic,
 // zero workspace, no atomicAdd).  TX * sizeof(VectorT) is 64 B or 128 B
 // (exact 32-byte sectors), so memory reads remain fully coalesced.
-template <typename storage_t, typename VectorT, int VecElems, int TX, int TY>
+template <typename storage_t, typename VectorT, int VecElems, int TX, int TY,
+          bool HAS_BIAS = false>
 __global__ void __launch_bounds__(TX * TY)
 gemv_cols_vec_m1_kernel(storage_t* __restrict__ out,
                         const storage_t* __restrict__ mat,
@@ -439,7 +465,8 @@ gemv_cols_vec_m1_kernel(storage_t* __restrict__ out,
                         int64_t K, int64_t nvec,
                         long long stride_a, long long stride_b,
                         long long stride_c,
-                        float alpha, float beta) {
+                        float alpha, float beta,
+                        const storage_t* __restrict__ bias = nullptr) {
     static_assert((TX * TY) % 32 == 0, "block size must be a warp multiple");
     static_assert((TX & (TX - 1)) == 0 && TX <= 16, "TX must be power of two <= 16");
     constexpr int kWarps = (TX * TY) / 32;
@@ -518,9 +545,40 @@ gemv_cols_vec_m1_kernel(storage_t* __restrict__ out,
             }
             total[e] = s;
         }
-        store_vec_f32<storage_t, VectorT, VecElems>(
-            out_b + vec_col, total, alpha, beta);
+        if (HAS_BIAS) {
+            const VectorT* bias_v = reinterpret_cast<const VectorT*>(bias);
+            store_vec_bias_f32<storage_t, VectorT, VecElems>(
+                out_b + vec_col, total, alpha, bias_v[vec_col]);
+        } else {
+            store_vec_f32<storage_t, VectorT, VecElems>(
+                out_b + vec_col, total, alpha, beta);
+        }
     }
+}
+
+inline bool has_storage_alias(const Tensor& dst, const Tensor& src) {
+    const auto& dst_impl = dst.unsafeGetTensorImpl();
+    const auto& src_impl = src.unsafeGetTensorImpl();
+    return dst_impl && dst_impl->storage().defined() &&
+           src_impl && src_impl->storage().defined() &&
+           dst_impl->storage().data() == src_impl->storage().data();
+}
+
+inline bool bias_ok_for_m1(const Tensor& bias, const Tensor& self,
+                           const Tensor& other, const Tensor& result,
+                           int64_t N) {
+    const bool shape_ok =
+        (bias.dim() == 1 && bias.size(0) == N) ||
+        (bias.dim() == 2 && bias.size(0) == 1 && bias.size(1) == N);
+    if (!shape_ok || !bias.is_contiguous()) return false;
+    if (bias.dtype() != self.dtype() || bias.device() != self.device()) {
+        return false;
+    }
+    if (has_storage_alias(result, self) || has_storage_alias(result, other) ||
+        has_storage_alias(result, bias)) {
+        return false;
+    }
+    return true;
 }
 
 inline bool aligned16(const void* p) {
@@ -699,6 +757,155 @@ bool try_batched_gemv(const Tensor& self, const Tensor& other, Tensor& result,
                 self.data_ptr<BFloat16>(), K, nvec,
                 stride_a, stride_b, stride_c,
                 static_cast<float>(alpha), static_cast<float>(beta));
+    }
+    return true;
+#endif
+}
+
+bool try_half_gemv_rows_bias(const Tensor& self, const Tensor& other,
+                             const Tensor& bias, Tensor& result, double alpha) {
+    const DType dt = self.dtype();
+    if (dt != DType::Float16 && dt != DType::BFloat16) return false;
+    if (other.dtype() != dt || result.dtype() != dt) return false;
+    if (self.dim() != 2 || other.dim() != 2 || result.dim() != 2) return false;
+    if (self.device() != other.device() || self.device() != result.device()) {
+        return false;
+    }
+
+    const int64_t M = self.size(0), K = self.size(1);
+    const int64_t N = other.size(1);
+    if (M != 1 || N <= 0 || K <= 0) return false;
+    if (other.size(0) != K || result.size(0) != 1 || result.size(1) != N) {
+        return false;
+    }
+    if (!self.is_contiguous() || !result.is_contiguous()) return false;
+    if (other.stride(0) != 1 || other.stride(1) != K) return false;
+    if (!bias_ok_for_m1(bias, self, other, result, N)) return false;
+
+    cudaStream_t stream = getCurrentCUDAStream().stream();
+    const int wave = half_gemv_wave_size();
+    const bool packet_ok = K >= 8 && (K & 7) == 0 &&
+                           aligned16(other.data_ptr()) &&
+                           aligned16(self.data_ptr());
+    const float alpha_f = static_cast<float>(alpha);
+    if (dt == DType::Float16) {
+        if (packet_ok) {
+            half_gemv_rows_kernel<Half, true>
+                <<<static_cast<unsigned>(N), kHalfGemvThreads, 0, stream>>>(
+                    result.data_ptr<Half>(), other.data_ptr<Half>(),
+                    self.data_ptr<Half>(), K, N, 1, alpha_f, 0.f, wave,
+                    bias.data_ptr<Half>());
+        } else {
+            half_gemv_rows_generic_kernel<Half, true>
+                <<<static_cast<unsigned>(N), kHalfGemvThreads, 0, stream>>>(
+                    result.data_ptr<Half>(), other.data_ptr<Half>(),
+                    self.data_ptr<Half>(), K, N, 1, alpha_f, 0.f, wave,
+                    bias.data_ptr<Half>());
+        }
+    } else {
+        if (packet_ok) {
+            half_gemv_rows_kernel<BFloat16, true>
+                <<<static_cast<unsigned>(N), kHalfGemvThreads, 0, stream>>>(
+                    result.data_ptr<BFloat16>(), other.data_ptr<BFloat16>(),
+                    self.data_ptr<BFloat16>(), K, N, 1, alpha_f, 0.f, wave,
+                    bias.data_ptr<BFloat16>());
+        } else {
+            half_gemv_rows_generic_kernel<BFloat16, true>
+                <<<static_cast<unsigned>(N), kHalfGemvThreads, 0, stream>>>(
+                    result.data_ptr<BFloat16>(), other.data_ptr<BFloat16>(),
+                    self.data_ptr<BFloat16>(), K, N, 1, alpha_f, 0.f, wave,
+                    bias.data_ptr<BFloat16>());
+        }
+    }
+    return true;
+}
+
+bool try_batched_gemv_bias(const Tensor& self, const Tensor& other,
+                           const Tensor& bias, Tensor& result,
+                           int64_t N, int64_t K, double alpha) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(USE_ROCM) || defined(USE_DCU)
+    (void)self; (void)other; (void)bias; (void)result;
+    (void)N; (void)K; (void)alpha;
+    return false;
+#else
+    if (K < 64 || N < 256) return false;
+    if (self.dim() != 2 || other.dim() != 2 || result.dim() != 2) return false;
+    if (self.size(0) != 1 || result.size(0) != 1 || result.size(1) != N) {
+        return false;
+    }
+    if (self.device() != other.device() || self.device() != result.device()) {
+        return false;
+    }
+    if (self.stride(1) != 1 || other.stride(1) != 1 ||
+        other.stride(0) != N || result.stride(1) != 1) {
+        return false;
+    }
+    if (!bias_ok_for_m1(bias, self, other, result, N)) return false;
+    const DType dt = self.dtype();
+    if (other.dtype() != dt || result.dtype() != dt) return false;
+    if (dt != DType::Float16 && dt != DType::BFloat16 && dt != DType::Float32) {
+        return false;
+    }
+    if (!aligned16(other.data_ptr()) || !aligned16(result.data_ptr()) ||
+        !aligned16(bias.data_ptr())) {
+        return false;
+    }
+    if (static_cast<double>(K) * static_cast<double>(N) < 65536.0) {
+        return false;
+    }
+    if (half_gemv_wave_size() != 32) return false;
+
+    cudaStream_t stream = getCurrentCUDAStream().stream();
+    const float alpha_f = static_cast<float>(alpha);
+    if (dt == DType::Float32) {
+        if ((N & 3) != 0) return false;
+        const int64_t nvec = N / 4;
+        constexpr int kTX = 8;
+        constexpr int kTY = 32;
+        const dim3 grid(static_cast<unsigned>((nvec + kTX - 1) / kTX), 1u);
+        gemv_cols_vec_m1_kernel<float, float4, 4, kTX, kTY, true>
+            <<<grid, kTX * kTY, 0, stream>>>(
+                result.data_ptr<float>(), other.data_ptr<float>(),
+                self.data_ptr<float>(), K, nvec, K, K * N, N, alpha_f, 0.f,
+                bias.data_ptr<float>());
+        return true;
+    }
+
+    if ((N & 7) != 0) return false;
+    const int64_t nvec = N / 8;
+    constexpr int kTX = 8;
+    if (nvec < kTX * 256) {
+        constexpr int kTY = 64;
+        const dim3 grid(static_cast<unsigned>((nvec + kTX - 1) / kTX), 1u);
+        if (dt == DType::Float16) {
+            gemv_cols_vec_m1_kernel<Half, uint4, 8, kTX, kTY, true>
+                <<<grid, kTX * kTY, 0, stream>>>(
+                    result.data_ptr<Half>(), other.data_ptr<Half>(),
+                    self.data_ptr<Half>(), K, nvec, K, K * N, N, alpha_f, 0.f,
+                    bias.data_ptr<Half>());
+        } else {
+            gemv_cols_vec_m1_kernel<BFloat16, uint4, 8, kTX, kTY, true>
+                <<<grid, kTX * kTY, 0, stream>>>(
+                    result.data_ptr<BFloat16>(), other.data_ptr<BFloat16>(),
+                    self.data_ptr<BFloat16>(), K, nvec, K, K * N, N, alpha_f,
+                    0.f, bias.data_ptr<BFloat16>());
+        }
+        return true;
+    }
+    constexpr int kTY = 32;
+    const dim3 grid(static_cast<unsigned>((nvec + kTX - 1) / kTX), 1u);
+    if (dt == DType::Float16) {
+        gemv_cols_vec_m1_kernel<Half, uint4, 8, kTX, kTY, true>
+            <<<grid, kTX * kTY, 0, stream>>>(
+                result.data_ptr<Half>(), other.data_ptr<Half>(),
+                self.data_ptr<Half>(), K, nvec, K, K * N, N, alpha_f, 0.f,
+                bias.data_ptr<Half>());
+    } else {
+        gemv_cols_vec_m1_kernel<BFloat16, uint4, 8, kTX, kTY, true>
+            <<<grid, kTX * kTY, 0, stream>>>(
+                result.data_ptr<BFloat16>(), other.data_ptr<BFloat16>(),
+                self.data_ptr<BFloat16>(), K, nvec, K, K * N, N, alpha_f, 0.f,
+                bias.data_ptr<BFloat16>());
     }
     return true;
 #endif
