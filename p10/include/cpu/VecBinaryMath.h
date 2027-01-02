@@ -606,13 +606,16 @@ inline __m256d minimum_f64(__m256d x, __m256d y) {
 // not leaves the remainder unusable, so those lanes divide the dividend
 // itself.
 __attribute__((target("avx2,fma"), always_inline))
+inline __m256 fmod_pair_f32(__m256 x, __m256 y);
+
+__attribute__((target("avx2,fma"), always_inline))
 inline __m256 floor_div_f32(__m256 x, __m256 y) {
     const __m256 zero = _mm256_setzero_ps();
     const __m256 one = _mm256_set1_ps(1.0f);
     const __m256 absmask = _mm256_set1_ps(-0.0f);
     const __m256 inf = _mm256_set1_ps(std::numeric_limits<float>::infinity());
     const __m256 basic = _mm256_div_ps(x, y);
-    const __m256 mod = Sleef_fmodf8(x, y);
+    const __m256 mod = fmod_pair_f32(x, y);
     const __m256 over = _mm256_and_ps(
         _mm256_cmp_ps(_mm256_andnot_ps(absmask, basic), inf, _CMP_EQ_OQ),
         _mm256_cmp_ps(_mm256_andnot_ps(absmask, x), inf, _CMP_NEQ_OQ));
@@ -680,8 +683,28 @@ inline __m256d trunc_div_f64(__m256d x, __m256d y) {
 // take the exact path one at a time.  A not-a-number answer is the only sign
 // of that case, and it is rare, so the tests that tell it apart from the
 // map's own not-a-numbers run only once a lane has produced one.
+// Fast bit-exact FMA path for float32 fmod when |trunc(x/y)| < 2^23, y is
+// finite, 0 < |r| < |y|, and signbit(r) == signbit(x). Because |q| < 2^23 is
+// an exact integer and |x| >= |y| whenever q != 0, x - q*y is an exact integer
+// multiple of ulp(y) with magnitude < |y|, so single-rounding FMA computes it
+// bit-for-bit identically to std::fmodf. Any corner case (exact zero, large
+// quotient, NaN, Inf, subnormal/tie) falls through to Sleef_fmodf8.
 __attribute__((target("avx2,fma"), always_inline))
 inline __m256 fmod_pair_f32(__m256 x, __m256 y) {
+    const __m256 signbit = _mm256_set1_ps(-0.0f);
+    const __m256 q = _mm256_round_ps(_mm256_div_ps(x, y),
+                                     _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+    const __m256 r_fast = _mm256_fnmadd_ps(q, y, x);
+    const __m256 aq = _mm256_andnot_ps(signbit, q);
+    const __m256 ay = _mm256_andnot_ps(signbit, y);
+    const __m256 ar = _mm256_andnot_ps(signbit, r_fast);
+    const __m256 same_sign = _mm256_andnot_ps(_mm256_xor_ps(r_fast, x), signbit);
+    const __m256 ok = _mm256_and_ps(
+        _mm256_and_ps(_mm256_cmp_ps(aq, _mm256_set1_ps(8388608.0f), _CMP_LT_OQ),
+                      _mm256_cmp_ps(ay, _mm256_set1_ps(3.4028234e38f), _CMP_LT_OQ)),
+        _mm256_and_ps(_mm256_cmp_ps(ar, _mm256_setzero_ps(), _CMP_GT_OQ),
+                      _mm256_and_ps(_mm256_cmp_ps(ar, ay, _CMP_LT_OQ), same_sign)));
+    if (__builtin_expect(_mm256_movemask_ps(ok) == 0xff, 1)) return r_fast;
     __m256 r = Sleef_fmodf8(x, y);
     if (_mm256_movemask_ps(_mm256_cmp_ps(r, r, _CMP_UNORD_Q)) == 0) return r;
     const __m256 finite = _mm256_and_ps(_mm256_cmp_ps(x, x, _CMP_ORD_Q),
@@ -1336,6 +1359,23 @@ inline __m512d minimum_f64_512(__m512d x, __m512d y) {
 
 __attribute__((target("avx512f,avx512dq"), always_inline))
 inline __m512 fmod_pair_f32_512(__m512 x, __m512 y) {
+    const __m512 signbit = _mm512_set1_ps(-0.0f);
+    const __m512 q = _mm512_roundscale_ps(_mm512_div_ps(x, y),
+                                          _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+    const __m512 r_fast = _mm512_fnmadd_ps(q, y, x);
+    const __m512 aq = _mm512_andnot_ps(signbit, q);
+    const __m512 ay = _mm512_andnot_ps(signbit, y);
+    const __m512 ar = _mm512_andnot_ps(signbit, r_fast);
+    const __mmask16 same_sign = _mm512_testn_epi32_mask(
+        _mm512_xor_epi32(_mm512_castps_si512(r_fast), _mm512_castps_si512(x)),
+        _mm512_set1_epi32(static_cast<int>(0x80000000u)));
+    const __mmask16 ok =
+        _mm512_cmp_ps_mask(aq, _mm512_set1_ps(8388608.0f), _CMP_LT_OQ) &
+        _mm512_cmp_ps_mask(ay, _mm512_set1_ps(3.4028234e38f), _CMP_LT_OQ) &
+        _mm512_cmp_ps_mask(ar, _mm512_setzero_ps(), _CMP_GT_OQ) &
+        _mm512_cmp_ps_mask(ar, ay, _CMP_LT_OQ) &
+        same_sign;
+    if (__builtin_expect(ok == static_cast<__mmask16>(0xffff), 1)) return r_fast;
     __m512 r = Sleef_fmodf16(x, y);
     const __mmask16 r_nan = _mm512_cmp_ps_mask(r, r, _CMP_UNORD_Q);
     if (r_nan == 0) return r;
@@ -1409,7 +1449,7 @@ inline __m512 floor_div_f32_512(__m512 x, __m512 y) {
     const __m512 absmask = _mm512_set1_ps(-0.0f);
     const __m512 inf = _mm512_set1_ps(std::numeric_limits<float>::infinity());
     const __m512 basic = _mm512_div_ps(x, y);
-    const __m512 mod = Sleef_fmodf16(x, y);
+    const __m512 mod = fmod_pair_f32_512(x, y);
     const __mmask16 over =
         _mm512_cmp_ps_mask(_mm512_andnot_ps(absmask, basic), inf, _CMP_EQ_OQ) &
         _mm512_cmp_ps_mask(_mm512_andnot_ps(absmask, x), inf, _CMP_NEQ_OQ);
@@ -1612,12 +1652,48 @@ static inline float32x4_t neon_log_add_exp2_f32(float32x4_t x, float32x4_t y) {
     return vbslq_f32(same_inf, x, folded);
 }
 
+static inline float32x4_t neon_log_f32_fast_bin(float32x4_t x) {
+    const uint32x4_t ux = vreinterpretq_u32_f32(x);
+    const uint32x4_t biased = vshrq_n_u32(vaddq_u32(ux, vdupq_n_u32(0x00400000u)), 23);
+    const int32x4_t ei = vsubq_s32(vreinterpretq_s32_u32(biased), vdupq_n_s32(127));
+    const float32x4_t m = vreinterpretq_f32_u32(
+        vsubq_u32(ux, vshlq_n_u32(vreinterpretq_u32_s32(ei), 23)));
+    const float32x4_t e = vcvtq_f32_s32(ei);
+    const float32x4_t u = vsubq_f32(m, vdupq_n_f32(1.0f));
+    float32x4_t p = vdupq_n_f32(-4.413553457e-2f);
+    p = vfmaq_f32(vdupq_n_f32(1.032194468e-1f), p, u);
+    p = vfmaq_f32(vdupq_n_f32(-1.310681637e-1f), p, u);
+    p = vfmaq_f32(vdupq_n_f32(1.448485294e-1f), p, u);
+    p = vfmaq_f32(vdupq_n_f32(-1.665304757e-1f), p, u);
+    p = vfmaq_f32(vdupq_n_f32(1.999078531e-1f), p, u);
+    p = vfmaq_f32(vdupq_n_f32(-2.499990939e-1f), p, u);
+    p = vfmaq_f32(vdupq_n_f32(3.333346255e-1f), p, u);
+    p = vfmaq_f32(vdupq_n_f32(-5.000000213e-1f), p, u);
+    p = vfmaq_f32(vdupq_n_f32(9.999999972e-1f), p, u);
+    return vfmaq_f32(vmulq_f32(u, p), e, vdupq_n_f32(0.693147182464599609375f));
+}
+
 static inline float32x4_t neon_fmod_f32(float32x4_t x, float32x4_t y) {
+    const float32x4_t q = vrndq_f32(vdivq_f32(x, y));
+    const float32x4_t r = vfmsq_f32(x, q, y);
+    const float32x4_t aq = vabsq_f32(q);
+    const float32x4_t ay = vabsq_f32(y);
+    const float32x4_t ar = vabsq_f32(r);
+    const uint32x4_t diff_sign = vandq_u32(
+        veorq_u32(vreinterpretq_u32_f32(r), vreinterpretq_u32_f32(x)),
+        vdupq_n_u32(0x80000000u));
+    const uint32x4_t ok = vandq_u32(
+        vandq_u32(vcltq_f32(aq, vdupq_n_f32(8388608.0f)),
+                  vcltq_f32(ay, vdupq_n_f32(3.4028234e38f))),
+        vandq_u32(vcgtq_f32(ar, vdupq_n_f32(0.0f)),
+                  vandq_u32(vcltq_f32(ar, ay),
+                            vceqq_u32(diff_sign, vdupq_n_u32(0u)))));
+    if (__builtin_expect(vminvq_u32(ok) != 0, 1)) return r;
     return tensorplay::tpsleef::fmod(x, y);
 }
 
 static inline float32x4_t neon_remainder_f32(float32x4_t x, float32x4_t y) {
-    const float32x4_t mod = tensorplay::tpsleef::fmod(x, y);
+    const float32x4_t mod = neon_fmod_f32(x, y);
     const float32x4_t zero = vdupq_n_f32(0.0f);
     const uint32x4_t mixed = veorq_u32(vcltq_f32(y, zero), vcltq_f32(mod, zero));
     const uint32x4_t nz = vmvnq_u32(vceqq_f32(mod, zero));
@@ -1639,7 +1715,7 @@ static inline float32x4_t neon_copysign_f32(float32x4_t x, float32x4_t y) {
 
 static inline float32x4_t neon_floor_div_f32(float32x4_t a, float32x4_t b) {
     const float32x4_t q = vdivq_f32(a, b);
-    const float32x4_t mod = tensorplay::tpsleef::fmod(a, b);
+    const float32x4_t mod = neon_fmod_f32(a, b);
     const float32x4_t zero = vdupq_n_f32(0.0f);
     const uint32x4_t b_zero = vceqq_f32(b, zero);
     const float32x4_t d = vdivq_f32(vsubq_f32(a, mod), b);
@@ -1695,6 +1771,36 @@ static void f32_chunk_neon(const float* a, const float* b, float* d,
             vst1q_f32(d + i + 4,  neon_copysign_f32(vld1q_f32(a + i + 4),  vld1q_f32(b + i + 4)));
             vst1q_f32(d + i + 8,  neon_copysign_f32(vld1q_f32(a + i + 8),  vld1q_f32(b + i + 8)));
             vst1q_f32(d + i + 12, neon_copysign_f32(vld1q_f32(a + i + 12), vld1q_f32(b + i + 12)));
+        }
+    } else if constexpr (op == BOp::Xlogy) {
+        const float32x4_t lo = vdupq_n_f32(1.1754944e-38f);
+        const float32x4_t hi = vdupq_n_f32(3.4028234e38f);
+        const float32x4_t zero = vdupq_n_f32(0.0f);
+        for (; i + 16 <= end; i += 16) {
+            const float32x4_t x0 = vld1q_f32(a + i),      y0 = vld1q_f32(b + i);
+            const float32x4_t x1 = vld1q_f32(a + i + 4),  y1 = vld1q_f32(b + i + 4);
+            const float32x4_t x2 = vld1q_f32(a + i + 8),  y2 = vld1q_f32(b + i + 8);
+            const float32x4_t x3 = vld1q_f32(a + i + 12), y3 = vld1q_f32(b + i + 12);
+            const uint32x4_t ok = vandq_u32(
+                vandq_u32(vandq_u32(vcgeq_f32(y0, lo), vcleq_f32(y0, hi)),
+                          vandq_u32(vcgeq_f32(y1, lo), vcleq_f32(y1, hi))),
+                vandq_u32(vandq_u32(vcgeq_f32(y2, lo), vcleq_f32(y2, hi)),
+                          vandq_u32(vcgeq_f32(y3, lo), vcleq_f32(y3, hi))));
+            if (__builtin_expect(vminvq_u32(ok) != 0, 1)) {
+                const float32x4_t r0 = vbslq_f32(vceqq_f32(x0, zero), zero, vmulq_f32(x0, neon_log_f32_fast_bin(y0)));
+                const float32x4_t r1 = vbslq_f32(vceqq_f32(x1, zero), zero, vmulq_f32(x1, neon_log_f32_fast_bin(y1)));
+                const float32x4_t r2 = vbslq_f32(vceqq_f32(x2, zero), zero, vmulq_f32(x2, neon_log_f32_fast_bin(y2)));
+                const float32x4_t r3 = vbslq_f32(vceqq_f32(x3, zero), zero, vmulq_f32(x3, neon_log_f32_fast_bin(y3)));
+                vst1q_f32(d + i,      r0);
+                vst1q_f32(d + i + 4,  r1);
+                vst1q_f32(d + i + 8,  r2);
+                vst1q_f32(d + i + 12, r3);
+            } else {
+                vst1q_f32(d + i,      neon_xlogy_f32(x0, y0));
+                vst1q_f32(d + i + 4,  neon_xlogy_f32(x1, y1));
+                vst1q_f32(d + i + 8,  neon_xlogy_f32(x2, y2));
+                vst1q_f32(d + i + 12, neon_xlogy_f32(x3, y3));
+            }
         }
     }
     for (; i + 8 <= end; i += 8) {

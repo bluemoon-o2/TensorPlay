@@ -100,10 +100,76 @@ int vexp_isa_level() {
 #endif
 
 #if defined(TP_SDPA_SLEEF)
+inline bool flash_has_avx512f() {
+  static const bool supported = __builtin_cpu_supports("avx512f") &&
+                                __builtin_cpu_supports("avx2") &&
+                                __builtin_cpu_supports("fma");
+  return supported;
+}
+
 inline bool flash_has_avx2_fma() {
   static const bool supported =
       __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
   return supported;
+}
+
+__attribute__((target("avx512f"), always_inline))
+static inline __m512 flash_fast_exp_nonpos_f32_avx512(__m512 x) {
+  const __m512 c1 = _mm512_set1_ps(0.999999701f);
+  const __m512 c2 = _mm512_set1_ps(0.499991506f);
+  const __m512 c3 = _mm512_set1_ps(0.166676521f);
+  const __m512 c4 = _mm512_set1_ps(0.0418978221f);
+  const __m512 c5 = _mm512_set1_ps(0.00828929059f);
+  const __m512 log2e = _mm512_castsi512_ps(_mm512_set1_epi32(0x3fb8aa3b));
+  const __m512 ln2 = _mm512_castsi512_ps(_mm512_set1_epi32(0x3f317218));
+  const __m512 ln_min = _mm512_castsi512_ps(_mm512_set1_epi32(0xc2aeac50));
+  const __m512 half = _mm512_set1_ps(0.5f);
+  const __m512 one = _mm512_set1_ps(1.0f);
+  const __m512 two = _mm512_set1_ps(2.0f);
+  const __m512 zero = _mm512_setzero_ps();
+  const __m512i bias = _mm512_set1_epi32(127);
+
+  const __mmask16 underflow = _mm512_cmp_ps_mask(x, ln_min, _CMP_LT_OQ);
+  const __m512 xc = _mm512_max_ps(ln_min, x);
+  const __m512 fx = _mm512_roundscale_ps(
+      _mm512_fmadd_ps(xc, log2e, half),
+      _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+  const __m512 r = _mm512_fnmadd_ps(fx, ln2, xc);
+  __m512 poly = _mm512_fmadd_ps(r, c5, c4);
+  poly = _mm512_fmadd_ps(r, poly, c3);
+  poly = _mm512_fmadd_ps(r, poly, c2);
+  poly = _mm512_fmadd_ps(r, poly, c1);
+  poly = _mm512_fmadd_ps(r, poly, one);
+  const __m512i exp_i = _mm512_slli_epi32(
+      _mm512_add_epi32(_mm512_cvtps_epi32(_mm512_sub_ps(fx, one)), bias), 23);
+  const __m512 scale = _mm512_mask_blend_ps(underflow, _mm512_castsi512_ps(exp_i), zero);
+  return _mm512_mul_ps(_mm512_mul_ps(poly, scale), two);
+}
+
+__attribute__((target("avx512f"), always_inline))
+static inline __m128 flash_hsum4_avx512(__m512 a0, __m512 a1, __m512 a2, __m512 a3) {
+  const __m256 s0 = _mm256_add_ps(_mm512_castps512_ps256(a0),
+                                  _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(a0), 1)));
+  const __m256 s1 = _mm256_add_ps(_mm512_castps512_ps256(a1),
+                                  _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(a1), 1)));
+  const __m256 s2 = _mm256_add_ps(_mm512_castps512_ps256(a2),
+                                  _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(a2), 1)));
+  const __m256 s3 = _mm256_add_ps(_mm512_castps512_ps256(a3),
+                                  _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(a3), 1)));
+  const __m128 v0 = _mm_add_ps(_mm256_castps256_ps128(s0), _mm256_extractf128_ps(s0, 1));
+  const __m128 v1 = _mm_add_ps(_mm256_castps256_ps128(s1), _mm256_extractf128_ps(s1, 1));
+  const __m128 v2 = _mm_add_ps(_mm256_castps256_ps128(s2), _mm256_extractf128_ps(s2, 1));
+  const __m128 v3 = _mm_add_ps(_mm256_castps256_ps128(s3), _mm256_extractf128_ps(s3, 1));
+  return _mm_hadd_ps(_mm_hadd_ps(v0, v1), _mm_hadd_ps(v2, v3));
+}
+
+__attribute__((target("avx2,fma"), always_inline))
+static inline __m128 flash_hsum4_avx2(__m256 a0, __m256 a1, __m256 a2, __m256 a3) {
+  const __m128 v0 = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps(a0, 1));
+  const __m128 v1 = _mm_add_ps(_mm256_castps256_ps128(a1), _mm256_extractf128_ps(a1, 1));
+  const __m128 v2 = _mm_add_ps(_mm256_castps256_ps128(a2), _mm256_extractf128_ps(a2, 1));
+  const __m128 v3 = _mm_add_ps(_mm256_castps256_ps128(a3), _mm256_extractf128_ps(a3, 1));
+  return _mm_hadd_ps(_mm_hadd_ps(v0, v1), _mm_hadd_ps(v2, v3));
 }
 
 __attribute__((target("avx2,fma"), always_inline))
@@ -122,8 +188,8 @@ static inline __m256 flash_fast_exp_nonpos_f32_avx2(__m256 x) {
   const __m256 zero = _mm256_setzero_ps();
   const __m256i bias = _mm256_set1_epi32(127);
 
-  const __m256 underflow = _mm256_cmp_ps(x, ln_min, _CMP_LT_OS);
-  const __m256 xc = _mm256_max_ps(x, ln_min);
+  const __m256 underflow = _mm256_cmp_ps(x, ln_min, _CMP_LT_OQ);
+  const __m256 xc = _mm256_max_ps(ln_min, x);
   const __m256 fx = _mm256_floor_ps(_mm256_fmadd_ps(xc, log2e, half));
   const __m256 r = _mm256_fnmadd_ps(fx, ln2, xc);
   __m256 poly = _mm256_fmadd_ps(r, c5, c4);
@@ -252,6 +318,471 @@ void flash_softmax_tile_f32_avx2(float* __restrict__ qk, int64_t qb, int64_t kvb
     }
   }
 }
+
+// NaN-propagating SSE 4-lane max: x86 vmaxps(a, b) returns b when a is NaN,
+// so OR-ing with cmpunord(a, a) guarantees any NaN lane in either a or b
+// produces qNaN (matching IEEE max / std::isnan semantics).
+#define TP_SDPA_MAX_NAN_PS(a, b) _mm_or_ps(_mm_max_ps((a), (b)), _mm_cmpunord_ps((a), (a)))
+
+// Fused single-query (Tq == 1) decode kernels on x86_64 AVX-512 and AVX2:
+// Eliminates per-head cblas_sgemm(M=1) dispatch overhead and the 3rd softmax
+// normalization pass by keeping Q and O register-resident (4 ZMM or 8 YMM regs
+// for D == 64), interleaving 4 keys per Q@K^T step, running inline fast exp,
+// and scaling O by 1/sum once on store.
+__attribute__((target("avx512f"), noinline))
+static void flash_decode_single_q_f32_avx512(
+    const float* __restrict__ qp, const float* __restrict__ kp, int64_t kst,
+    const float* __restrict__ vp, int64_t vst, const float* __restrict__ mp,
+    float* __restrict__ qk, float* __restrict__ op, float* __restrict__ lp,
+    int64_t kvb, int64_t D, float scale) {
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  const __m128 vscale = _mm_set1_ps(scale);
+  __m128 vmax = _mm_set1_ps(neg_inf);
+  int64_t c = 0;
+
+  if (D == 64) {
+    const __m512 q0 = _mm512_loadu_ps(qp + 0);
+    const __m512 q1 = _mm512_loadu_ps(qp + 16);
+    const __m512 q2 = _mm512_loadu_ps(qp + 32);
+    const __m512 q3 = _mm512_loadu_ps(qp + 48);
+
+    for (; c + 4 <= kvb; c += 4) {
+      const float* k0 = kp + (c + 0) * kst;
+      const float* k1 = kp + (c + 1) * kst;
+      const float* k2 = kp + (c + 2) * kst;
+      const float* k3 = kp + (c + 3) * kst;
+      __m512 a0 = _mm512_mul_ps(q0, _mm512_loadu_ps(k0 + 0));
+      __m512 a1 = _mm512_mul_ps(q0, _mm512_loadu_ps(k1 + 0));
+      __m512 a2 = _mm512_mul_ps(q0, _mm512_loadu_ps(k2 + 0));
+      __m512 a3 = _mm512_mul_ps(q0, _mm512_loadu_ps(k3 + 0));
+      a0 = _mm512_fmadd_ps(q1, _mm512_loadu_ps(k0 + 16), a0);
+      a1 = _mm512_fmadd_ps(q1, _mm512_loadu_ps(k1 + 16), a1);
+      a2 = _mm512_fmadd_ps(q1, _mm512_loadu_ps(k2 + 16), a2);
+      a3 = _mm512_fmadd_ps(q1, _mm512_loadu_ps(k3 + 16), a3);
+      a0 = _mm512_fmadd_ps(q2, _mm512_loadu_ps(k0 + 32), a0);
+      a1 = _mm512_fmadd_ps(q2, _mm512_loadu_ps(k1 + 32), a1);
+      a2 = _mm512_fmadd_ps(q2, _mm512_loadu_ps(k2 + 32), a2);
+      a3 = _mm512_fmadd_ps(q2, _mm512_loadu_ps(k3 + 32), a3);
+      a0 = _mm512_fmadd_ps(q3, _mm512_loadu_ps(k0 + 48), a0);
+      a1 = _mm512_fmadd_ps(q3, _mm512_loadu_ps(k1 + 48), a1);
+      a2 = _mm512_fmadd_ps(q3, _mm512_loadu_ps(k2 + 48), a2);
+      a3 = _mm512_fmadd_ps(q3, _mm512_loadu_ps(k3 + 48), a3);
+      __m128 s = _mm_mul_ps(flash_hsum4_avx512(a0, a1, a2, a3), vscale);
+      if (mp != nullptr) s = _mm_add_ps(s, _mm_loadu_ps(mp + c));
+      vmax = TP_SDPA_MAX_NAN_PS(vmax, s);
+      _mm_storeu_ps(qk + c, s);
+    }
+    const __m128 m2 = TP_SDPA_MAX_NAN_PS(vmax, _mm_movehl_ps(vmax, vmax));
+    const __m128 m1 = TP_SDPA_MAX_NAN_PS(m2, _mm_shuffle_ps(m2, m2, 1));
+    float mx = _mm_cvtss_f32(m1);
+    for (; c < kvb; ++c) {
+      const float* kc = kp + c * kst;
+      __m512 a = _mm512_mul_ps(q0, _mm512_loadu_ps(kc + 0));
+      a = _mm512_fmadd_ps(q1, _mm512_loadu_ps(kc + 16), a);
+      a = _mm512_fmadd_ps(q2, _mm512_loadu_ps(kc + 32), a);
+      a = _mm512_fmadd_ps(q3, _mm512_loadu_ps(kc + 48), a);
+      float sv = _mm512_reduce_add_ps(a) * scale;
+      if (mp != nullptr) sv += mp[c];
+      qk[c] = sv;
+      if (sv > mx || std::isnan(sv)) mx = sv;
+    }
+    if (mx == neg_inf) {
+      for (int64_t d = 0; d < 64; ++d) op[d] = 0.0f;
+      if (lp != nullptr) lp[0] = 0.0f;
+      return;
+    }
+    const __m512 vmx = _mm512_set1_ps(mx);
+    __m512 vsum0 = _mm512_setzero_ps(), vsum1 = _mm512_setzero_ps();
+    c = 0;
+    for (; c + 32 <= kvb; c += 32) {
+      const __m512 e0 = flash_fast_exp_nonpos_f32_avx512(_mm512_sub_ps(_mm512_loadu_ps(qk + c), vmx));
+      const __m512 e1 = flash_fast_exp_nonpos_f32_avx512(_mm512_sub_ps(_mm512_loadu_ps(qk + c + 16), vmx));
+      _mm512_storeu_ps(qk + c, e0);
+      _mm512_storeu_ps(qk + c + 16, e1);
+      vsum0 = _mm512_add_ps(vsum0, e0);
+      vsum1 = _mm512_add_ps(vsum1, e1);
+    }
+    __m512 vsum = _mm512_add_ps(vsum0, vsum1);
+    for (; c + 16 <= kvb; c += 16) {
+      const __m512 e = flash_fast_exp_nonpos_f32_avx512(_mm512_sub_ps(_mm512_loadu_ps(qk + c), vmx));
+      _mm512_storeu_ps(qk + c, e);
+      vsum = _mm512_add_ps(vsum, e);
+    }
+    float sum = _mm512_reduce_add_ps(vsum);
+    for (; c < kvb; ++c) {
+      const float e = std::exp(qk[c] - mx);
+      qk[c] = e;
+      sum += e;
+    }
+    const float inv_sum = (sum == 0.0f) ? 0.0f : (1.0f / sum);
+    if (lp != nullptr) lp[0] = mx + std::log(sum == 0.0f ? 1.0f : sum);
+
+    __m512 o0 = _mm512_setzero_ps(), o1 = _mm512_setzero_ps();
+    __m512 o2 = _mm512_setzero_ps(), o3 = _mm512_setzero_ps();
+    c = 0;
+    for (; c + 4 <= kvb; c += 4) {
+      const __m512 w0 = _mm512_set1_ps(qk[c + 0]);
+      const __m512 w1 = _mm512_set1_ps(qk[c + 1]);
+      const __m512 w2 = _mm512_set1_ps(qk[c + 2]);
+      const __m512 w3 = _mm512_set1_ps(qk[c + 3]);
+      const float* v0 = vp + (c + 0) * vst;
+      const float* v1 = vp + (c + 1) * vst;
+      const float* v2 = vp + (c + 2) * vst;
+      const float* v3 = vp + (c + 3) * vst;
+      o0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(v0 + 0),  o0);
+      o1 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(v0 + 16), o1);
+      o2 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(v0 + 32), o2);
+      o3 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(v0 + 48), o3);
+      o0 = _mm512_fmadd_ps(w1, _mm512_loadu_ps(v1 + 0),  o0);
+      o1 = _mm512_fmadd_ps(w1, _mm512_loadu_ps(v1 + 16), o1);
+      o2 = _mm512_fmadd_ps(w1, _mm512_loadu_ps(v1 + 32), o2);
+      o3 = _mm512_fmadd_ps(w1, _mm512_loadu_ps(v1 + 48), o3);
+      o0 = _mm512_fmadd_ps(w2, _mm512_loadu_ps(v2 + 0),  o0);
+      o1 = _mm512_fmadd_ps(w2, _mm512_loadu_ps(v2 + 16), o1);
+      o2 = _mm512_fmadd_ps(w2, _mm512_loadu_ps(v2 + 32), o2);
+      o3 = _mm512_fmadd_ps(w2, _mm512_loadu_ps(v2 + 48), o3);
+      o0 = _mm512_fmadd_ps(w3, _mm512_loadu_ps(v3 + 0),  o0);
+      o1 = _mm512_fmadd_ps(w3, _mm512_loadu_ps(v3 + 16), o1);
+      o2 = _mm512_fmadd_ps(w3, _mm512_loadu_ps(v3 + 32), o2);
+      o3 = _mm512_fmadd_ps(w3, _mm512_loadu_ps(v3 + 48), o3);
+    }
+    for (; c < kvb; ++c) {
+      const __m512 w = _mm512_set1_ps(qk[c]);
+      const float* vc = vp + c * vst;
+      o0 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vc + 0),  o0);
+      o1 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vc + 16), o1);
+      o2 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vc + 32), o2);
+      o3 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vc + 48), o3);
+    }
+    const __m512 vinv = _mm512_set1_ps(inv_sum);
+    _mm512_storeu_ps(op + 0,  _mm512_mul_ps(o0, vinv));
+    _mm512_storeu_ps(op + 16, _mm512_mul_ps(o1, vinv));
+    _mm512_storeu_ps(op + 32, _mm512_mul_ps(o2, vinv));
+    _mm512_storeu_ps(op + 48, _mm512_mul_ps(o3, vinv));
+    return;
+  }
+
+  for (; c + 4 <= kvb; c += 4) {
+    const float* k0 = kp + (c + 0) * kst;
+    const float* k1 = kp + (c + 1) * kst;
+    const float* k2 = kp + (c + 2) * kst;
+    const float* k3 = kp + (c + 3) * kst;
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+    int64_t d = 0;
+    for (; d + 16 <= D; d += 16) {
+      const __m512 qv = _mm512_loadu_ps(qp + d);
+      a0 = _mm512_fmadd_ps(qv, _mm512_loadu_ps(k0 + d), a0);
+      a1 = _mm512_fmadd_ps(qv, _mm512_loadu_ps(k1 + d), a1);
+      a2 = _mm512_fmadd_ps(qv, _mm512_loadu_ps(k2 + d), a2);
+      a3 = _mm512_fmadd_ps(qv, _mm512_loadu_ps(k3 + d), a3);
+    }
+    __m128 s = flash_hsum4_avx512(a0, a1, a2, a3);
+    if (d < D) {
+      float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+      for (; d < D; ++d) {
+        const float qv = qp[d];
+        t0 += qv * k0[d]; t1 += qv * k1[d]; t2 += qv * k2[d]; t3 += qv * k3[d];
+      }
+      s = _mm_add_ps(s, _mm_set_ps(t3, t2, t1, t0));
+    }
+    s = _mm_mul_ps(s, vscale);
+    if (mp != nullptr) s = _mm_add_ps(s, _mm_loadu_ps(mp + c));
+    vmax = TP_SDPA_MAX_NAN_PS(vmax, s);
+    _mm_storeu_ps(qk + c, s);
+  }
+  const __m128 m2 = TP_SDPA_MAX_NAN_PS(vmax, _mm_movehl_ps(vmax, vmax));
+  const __m128 m1 = TP_SDPA_MAX_NAN_PS(m2, _mm_shuffle_ps(m2, m2, 1));
+  float mx = _mm_cvtss_f32(m1);
+  for (; c < kvb; ++c) {
+    const float* kc = kp + c * kst;
+    __m512 a = _mm512_setzero_ps();
+    int64_t d = 0;
+    for (; d + 16 <= D; d += 16) a = _mm512_fmadd_ps(_mm512_loadu_ps(qp + d), _mm512_loadu_ps(kc + d), a);
+    float sv = _mm512_reduce_add_ps(a);
+    for (; d < D; ++d) sv += qp[d] * kc[d];
+    sv *= scale;
+    if (mp != nullptr) sv += mp[c];
+    qk[c] = sv;
+    if (sv > mx || std::isnan(sv)) mx = sv;
+  }
+  if (mx == neg_inf) {
+    for (int64_t d = 0; d < D; ++d) op[d] = 0.0f;
+    if (lp != nullptr) lp[0] = 0.0f;
+    return;
+  }
+  const __m512 vmx = _mm512_set1_ps(mx);
+  __m512 vsum = _mm512_setzero_ps();
+  c = 0;
+  for (; c + 16 <= kvb; c += 16) {
+    const __m512 e = flash_fast_exp_nonpos_f32_avx512(_mm512_sub_ps(_mm512_loadu_ps(qk + c), vmx));
+    _mm512_storeu_ps(qk + c, e);
+    vsum = _mm512_add_ps(vsum, e);
+  }
+  float sum = _mm512_reduce_add_ps(vsum);
+  for (; c < kvb; ++c) {
+    const float e = std::exp(qk[c] - mx);
+    qk[c] = e;
+    sum += e;
+  }
+  const float inv_sum = (sum == 0.0f) ? 0.0f : (1.0f / sum);
+  if (lp != nullptr) lp[0] = mx + std::log(sum == 0.0f ? 1.0f : sum);
+  const __m512 vinv = _mm512_set1_ps(inv_sum);
+
+  int64_t d = 0;
+  for (; d + 64 <= D; d += 64) {
+    __m512 o0 = _mm512_setzero_ps(), o1 = _mm512_setzero_ps();
+    __m512 o2 = _mm512_setzero_ps(), o3 = _mm512_setzero_ps();
+    for (int64_t cc = 0; cc < kvb; ++cc) {
+      const __m512 w = _mm512_set1_ps(qk[cc]);
+      const float* vc = vp + cc * vst + d;
+      o0 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vc + 0),  o0);
+      o1 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vc + 16), o1);
+      o2 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vc + 32), o2);
+      o3 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vc + 48), o3);
+    }
+    _mm512_storeu_ps(op + d + 0,  _mm512_mul_ps(o0, vinv));
+    _mm512_storeu_ps(op + d + 16, _mm512_mul_ps(o1, vinv));
+    _mm512_storeu_ps(op + d + 32, _mm512_mul_ps(o2, vinv));
+    _mm512_storeu_ps(op + d + 48, _mm512_mul_ps(o3, vinv));
+  }
+  for (; d + 16 <= D; d += 16) {
+    __m512 o0 = _mm512_setzero_ps();
+    for (int64_t cc = 0; cc < kvb; ++cc) {
+      o0 = _mm512_fmadd_ps(_mm512_set1_ps(qk[cc]), _mm512_loadu_ps(vp + cc * vst + d), o0);
+    }
+    _mm512_storeu_ps(op + d, _mm512_mul_ps(o0, vinv));
+  }
+  for (; d < D; ++d) {
+    float acc = 0.0f;
+    for (int64_t cc = 0; cc < kvb; ++cc) acc += qk[cc] * vp[cc * vst + d];
+    op[d] = acc * inv_sum;
+  }
+}
+
+__attribute__((target("avx2,fma"), noinline))
+static void flash_decode_single_q_f32_avx2(
+    const float* __restrict__ qp, const float* __restrict__ kp, int64_t kst,
+    const float* __restrict__ vp, int64_t vst, const float* __restrict__ mp,
+    float* __restrict__ qk, float* __restrict__ op, float* __restrict__ lp,
+    int64_t kvb, int64_t D, float scale) {
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  const __m128 vscale = _mm_set1_ps(scale);
+  __m128 vmax = _mm_set1_ps(neg_inf);
+  int64_t c = 0;
+
+  if (D == 64) {
+    const __m256 q0 = _mm256_loadu_ps(qp + 0),  q1 = _mm256_loadu_ps(qp + 8);
+    const __m256 q2 = _mm256_loadu_ps(qp + 16), q3 = _mm256_loadu_ps(qp + 24);
+    const __m256 q4 = _mm256_loadu_ps(qp + 32), q5 = _mm256_loadu_ps(qp + 40);
+    const __m256 q6 = _mm256_loadu_ps(qp + 48), q7 = _mm256_loadu_ps(qp + 56);
+
+#define TP_SDPA_AVX2_Q64_STEP(qv, off)                      \
+    a0 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k0 + (off)), a0); \
+    a1 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k1 + (off)), a1); \
+    a2 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k2 + (off)), a2); \
+    a3 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k3 + (off)), a3);
+
+    for (; c + 4 <= kvb; c += 4) {
+      const float* k0 = kp + (c + 0) * kst;
+      const float* k1 = kp + (c + 1) * kst;
+      const float* k2 = kp + (c + 2) * kst;
+      const float* k3 = kp + (c + 3) * kst;
+      __m256 a0 = _mm256_mul_ps(q0, _mm256_loadu_ps(k0 + 0));
+      __m256 a1 = _mm256_mul_ps(q0, _mm256_loadu_ps(k1 + 0));
+      __m256 a2 = _mm256_mul_ps(q0, _mm256_loadu_ps(k2 + 0));
+      __m256 a3 = _mm256_mul_ps(q0, _mm256_loadu_ps(k3 + 0));
+      TP_SDPA_AVX2_Q64_STEP(q1, 8);  TP_SDPA_AVX2_Q64_STEP(q2, 16);
+      TP_SDPA_AVX2_Q64_STEP(q3, 24); TP_SDPA_AVX2_Q64_STEP(q4, 32);
+      TP_SDPA_AVX2_Q64_STEP(q5, 40); TP_SDPA_AVX2_Q64_STEP(q6, 48);
+      TP_SDPA_AVX2_Q64_STEP(q7, 56);
+      __m128 s = _mm_mul_ps(flash_hsum4_avx2(a0, a1, a2, a3), vscale);
+      if (mp != nullptr) s = _mm_add_ps(s, _mm_loadu_ps(mp + c));
+      vmax = TP_SDPA_MAX_NAN_PS(vmax, s);
+      _mm_storeu_ps(qk + c, s);
+    }
+#undef TP_SDPA_AVX2_Q64_STEP
+
+    const __m128 m2 = TP_SDPA_MAX_NAN_PS(vmax, _mm_movehl_ps(vmax, vmax));
+    const __m128 m1 = TP_SDPA_MAX_NAN_PS(m2, _mm_shuffle_ps(m2, m2, 1));
+    float mx = _mm_cvtss_f32(m1);
+    for (; c < kvb; ++c) {
+      const float* kc = kp + c * kst;
+      __m256 a0 = _mm256_mul_ps(q0, _mm256_loadu_ps(kc + 0));
+      __m256 a1 = _mm256_mul_ps(q1, _mm256_loadu_ps(kc + 8));
+      a0 = _mm256_fmadd_ps(q2, _mm256_loadu_ps(kc + 16), a0);
+      a1 = _mm256_fmadd_ps(q3, _mm256_loadu_ps(kc + 24), a1);
+      a0 = _mm256_fmadd_ps(q4, _mm256_loadu_ps(kc + 32), a0);
+      a1 = _mm256_fmadd_ps(q5, _mm256_loadu_ps(kc + 40), a1);
+      a0 = _mm256_fmadd_ps(q6, _mm256_loadu_ps(kc + 48), a0);
+      a1 = _mm256_fmadd_ps(q7, _mm256_loadu_ps(kc + 56), a1);
+      const __m256 as = _mm256_add_ps(a0, a1);
+      const __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(as), _mm256_extractf128_ps(as, 1));
+      const __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+      float sv = _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1))) * scale;
+      if (mp != nullptr) sv += mp[c];
+      qk[c] = sv;
+      if (sv > mx || std::isnan(sv)) mx = sv;
+    }
+    if (mx == neg_inf) {
+      for (int64_t d = 0; d < 64; ++d) op[d] = 0.0f;
+      if (lp != nullptr) lp[0] = 0.0f;
+      return;
+    }
+    const __m256 vmx = _mm256_set1_ps(mx);
+    __m256 vsum0 = _mm256_setzero_ps(), vsum1 = _mm256_setzero_ps();
+    c = 0;
+    for (; c + 16 <= kvb; c += 16) {
+      const __m256 e0 = flash_fast_exp_nonpos_f32_avx2(_mm256_sub_ps(_mm256_loadu_ps(qk + c), vmx));
+      const __m256 e1 = flash_fast_exp_nonpos_f32_avx2(_mm256_sub_ps(_mm256_loadu_ps(qk + c + 8), vmx));
+      _mm256_storeu_ps(qk + c, e0);
+      _mm256_storeu_ps(qk + c + 8, e1);
+      vsum0 = _mm256_add_ps(vsum0, e0);
+      vsum1 = _mm256_add_ps(vsum1, e1);
+    }
+    __m256 vsum = _mm256_add_ps(vsum0, vsum1);
+    for (; c + 8 <= kvb; c += 8) {
+      const __m256 e = flash_fast_exp_nonpos_f32_avx2(_mm256_sub_ps(_mm256_loadu_ps(qk + c), vmx));
+      _mm256_storeu_ps(qk + c, e);
+      vsum = _mm256_add_ps(vsum, e);
+    }
+    const __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1));
+    const __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    float sum = _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1)));
+    for (; c < kvb; ++c) {
+      const float e = std::exp(qk[c] - mx);
+      qk[c] = e;
+      sum += e;
+    }
+    const float inv_sum = (sum == 0.0f) ? 0.0f : (1.0f / sum);
+    if (lp != nullptr) lp[0] = mx + std::log(sum == 0.0f ? 1.0f : sum);
+
+    __m256 o0 = _mm256_setzero_ps(), o1 = o0, o2 = o0, o3 = o0;
+    __m256 o4 = o0, o5 = o0, o6 = o0, o7 = o0;
+    for (int64_t cc = 0; cc < kvb; ++cc) {
+      const __m256 w = _mm256_set1_ps(qk[cc]);
+      const float* vc = vp + cc * vst;
+      o0 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vc + 0),  o0);
+      o1 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vc + 8),  o1);
+      o2 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vc + 16), o2);
+      o3 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vc + 24), o3);
+      o4 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vc + 32), o4);
+      o5 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vc + 40), o5);
+      o6 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vc + 48), o6);
+      o7 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vc + 56), o7);
+    }
+    const __m256 vinv = _mm256_set1_ps(inv_sum);
+    _mm256_storeu_ps(op + 0,  _mm256_mul_ps(o0, vinv));
+    _mm256_storeu_ps(op + 8,  _mm256_mul_ps(o1, vinv));
+    _mm256_storeu_ps(op + 16, _mm256_mul_ps(o2, vinv));
+    _mm256_storeu_ps(op + 24, _mm256_mul_ps(o3, vinv));
+    _mm256_storeu_ps(op + 32, _mm256_mul_ps(o4, vinv));
+    _mm256_storeu_ps(op + 40, _mm256_mul_ps(o5, vinv));
+    _mm256_storeu_ps(op + 48, _mm256_mul_ps(o6, vinv));
+    _mm256_storeu_ps(op + 56, _mm256_mul_ps(o7, vinv));
+    return;
+  }
+
+  for (; c + 4 <= kvb; c += 4) {
+    const float* k0 = kp + (c + 0) * kst;
+    const float* k1 = kp + (c + 1) * kst;
+    const float* k2 = kp + (c + 2) * kst;
+    const float* k3 = kp + (c + 3) * kst;
+    __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+    int64_t d = 0;
+    for (; d + 8 <= D; d += 8) {
+      const __m256 qv = _mm256_loadu_ps(qp + d);
+      a0 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k0 + d), a0);
+      a1 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k1 + d), a1);
+      a2 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k2 + d), a2);
+      a3 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k3 + d), a3);
+    }
+    __m128 s = flash_hsum4_avx2(a0, a1, a2, a3);
+    if (d < D) {
+      float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+      for (; d < D; ++d) {
+        const float qv = qp[d];
+        t0 += qv * k0[d]; t1 += qv * k1[d]; t2 += qv * k2[d]; t3 += qv * k3[d];
+      }
+      s = _mm_add_ps(s, _mm_set_ps(t3, t2, t1, t0));
+    }
+    s = _mm_mul_ps(s, vscale);
+    if (mp != nullptr) s = _mm_add_ps(s, _mm_loadu_ps(mp + c));
+    vmax = TP_SDPA_MAX_NAN_PS(vmax, s);
+    _mm_storeu_ps(qk + c, s);
+  }
+  const __m128 m2 = TP_SDPA_MAX_NAN_PS(vmax, _mm_movehl_ps(vmax, vmax));
+  const __m128 m1 = TP_SDPA_MAX_NAN_PS(m2, _mm_shuffle_ps(m2, m2, 1));
+  float mx = _mm_cvtss_f32(m1);
+  for (; c < kvb; ++c) {
+    const float* kc = kp + c * kst;
+    __m256 a0 = _mm256_setzero_ps();
+    int64_t d = 0;
+    for (; d + 8 <= D; d += 8) a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qp + d), _mm256_loadu_ps(kc + d), a0);
+    const __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps(a0, 1));
+    const __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    float sv = _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1)));
+    for (; d < D; ++d) sv += qp[d] * kc[d];
+    sv *= scale;
+    if (mp != nullptr) sv += mp[c];
+    qk[c] = sv;
+    if (sv > mx || std::isnan(sv)) mx = sv;
+  }
+  if (mx == neg_inf) {
+    for (int64_t d = 0; d < D; ++d) op[d] = 0.0f;
+    if (lp != nullptr) lp[0] = 0.0f;
+    return;
+  }
+  const __m256 vmx = _mm256_set1_ps(mx);
+  __m256 vsum = _mm256_setzero_ps();
+  c = 0;
+  for (; c + 8 <= kvb; c += 8) {
+    const __m256 e = flash_fast_exp_nonpos_f32_avx2(_mm256_sub_ps(_mm256_loadu_ps(qk + c), vmx));
+    _mm256_storeu_ps(qk + c, e);
+    vsum = _mm256_add_ps(vsum, e);
+  }
+  const __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1));
+  const __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+  float sum = _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1)));
+  for (; c < kvb; ++c) {
+    const float e = std::exp(qk[c] - mx);
+    qk[c] = e;
+    sum += e;
+  }
+  const float inv_sum = (sum == 0.0f) ? 0.0f : (1.0f / sum);
+  if (lp != nullptr) lp[0] = mx + std::log(sum == 0.0f ? 1.0f : sum);
+  const __m256 vinv = _mm256_set1_ps(inv_sum);
+
+  int64_t d = 0;
+  for (; d + 32 <= D; d += 32) {
+    __m256 o0 = _mm256_setzero_ps(), o1 = o0, o2 = o0, o3 = o0;
+    for (int64_t cc = 0; cc < kvb; ++cc) {
+      const __m256 w = _mm256_set1_ps(qk[cc]);
+      const float* vc = vp + cc * vst + d;
+      o0 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vc + 0),  o0);
+      o1 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vc + 8),  o1);
+      o2 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vc + 16), o2);
+      o3 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vc + 24), o3);
+    }
+    _mm256_storeu_ps(op + d + 0,  _mm256_mul_ps(o0, vinv));
+    _mm256_storeu_ps(op + d + 8,  _mm256_mul_ps(o1, vinv));
+    _mm256_storeu_ps(op + d + 16, _mm256_mul_ps(o2, vinv));
+    _mm256_storeu_ps(op + d + 24, _mm256_mul_ps(o3, vinv));
+  }
+  for (; d + 8 <= D; d += 8) {
+    __m256 o0 = _mm256_setzero_ps();
+    for (int64_t cc = 0; cc < kvb; ++cc) {
+      o0 = _mm256_fmadd_ps(_mm256_set1_ps(qk[cc]), _mm256_loadu_ps(vp + cc * vst + d), o0);
+    }
+    _mm256_storeu_ps(op + d, _mm256_mul_ps(o0, vinv));
+  }
+  for (; d < D; ++d) {
+    float acc = 0.0f;
+    for (int64_t cc = 0; cc < kvb; ++cc) acc += qk[cc] * vp[cc * vst + d];
+    op[d] = acc * inv_sum;
+  }
+}
+#undef TP_SDPA_MAX_NAN_PS
 #elif defined(__aarch64__)
 static inline float32x4_t flash_fast_exp_nonpos_f32_neon(float32x4_t x) {
   const float32x4_t c1 = vdupq_n_f32(0.999999701f);
@@ -450,8 +981,15 @@ static void flash_decode_single_q_f32_neon(
       const float* k1 = kp + (c + 1) * kst;
       const float* k2 = kp + (c + 2) * kst;
       const float* k3 = kp + (c + 3) * kst;
-      float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
-      TP_SDPA_Q64_STEP(q0,  0);  TP_SDPA_Q64_STEP(q1,  4);
+      if (c + 8 < kvb) {
+        __builtin_prefetch(kp + (c + 8) * kst, 0, 0);
+        __builtin_prefetch(kp + (c + 9) * kst, 0, 0);
+      }
+      float32x4_t a0 = vmulq_f32(q0, vld1q_f32(k0 + 0));
+      float32x4_t a1 = vmulq_f32(q0, vld1q_f32(k1 + 0));
+      float32x4_t a2 = vmulq_f32(q0, vld1q_f32(k2 + 0));
+      float32x4_t a3 = vmulq_f32(q0, vld1q_f32(k3 + 0));
+      TP_SDPA_Q64_STEP(q1,  4);
       TP_SDPA_Q64_STEP(q2,  8);  TP_SDPA_Q64_STEP(q3,  12);
       TP_SDPA_Q64_STEP(q4,  16); TP_SDPA_Q64_STEP(q5,  20);
       TP_SDPA_Q64_STEP(q6,  24); TP_SDPA_Q64_STEP(q7,  28);
@@ -557,6 +1095,10 @@ static void flash_decode_single_q_f32_neon(
 
     c = 0;
     for (; c + 4 <= kvb; c += 4) {
+      if (c + 8 < kvb) {
+        __builtin_prefetch(vp + (c + 8) * vst, 0, 0);
+        __builtin_prefetch(vp + (c + 9) * vst, 0, 0);
+      }
       const float32x4_t w = vld1q_f32(qk + c);
       TP_SDPA_V64_LANE(vp + (c + 0) * vst, w, 0);
       TP_SDPA_V64_LANE(vp + (c + 1) * vst, w, 1);
@@ -1749,17 +2291,40 @@ void flash_forward(const FlashStridedTensor<A>& qv,
        q_split * Skv <= INT64_MAX / D)
           ? (q_split * Skv * D)
           : INT64_MAX;
-  const int64_t slice_grain =
+  const int64_t total_slices = B * H * q_slices;
+  int64_t slice_grain =
       std::max<int64_t>(1, 32768 / std::max<int64_t>(slice_work, 1));
-  parallel::parallel_for(0, B * H * q_slices, slice_grain, [&](int64_t begin, int64_t end) {
+  // When every slice performs identical work (non-causal), split evenly across
+  // threads in one pass instead of many tiny atomic work-stealing chunks.
+  if (!is_causal && total_slices >= threads) {
+    slice_grain = std::max<int64_t>(
+        slice_grain, (total_slices + threads - 1) / threads);
+  }
+  const bool use_stack_qk =
+      single_kv_block && q_split == 1 && kv_split <= 1024 && std::is_same_v<A, float>;
+  parallel::parallel_for(0, total_slices, slice_grain, [&](int64_t begin, int64_t end) {
 #ifdef USE_MKL
     FlashMklSingleThreadGuard mkl_guard;
 #endif
+    alignas(64) A qk_stack[1024];
+    constexpr size_t kMaxFlashTlsBytes = 4ull << 20; // 4 MiB worker cap
+    constexpr size_t kMaxFlashTlsElems = kMaxFlashTlsBytes / sizeof(A);
     thread_local std::vector<A> tl_scratch;
-    if (tl_scratch.size() < per_thread) {
-      tl_scratch.resize(per_thread);
+    std::vector<A> local_scratch;
+    A* qk = nullptr;
+    if (use_stack_qk) {
+      qk = qk_stack;
+    } else if (per_thread <= kMaxFlashTlsElems) {
+      if (tl_scratch.size() < per_thread) {
+        tl_scratch.clear();
+        tl_scratch.reserve(per_thread);
+        tl_scratch.resize(per_thread);
+      }
+      qk = tl_scratch.data();
+    } else {
+      local_scratch.resize(per_thread);
+      qk = local_scratch.data();
     }
-    A* qk = tl_scratch.data();
     A* qk_max = single_kv_block ? nullptr : (qk + qk_elems);
     A* qk_sum = single_kv_block ? nullptr : (qk_max + q_split);
     A* dst = single_kv_block ? nullptr : (qk_sum + q_split);
@@ -1786,7 +2351,24 @@ void flash_forward(const FlashStridedTensor<A>& qv,
           continue;
         }
         const int64_t kvb = num_keys;
-#if defined(__aarch64__)
+#if defined(TP_SDPA_SLEEF)
+        if constexpr (std::is_same_v<A, float>) {
+          if (qb == 1 && !has_softcap) {
+            if (flash_has_avx512f()) {
+              flash_decode_single_q_f32_avx512(
+                  qp, kp, kv.st, vp, vv.st, mp ? (mp + m * Skv) : nullptr,
+                  qk, op, lp, kvb, D, qk_alpha);
+              continue;
+            }
+            if (flash_has_avx2_fma()) {
+              flash_decode_single_q_f32_avx2(
+                  qp, kp, kv.st, vp, vv.st, mp ? (mp + m * Skv) : nullptr,
+                  qk, op, lp, kvb, D, qk_alpha);
+              continue;
+            }
+          }
+        }
+#elif defined(__aarch64__)
         if constexpr (std::is_same_v<A, float>) {
           if (qb == 1 && !has_softcap) {
             flash_decode_single_q_f32_neon(

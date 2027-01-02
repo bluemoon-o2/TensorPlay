@@ -114,34 +114,48 @@ inline bool quant_cpu_has_avx512() {
 template <bool UnsignedOut>
 __attribute__((target("avx512f,avx512bw,avx512vl"), noinline))
 void quantize_f32_avx512_chunk(
-    const float* in,
-    std::conditional_t<UnsignedOut, uint8_t, int8_t>* out,
+    const float* __restrict in,
+    std::conditional_t<UnsignedOut, uint8_t, int8_t>* __restrict out,
     int64_t n, float inv_scale, int32_t zp, int32_t qmin, int32_t qmax) {
+    // qmin - zp and qmax - zp have magnitude <= 1,000,255 < 2^24, so their
+    // float32 endpoints are exact integers. Clamping in float before
+    // cvtps_epi32 (with vmaxps returning vlo on NaN) guarantees every rounded
+    // integer + zp already lies in [qmin, qmax], eliminating integer clamp ops.
     const __m512 vinv = _mm512_set1_ps(inv_scale);
-    const __m512 vlo = _mm512_set1_ps(static_cast<float>(qmin - zp) - 2.0f);
-    const __m512 vhi = _mm512_set1_ps(static_cast<float>(qmax - zp) + 2.0f);
-    const __m512i vzp = _mm512_set1_epi32(zp);
-    const __m512i vqmin = _mm512_set1_epi32(qmin);
-    const __m512i vqmax = _mm512_set1_epi32(qmax);
+    const __m512 vlo = _mm512_set1_ps(static_cast<float>(qmin - zp));
+    const __m512 vhi = _mm512_set1_ps(static_cast<float>(qmax - zp));
     int64_t i = 0;
-    for (; i + 32 <= n; i += 32) {
-        __m512 x0 = _mm512_mul_ps(_mm512_loadu_ps(in + i), vinv);
-        __m512 x1 = _mm512_mul_ps(_mm512_loadu_ps(in + i + 16), vinv);
-        x0 = _mm512_min_ps(_mm512_max_ps(x0, vlo), vhi);
-        x1 = _mm512_min_ps(_mm512_max_ps(x1, vlo), vhi);
-        __m512i q0 = _mm512_add_epi32(_mm512_cvtps_epi32(x0), vzp);
-        __m512i q1 = _mm512_add_epi32(_mm512_cvtps_epi32(x1), vzp);
-        q0 = _mm512_min_epi32(_mm512_max_epi32(q0, vqmin), vqmax);
-        q1 = _mm512_min_epi32(_mm512_max_epi32(q1, vqmin), vqmax);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm512_cvtepi32_epi8(q0));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i + 16), _mm512_cvtepi32_epi8(q1));
-    }
-    for (; i + 16 <= n; i += 16) {
-        __m512 x0 = _mm512_mul_ps(_mm512_loadu_ps(in + i), vinv);
-        x0 = _mm512_min_ps(_mm512_max_ps(x0, vlo), vhi);
-        __m512i q0 = _mm512_add_epi32(_mm512_cvtps_epi32(x0), vzp);
-        q0 = _mm512_min_epi32(_mm512_max_epi32(q0, vqmin), vqmax);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm512_cvtepi32_epi8(q0));
+    if (zp == 0) {
+        for (; i + 64 <= n; i += 64) {
+            __m512 x0 = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_loadu_ps(in + i), vinv), vlo), vhi);
+            __m512 x1 = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_loadu_ps(in + i + 16), vinv), vlo), vhi);
+            __m512 x2 = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_loadu_ps(in + i + 32), vinv), vlo), vhi);
+            __m512 x3 = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_loadu_ps(in + i + 48), vinv), vlo), vhi);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm512_cvtepi32_epi8(_mm512_cvtps_epi32(x0)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i + 16), _mm512_cvtepi32_epi8(_mm512_cvtps_epi32(x1)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i + 32), _mm512_cvtepi32_epi8(_mm512_cvtps_epi32(x2)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i + 48), _mm512_cvtepi32_epi8(_mm512_cvtps_epi32(x3)));
+        }
+        for (; i + 16 <= n; i += 16) {
+            __m512 x0 = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_loadu_ps(in + i), vinv), vlo), vhi);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm512_cvtepi32_epi8(_mm512_cvtps_epi32(x0)));
+        }
+    } else {
+        const __m512i vzp = _mm512_set1_epi32(zp);
+        for (; i + 64 <= n; i += 64) {
+            __m512 x0 = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_loadu_ps(in + i), vinv), vlo), vhi);
+            __m512 x1 = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_loadu_ps(in + i + 16), vinv), vlo), vhi);
+            __m512 x2 = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_loadu_ps(in + i + 32), vinv), vlo), vhi);
+            __m512 x3 = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_loadu_ps(in + i + 48), vinv), vlo), vhi);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm512_cvtepi32_epi8(_mm512_add_epi32(_mm512_cvtps_epi32(x0), vzp)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i + 16), _mm512_cvtepi32_epi8(_mm512_add_epi32(_mm512_cvtps_epi32(x1), vzp)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i + 32), _mm512_cvtepi32_epi8(_mm512_add_epi32(_mm512_cvtps_epi32(x2), vzp)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i + 48), _mm512_cvtepi32_epi8(_mm512_add_epi32(_mm512_cvtps_epi32(x3), vzp)));
+        }
+        for (; i + 16 <= n; i += 16) {
+            __m512 x0 = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_loadu_ps(in + i), vinv), vlo), vhi);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm512_cvtepi32_epi8(_mm512_add_epi32(_mm512_cvtps_epi32(x0), vzp)));
+        }
     }
     for (; i < n; ++i) {
         const int64_t rounded =
@@ -155,29 +169,59 @@ void quantize_f32_avx512_chunk(
 template <bool UnsignedIn>
 __attribute__((target("avx512f,avx512bw,avx512vl"), noinline))
 void dequantize_to_f32_avx512_chunk(
-    const std::conditional_t<UnsignedIn, uint8_t, int8_t>* in,
-    float* out, int64_t n, float scale, int32_t zp) {
+    const std::conditional_t<UnsignedIn, uint8_t, int8_t>* __restrict in,
+    float* __restrict out, int64_t n, float scale, int32_t zp) {
     const __m512 vscale = _mm512_set1_ps(scale);
-    const __m512i vzp = _mm512_set1_epi32(zp);
     int64_t i = 0;
-    for (; i + 32 <= n; i += 32) {
-        const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i));
-        const __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i + 16));
-        __m512i q0, q1;
-        if constexpr (UnsignedIn) {
-            q0 = _mm512_cvtepu8_epi32(r0);
-            q1 = _mm512_cvtepu8_epi32(r1);
-        } else {
-            q0 = _mm512_cvtepi8_epi32(r0);
-            q1 = _mm512_cvtepi8_epi32(r1);
+    if (zp == 0) {
+        for (; i + 64 <= n; i += 64) {
+            const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i));
+            const __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i + 16));
+            const __m128i r2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i + 32));
+            const __m128i r3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i + 48));
+            __m512i q0, q1, q2, q3;
+            if constexpr (UnsignedIn) {
+                q0 = _mm512_cvtepu8_epi32(r0); q1 = _mm512_cvtepu8_epi32(r1);
+                q2 = _mm512_cvtepu8_epi32(r2); q3 = _mm512_cvtepu8_epi32(r3);
+            } else {
+                q0 = _mm512_cvtepi8_epi32(r0); q1 = _mm512_cvtepi8_epi32(r1);
+                q2 = _mm512_cvtepi8_epi32(r2); q3 = _mm512_cvtepi8_epi32(r3);
+            }
+            _mm512_storeu_ps(out + i,      _mm512_mul_ps(_mm512_cvtepi32_ps(q0), vscale));
+            _mm512_storeu_ps(out + i + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(q1), vscale));
+            _mm512_storeu_ps(out + i + 32, _mm512_mul_ps(_mm512_cvtepi32_ps(q2), vscale));
+            _mm512_storeu_ps(out + i + 48, _mm512_mul_ps(_mm512_cvtepi32_ps(q3), vscale));
         }
-        _mm512_storeu_ps(out + i, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(q0, vzp)), vscale));
-        _mm512_storeu_ps(out + i + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(q1, vzp)), vscale));
-    }
-    for (; i + 16 <= n; i += 16) {
-        const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i));
-        __m512i q0 = UnsignedIn ? _mm512_cvtepu8_epi32(r0) : _mm512_cvtepi8_epi32(r0);
-        _mm512_storeu_ps(out + i, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(q0, vzp)), vscale));
+        for (; i + 16 <= n; i += 16) {
+            const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i));
+            __m512i q0 = UnsignedIn ? _mm512_cvtepu8_epi32(r0) : _mm512_cvtepi8_epi32(r0);
+            _mm512_storeu_ps(out + i, _mm512_mul_ps(_mm512_cvtepi32_ps(q0), vscale));
+        }
+    } else {
+        const __m512i vzp = _mm512_set1_epi32(zp);
+        for (; i + 64 <= n; i += 64) {
+            const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i));
+            const __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i + 16));
+            const __m128i r2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i + 32));
+            const __m128i r3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i + 48));
+            __m512i q0, q1, q2, q3;
+            if constexpr (UnsignedIn) {
+                q0 = _mm512_cvtepu8_epi32(r0); q1 = _mm512_cvtepu8_epi32(r1);
+                q2 = _mm512_cvtepu8_epi32(r2); q3 = _mm512_cvtepu8_epi32(r3);
+            } else {
+                q0 = _mm512_cvtepi8_epi32(r0); q1 = _mm512_cvtepi8_epi32(r1);
+                q2 = _mm512_cvtepi8_epi32(r2); q3 = _mm512_cvtepi8_epi32(r3);
+            }
+            _mm512_storeu_ps(out + i,      _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(q0, vzp)), vscale));
+            _mm512_storeu_ps(out + i + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(q1, vzp)), vscale));
+            _mm512_storeu_ps(out + i + 32, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(q2, vzp)), vscale));
+            _mm512_storeu_ps(out + i + 48, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(q3, vzp)), vscale));
+        }
+        for (; i + 16 <= n; i += 16) {
+            const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i));
+            __m512i q0 = UnsignedIn ? _mm512_cvtepu8_epi32(r0) : _mm512_cvtepi8_epi32(r0);
+            _mm512_storeu_ps(out + i, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(q0, vzp)), vscale));
+        }
     }
     for (; i < n; ++i) {
         out[i] = static_cast<float>(static_cast<int32_t>(in[i]) - zp) * scale;
@@ -187,31 +231,55 @@ void dequantize_to_f32_avx512_chunk(
 template <bool UnsignedOut>
 __attribute__((target("avx2"), noinline))
 void quantize_f32_avx2_chunk(
-    const float* in,
-    std::conditional_t<UnsignedOut, uint8_t, int8_t>* out,
+    const float* __restrict in,
+    std::conditional_t<UnsignedOut, uint8_t, int8_t>* __restrict out,
     int64_t n, float inv_scale, int32_t zp, int32_t qmin, int32_t qmax) {
     const __m256 vinv = _mm256_set1_ps(inv_scale);
-    const __m256 vlo = _mm256_set1_ps(static_cast<float>(qmin - zp) - 2.0f);
-    const __m256 vhi = _mm256_set1_ps(static_cast<float>(qmax - zp) + 2.0f);
-    const __m256i vzp = _mm256_set1_epi32(zp);
-    const __m256i vqmin = _mm256_set1_epi32(qmin);
-    const __m256i vqmax = _mm256_set1_epi32(qmax);
+    const __m256 vlo = _mm256_set1_ps(static_cast<float>(qmin - zp));
+    const __m256 vhi = _mm256_set1_ps(static_cast<float>(qmax - zp));
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     int64_t i = 0;
-    for (; i + 16 <= n; i += 16) {
-        __m256 x0 = _mm256_mul_ps(_mm256_loadu_ps(in + i), vinv);
-        __m256 x1 = _mm256_mul_ps(_mm256_loadu_ps(in + i + 8), vinv);
-        x0 = _mm256_min_ps(_mm256_max_ps(x0, vlo), vhi);
-        x1 = _mm256_min_ps(_mm256_max_ps(x1, vlo), vhi);
-        __m256i q0 = _mm256_add_epi32(_mm256_cvtps_epi32(x0), vzp);
-        __m256i q1 = _mm256_add_epi32(_mm256_cvtps_epi32(x1), vzp);
-        q0 = _mm256_min_epi32(_mm256_max_epi32(q0, vqmin), vqmax);
-        q1 = _mm256_min_epi32(_mm256_max_epi32(q1, vqmin), vqmax);
-        __m256i p16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q0, q1), 0xD8);
-        __m128i lo16 = _mm256_castsi256_si128(p16);
-        __m128i hi16 = _mm256_extracti128_si256(p16, 1);
-        __m128i packed = UnsignedOut ? _mm_packus_epi16(lo16, hi16)
-                                     : _mm_packs_epi16(lo16, hi16);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), packed);
+    if (zp == 0) {
+        for (; i + 32 <= n; i += 32) {
+            __m256i q0 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(in + i), vinv), vlo), vhi));
+            __m256i q1 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(in + i + 8), vinv), vlo), vhi));
+            __m256i q2 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(in + i + 16), vinv), vlo), vhi));
+            __m256i q3 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(in + i + 24), vinv), vlo), vhi));
+            __m256i p01 = _mm256_packs_epi32(q0, q1);
+            __m256i p23 = _mm256_packs_epi32(q2, q3);
+            __m256i p8 = UnsignedOut ? _mm256_packus_epi16(p01, p23) : _mm256_packs_epi16(p01, p23);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), _mm256_permutevar8x32_epi32(p8, perm));
+        }
+        for (; i + 16 <= n; i += 16) {
+            __m256i q0 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(in + i), vinv), vlo), vhi));
+            __m256i q1 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(in + i + 8), vinv), vlo), vhi));
+            __m256i p16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q0, q1), 0xD8);
+            __m128i lo16 = _mm256_castsi256_si128(p16);
+            __m128i hi16 = _mm256_extracti128_si256(p16, 1);
+            __m128i packed = UnsignedOut ? _mm_packus_epi16(lo16, hi16) : _mm_packs_epi16(lo16, hi16);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), packed);
+        }
+    } else {
+        const __m256i vzp = _mm256_set1_epi32(zp);
+        for (; i + 32 <= n; i += 32) {
+            __m256i q0 = _mm256_add_epi32(_mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(in + i), vinv), vlo), vhi)), vzp);
+            __m256i q1 = _mm256_add_epi32(_mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(in + i + 8), vinv), vlo), vhi)), vzp);
+            __m256i q2 = _mm256_add_epi32(_mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(in + i + 16), vinv), vlo), vhi)), vzp);
+            __m256i q3 = _mm256_add_epi32(_mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(in + i + 24), vinv), vlo), vhi)), vzp);
+            __m256i p01 = _mm256_packs_epi32(q0, q1);
+            __m256i p23 = _mm256_packs_epi32(q2, q3);
+            __m256i p8 = UnsignedOut ? _mm256_packus_epi16(p01, p23) : _mm256_packs_epi16(p01, p23);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), _mm256_permutevar8x32_epi32(p8, perm));
+        }
+        for (; i + 16 <= n; i += 16) {
+            __m256i q0 = _mm256_add_epi32(_mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(in + i), vinv), vlo), vhi)), vzp);
+            __m256i q1 = _mm256_add_epi32(_mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(in + i + 8), vinv), vlo), vhi)), vzp);
+            __m256i p16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q0, q1), 0xD8);
+            __m128i lo16 = _mm256_castsi256_si128(p16);
+            __m128i hi16 = _mm256_extracti128_si256(p16, 1);
+            __m128i packed = UnsignedOut ? _mm_packus_epi16(lo16, hi16) : _mm_packs_epi16(lo16, hi16);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), packed);
+        }
     }
     for (; i < n; ++i) {
         const int64_t rounded =
@@ -252,35 +320,53 @@ void dequantize_to_f32_avx2_chunk(
 #elif defined(__aarch64__)
 template <bool UnsignedOut>
 inline void quantize_f32_neon_chunk(
-    const float* in,
-    std::conditional_t<UnsignedOut, uint8_t, int8_t>* out,
+    const float* __restrict in,
+    std::conditional_t<UnsignedOut, uint8_t, int8_t>* __restrict out,
     int64_t n, float inv_scale, int32_t zp, int32_t qmin, int32_t qmax) {
     const float32x4_t vinv = vdupq_n_f32(inv_scale);
-    const float32x4_t vlo = vdupq_n_f32(static_cast<float>(qmin - zp) - 2.0f);
-    const float32x4_t vhi = vdupq_n_f32(static_cast<float>(qmax - zp) + 2.0f);
-    const int32x4_t vzp = vdupq_n_s32(zp);
-    const int32x4_t vqmin = vdupq_n_s32(qmin);
-    const int32x4_t vqmax = vdupq_n_s32(qmax);
+    const float32x4_t vlo = vdupq_n_f32(static_cast<float>(qmin - zp));
+    const float32x4_t vhi = vdupq_n_f32(static_cast<float>(qmax - zp));
     int64_t i = 0;
-    for (; i + 16 <= n; i += 16) {
-        float32x4_t x0 = vminnmq_f32(vmaxnmq_f32(vmulq_f32(vld1q_f32(in + i + 0), vinv), vlo), vhi);
-        float32x4_t x1 = vminnmq_f32(vmaxnmq_f32(vmulq_f32(vld1q_f32(in + i + 4), vinv), vlo), vhi);
-        float32x4_t x2 = vminnmq_f32(vmaxnmq_f32(vmulq_f32(vld1q_f32(in + i + 8), vinv), vlo), vhi);
-        float32x4_t x3 = vminnmq_f32(vmaxnmq_f32(vmulq_f32(vld1q_f32(in + i + 12), vinv), vlo), vhi);
-        int32x4_t q0 = vminq_s32(vmaxq_s32(vaddq_s32(vcvtnq_s32_f32(x0), vzp), vqmin), vqmax);
-        int32x4_t q1 = vminq_s32(vmaxq_s32(vaddq_s32(vcvtnq_s32_f32(x1), vzp), vqmin), vqmax);
-        int32x4_t q2 = vminq_s32(vmaxq_s32(vaddq_s32(vcvtnq_s32_f32(x2), vzp), vqmin), vqmax);
-        int32x4_t q3 = vminq_s32(vmaxq_s32(vaddq_s32(vcvtnq_s32_f32(x3), vzp), vqmin), vqmax);
-        int16x8_t s01 = vcombine_s16(vmovn_s32(q0), vmovn_s32(q1));
-        int16x8_t s23 = vcombine_s16(vmovn_s32(q2), vmovn_s32(q3));
-        if constexpr (UnsignedOut) {
-            uint8x16_t packed = vcombine_u8(
-                vmovn_u16(vreinterpretq_u16_s16(s01)),
-                vmovn_u16(vreinterpretq_u16_s16(s23)));
-            vst1q_u8(out + i, packed);
-        } else {
-            int8x16_t packed = vcombine_s8(vmovn_s16(s01), vmovn_s16(s23));
-            vst1q_s8(out + i, packed);
+    if (zp == 0) {
+        for (; i + 16 <= n; i += 16) {
+            const float32x4_t x0 = vminnmq_f32(vmaxnmq_f32(vmulq_f32(vld1q_f32(in + i + 0), vinv), vlo), vhi);
+            const float32x4_t x1 = vminnmq_f32(vmaxnmq_f32(vmulq_f32(vld1q_f32(in + i + 4), vinv), vlo), vhi);
+            const float32x4_t x2 = vminnmq_f32(vmaxnmq_f32(vmulq_f32(vld1q_f32(in + i + 8), vinv), vlo), vhi);
+            const float32x4_t x3 = vminnmq_f32(vmaxnmq_f32(vmulq_f32(vld1q_f32(in + i + 12), vinv), vlo), vhi);
+            const int16x8_t s01 = vcombine_s16(vmovn_s32(vcvtnq_s32_f32(x0)), vmovn_s32(vcvtnq_s32_f32(x1)));
+            const int16x8_t s23 = vcombine_s16(vmovn_s32(vcvtnq_s32_f32(x2)), vmovn_s32(vcvtnq_s32_f32(x3)));
+            if constexpr (UnsignedOut) {
+                const uint8x16_t packed = vcombine_u8(
+                    vmovn_u16(vreinterpretq_u16_s16(s01)),
+                    vmovn_u16(vreinterpretq_u16_s16(s23)));
+                vst1q_u8(out + i, packed);
+            } else {
+                const int8x16_t packed = vcombine_s8(vmovn_s16(s01), vmovn_s16(s23));
+                vst1q_s8(out + i, packed);
+            }
+        }
+    } else {
+        const int32x4_t vzp = vdupq_n_s32(zp);
+        for (; i + 16 <= n; i += 16) {
+            const float32x4_t x0 = vminnmq_f32(vmaxnmq_f32(vmulq_f32(vld1q_f32(in + i + 0), vinv), vlo), vhi);
+            const float32x4_t x1 = vminnmq_f32(vmaxnmq_f32(vmulq_f32(vld1q_f32(in + i + 4), vinv), vlo), vhi);
+            const float32x4_t x2 = vminnmq_f32(vmaxnmq_f32(vmulq_f32(vld1q_f32(in + i + 8), vinv), vlo), vhi);
+            const float32x4_t x3 = vminnmq_f32(vmaxnmq_f32(vmulq_f32(vld1q_f32(in + i + 12), vinv), vlo), vhi);
+            const int32x4_t q0 = vaddq_s32(vcvtnq_s32_f32(x0), vzp);
+            const int32x4_t q1 = vaddq_s32(vcvtnq_s32_f32(x1), vzp);
+            const int32x4_t q2 = vaddq_s32(vcvtnq_s32_f32(x2), vzp);
+            const int32x4_t q3 = vaddq_s32(vcvtnq_s32_f32(x3), vzp);
+            const int16x8_t s01 = vcombine_s16(vmovn_s32(q0), vmovn_s32(q1));
+            const int16x8_t s23 = vcombine_s16(vmovn_s32(q2), vmovn_s32(q3));
+            if constexpr (UnsignedOut) {
+                const uint8x16_t packed = vcombine_u8(
+                    vmovn_u16(vreinterpretq_u16_s16(s01)),
+                    vmovn_u16(vreinterpretq_u16_s16(s23)));
+                vst1q_u8(out + i, packed);
+            } else {
+                const int8x16_t packed = vcombine_s8(vmovn_s16(s01), vmovn_s16(s23));
+                vst1q_s8(out + i, packed);
+            }
         }
     }
     for (; i < n; ++i) {

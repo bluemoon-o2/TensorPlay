@@ -38,9 +38,58 @@ using namespace tensorplay::parallel;
 constexpr int64_t kForeachGrain = 32768;
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+inline bool foreach_has_avx512f() {
+    static const bool ok = __builtin_cpu_supports("avx512f") != 0;
+    return ok;
+}
+
+__attribute__((target("avx512f"), noinline))
+void foreach_binop_f32_avx512(int op_kind, float* __restrict o, const float* __restrict x,
+                              const float* __restrict y, float alpha, int64_t b, int64_t e) {
+    int64_t i = b;
+    const __m512 va = _mm512_set1_ps(alpha);
+    if (op_kind == 0) {
+        for (; i + 64 <= e; i += 64) {
+            _mm512_storeu_ps(o + i,      _mm512_add_ps(_mm512_loadu_ps(x + i),      _mm512_loadu_ps(y + i)));
+            _mm512_storeu_ps(o + i + 16, _mm512_add_ps(_mm512_loadu_ps(x + i + 16), _mm512_loadu_ps(y + i + 16)));
+            _mm512_storeu_ps(o + i + 32, _mm512_add_ps(_mm512_loadu_ps(x + i + 32), _mm512_loadu_ps(y + i + 32)));
+            _mm512_storeu_ps(o + i + 48, _mm512_add_ps(_mm512_loadu_ps(x + i + 48), _mm512_loadu_ps(y + i + 48)));
+        }
+        for (; i + 16 <= e; i += 16) _mm512_storeu_ps(o + i, _mm512_add_ps(_mm512_loadu_ps(x + i), _mm512_loadu_ps(y + i)));
+        for (; i < e; ++i) o[i] = x[i] + y[i];
+    } else if (op_kind == 1) {
+        for (; i + 64 <= e; i += 64) {
+            _mm512_storeu_ps(o + i,      _mm512_fmadd_ps(va, _mm512_loadu_ps(y + i),      _mm512_loadu_ps(x + i)));
+            _mm512_storeu_ps(o + i + 16, _mm512_fmadd_ps(va, _mm512_loadu_ps(y + i + 16), _mm512_loadu_ps(x + i + 16)));
+            _mm512_storeu_ps(o + i + 32, _mm512_fmadd_ps(va, _mm512_loadu_ps(y + i + 32), _mm512_loadu_ps(x + i + 32)));
+            _mm512_storeu_ps(o + i + 48, _mm512_fmadd_ps(va, _mm512_loadu_ps(y + i + 48), _mm512_loadu_ps(x + i + 48)));
+        }
+        for (; i + 16 <= e; i += 16) _mm512_storeu_ps(o + i, _mm512_fmadd_ps(va, _mm512_loadu_ps(y + i), _mm512_loadu_ps(x + i)));
+        for (; i < e; ++i) o[i] = x[i] + alpha * y[i];
+    } else if (op_kind == 2) {
+        for (; i + 64 <= e; i += 64) {
+            _mm512_storeu_ps(o + i,      _mm512_mul_ps(_mm512_loadu_ps(x + i),      _mm512_loadu_ps(y + i)));
+            _mm512_storeu_ps(o + i + 16, _mm512_mul_ps(_mm512_loadu_ps(x + i + 16), _mm512_loadu_ps(y + i + 16)));
+            _mm512_storeu_ps(o + i + 32, _mm512_mul_ps(_mm512_loadu_ps(x + i + 32), _mm512_loadu_ps(y + i + 32)));
+            _mm512_storeu_ps(o + i + 48, _mm512_mul_ps(_mm512_loadu_ps(x + i + 48), _mm512_loadu_ps(y + i + 48)));
+        }
+        for (; i + 16 <= e; i += 16) _mm512_storeu_ps(o + i, _mm512_mul_ps(_mm512_loadu_ps(x + i), _mm512_loadu_ps(y + i)));
+        for (; i < e; ++i) o[i] = x[i] * y[i];
+    } else {
+        for (; i + 64 <= e; i += 64) {
+            _mm512_storeu_ps(o + i,      _mm512_div_ps(_mm512_loadu_ps(x + i),      _mm512_loadu_ps(y + i)));
+            _mm512_storeu_ps(o + i + 16, _mm512_div_ps(_mm512_loadu_ps(x + i + 16), _mm512_loadu_ps(y + i + 16)));
+            _mm512_storeu_ps(o + i + 32, _mm512_div_ps(_mm512_loadu_ps(x + i + 32), _mm512_loadu_ps(y + i + 32)));
+            _mm512_storeu_ps(o + i + 48, _mm512_div_ps(_mm512_loadu_ps(x + i + 48), _mm512_loadu_ps(y + i + 48)));
+        }
+        for (; i + 16 <= e; i += 16) _mm512_storeu_ps(o + i, _mm512_div_ps(_mm512_loadu_ps(x + i), _mm512_loadu_ps(y + i)));
+        for (; i < e; ++i) o[i] = x[i] / y[i];
+    }
+}
+
 __attribute__((target("avx2,fma"), noinline))
-void foreach_binop_f32_avx2(int op_kind, float* o, const float* x, const float* y,
-                            float alpha, int64_t b, int64_t e) {
+void foreach_binop_f32_avx2(int op_kind, float* __restrict o, const float* __restrict x,
+                            const float* __restrict y, float alpha, int64_t b, int64_t e) {
     int64_t i = b;
     const __m256 va = _mm256_set1_ps(alpha);
     if (op_kind == 0) {  // add (alpha == 1)
@@ -112,6 +161,49 @@ double foreach_norm2_sq_f32_avx2(const float* x, int64_t b, int64_t e) {
     return acc;
 }
 #elif defined(__aarch64__)
+inline void foreach_binop_f32_neon(int op_kind, float* __restrict o, const float* __restrict x,
+                                   const float* __restrict y, float alpha, int64_t b, int64_t e) {
+    int64_t i = b;
+    if (op_kind == 0) {
+        for (; i + 16 <= e; i += 16) {
+            vst1q_f32(o + i,      vaddq_f32(vld1q_f32(x + i),      vld1q_f32(y + i)));
+            vst1q_f32(o + i + 4,  vaddq_f32(vld1q_f32(x + i + 4),  vld1q_f32(y + i + 4)));
+            vst1q_f32(o + i + 8,  vaddq_f32(vld1q_f32(x + i + 8),  vld1q_f32(y + i + 8)));
+            vst1q_f32(o + i + 12, vaddq_f32(vld1q_f32(x + i + 12), vld1q_f32(y + i + 12)));
+        }
+        for (; i + 4 <= e; i += 4) vst1q_f32(o + i, vaddq_f32(vld1q_f32(x + i), vld1q_f32(y + i)));
+        for (; i < e; ++i) o[i] = x[i] + y[i];
+    } else if (op_kind == 1) {
+        const float32x4_t va = vdupq_n_f32(alpha);
+        for (; i + 16 <= e; i += 16) {
+            vst1q_f32(o + i,      vfmaq_f32(vld1q_f32(x + i),      vld1q_f32(y + i),      va));
+            vst1q_f32(o + i + 4,  vfmaq_f32(vld1q_f32(x + i + 4),  vld1q_f32(y + i + 4),  va));
+            vst1q_f32(o + i + 8,  vfmaq_f32(vld1q_f32(x + i + 8),  vld1q_f32(y + i + 8),  va));
+            vst1q_f32(o + i + 12, vfmaq_f32(vld1q_f32(x + i + 12), vld1q_f32(y + i + 12), va));
+        }
+        for (; i + 4 <= e; i += 4) vst1q_f32(o + i, vfmaq_f32(vld1q_f32(x + i), vld1q_f32(y + i), va));
+        for (; i < e; ++i) o[i] = x[i] + alpha * y[i];
+    } else if (op_kind == 2) {
+        for (; i + 16 <= e; i += 16) {
+            vst1q_f32(o + i,      vmulq_f32(vld1q_f32(x + i),      vld1q_f32(y + i)));
+            vst1q_f32(o + i + 4,  vmulq_f32(vld1q_f32(x + i + 4),  vld1q_f32(y + i + 4)));
+            vst1q_f32(o + i + 8,  vmulq_f32(vld1q_f32(x + i + 8),  vld1q_f32(y + i + 8)));
+            vst1q_f32(o + i + 12, vmulq_f32(vld1q_f32(x + i + 12), vld1q_f32(y + i + 12)));
+        }
+        for (; i + 4 <= e; i += 4) vst1q_f32(o + i, vmulq_f32(vld1q_f32(x + i), vld1q_f32(y + i)));
+        for (; i < e; ++i) o[i] = x[i] * y[i];
+    } else {
+        for (; i + 16 <= e; i += 16) {
+            vst1q_f32(o + i,      vdivq_f32(vld1q_f32(x + i),      vld1q_f32(y + i)));
+            vst1q_f32(o + i + 4,  vdivq_f32(vld1q_f32(x + i + 4),  vld1q_f32(y + i + 4)));
+            vst1q_f32(o + i + 8,  vdivq_f32(vld1q_f32(x + i + 8),  vld1q_f32(y + i + 8)));
+            vst1q_f32(o + i + 12, vdivq_f32(vld1q_f32(x + i + 12), vld1q_f32(y + i + 12)));
+        }
+        for (; i + 4 <= e; i += 4) vst1q_f32(o + i, vdivq_f32(vld1q_f32(x + i), vld1q_f32(y + i)));
+        for (; i < e; ++i) o[i] = x[i] / y[i];
+    }
+}
+
 inline double foreach_norm2_sq_f32_neon(const float* x, int64_t b, int64_t e) {
     float32x4_t a0 = vdupq_n_f32(0.0f);
     float32x4_t a1 = a0, a2 = a0, a3 = a0;
@@ -303,21 +395,57 @@ bool try_flat2_scalar_inplace(std::vector<Tensor>& xs,
     return true;
 }
 
+bool flat_group_ok2(const std::vector<Tensor>& xs, const std::vector<Tensor>& ys) {
+    const size_t n = xs.size();
+    if (n == 0 || ys.size() != n) return false;
+    const DType dtype = xs[0].dtype();
+    if (dtype != DType::Float32 && dtype != DType::Float64) return false;
+    const Device device = xs[0].device();
+    if (device.type() != DeviceType::CPU) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (!xs[i].is_contiguous() || !ys[i].is_contiguous() ||
+            xs[i].dtype() != dtype || ys[i].dtype() != dtype ||
+            xs[i].device() != device || ys[i].device() != device ||
+            xs[i].shape() != ys[i].shape()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 template <typename F32, typename F64>
 bool try_flat2_out(const std::vector<Tensor>& xs, const std::vector<Tensor>& ys,
                    std::vector<Tensor>& out, F32&& f32, F64&& f64) {
-    if (!flat_group_ok({&xs, &ys})) return false;
+    if (!flat_group_ok2(xs, ys)) return false;
     const size_t n = xs.size();
     const DType dtype = xs[0].dtype();
     const Device device = xs[0].device();
-    for (size_t i = 0; i < n; ++i) {
-        if (xs[i].shape() != ys[i].shape()) return false;
-    }
     out.clear();
     out.reserve(n);
-    std::vector<void*> op(n);
-    std::vector<const void*> xp(n), yp(n);
-    std::vector<int64_t> numels(n);
+
+    void* op_stack[64];
+    const void* xp_stack[64];
+    const void* yp_stack[64];
+    int64_t numel_stack[64];
+    std::vector<void*> op_heap;
+    std::vector<const void*> xp_heap, yp_heap;
+    std::vector<int64_t> numel_heap;
+    void** op = op_stack;
+    const void** xp = xp_stack;
+    const void** yp = yp_stack;
+    int64_t* numels = numel_stack;
+    if (n > 64) {
+        op_heap.resize(n);
+        xp_heap.resize(n);
+        yp_heap.resize(n);
+        numel_heap.resize(n);
+        op = op_heap.data();
+        xp = xp_heap.data();
+        yp = yp_heap.data();
+        numels = numel_heap.data();
+    }
+
+    int64_t total_elems = 0;
     for (size_t i = 0; i < n; ++i) {
         out.push_back(Tensor::empty(
             static_cast<std::vector<int64_t>>(xs[i].shape()), dtype, device));
@@ -325,10 +453,48 @@ bool try_flat2_out(const std::vector<Tensor>& xs, const std::vector<Tensor>& ys,
         xp[i] = xs[i].data_ptr();
         yp[i] = ys[i].data_ptr();
         numels[i] = xs[i].numel();
+        total_elems += numels[i];
     }
-    const auto work = flat_chunks(n, numels);
+
     const bool is32 = (dtype == DType::Float32);
-    parallel_for(0, static_cast<int64_t>(work.size()), 1,
+    if (total_elems <= kForeachGrain || get_num_threads() <= 1 || in_parallel_region()) {
+        for (size_t i = 0; i < n; ++i) {
+            if (numels[i] == 0) continue;
+            if (is32) {
+                f32(static_cast<float*>(op[i]),
+                    static_cast<const float*>(xp[i]),
+                    static_cast<const float*>(yp[i]), 0, numels[i]);
+            } else {
+                f64(static_cast<double*>(op[i]),
+                    static_cast<const double*>(xp[i]),
+                    static_cast<const double*>(yp[i]), 0, numels[i]);
+            }
+        }
+        return true;
+    }
+
+    const int64_t chunk_sz = std::max<int64_t>(
+        kForeachGrain, total_elems / std::max<int64_t>(1, get_num_threads() * 8));
+    FlatChunk work_stack[128];
+    std::vector<FlatChunk> work_heap;
+    size_t work_count = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (numels[i] == 0) continue;
+        work_count += static_cast<size_t>((numels[i] + chunk_sz - 1) / chunk_sz);
+    }
+    FlatChunk* work = work_stack;
+    if (work_count > 128) {
+        work_heap.resize(work_count);
+        work = work_heap.data();
+    }
+    size_t wi = 0;
+    for (size_t i = 0; i < n; ++i) {
+        for (int64_t b = 0; b < numels[i]; b += chunk_sz) {
+            work[wi++] = {static_cast<int64_t>(i), b,
+                          std::min<int64_t>(b + chunk_sz, numels[i])};
+        }
+    }
+    parallel_for(0, static_cast<int64_t>(wi), 1,
                  [&](int64_t wb, int64_t we) {
         for (int64_t k = wb; k < we; ++k) {
             const FlatChunk c = work[static_cast<size_t>(k)];
@@ -665,10 +831,17 @@ std::vector<Tensor> foreach_add_list_cpu(const std::vector<Tensor>& self, const 
             if (try_flat2_out(self, other, out,
                     [](float* o, const float* x, const float* y, int64_t b, int64_t e) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                        if (foreach_has_avx512f()) {
+                            foreach_binop_f32_avx512(0, o, x, y, 1.0f, b, e);
+                            return;
+                        }
                         if (vecunary::avx2_available() && vecunary::fma_available()) {
                             foreach_binop_f32_avx2(0, o, x, y, 1.0f, b, e);
                             return;
                         }
+#elif defined(__aarch64__)
+                        foreach_binop_f32_neon(0, o, x, y, 1.0f, b, e);
+                        return;
 #endif
                         for (int64_t i = b; i < e; ++i) o[i] = x[i] + y[i];
                     },
@@ -680,10 +853,17 @@ std::vector<Tensor> foreach_add_list_cpu(const std::vector<Tensor>& self, const 
             if (try_flat2_out(self, other, out,
                     [af](float* o, const float* x, const float* y, int64_t b, int64_t e) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                        if (foreach_has_avx512f()) {
+                            foreach_binop_f32_avx512(1, o, x, y, af, b, e);
+                            return;
+                        }
                         if (vecunary::avx2_available() && vecunary::fma_available()) {
                             foreach_binop_f32_avx2(1, o, x, y, af, b, e);
                             return;
                         }
+#elif defined(__aarch64__)
+                        foreach_binop_f32_neon(1, o, x, y, af, b, e);
+                        return;
 #endif
                         for (int64_t i = b; i < e; ++i) o[i] = x[i] + af * y[i];
                     },
@@ -782,10 +962,17 @@ void foreach_##NAME##_scalar_list_inplace_cpu(std::vector<Tensor> self, const st
 
 inline void _foreach_dispatch_binop_f32(int kind, float* o, const float* x, const float* y, int64_t b, int64_t e) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (foreach_has_avx512f()) {
+        foreach_binop_f32_avx512(kind, o, x, y, 1.0f, b, e);
+        return;
+    }
     if (vecunary::avx2_available() && vecunary::fma_available()) {
         foreach_binop_f32_avx2(kind, o, x, y, 1.0f, b, e);
         return;
     }
+#elif defined(__aarch64__)
+    foreach_binop_f32_neon(kind, o, x, y, 1.0f, b, e);
+    return;
 #endif
     if (kind == 2) {
         for (int64_t i = b; i < e; ++i) o[i] = x[i] * y[i];

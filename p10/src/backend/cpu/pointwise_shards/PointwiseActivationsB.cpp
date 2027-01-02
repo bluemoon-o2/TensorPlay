@@ -4,6 +4,38 @@
 namespace tensorplay {
 namespace cpu {
 
+namespace {
+
+static inline Tensor alloc_contiguous_cpu_actb(const Tensor& like, DType dt) {
+    const IntArrayRef sz = like.sizes();
+    const size_t nbytes = static_cast<size_t>(like.numel()) * elementSize(dt);
+    Storage storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+    auto out_impl = make_intrusive<TensorImpl>(
+        std::move(storage),
+        std::vector<int64_t>(sz.begin(), sz.end()),
+        dt);
+    return Tensor(std::move(out_impl));
+}
+
+static inline Tensor run_unary_f32_direct_actb(const Tensor& self, vecunary::VOp op,
+                                               vecunary::VParams prm = {}) {
+    Tensor out = alloc_contiguous_cpu_actb(self, DType::Float32);
+    const int64_t n = self.numel();
+    if (n == 0) return out;
+    const float* s = self.data_ptr<float>();
+    float* d = out.data_ptr<float>();
+    if (n <= kUnaryGrain) {
+        vecunary::run_f32(op, prm, s, d, 0, n);
+    } else {
+        parallel_for(0, n, kUnaryGrain, [&](int64_t beg, int64_t end) {
+            vecunary::run_f32(op, prm, s, d, beg, end);
+        });
+    }
+    return out;
+}
+
+}  // namespace
+
 static constexpr auto hardswish_map = [](auto x) {
     using T = decltype(x);
     T xf = static_cast<T>(static_cast<activation_math_t<T>>(x));
@@ -13,6 +45,10 @@ static constexpr auto hardswish_map = [](auto x) {
 
 Tensor hardswish_kernel_impl(const Tensor& self) {
     reject_boolean_operand(self);
+    if (self.dtype() == DType::Float32 && self.is_contiguous() &&
+        self.device().is_cpu() && vecunary::vec_ready()) {
+        return run_unary_f32_direct_actb(self, vecunary::VOp::Hardswish);
+    }
     return unary_float_op_kernel(self, hardswish_map, vecunary::VOp::Hardswish);
 }
 
@@ -322,7 +358,10 @@ static constexpr auto hardsigmoid_map = [](auto x) {
 Tensor hardsigmoid_kernel_impl(const Tensor& self) {
     reject_boolean_operand(self);
     if (isQuantizedType(self.dtype())) return quantized::activation(self, 3);
-
+    if (self.dtype() == DType::Float32 && self.is_contiguous() &&
+        self.device().is_cpu() && vecunary::vec_ready()) {
+        return run_unary_f32_direct_actb(self, vecunary::VOp::Hardsigmoid);
+    }
     return unary_float_op_kernel(self, hardsigmoid_map, vecunary::VOp::Hardsigmoid);
 }
 
@@ -433,6 +472,10 @@ Tensor leaky_relu_kernel_impl(const Tensor& self, const Scalar& negative_slope) 
     double slope = negative_slope.toDouble();
     vecunary::VParams prm;
     prm.p0 = slope;
+    if (self.dtype() == DType::Float32 && self.is_contiguous() &&
+        self.device().is_cpu() && vecunary::vec_ready()) {
+        return run_unary_f32_direct_actb(self, vecunary::VOp::LeakyRelu, prm);
+    }
     return unary_float_op_kernel(self, LeakyAt{slope}, vecunary::VOp::LeakyRelu, prm);
 }
 
@@ -513,6 +556,10 @@ Tensor elu_kernel_impl(const Tensor& self, const Scalar& alpha, const Scalar& sc
     prm.p0 = negcoef;
     prm.p1 = poscoef;
     prm.p2 = negiptcoef;
+    if (self.dtype() == DType::Float32 && self.is_contiguous() &&
+        self.device().is_cpu() && vecunary::vec_ready()) {
+        return run_unary_f32_direct_actb(self, vecunary::VOp::Elu, prm);
+    }
     return unary_float_op_kernel(self, EluAt{negcoef, poscoef, negiptcoef},
                                  vecunary::VOp::Elu, prm);
 }

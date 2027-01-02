@@ -4282,6 +4282,119 @@ static inline void deconv_vec_add_stride2_f32(float* __restrict__ dst_row,
     }
 }
 
+#if defined(TP_CONV_CPU_X86_AVX2)
+__attribute__((target("avx512f"), noinline))
+static void deconv_acc_k3_row_f32_avx512(float* __restrict__ acc,
+                                         const float* __restrict__ s0,
+                                         const float* __restrict__ s1,
+                                         const float* __restrict__ s2,
+                                         int64_t W_in) {
+    acc[0] += s0[0];
+    if (W_in >= 2) {
+        acc[1] += s0[1] + s1[0];
+        int64_t w = 2;
+        for (; w + 16 <= W_in; w += 16) {
+            __m512 v = _mm512_loadu_ps(acc + w);
+            v = _mm512_add_ps(v, _mm512_loadu_ps(s0 + w));
+            v = _mm512_add_ps(v, _mm512_loadu_ps(s1 + w - 1));
+            v = _mm512_add_ps(v, _mm512_loadu_ps(s2 + w - 2));
+            _mm512_storeu_ps(acc + w, v);
+        }
+        for (; w < W_in; ++w) acc[w] += s0[w] + s1[w - 1] + s2[w - 2];
+        acc[W_in]     += s1[W_in - 1] + s2[W_in - 2];
+        acc[W_in + 1] += s2[W_in - 1];
+    } else {
+        acc[1] += s1[0];
+        acc[2] += s2[0];
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+static void deconv_acc_k3_row_f32_avx2(float* __restrict__ acc,
+                                       const float* __restrict__ s0,
+                                       const float* __restrict__ s1,
+                                       const float* __restrict__ s2,
+                                       int64_t W_in) {
+    acc[0] += s0[0];
+    if (W_in >= 2) {
+        acc[1] += s0[1] + s1[0];
+        int64_t w = 2;
+        for (; w + 8 <= W_in; w += 8) {
+            __m256 v = _mm256_loadu_ps(acc + w);
+            v = _mm256_add_ps(v, _mm256_loadu_ps(s0 + w));
+            v = _mm256_add_ps(v, _mm256_loadu_ps(s1 + w - 1));
+            v = _mm256_add_ps(v, _mm256_loadu_ps(s2 + w - 2));
+            _mm256_storeu_ps(acc + w, v);
+        }
+        for (; w < W_in; ++w) acc[w] += s0[w] + s1[w - 1] + s2[w - 2];
+        acc[W_in]     += s1[W_in - 1] + s2[W_in - 2];
+        acc[W_in + 1] += s2[W_in - 1];
+    } else {
+        acc[1] += s1[0];
+        acc[2] += s2[0];
+    }
+}
+#endif
+
+// Fused 3-tap (kW == 3, sW == 1, dW == 1, pW == 0) row accumulation into an
+// L1/stack-resident accumulator acc[0..W_in+1], cutting output read-modify-
+// write traffic by 3x and eliminating per-tap function call overhead.
+static inline void deconv_acc_k3_row_f32(float* __restrict__ acc,
+                                         const float* __restrict__ s0,
+                                         const float* __restrict__ s1,
+                                         const float* __restrict__ s2,
+                                         int64_t W_in) {
+#if defined(TP_CONV_CPU_X86_AVX2)
+    static const int isa = __builtin_cpu_supports("avx512f") ? 2 : (__builtin_cpu_supports("avx2") ? 1 : 0);
+    if (isa == 2) { deconv_acc_k3_row_f32_avx512(acc, s0, s1, s2, W_in); return; }
+    if (isa == 1) { deconv_acc_k3_row_f32_avx2(acc, s0, s1, s2, W_in); return; }
+#elif defined(__aarch64__)
+    acc[0] += s0[0];
+    if (W_in >= 2) {
+        acc[1] += s0[1] + s1[0];
+        int64_t w = 2;
+        for (; w + 8 <= W_in; w += 8) {
+            float32x4_t v0 = vaddq_f32(vld1q_f32(acc + w), vld1q_f32(s0 + w));
+            float32x4_t v1 = vaddq_f32(vld1q_f32(acc + w + 4), vld1q_f32(s0 + w + 4));
+            v0 = vaddq_f32(v0, vaddq_f32(vld1q_f32(s1 + w - 1), vld1q_f32(s2 + w - 2)));
+            v1 = vaddq_f32(v1, vaddq_f32(vld1q_f32(s1 + w + 3), vld1q_f32(s2 + w + 2)));
+            vst1q_f32(acc + w, v0);
+            vst1q_f32(acc + w + 4, v1);
+        }
+        for (; w + 4 <= W_in; w += 4) {
+            float32x4_t v = vaddq_f32(vld1q_f32(acc + w), vld1q_f32(s0 + w));
+            v = vaddq_f32(v, vaddq_f32(vld1q_f32(s1 + w - 1), vld1q_f32(s2 + w - 2)));
+            vst1q_f32(acc + w, v);
+        }
+        for (; w < W_in; ++w) acc[w] += s0[w] + s1[w - 1] + s2[w - 2];
+        acc[W_in]     += s1[W_in - 1] + s2[W_in - 2];
+        acc[W_in + 1] += s2[W_in - 1];
+    } else {
+        acc[1] += s1[0];
+        acc[2] += s2[0];
+    }
+    return;
+#endif
+    acc[0] += s0[0];
+    if (W_in >= 2) {
+        acc[1] += s0[1] + s1[0];
+        for (int64_t w = 2; w < W_in; ++w) acc[w] += s0[w] + s1[w - 1] + s2[w - 2];
+        acc[W_in]     += s1[W_in - 1] + s2[W_in - 2];
+        acc[W_in + 1] += s2[W_in - 1];
+    } else {
+        acc[1] += s1[0];
+        acc[2] += s2[0];
+    }
+}
+
+#if defined(USE_MKL) || defined(USE_BLAS)
+// Pad column-buffer row stride by 16 floats (64B) whenever it is a multiple of
+// 256 floats (1 KiB) so adjacent kernel planes do not alias in L1D cache sets.
+static inline int64_t deconv_pad_col_ld(int64_t stride) {
+    return (stride > 0 && (stride & 255) == 0) ? (stride + 16) : stride;
+}
+#endif
+
 #if defined(USE_MKL) || defined(USE_BLAS)
 // Acquire a float scratch buffer from thread-local storage up to 16 MiB
 // (4M floats) using exact capacity (no 2x vector growth slack); larger
@@ -4348,6 +4461,31 @@ static bool conv_transpose2d_blas_f32(
 
     auto scatter_plane_2d = [&](const float* col_c, int64_t col_row_stride,
                                 float* out_c, float bval) {
+        // Output-row-major fused gather for stride-1, dilation-1, pad-0, kW==3:
+        // accumulates all contributing (kh, kw) taps in an L1-hot stack row
+        // and writes each output row exactly once (zero memset, zero RMW).
+        if (sH == 1 && sW == 1 && dH == 1 && dW == 1 &&
+            pH == 0 && pW == 0 && kW == 3 && W_out <= 128 &&
+            H_out == H_in + kH - 1 && W_out == W_in + 2) {
+            alignas(64) float acc[128];
+            for (int64_t ho = 0; ho < H_out; ++ho) {
+                if (bval == 0.0f) {
+                    std::memset(acc, 0, static_cast<size_t>(W_out) * sizeof(float));
+                } else {
+                    for (int64_t w = 0; w < W_out; ++w) acc[w] = bval;
+                }
+                const int64_t kh_beg = std::max<int64_t>(0, ho - (H_in - 1));
+                const int64_t kh_end = std::min<int64_t>(kH, ho + 1);
+                for (int64_t kh = kh_beg; kh < kh_end; ++kh) {
+                    const int64_t hi = ho - kh;
+                    const float* base = col_c + (kh * 3) * col_row_stride + hi * W_in;
+                    deconv_acc_k3_row_f32(acc, base, base + col_row_stride,
+                                          base + 2 * col_row_stride, W_in);
+                }
+                std::memcpy(out_c + ho * W_out, acc, static_cast<size_t>(W_out) * sizeof(float));
+            }
+            return;
+        }
         if (bval == 0.0f) {
             std::memset(out_c, 0, static_cast<size_t>(out_spatial) * sizeof(float));
         } else {
@@ -4410,12 +4548,13 @@ static bool conv_transpose2d_blas_f32(
          C_in <= (4LL << 20) / std::max<int64_t>(N * in_spatial, 1));
     if (batch_pack) {
         const int64_t total_spatial = N * in_spatial;
+        const int64_t col_ld = deconv_pad_col_ld(total_spatial);
         std::vector<float> in_pack_fallback;
         std::vector<float> col_fallback;
         float* in_packed = acquire_deconv_tls_f32(
             tl_in_pack, in_pack_fallback, static_cast<size_t>(C_in * total_spatial));
         float* col_buf = acquire_deconv_tls_f32(
-            tl_col, col_fallback, static_cast<size_t>(col_rows * total_spatial));
+            tl_col, col_fallback, static_cast<size_t>(col_rows * col_ld));
         const int64_t pack_total = C_in * N;
         const int64_t pack_grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(in_spatial, 1));
         parallel_for(0, pack_total, pack_grain, [&](int64_t b, int64_t e) {
@@ -4430,7 +4569,7 @@ static bool conv_transpose2d_blas_f32(
         gemm_direct(true, false, col_rows, total_spatial, C_in,
                     1.0f, w_ptr, col_rows,
                     in_packed, total_spatial,
-                    0.0f, col_buf, total_spatial);
+                    0.0f, col_buf, col_ld);
         const int64_t total_planes = N * C_out;
         const int64_t scatter_grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(out_spatial * k_spatial, 1));
         parallel_for(0, total_planes, scatter_grain, [&](int64_t b, int64_t e) {
@@ -4438,17 +4577,18 @@ static bool conv_transpose2d_blas_f32(
                 const int64_t n = nc / C_out;
                 const int64_t c = nc % C_out;
                 const float bval = b_ptr ? b_ptr[c] : 0.0f;
-                const float* col_nc = col_buf + c * k_spatial * total_spatial + n * in_spatial;
+                const float* col_nc = col_buf + c * k_spatial * col_ld + n * in_spatial;
                 float* out_nc = out_ptr + nc * out_spatial;
-                scatter_plane_2d(col_nc, total_spatial, out_nc, bval);
+                scatter_plane_2d(col_nc, col_ld, out_nc, bval);
             }
         });
         return true;
     }
 
+    const int64_t col_ld = deconv_pad_col_ld(in_spatial);
     std::vector<float> col_fallback;
     float* col_buf = acquire_deconv_tls_f32(
-        tl_col, col_fallback, static_cast<size_t>(col_rows * in_spatial));
+        tl_col, col_fallback, static_cast<size_t>(col_rows * col_ld));
     const int64_t scatter_grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(out_spatial * k_spatial, 1));
     for (int64_t n = 0; n < N; ++n) {
         for (int64_t g = 0; g < groups; ++g) {
@@ -4457,12 +4597,12 @@ static bool conv_transpose2d_blas_f32(
             gemm_direct(true, false, col_rows, in_spatial, C_in_g,
                         1.0f, w_g, col_rows,
                         in_n_g, in_spatial,
-                        0.0f, col_buf, in_spatial);
+                        0.0f, col_buf, col_ld);
             parallel_for(0, C_out_g, scatter_grain, [&](int64_t cb, int64_t ce) {
                 for (int64_t co = cb; co < ce; ++co) {
                     const int64_t c = g * C_out_g + co;
                     const float bval = b_ptr ? b_ptr[c] : 0.0f;
-                    scatter_plane_2d(col_buf + co * k_spatial * in_spatial, in_spatial,
+                    scatter_plane_2d(col_buf + co * k_spatial * col_ld, col_ld,
                                      out_ptr + (n * C_out + c) * out_spatial, bval);
                 }
             });
@@ -4519,14 +4659,48 @@ static bool conv_transpose3d_blas_f32(
 
     auto scatter_vol_3d = [&](const float* col_c, int64_t col_row_stride,
                               float* out_c, float bval) {
+        const int64_t in_hw = H_in * W_in;
+        const int64_t out_hw = H_out * W_out;
+        // Output-row-major fused gather for stride-1, dilation-1, pad-0, kW==3:
+        // replaces 27 separate scatter passes (55 memory passes over out_c and
+        // 100k+ row calls) with a single write pass via an L1-hot stack row.
+        if (sD == 1 && sH == 1 && sW == 1 && dD == 1 && dH == 1 && dW == 1 &&
+            pD == 0 && pH == 0 && pW == 0 && kW == 3 && W_out <= 128 &&
+            D_out == D_in + kD - 1 && H_out == H_in + kH - 1 && W_out == W_in + 2) {
+            alignas(64) float acc[128];
+            for (int64_t do_ = 0; do_ < D_out; ++do_) {
+                const int64_t kd_beg = std::max<int64_t>(0, do_ - (D_in - 1));
+                const int64_t kd_end = std::min<int64_t>(kD, do_ + 1);
+                float* out_d = out_c + do_ * out_hw;
+                for (int64_t ho = 0; ho < H_out; ++ho) {
+                    if (bval == 0.0f) {
+                        std::memset(acc, 0, static_cast<size_t>(W_out) * sizeof(float));
+                    } else {
+                        for (int64_t w = 0; w < W_out; ++w) acc[w] = bval;
+                    }
+                    const int64_t kh_beg = std::max<int64_t>(0, ho - (H_in - 1));
+                    const int64_t kh_end = std::min<int64_t>(kH, ho + 1);
+                    for (int64_t kd = kd_beg; kd < kd_end; ++kd) {
+                        const int64_t di_off = (do_ - kd) * in_hw;
+                        for (int64_t kh = kh_beg; kh < kh_end; ++kh) {
+                            const int64_t hi = ho - kh;
+                            const float* base = col_c + ((kd * kH + kh) * 3) * col_row_stride +
+                                                di_off + hi * W_in;
+                            deconv_acc_k3_row_f32(acc, base, base + col_row_stride,
+                                                  base + 2 * col_row_stride, W_in);
+                        }
+                    }
+                    std::memcpy(out_d + ho * W_out, acc, static_cast<size_t>(W_out) * sizeof(float));
+                }
+            }
+            return;
+        }
         if (bval == 0.0f) {
             std::memset(out_c, 0, static_cast<size_t>(out_vol) * sizeof(float));
         } else {
             std::fill(out_c, out_c + out_vol, bval);
         }
         const bool unit_w = (sW == 1 && dW == 1);
-        const int64_t in_hw = H_in * W_in;
-        const int64_t out_hw = H_out * W_out;
         for (int64_t kd = 0; kd < kD; ++kd) {
             const int64_t d_lo = pD - kd * dD;
             const int64_t d_beg = (d_lo <= 0) ? 0 : (d_lo + sD - 1) / sD;
@@ -4592,22 +4766,26 @@ static bool conv_transpose3d_blas_f32(
     thread_local std::vector<float> tl_col3d;
     thread_local std::vector<float> tl_in3d_pack;
 
-    // Batch-pack [N, C_in, D*H*W] -> [C_in, N*D*H*W] when groups == 1 and
-    // N > 1 (e.g. [2,16,16,16,16]) so OpenBLAS runs ONE wide GEMM and
-    // col2vol scatters all N * C_out volumes in a single parallel_for.
+    // Batch-pack [N, C_in, D*H*W] -> [C_in, N*D*H*W] ONLY for tiny per-image
+    // volumes (in_vol < 1024) where batching is needed to saturate GEMM threads.
+    // Larger volumes (e.g. [2,16,16,16,16] with in_vol=4096) already saturate
+    // BLAS per image, so skipping batch_pack avoids the input pack copy and cuts
+    // col_buf footprint in half; padding col_ld eliminates 16 KiB L1D cache-set
+    // aliasing across the 27 kernel planes.
     const bool batch_pack =
-        (groups == 1 && N > 1 &&
+        (groups == 1 && N > 1 && in_vol < 1024 &&
          N <= INT32_MAX / std::max<int64_t>(in_vol, 1) &&
          col_rows <= (8LL << 20) / std::max<int64_t>(N * in_vol, 1) &&
          C_in <= (4LL << 20) / std::max<int64_t>(N * in_vol, 1));
     if (batch_pack) {
         const int64_t total_vol = N * in_vol;
+        const int64_t col_ld = deconv_pad_col_ld(total_vol);
         std::vector<float> in_pack_fallback;
         std::vector<float> col_fallback;
         float* in_packed = acquire_deconv_tls_f32(
             tl_in3d_pack, in_pack_fallback, static_cast<size_t>(C_in * total_vol));
         float* col_buf = acquire_deconv_tls_f32(
-            tl_col3d, col_fallback, static_cast<size_t>(col_rows * total_vol));
+            tl_col3d, col_fallback, static_cast<size_t>(col_rows * col_ld));
         const int64_t pack_total = C_in * N;
         const int64_t pack_grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(in_vol, 1));
         parallel_for(0, pack_total, pack_grain, [&](int64_t b, int64_t e) {
@@ -4622,25 +4800,28 @@ static bool conv_transpose3d_blas_f32(
         gemm_direct(true, false, col_rows, total_vol, C_in,
                     1.0f, w_ptr, col_rows,
                     in_packed, total_vol,
-                    0.0f, col_buf, total_vol);
+                    0.0f, col_buf, col_ld);
         const int64_t total_vols = N * C_out;
-        const int64_t scatter_grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(out_vol * k_vol, 1));
+        const int64_t scatter_grain = std::max<int64_t>(
+            1, total_vols / std::max<int64_t>(1, 2 * get_num_threads()));
         parallel_for(0, total_vols, scatter_grain, [&](int64_t b, int64_t e) {
             for (int64_t nc = b; nc < e; ++nc) {
                 const int64_t n = nc / C_out;
                 const int64_t c = nc % C_out;
                 const float bval = b_ptr ? b_ptr[c] : 0.0f;
-                const float* col_nc = col_buf + c * k_vol * total_vol + n * in_vol;
-                scatter_vol_3d(col_nc, total_vol, out_ptr + nc * out_vol, bval);
+                const float* col_nc = col_buf + c * k_vol * col_ld + n * in_vol;
+                scatter_vol_3d(col_nc, col_ld, out_ptr + nc * out_vol, bval);
             }
         });
         return true;
     }
 
+    const int64_t col_ld = deconv_pad_col_ld(in_vol);
     std::vector<float> col_fallback;
     float* col_buf = acquire_deconv_tls_f32(
-        tl_col3d, col_fallback, static_cast<size_t>(col_rows * in_vol));
-    const int64_t scatter_grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(out_vol * k_vol, 1));
+        tl_col3d, col_fallback, static_cast<size_t>(col_rows * col_ld));
+    const int64_t scatter_grain = std::max<int64_t>(
+        1, C_out_g / std::max<int64_t>(1, 2 * get_num_threads()));
     for (int64_t n = 0; n < N; ++n) {
         for (int64_t g = 0; g < groups; ++g) {
             const float* in_n_g = in_ptr + (n * C_in + g * C_in_g) * in_vol;
@@ -4648,12 +4829,12 @@ static bool conv_transpose3d_blas_f32(
             gemm_direct(true, false, col_rows, in_vol, C_in_g,
                         1.0f, w_g, col_rows,
                         in_n_g, in_vol,
-                        0.0f, col_buf, in_vol);
+                        0.0f, col_buf, col_ld);
             parallel_for(0, C_out_g, scatter_grain, [&](int64_t cb, int64_t ce) {
                 for (int64_t co = cb; co < ce; ++co) {
                     const int64_t c = g * C_out_g + co;
                     const float bval = b_ptr ? b_ptr[c] : 0.0f;
-                    scatter_vol_3d(col_buf + co * k_vol * in_vol, in_vol,
+                    scatter_vol_3d(col_buf + co * k_vol * col_ld, col_ld,
                                    out_ptr + (n * C_out + c) * out_vol, bval);
                 }
             });

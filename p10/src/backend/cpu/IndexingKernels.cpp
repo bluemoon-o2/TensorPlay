@@ -949,6 +949,239 @@ inline bool scan_half_columns(const Tensor& src, Tensor& result, DType out_dtype
 }  // namespace
 #endif
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#define TP_T4X4_SSE(r0, r1, r2, r3)                               \
+    do {                                                           \
+        const __m128 _t0 = _mm_unpacklo_ps((r0), (r1));            \
+        const __m128 _t1 = _mm_unpacklo_ps((r2), (r3));            \
+        const __m128 _t2 = _mm_unpackhi_ps((r0), (r1));            \
+        const __m128 _t3 = _mm_unpackhi_ps((r2), (r3));            \
+        (r0) = _mm_movelh_ps(_t0, _t1);                            \
+        (r1) = _mm_movehl_ps(_t1, _t0);                            \
+        (r2) = _mm_movelh_ps(_t2, _t3);                            \
+        (r3) = _mm_movehl_ps(_t3, _t2);                            \
+    } while (0)
+
+__attribute__((target("avx512f"), noinline))
+static void cumsum_f32_rows_avx512(const float* __restrict src,
+                                   float* __restrict dst,
+                                   int64_t row_begin, int64_t row_end,
+                                   int64_t d_size) {
+    int64_t r = row_begin;
+    for (; r + 8 <= row_end; r += 8) {
+        const float* s0 = src + (r + 0) * d_size; const float* s1 = src + (r + 1) * d_size;
+        const float* s2 = src + (r + 2) * d_size; const float* s3 = src + (r + 3) * d_size;
+        const float* s4 = src + (r + 4) * d_size; const float* s5 = src + (r + 5) * d_size;
+        const float* s6 = src + (r + 6) * d_size; const float* s7 = src + (r + 7) * d_size;
+        float* d0 = dst + (r + 0) * d_size; float* d1 = dst + (r + 1) * d_size;
+        float* d2 = dst + (r + 2) * d_size; float* d3 = dst + (r + 3) * d_size;
+        float* d4 = dst + (r + 4) * d_size; float* d5 = dst + (r + 5) * d_size;
+        float* d6 = dst + (r + 6) * d_size; float* d7 = dst + (r + 7) * d_size;
+        __m512d acc = _mm512_setzero_pd();
+        int64_t j = 0;
+        for (; j + 4 <= d_size; j += 4) {
+            __m128 a0 = _mm_loadu_ps(s0 + j), a1 = _mm_loadu_ps(s1 + j);
+            __m128 a2 = _mm_loadu_ps(s2 + j), a3 = _mm_loadu_ps(s3 + j);
+            __m128 b0 = _mm_loadu_ps(s4 + j), b1 = _mm_loadu_ps(s5 + j);
+            __m128 b2 = _mm_loadu_ps(s6 + j), b3 = _mm_loadu_ps(s7 + j);
+            TP_T4X4_SSE(a0, a1, a2, a3);
+            TP_T4X4_SSE(b0, b1, b2, b3);
+#define TP_STEP_AVX512(lo, hi)                                                       \
+            do {                                                                     \
+                const __m256 _v8 = _mm256_insertf128_ps(_mm256_castps128_ps256(lo), (hi), 1); \
+                acc = _mm512_add_pd(acc, _mm512_cvtps_pd(_v8));                      \
+                const __m256 _o8 = _mm512_cvtpd_ps(acc);                             \
+                (lo) = _mm256_castps256_ps128(_o8);                                  \
+                (hi) = _mm256_extractf128_ps(_o8, 1);                                \
+            } while (0)
+            TP_STEP_AVX512(a0, b0);
+            TP_STEP_AVX512(a1, b1);
+            TP_STEP_AVX512(a2, b2);
+            TP_STEP_AVX512(a3, b3);
+#undef TP_STEP_AVX512
+            TP_T4X4_SSE(a0, a1, a2, a3);
+            TP_T4X4_SSE(b0, b1, b2, b3);
+            _mm_storeu_ps(d0 + j, a0); _mm_storeu_ps(d1 + j, a1);
+            _mm_storeu_ps(d2 + j, a2); _mm_storeu_ps(d3 + j, a3);
+            _mm_storeu_ps(d4 + j, b0); _mm_storeu_ps(d5 + j, b1);
+            _mm_storeu_ps(d6 + j, b2); _mm_storeu_ps(d7 + j, b3);
+        }
+        if (j < d_size) {
+            alignas(64) double carry[8];
+            _mm512_store_pd(carry, acc);
+            for (int k = 0; k < 8; ++k) {
+                const float* sk = src + (r + k) * d_size;
+                float* dk = dst + (r + k) * d_size;
+                double c = carry[k];
+                for (int64_t jj = j; jj < d_size; ++jj) {
+                    c += static_cast<double>(sk[jj]);
+                    dk[jj] = static_cast<float>(c);
+                }
+            }
+        }
+    }
+    for (; r < row_end; ++r) {
+        const float* s = src + r * d_size;
+        float* d = dst + r * d_size;
+        double acc = 0.0;
+        for (int64_t j = 0; j < d_size; ++j) {
+            acc += static_cast<double>(s[j]);
+            d[j] = static_cast<float>(acc);
+        }
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+static void cumsum_f32_rows_avx2(const float* __restrict src,
+                                 float* __restrict dst,
+                                 int64_t row_begin, int64_t row_end,
+                                 int64_t d_size) {
+    int64_t r = row_begin;
+    for (; r + 8 <= row_end; r += 8) {
+        const float* s0 = src + (r + 0) * d_size; const float* s1 = src + (r + 1) * d_size;
+        const float* s2 = src + (r + 2) * d_size; const float* s3 = src + (r + 3) * d_size;
+        const float* s4 = src + (r + 4) * d_size; const float* s5 = src + (r + 5) * d_size;
+        const float* s6 = src + (r + 6) * d_size; const float* s7 = src + (r + 7) * d_size;
+        float* d0 = dst + (r + 0) * d_size; float* d1 = dst + (r + 1) * d_size;
+        float* d2 = dst + (r + 2) * d_size; float* d3 = dst + (r + 3) * d_size;
+        float* d4 = dst + (r + 4) * d_size; float* d5 = dst + (r + 5) * d_size;
+        float* d6 = dst + (r + 6) * d_size; float* d7 = dst + (r + 7) * d_size;
+        __m256d accA = _mm256_setzero_pd();
+        __m256d accB = _mm256_setzero_pd();
+        int64_t j = 0;
+        for (; j + 4 <= d_size; j += 4) {
+            __m128 a0 = _mm_loadu_ps(s0 + j), a1 = _mm_loadu_ps(s1 + j);
+            __m128 a2 = _mm_loadu_ps(s2 + j), a3 = _mm_loadu_ps(s3 + j);
+            __m128 b0 = _mm_loadu_ps(s4 + j), b1 = _mm_loadu_ps(s5 + j);
+            __m128 b2 = _mm_loadu_ps(s6 + j), b3 = _mm_loadu_ps(s7 + j);
+            TP_T4X4_SSE(a0, a1, a2, a3);
+            TP_T4X4_SSE(b0, b1, b2, b3);
+            accA = _mm256_add_pd(accA, _mm256_cvtps_pd(a0)); a0 = _mm256_cvtpd_ps(accA);
+            accB = _mm256_add_pd(accB, _mm256_cvtps_pd(b0)); b0 = _mm256_cvtpd_ps(accB);
+            accA = _mm256_add_pd(accA, _mm256_cvtps_pd(a1)); a1 = _mm256_cvtpd_ps(accA);
+            accB = _mm256_add_pd(accB, _mm256_cvtps_pd(b1)); b1 = _mm256_cvtpd_ps(accB);
+            accA = _mm256_add_pd(accA, _mm256_cvtps_pd(a2)); a2 = _mm256_cvtpd_ps(accA);
+            accB = _mm256_add_pd(accB, _mm256_cvtps_pd(b2)); b2 = _mm256_cvtpd_ps(accB);
+            accA = _mm256_add_pd(accA, _mm256_cvtps_pd(a3)); a3 = _mm256_cvtpd_ps(accA);
+            accB = _mm256_add_pd(accB, _mm256_cvtps_pd(b3)); b3 = _mm256_cvtpd_ps(accB);
+            TP_T4X4_SSE(a0, a1, a2, a3);
+            TP_T4X4_SSE(b0, b1, b2, b3);
+            _mm_storeu_ps(d0 + j, a0); _mm_storeu_ps(d1 + j, a1);
+            _mm_storeu_ps(d2 + j, a2); _mm_storeu_ps(d3 + j, a3);
+            _mm_storeu_ps(d4 + j, b0); _mm_storeu_ps(d5 + j, b1);
+            _mm_storeu_ps(d6 + j, b2); _mm_storeu_ps(d7 + j, b3);
+        }
+        if (j < d_size) {
+            alignas(32) double carry[8];
+            _mm256_store_pd(carry, accA);
+            _mm256_store_pd(carry + 4, accB);
+            for (int k = 0; k < 8; ++k) {
+                const float* sk = src + (r + k) * d_size;
+                float* dk = dst + (r + k) * d_size;
+                double c = carry[k];
+                for (int64_t jj = j; jj < d_size; ++jj) {
+                    c += static_cast<double>(sk[jj]);
+                    dk[jj] = static_cast<float>(c);
+                }
+            }
+        }
+    }
+    for (; r < row_end; ++r) {
+        const float* s = src + r * d_size;
+        float* d = dst + r * d_size;
+        double acc = 0.0;
+        for (int64_t j = 0; j < d_size; ++j) {
+            acc += static_cast<double>(s[j]);
+            d[j] = static_cast<float>(acc);
+        }
+    }
+}
+#undef TP_T4X4_SSE
+#elif defined(__aarch64__)
+static inline void cumsum_f32_rows_neon(const float* __restrict src,
+                                        float* __restrict dst,
+                                        int64_t row_begin, int64_t row_end,
+                                        int64_t d_size) {
+    auto t4x4 = [](float32x4_t& r0, float32x4_t& r1,
+                   float32x4_t& r2, float32x4_t& r3) {
+        const float32x4_t t0 = vtrn1q_f32(r0, r1);
+        const float32x4_t t1 = vtrn2q_f32(r0, r1);
+        const float32x4_t t2 = vtrn1q_f32(r2, r3);
+        const float32x4_t t3 = vtrn2q_f32(r2, r3);
+        r0 = vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2)));
+        r1 = vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3)));
+        r2 = vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2)));
+        r3 = vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3)));
+    };
+    int64_t r = row_begin;
+    for (; r + 8 <= row_end; r += 8) {
+        const float* s0 = src + (r + 0) * d_size; const float* s1 = src + (r + 1) * d_size;
+        const float* s2 = src + (r + 2) * d_size; const float* s3 = src + (r + 3) * d_size;
+        const float* s4 = src + (r + 4) * d_size; const float* s5 = src + (r + 5) * d_size;
+        const float* s6 = src + (r + 6) * d_size; const float* s7 = src + (r + 7) * d_size;
+        float* d0 = dst + (r + 0) * d_size; float* d1 = dst + (r + 1) * d_size;
+        float* d2 = dst + (r + 2) * d_size; float* d3 = dst + (r + 3) * d_size;
+        float* d4 = dst + (r + 4) * d_size; float* d5 = dst + (r + 5) * d_size;
+        float* d6 = dst + (r + 6) * d_size; float* d7 = dst + (r + 7) * d_size;
+        float64x2_t acc0 = vdupq_n_f64(0.0), acc1 = acc0;
+        float64x2_t acc2 = acc0, acc3 = acc0;
+        int64_t j = 0;
+        for (; j + 4 <= d_size; j += 4) {
+            float32x4_t a0 = vld1q_f32(s0 + j), a1 = vld1q_f32(s1 + j);
+            float32x4_t a2 = vld1q_f32(s2 + j), a3 = vld1q_f32(s3 + j);
+            float32x4_t b0 = vld1q_f32(s4 + j), b1 = vld1q_f32(s5 + j);
+            float32x4_t b2 = vld1q_f32(s6 + j), b3 = vld1q_f32(s7 + j);
+            t4x4(a0, a1, a2, a3);
+            t4x4(b0, b1, b2, b3);
+            auto step = [&](float32x4_t& av, float32x4_t& bv) {
+                acc0 = vaddq_f64(acc0, vcvt_f64_f32(vget_low_f32(av)));
+                acc1 = vaddq_f64(acc1, vcvt_f64_f32(vget_high_f32(av)));
+                acc2 = vaddq_f64(acc2, vcvt_f64_f32(vget_low_f32(bv)));
+                acc3 = vaddq_f64(acc3, vcvt_f64_f32(vget_high_f32(bv)));
+                av = vcombine_f32(vcvt_f32_f64(acc0), vcvt_f32_f64(acc1));
+                bv = vcombine_f32(vcvt_f32_f64(acc2), vcvt_f32_f64(acc3));
+            };
+            step(a0, b0);
+            step(a1, b1);
+            step(a2, b2);
+            step(a3, b3);
+            t4x4(a0, a1, a2, a3);
+            t4x4(b0, b1, b2, b3);
+            vst1q_f32(d0 + j, a0); vst1q_f32(d1 + j, a1);
+            vst1q_f32(d2 + j, a2); vst1q_f32(d3 + j, a3);
+            vst1q_f32(d4 + j, b0); vst1q_f32(d5 + j, b1);
+            vst1q_f32(d6 + j, b2); vst1q_f32(d7 + j, b3);
+        }
+        if (j < d_size) {
+            double carry[8] = {
+                vgetq_lane_f64(acc0, 0), vgetq_lane_f64(acc0, 1),
+                vgetq_lane_f64(acc1, 0), vgetq_lane_f64(acc1, 1),
+                vgetq_lane_f64(acc2, 0), vgetq_lane_f64(acc2, 1),
+                vgetq_lane_f64(acc3, 0), vgetq_lane_f64(acc3, 1),
+            };
+            for (int k = 0; k < 8; ++k) {
+                const float* sk = src + (r + k) * d_size;
+                float* dk = dst + (r + k) * d_size;
+                double c = carry[k];
+                for (int64_t jj = j; jj < d_size; ++jj) {
+                    c += static_cast<double>(sk[jj]);
+                    dk[jj] = static_cast<float>(c);
+                }
+            }
+        }
+    }
+    for (; r < row_end; ++r) {
+        const float* s = src + r * d_size;
+        float* d = dst + r * d_size;
+        double acc = 0.0;
+        for (int64_t j = 0; j < d_size; ++j) {
+            acc += static_cast<double>(s[j]);
+            d[j] = static_cast<float>(acc);
+        }
+    }
+}
+#endif
+
 Tensor cumsum_cpu(const Tensor& self, int64_t dim, std::optional<DType> dtype) {
     int64_t nd = self.dim();
     dim = wrap_scan_dim(dim, nd);
@@ -976,6 +1209,52 @@ Tensor cumsum_cpu(const Tensor& self, int64_t dim, std::optional<DType> dtype) {
     if (d_size == 0 || src.numel() == 0) return result;
     int64_t outer = 1, inner = 1;
     outer_inner(static_cast<std::vector<int64_t>>(src.shape()), dim, outer, inner);
+
+    // Bit-exact 8-row transposed FP64-accumulated SIMD cumsum along the last dim:
+    // eliminates scalar carry latency stalls while preserving exact left-to-right
+    // FP64 accumulation order for every row.
+    if (out_dtype == DType::Float32 && inner == 1 && outer >= 8 && d_size >= 16) {
+        const float* sp = src.data_ptr<float>();
+        float* dp = result.data_ptr<float>();
+        const int64_t raw_grain = std::max<int64_t>(8, GRAIN_SIZE / d_size);
+        const int64_t row_grain = (raw_grain + 7) & ~int64_t(7);
+        const bool use_par =
+            (outer * d_size > GRAIN_SIZE) && (outer > row_grain) &&
+            (get_num_threads() > 1) && !in_parallel_region();
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        static const bool has_avx512 = __builtin_cpu_supports("avx512f") != 0;
+        static const bool has_avx2 = __builtin_cpu_supports("avx2") != 0;
+        if (has_avx512) {
+            if (use_par) {
+                parallel_for(0, outer, row_grain, [&](int64_t b, int64_t e) {
+                    cumsum_f32_rows_avx512(sp, dp, b, e, d_size);
+                });
+            } else {
+                cumsum_f32_rows_avx512(sp, dp, 0, outer, d_size);
+            }
+            return result;
+        }
+        if (has_avx2) {
+            if (use_par) {
+                parallel_for(0, outer, row_grain, [&](int64_t b, int64_t e) {
+                    cumsum_f32_rows_avx2(sp, dp, b, e, d_size);
+                });
+            } else {
+                cumsum_f32_rows_avx2(sp, dp, 0, outer, d_size);
+            }
+            return result;
+        }
+#elif defined(__aarch64__)
+        if (use_par) {
+            parallel_for(0, outer, row_grain, [&](int64_t b, int64_t e) {
+                cumsum_f32_rows_neon(sp, dp, b, e, d_size);
+            });
+        } else {
+            cumsum_f32_rows_neon(sp, dp, 0, outer, d_size);
+        }
+        return result;
+#endif
+    }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     if (scan_rows_take(inner, d_size) &&
@@ -2417,9 +2696,139 @@ Tensor& index_fill_tensor__cpu(Tensor& self, int64_t dim, const Tensor& index, c
 // coordinates in row-major order.
 // ---------------------------------------------------------------------------
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f,popcnt"), noinline))
+static int64_t nonzero_count_f32_avx512(const float* p, int64_t n) {
+    const __m512 zero = _mm512_setzero_ps();
+    int64_t cnt = 0, i = 0;
+    for (; i + 64 <= n; i += 64) {
+        cnt += __builtin_popcount(static_cast<uint32_t>(_mm512_cmp_ps_mask(_mm512_loadu_ps(p + i), zero, _CMP_NEQ_UQ)));
+        cnt += __builtin_popcount(static_cast<uint32_t>(_mm512_cmp_ps_mask(_mm512_loadu_ps(p + i + 16), zero, _CMP_NEQ_UQ)));
+        cnt += __builtin_popcount(static_cast<uint32_t>(_mm512_cmp_ps_mask(_mm512_loadu_ps(p + i + 32), zero, _CMP_NEQ_UQ)));
+        cnt += __builtin_popcount(static_cast<uint32_t>(_mm512_cmp_ps_mask(_mm512_loadu_ps(p + i + 48), zero, _CMP_NEQ_UQ)));
+    }
+    for (; i + 16 <= n; i += 16) {
+        cnt += __builtin_popcount(static_cast<uint32_t>(_mm512_cmp_ps_mask(_mm512_loadu_ps(p + i), zero, _CMP_NEQ_UQ)));
+    }
+    for (; i < n; ++i) cnt += (p[i] != 0.0f) ? 1 : 0;
+    return cnt;
+}
+
+__attribute__((target("avx2"), noinline))
+static int64_t nonzero_count_f32_avx2(const float* p, int64_t n) {
+    const __m256 zero = _mm256_setzero_ps();
+    int64_t total = 0, i = 0;
+    constexpr int64_t kChunk = 1 << 24;
+    while (i + 32 <= n) {
+        const int64_t chunk_end = std::min(n, i + kChunk);
+        __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+        __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
+        for (; i + 32 <= chunk_end; i += 32) {
+            a0 = _mm256_sub_epi32(a0, _mm256_castps_si256(_mm256_cmp_ps(_mm256_loadu_ps(p + i), zero, _CMP_NEQ_UQ)));
+            a1 = _mm256_sub_epi32(a1, _mm256_castps_si256(_mm256_cmp_ps(_mm256_loadu_ps(p + i + 8), zero, _CMP_NEQ_UQ)));
+            a2 = _mm256_sub_epi32(a2, _mm256_castps_si256(_mm256_cmp_ps(_mm256_loadu_ps(p + i + 16), zero, _CMP_NEQ_UQ)));
+            a3 = _mm256_sub_epi32(a3, _mm256_castps_si256(_mm256_cmp_ps(_mm256_loadu_ps(p + i + 24), zero, _CMP_NEQ_UQ)));
+        }
+        const __m256i sum = _mm256_add_epi32(_mm256_add_epi32(a0, a1), _mm256_add_epi32(a2, a3));
+        alignas(32) uint32_t lanes[8];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), sum);
+        for (int k = 0; k < 8; ++k) total += static_cast<int64_t>(lanes[k]);
+    }
+    for (; i < n; ++i) total += (p[i] != 0.0f) ? 1 : 0;
+    return total;
+}
+
+__attribute__((target("avx2"), noinline))
+static void fill_2d_all_coords_avx2(int64_t* out, int64_t r0, int64_t r1, int64_t cols) {
+    const __m256i step = _mm256_set_epi64x(4, 0, 4, 0);
+    for (int64_t r = r0; r < r1; ++r) {
+        int64_t* dst = out + (r * cols) * 2;
+        __m256i p0 = _mm256_set_epi64x(1, r, 0, r);
+        __m256i p1 = _mm256_set_epi64x(3, r, 2, r);
+        int64_t c = 0;
+        for (; c + 4 <= cols; c += 4) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + c * 2), p0);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + (c + 2) * 2), p1);
+            p0 = _mm256_add_epi64(p0, step);
+            p1 = _mm256_add_epi64(p1, step);
+        }
+        for (; c < cols; ++c) {
+            dst[c * 2] = r;
+            dst[c * 2 + 1] = c;
+        }
+    }
+}
+#elif defined(__aarch64__)
+static inline int64_t nonzero_count_f32_neon(const float* p, int64_t n) {
+    uint64_t zeros = 0;
+    int64_t i = 0;
+    constexpr int64_t kChunk = 1 << 24;
+    while (i + 16 <= n) {
+        const int64_t chunk_end = std::min(n, i + kChunk);
+        uint32x4_t z0 = vdupq_n_u32(0), z1 = z0, z2 = z0, z3 = z0;
+        for (; i + 16 <= chunk_end; i += 16) {
+            z0 = vsubq_u32(z0, vceqzq_f32(vld1q_f32(p + i)));
+            z1 = vsubq_u32(z1, vceqzq_f32(vld1q_f32(p + i + 4)));
+            z2 = vsubq_u32(z2, vceqzq_f32(vld1q_f32(p + i + 8)));
+            z3 = vsubq_u32(z3, vceqzq_f32(vld1q_f32(p + i + 12)));
+        }
+        zeros += vaddlvq_u32(vaddq_u32(vaddq_u32(z0, z1), vaddq_u32(z2, z3)));
+    }
+    int64_t nz = i - static_cast<int64_t>(zeros);
+    for (; i < n; ++i) nz += (p[i] != 0.0f) ? 1 : 0;
+    return nz;
+}
+
+static inline void fill_2d_all_coords_neon(int64_t* out, int64_t r0, int64_t r1, int64_t cols) {
+    const int64_t init0[2] = {0, 1};
+    const int64_t init1[2] = {2, 3};
+    const int64x2_t step4 = vdupq_n_s64(4);
+    for (int64_t r = r0; r < r1; ++r) {
+        int64_t* dst = out + (r * cols) * 2;
+        const int64x2_t vr = vdupq_n_s64(r);
+        int64x2_t c0 = vld1q_s64(init0);
+        int64x2_t c1 = vld1q_s64(init1);
+        int64_t c = 0;
+        for (; c + 4 <= cols; c += 4) {
+            const int64x2x2_t p0 = {{vr, c0}};
+            const int64x2x2_t p1 = {{vr, c1}};
+            vst2q_s64(dst + c * 2, p0);
+            vst2q_s64(dst + (c + 2) * 2, p1);
+            c0 = vaddq_s64(c0, step4);
+            c1 = vaddq_s64(c1, step4);
+        }
+        for (; c < cols; ++c) {
+            dst[c * 2] = r;
+            dst[c * 2 + 1] = c;
+        }
+    }
+}
+#endif
+
+template <typename scalar_t>
+static inline int64_t nonzero_count_span(const scalar_t* p, int64_t n) {
+    if constexpr (std::is_same_v<scalar_t, float>) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        static const bool has_avx512 =
+            __builtin_cpu_supports("avx512f") != 0 && __builtin_cpu_supports("popcnt") != 0;
+        static const bool has_avx2 = __builtin_cpu_supports("avx2") != 0;
+        if (has_avx512) return nonzero_count_f32_avx512(p, n);
+        if (has_avx2) return nonzero_count_f32_avx2(p, n);
+#elif defined(__aarch64__)
+        return nonzero_count_f32_neon(p, n);
+#endif
+    }
+    int64_t count = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        count += (p[i] != scalar_t(0)) ? 1 : 0;
+    }
+    return count;
+}
+
 template <typename scalar_t>
 Tensor nonzero_cpu_impl(const Tensor& self) {
-    Tensor input = self.contiguous();
+    Tensor owned;
+    const Tensor& input = self.is_contiguous() ? self : (owned = self.contiguous());
     const int64_t nd = self.dim();
     const int64_t n = input.numel();
     if (n == 0) {
@@ -2433,7 +2842,15 @@ Tensor nonzero_cpu_impl(const Tensor& self) {
         ? std::max<int64_t>(GRAIN_SIZE, (n + thread_count - 1) / thread_count)
         : n;
     const int64_t chunk_count = (n + chunk_size - 1) / chunk_size;
-    std::vector<int64_t> chunk_offsets(static_cast<size_t>(chunk_count + 1), 0);
+    int64_t chunk_offsets_stack[65];
+    std::vector<int64_t> chunk_offsets_heap;
+    int64_t* chunk_offsets = chunk_offsets_stack;
+    if (chunk_count + 1 > 65) {
+        chunk_offsets_heap.assign(static_cast<size_t>(chunk_count + 1), 0);
+        chunk_offsets = chunk_offsets_heap.data();
+    } else {
+        chunk_offsets[0] = 0;
+    }
     const scalar_t* input_data = input.data_ptr<scalar_t>();
 
     // Dispatch explicitly over chunk indices so pass 1 and pass 2 use identical
@@ -2458,26 +2875,27 @@ Tensor nonzero_cpu_impl(const Tensor& self) {
     };
 
     run_chunks([&](int64_t c, int64_t begin, int64_t end) {
-        int64_t count = 0;
-        for (int64_t i = begin; i < end; ++i) {
-            count += (input_data[i] != scalar_t(0)) ? 1 : 0;
-        }
-        chunk_offsets[static_cast<size_t>(c + 1)] = count;
+        chunk_offsets[c + 1] = nonzero_count_span(input_data + begin, end - begin);
     });
     for (int64_t i = 1; i <= chunk_count; ++i) {
-        chunk_offsets[static_cast<size_t>(i)] +=
-            chunk_offsets[static_cast<size_t>(i - 1)];
+        chunk_offsets[i] += chunk_offsets[i - 1];
     }
 
-    const int64_t count = chunk_offsets.back();
+    const int64_t count = chunk_offsets[chunk_count];
     Tensor result = Tensor::empty({count, nd}, DType::Int64, self.device());
     if (count == 0) return result;
     int64_t* result_data = result.data_ptr<int64_t>();
     // One-dimensional input: the fill is a flat index copy — the cartesian
     // coordinate maintenance of the generic walk below is pure overhead.
     if (nd == 1) {
+        if (count == n) {
+            run_chunks([&](int64_t /*c*/, int64_t begin, int64_t end) {
+                for (int64_t i = begin; i < end; ++i) result_data[i] = i;
+            });
+            return result;
+        }
         run_chunks([&](int64_t c, int64_t begin, int64_t end) {
-            int64_t output_index = chunk_offsets[static_cast<size_t>(c)];
+            int64_t output_index = chunk_offsets[c];
             for (int64_t i = begin; i < end; ++i) {
                 if (input_data[i] != scalar_t(0)) {
                     result_data[output_index++] = i;
@@ -2486,30 +2904,87 @@ Tensor nonzero_cpu_impl(const Tensor& self) {
         });
         return result;
     }
-    const std::vector<int64_t> sizes =
-        static_cast<std::vector<int64_t>>(input.shape());
+    // Dedicated 2D fast path: eliminates sizes/coordinates heap allocations and
+    // inner dim loops; when all elements are nonzero (e.g. normal tensors),
+    // writes (r, c) pairs directly without re-reading input_data.
+    if (nd == 2) {
+        const int64_t rows = input.size(0);
+        const int64_t cols = input.size(1);
+        if (count == n) {
+            auto fill_rows = [&](int64_t r0, int64_t r1) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                static const bool has_avx2 = __builtin_cpu_supports("avx2") != 0;
+                if (has_avx2) {
+                    fill_2d_all_coords_avx2(result_data, r0, r1, cols);
+                    return;
+                }
+#elif defined(__aarch64__)
+                fill_2d_all_coords_neon(result_data, r0, r1, cols);
+                return;
+#endif
+                for (int64_t r = r0; r < r1; ++r) {
+                    int64_t* dst = result_data + (r * cols) * 2;
+                    for (int64_t c = 0; c < cols; ++c) {
+                        dst[c * 2] = r;
+                        dst[c * 2 + 1] = c;
+                    }
+                }
+            };
+            if (use_parallel && rows > 1) {
+                const int64_t rg = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(cols, 1));
+                parallel_for(0, rows, rg, fill_rows);
+            } else {
+                fill_rows(0, rows);
+            }
+            return result;
+        }
+        run_chunks([&](int64_t c, int64_t begin, int64_t end) {
+            int64_t* outp = result_data + chunk_offsets[c] * 2;
+            int64_t r = begin / cols;
+            int64_t col = begin - r * cols;
+            for (int64_t i = begin; i < end; ++i) {
+                if (input_data[i] != scalar_t(0)) {
+                    outp[0] = r;
+                    outp[1] = col;
+                    outp += 2;
+                }
+                if (++col == cols) {
+                    col = 0;
+                    ++r;
+                }
+            }
+        });
+        return result;
+    }
+    const IntArrayRef sizes = input.sizes();
     run_chunks([&](int64_t c, int64_t begin, int64_t end) {
-        int64_t output_index = chunk_offsets[static_cast<size_t>(c)];
-        std::vector<int64_t> coordinates(static_cast<size_t>(nd), 0);
+        int64_t output_index = chunk_offsets[c];
+        int64_t coords_stack[16];
+        std::vector<int64_t> coords_heap;
+        int64_t* coordinates = coords_stack;
+        if (nd > 16) {
+            coords_heap.assign(static_cast<size_t>(nd), 0);
+            coordinates = coords_heap.data();
+        }
         int64_t remaining = begin;
         for (int64_t d = nd - 1; d >= 0; --d) {
-            coordinates[static_cast<size_t>(d)] = remaining % sizes[static_cast<size_t>(d)];
-            remaining /= sizes[static_cast<size_t>(d)];
+            const int64_t sz = sizes[static_cast<size_t>(d)];
+            coordinates[d] = remaining % sz;
+            remaining /= sz;
         }
         for (int64_t i = begin; i < end; ++i) {
             if (input_data[i] != scalar_t(0)) {
                 int64_t* row = result_data + output_index * nd;
                 for (int64_t d = 0; d < nd; ++d) {
-                    row[d] = coordinates[static_cast<size_t>(d)];
+                    row[d] = coordinates[d];
                 }
                 ++output_index;
             }
             for (int64_t d = nd - 1; d >= 0; --d) {
-                if (++coordinates[static_cast<size_t>(d)] <
-                    sizes[static_cast<size_t>(d)]) {
+                if (++coordinates[d] < sizes[static_cast<size_t>(d)]) {
                     break;
                 }
-                coordinates[static_cast<size_t>(d)] = 0;
+                coordinates[d] = 0;
             }
         }
     });

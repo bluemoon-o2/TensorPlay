@@ -50,6 +50,10 @@
 #endif
 #endif
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace tensorplay {
 namespace cpu {
 
@@ -273,16 +277,254 @@ Tensor addbmm_cpu(const Tensor& self, const Tensor& batch1, const Tensor& batch2
 
 #if defined(USE_MKL) || defined(USE_BLAS)
     if (dt == DType::Float32 || dt == DType::Float64) {
+        if (n == 0 || m == 0) {
+            (void)self.expand({n, m});
+            return Tensor::empty({n, m}, dt, self.device());
+        }
+        Tensor b1 = (batch1.dtype() == dt && batch1.is_contiguous() &&
+                     !batch1.unsafeGetTensorImpl()->storage().is_negated())
+                        ? batch1
+                        : (batch1.dtype() == dt ? batch1.contiguous()
+                                                : batch1.to(dt).contiguous());
+        Tensor b2 = (batch2.dtype() == dt && batch2.is_contiguous() &&
+                     !batch2.unsafeGetTensorImpl()->storage().is_negated())
+                        ? batch2
+                        : (batch2.dtype() == dt ? batch2.contiguous()
+                                                : batch2.to(dt).contiguous());
+
+        // Algebraic contraction:
+        //   sum_{i=0}^{b-1} batch1[i] @ batch2[i] == A_pack[n, b*p] @ B_flat[b*p, m]
+        // B_flat is b2 zero-copy; packing A_pack[n, b*p] turns b tiny GEMMs
+        // (with repeated dispatch and beta=1 read-modify-write overhead) into
+        // ONE wide write-only GEMM (beta=0) plus an L1/L2-hot epilogue for
+        // beta * self.  Bounded TLS cap <= 4 MiB keeps RSS strictly capped.
+        const int64_t total_k = b * p;
+        const bool dims_ok =
+#ifdef USE_MKL
+            true;
+#else
+            (n <= INT32_MAX && m <= INT32_MAX && total_k <= INT32_MAX);
+#endif
+        const size_t pack_bytes =
+            static_cast<size_t>(n) * static_cast<size_t>(total_k) *
+            (dt == DType::Float32 ? sizeof(float) : sizeof(double));
+        constexpr size_t kMaxAddbmmPackBytes = 4ull << 20; // 4 MiB cap
+        if (b > 1 && p > 0 && dims_ok && pack_bytes <= kMaxAddbmmPackBytes) {
+            enum class SelfKind : uint8_t { None, Contig2D, Row1D, Scalar, General };
+            SelfKind skind = SelfKind::None;
+            Tensor self_general;
+            const bool trivial_self_shape =
+                (self.dim() == 2 && self.size(0) == n && self.size(1) == m) ||
+                (self.dim() == 1 && self.size(0) == m) ||
+                (self.dim() == 2 && self.size(0) == 1 && self.size(1) == m) ||
+                (self.numel() == 1 &&
+                 (self.dim() == 0 ||
+                  (self.dim() == 1 && self.size(0) == 1) ||
+                  (self.dim() == 2 && self.size(0) == 1 && self.size(1) == 1)));
+            if (beta_v == 0.0) {
+                // Validate broadcastability of self even when beta == 0.
+                if (!trivial_self_shape) {
+                    (void)self.expand({n, m});
+                }
+            } else {
+                const bool direct_self =
+                    self.dtype() == dt && self.is_contiguous() &&
+                    !self.unsafeGetTensorImpl()->storage().is_negated();
+                if (direct_self && self.dim() == 2 && self.size(0) == n && self.size(1) == m) {
+                    skind = SelfKind::Contig2D;
+                } else if (direct_self &&
+                           ((self.dim() == 1 && self.size(0) == m) ||
+                            (self.dim() == 2 && self.size(0) == 1 && self.size(1) == m))) {
+                    skind = SelfKind::Row1D;
+                } else if (direct_self && self.numel() == 1 &&
+                           (self.dim() == 0 ||
+                            (self.dim() == 1 && self.size(0) == 1) ||
+                            (self.dim() == 2 && self.size(0) == 1 && self.size(1) == 1))) {
+                    skind = SelfKind::Scalar;
+                } else {
+                    self_general = dt == self.dtype()
+                        ? detail::contiguous_clone(self.expand({n, m}))
+                        : detail::contiguous_clone(self.expand({n, m}).to(dt));
+                    skind = SelfKind::General;
+                }
+            }
+
+            Tensor result = Tensor::empty({n, m}, dt, self.device());
+            thread_local std::vector<char> tl_pack;
+            if (tl_pack.size() < pack_bytes) {
+                tl_pack.clear();
+                tl_pack.reserve(pack_bytes);
+                tl_pack.resize(pack_bytes);
+            }
+
+            auto apply_epilogue_rows = [&](auto* dst, const auto* sp, int64_t r0, int64_t r1, auto fb) {
+                using T = std::remove_pointer_t<decltype(dst)>;
+                if (skind == SelfKind::None) return;
+                const int64_t count = (r1 - r0) * m;
+                if (skind == SelfKind::Contig2D || skind == SelfKind::General) {
+                    T* d = dst + r0 * m;
+                    const T* s = sp + r0 * m;
+                    int64_t i = 0;
+#if defined(__aarch64__)
+                    if constexpr (std::is_same_v<T, float>) {
+                        if (fb == 1.0f) {
+                            for (; i + 16 <= count; i += 16) {
+                                vst1q_f32(d + i,      vaddq_f32(vld1q_f32(d + i),      vld1q_f32(s + i)));
+                                vst1q_f32(d + i + 4,  vaddq_f32(vld1q_f32(d + i + 4),  vld1q_f32(s + i + 4)));
+                                vst1q_f32(d + i + 8,  vaddq_f32(vld1q_f32(d + i + 8),  vld1q_f32(s + i + 8)));
+                                vst1q_f32(d + i + 12, vaddq_f32(vld1q_f32(d + i + 12), vld1q_f32(s + i + 12)));
+                            }
+                            for (; i + 4 <= count; i += 4) {
+                                vst1q_f32(d + i, vaddq_f32(vld1q_f32(d + i), vld1q_f32(s + i)));
+                            }
+                        } else {
+                            const float32x4_t vb = vdupq_n_f32(fb);
+                            for (; i + 16 <= count; i += 16) {
+                                vst1q_f32(d + i,      vfmaq_f32(vld1q_f32(d + i),      vb, vld1q_f32(s + i)));
+                                vst1q_f32(d + i + 4,  vfmaq_f32(vld1q_f32(d + i + 4),  vb, vld1q_f32(s + i + 4)));
+                                vst1q_f32(d + i + 8,  vfmaq_f32(vld1q_f32(d + i + 8),  vb, vld1q_f32(s + i + 8)));
+                                vst1q_f32(d + i + 12, vfmaq_f32(vld1q_f32(d + i + 12), vb, vld1q_f32(s + i + 12)));
+                            }
+                            for (; i + 4 <= count; i += 4) {
+                                vst1q_f32(d + i, vfmaq_f32(vld1q_f32(d + i), vb, vld1q_f32(s + i)));
+                            }
+                        }
+                    }
+#endif
+                    if (fb == T(1)) {
+                        for (; i < count; ++i) d[i] += s[i];
+                    } else {
+                        for (; i < count; ++i) d[i] += fb * s[i];
+                    }
+                } else if (skind == SelfKind::Row1D) {
+                    for (int64_t r = r0; r < r1; ++r) {
+                        T* d = dst + r * m;
+                        if (fb == T(1)) {
+                            for (int64_t j = 0; j < m; ++j) d[j] += sp[j];
+                        } else {
+                            for (int64_t j = 0; j < m; ++j) d[j] += fb * sp[j];
+                        }
+                    }
+                } else if (skind == SelfKind::Scalar) {
+                    const T addv = fb * sp[0];
+                    T* d = dst + r0 * m;
+                    for (int64_t i = 0; i < count; ++i) d[i] += addv;
+                }
+            };
+
+            auto run_packed = [&](auto tag) {
+                using T = std::remove_pointer_t<decltype(tag)>;
+                const T* a_src = b1.data_ptr<T>();
+                const T* b_src = b2.data_ptr<T>();
+                T* c_dst = result.data_ptr<T>();
+                const T* s_ptr = (skind == SelfKind::None)
+                    ? nullptr
+                    : (skind == SelfKind::General ? self_general.data_ptr<T>() : self.data_ptr<T>());
+                T* a_pack = reinterpret_cast<T*>(tl_pack.data());
+                const T fa = static_cast<T>(alpha_v);
+                const T fb = static_cast<T>(beta_v);
+                const int64_t nthreads = get_num_threads();
+                const double macs = static_cast<double>(n) * static_cast<double>(m) *
+                                    static_cast<double>(total_k);
+#ifdef USE_MKL
+                if (nthreads >= 2 && !in_parallel_region() && n >= 32 && macs >= 500000.0) {
+                    const int64_t chunks = std::min<int64_t>(nthreads, n / 16);
+                    if (chunks >= 2) {
+                        parallel_for(0, chunks, 1, [&](int64_t c0, int64_t c1) {
+                            const int prev = mkl_set_num_threads_local(1);
+                            const int64_t r0 = (n * c0) / chunks;
+                            const int64_t r1 = (n * c1) / chunks;
+                            for (int64_t r = r0; r < r1; ++r) {
+                                T* dst_row = a_pack + r * total_k;
+                                for (int64_t bi = 0; bi < b; ++bi) {
+                                    std::memcpy(dst_row + bi * p,
+                                                a_src + (bi * n + r) * p,
+                                                static_cast<size_t>(p) * sizeof(T));
+                                }
+                            }
+                            if constexpr (std::is_same_v<T, float>) {
+                                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                                            r1 - r0, m, total_k, fa,
+                                            a_pack + r0 * total_k, total_k,
+                                            b_src, m, 0.0f, c_dst + r0 * m, m);
+                            } else {
+                                cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                                            r1 - r0, m, total_k, fa,
+                                            a_pack + r0 * total_k, total_k,
+                                            b_src, m, 0.0, c_dst + r0 * m, m);
+                            }
+                            apply_epilogue_rows(c_dst, s_ptr, r0, r1, fb);
+                            mkl_set_num_threads_local(prev);
+                        });
+                        return;
+                    }
+                }
+#else
+                (void)macs;
+#endif
+                if (n * total_k >= 16384 && nthreads >= 2 && !in_parallel_region()) {
+                    const int64_t grain = std::max<int64_t>(1, n / (nthreads * 2));
+                    parallel_for(0, n, grain, [&](int64_t r0, int64_t r1) {
+                        for (int64_t r = r0; r < r1; ++r) {
+                            T* dst_row = a_pack + r * total_k;
+                            for (int64_t bi = 0; bi < b; ++bi) {
+                                std::memcpy(dst_row + bi * p,
+                                            a_src + (bi * n + r) * p,
+                                            static_cast<size_t>(p) * sizeof(T));
+                            }
+                        }
+                    });
+                } else {
+                    for (int64_t r = 0; r < n; ++r) {
+                        T* dst_row = a_pack + r * total_k;
+                        for (int64_t bi = 0; bi < b; ++bi) {
+                            std::memcpy(dst_row + bi * p,
+                                        a_src + (bi * n + r) * p,
+                                        static_cast<size_t>(p) * sizeof(T));
+                        }
+                    }
+                }
+                if constexpr (std::is_same_v<T, float>) {
+#ifdef USE_MKL
+                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                                n, m, total_k, fa, a_pack, total_k,
+                                b_src, m, 0.0f, c_dst, m);
+#else
+                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                                static_cast<int>(n), static_cast<int>(m),
+                                static_cast<int>(total_k), fa,
+                                a_pack, static_cast<int>(total_k),
+                                b_src, static_cast<int>(m), 0.0f,
+                                c_dst, static_cast<int>(m));
+#endif
+                } else {
+#ifdef USE_MKL
+                    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                                n, m, total_k, fa, a_pack, total_k,
+                                b_src, m, 0.0, c_dst, m);
+#else
+                    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                                static_cast<int>(n), static_cast<int>(m),
+                                static_cast<int>(total_k), fa,
+                                a_pack, static_cast<int>(total_k),
+                                b_src, static_cast<int>(m), 0.0,
+                                c_dst, static_cast<int>(m));
+#endif
+                }
+                apply_epilogue_rows(c_dst, s_ptr, 0, n, fb);
+            };
+
+            if (dt == DType::Float32) run_packed(static_cast<float*>(nullptr));
+            else run_packed(static_cast<double*>(nullptr));
+            return result;
+        }
+
         // One accumulating GEMM chain over the broadcast self: the first
         // call carries beta, subsequent calls accumulate with beta = 1, so
         // the cross-batch sum never allocates an intermediate product.
         Tensor result = dt == self.dtype()
             ? detail::contiguous_clone(self.expand({n, m}))
             : detail::contiguous_clone(self.expand({n, m}).to(dt));
-        Tensor b1 = batch1.dtype() == dt ? batch1.contiguous()
-                                         : batch1.to(dt).contiguous();
-        Tensor b2 = batch2.dtype() == dt ? batch2.contiguous()
-                                         : batch2.to(dt).contiguous();
         for (int64_t bi = 0; bi < b; ++bi) {
             const double beta_i = bi == 0 ? beta_v : 1.0;
             if (dt == DType::Float32) {

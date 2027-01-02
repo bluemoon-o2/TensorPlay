@@ -2,6 +2,7 @@
 // (2.15.0a0) via p10/include/SpecialMath.h; the wrappers use the common
 // float_math_kernel / binary_float_kernel helper pattern.
 #include "Tensor.h"
+#include "Allocator.h"
 #include "Dispatcher.h"
 #include "Scalar.h"
 #include "Utils.h"
@@ -12,6 +13,12 @@
 #include <SpecialMath.h>
 
 #include "cpu/FloatMathLoops.h"
+#include "cpu/VecUnary.h"
+#if defined(__x86_64__)
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <cmath>
 #include <cstdint>
@@ -289,12 +296,324 @@ static void require_polygamma_order(int64_t n) {
     }
 }
 
+static inline Tensor alloc_contiguous_cpu_special(const Tensor& like, DType dt) {
+    const IntArrayRef sz = like.sizes();
+    const size_t nbytes = static_cast<size_t>(like.numel()) * elementSize(dt);
+    Storage storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+    auto out_impl = make_intrusive<TensorImpl>(
+        std::move(storage),
+        std::vector<int64_t>(sz.begin(), sz.end()),
+        dt);
+    return Tensor(std::move(out_impl));
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f,avx512dq"), always_inline))
+static inline __m512 trigamma_pos_f32_512(__m512 x) {
+    const __m512 one = _mm512_set1_ps(1.0f);
+    __m512 res = _mm512_setzero_ps();
+    for (int k = 0; k < 6; ++k) {
+        res = _mm512_add_ps(res, _mm512_div_ps(one, _mm512_mul_ps(x, x)));
+        x = _mm512_add_ps(x, one);
+    }
+    const __m512 inv = _mm512_div_ps(one, x);
+    const __m512 ixx = _mm512_mul_ps(inv, inv);
+    __m512 asym = _mm512_fnmadd_ps(ixx, _mm512_set1_ps(1.0f / 42.0f), _mm512_set1_ps(1.0f / 30.0f));
+    asym = _mm512_fnmadd_ps(ixx, asym, _mm512_set1_ps(1.0f / 6.0f));
+    asym = _mm512_fmadd_ps(ixx, asym, _mm512_fmadd_ps(_mm512_set1_ps(0.5f), inv, one));
+    return _mm512_fmadd_ps(asym, inv, res);
+}
+
+__attribute__((target("avx512f,avx512dq"), noinline))
+static void trigamma_f32_avx512(const float* s, float* d, int64_t n) {
+    const __m512 lo = _mm512_set1_ps(0.5f);
+    const __m512 hi = _mm512_set1_ps(1.0e18f);
+    const __m512 one = _mm512_set1_ps(1.0f);
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m512 x0 = _mm512_loadu_ps(s + i);
+        const __m512 x1 = _mm512_loadu_ps(s + i + 16);
+        const __mmask16 bad0 = _mm512_cmp_ps_mask(x0, lo, _CMP_NGE_UQ) |
+                               _mm512_cmp_ps_mask(x0, hi, _CMP_NLT_UQ);
+        const __mmask16 bad1 = _mm512_cmp_ps_mask(x1, lo, _CMP_NGE_UQ) |
+                               _mm512_cmp_ps_mask(x1, hi, _CMP_NLT_UQ);
+        if (__builtin_expect((bad0 | bad1) == 0, 1)) {
+            const __m512 y0 = trigamma_pos_f32_512(x0);
+            const __m512 y1 = trigamma_pos_f32_512(x1);
+            _mm512_storeu_ps(d + i,      y0);
+            _mm512_storeu_ps(d + i + 16, y1);
+        } else {
+            alignas(64) float xs0[16], xs1[16];
+            if (bad0 == static_cast<__mmask16>(0xffff)) {
+                _mm512_store_ps(xs0, x0);
+                for (int k = 0; k < 16; ++k) d[i + k] = trigamma(xs0[k]);
+            } else {
+                if (bad0) _mm512_store_ps(xs0, x0);
+                _mm512_storeu_ps(d + i, trigamma_pos_f32_512(_mm512_mask_blend_ps(bad0, x0, one)));
+                for (unsigned m = bad0; m; m &= m - 1) {
+                    const int k = __builtin_ctz(m);
+                    d[i + k] = trigamma(xs0[k]);
+                }
+            }
+            if (bad1 == static_cast<__mmask16>(0xffff)) {
+                _mm512_store_ps(xs1, x1);
+                for (int k = 0; k < 16; ++k) d[i + 16 + k] = trigamma(xs1[k]);
+            } else {
+                if (bad1) _mm512_store_ps(xs1, x1);
+                _mm512_storeu_ps(d + i + 16, trigamma_pos_f32_512(_mm512_mask_blend_ps(bad1, x1, one)));
+                for (unsigned m = bad1; m; m &= m - 1) {
+                    const int k = __builtin_ctz(m);
+                    d[i + 16 + k] = trigamma(xs1[k]);
+                }
+            }
+        }
+    }
+    for (; i + 16 <= n; i += 16) {
+        const __m512 x = _mm512_loadu_ps(s + i);
+        const __mmask16 bad = _mm512_cmp_ps_mask(x, lo, _CMP_NGE_UQ) |
+                              _mm512_cmp_ps_mask(x, hi, _CMP_NLT_UQ);
+        if (bad == 0) {
+            _mm512_storeu_ps(d + i, trigamma_pos_f32_512(x));
+        } else {
+            alignas(64) float xs[16];
+            _mm512_store_ps(xs, x);
+            if (bad == static_cast<__mmask16>(0xffff)) {
+                for (int k = 0; k < 16; ++k) d[i + k] = trigamma(xs[k]);
+            } else {
+                _mm512_storeu_ps(d + i, trigamma_pos_f32_512(_mm512_mask_blend_ps(bad, x, one)));
+                for (unsigned m = bad; m; m &= m - 1) {
+                    const int k = __builtin_ctz(m);
+                    d[i + k] = trigamma(xs[k]);
+                }
+            }
+        }
+    }
+    for (; i < n; ++i) d[i] = trigamma(s[i]);
+}
+
+__attribute__((target("avx2,fma"), always_inline))
+static inline __m256 trigamma_pos_f32_256(__m256 x) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    __m256 res = _mm256_setzero_ps();
+    for (int k = 0; k < 6; ++k) {
+        res = _mm256_add_ps(res, _mm256_div_ps(one, _mm256_mul_ps(x, x)));
+        x = _mm256_add_ps(x, one);
+    }
+    const __m256 inv = _mm256_div_ps(one, x);
+    const __m256 ixx = _mm256_mul_ps(inv, inv);
+    __m256 asym = _mm256_fnmadd_ps(ixx, _mm256_set1_ps(1.0f / 42.0f), _mm256_set1_ps(1.0f / 30.0f));
+    asym = _mm256_fnmadd_ps(ixx, asym, _mm256_set1_ps(1.0f / 6.0f));
+    asym = _mm256_fmadd_ps(ixx, asym, _mm256_fmadd_ps(_mm256_set1_ps(0.5f), inv, one));
+    return _mm256_fmadd_ps(asym, inv, res);
+}
+
+__attribute__((target("avx2,fma"), noinline))
+static void trigamma_f32_avx2(const float* s, float* d, int64_t n) {
+    const __m256 lo = _mm256_set1_ps(0.5f);
+    const __m256 hi = _mm256_set1_ps(1.0e18f);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256 x0 = _mm256_loadu_ps(s + i);
+        const __m256 x1 = _mm256_loadu_ps(s + i + 8);
+        const __m256 b0 = _mm256_or_ps(_mm256_cmp_ps(x0, lo, _CMP_NGE_UQ),
+                                       _mm256_cmp_ps(x0, hi, _CMP_NLT_UQ));
+        const __m256 b1 = _mm256_or_ps(_mm256_cmp_ps(x1, lo, _CMP_NGE_UQ),
+                                       _mm256_cmp_ps(x1, hi, _CMP_NLT_UQ));
+        const int m0 = _mm256_movemask_ps(b0);
+        const int m1 = _mm256_movemask_ps(b1);
+        if (__builtin_expect((m0 | m1) == 0, 1)) {
+            const __m256 y0 = trigamma_pos_f32_256(x0);
+            const __m256 y1 = trigamma_pos_f32_256(x1);
+            _mm256_storeu_ps(d + i,     y0);
+            _mm256_storeu_ps(d + i + 8, y1);
+        } else {
+            alignas(32) float xs0[8], xs1[8];
+            if (m0 == 0xff) {
+                _mm256_store_ps(xs0, x0);
+                for (int k = 0; k < 8; ++k) d[i + k] = trigamma(xs0[k]);
+            } else {
+                if (m0) _mm256_store_ps(xs0, x0);
+                _mm256_storeu_ps(d + i, trigamma_pos_f32_256(_mm256_blendv_ps(x0, one, b0)));
+                for (unsigned m = static_cast<unsigned>(m0); m; m &= m - 1) {
+                    const int k = __builtin_ctz(m);
+                    d[i + k] = trigamma(xs0[k]);
+                }
+            }
+            if (m1 == 0xff) {
+                _mm256_store_ps(xs1, x1);
+                for (int k = 0; k < 8; ++k) d[i + 8 + k] = trigamma(xs1[k]);
+            } else {
+                if (m1) _mm256_store_ps(xs1, x1);
+                _mm256_storeu_ps(d + i + 8, trigamma_pos_f32_256(_mm256_blendv_ps(x1, one, b1)));
+                for (unsigned m = static_cast<unsigned>(m1); m; m &= m - 1) {
+                    const int k = __builtin_ctz(m);
+                    d[i + 8 + k] = trigamma(xs1[k]);
+                }
+            }
+        }
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m256 x = _mm256_loadu_ps(s + i);
+        const __m256 b = _mm256_or_ps(_mm256_cmp_ps(x, lo, _CMP_NGE_UQ),
+                                      _mm256_cmp_ps(x, hi, _CMP_NLT_UQ));
+        const int mask = _mm256_movemask_ps(b);
+        if (mask == 0) {
+            _mm256_storeu_ps(d + i, trigamma_pos_f32_256(x));
+        } else {
+            alignas(32) float xs[8];
+            _mm256_store_ps(xs, x);
+            if (mask == 0xff) {
+                for (int k = 0; k < 8; ++k) d[i + k] = trigamma(xs[k]);
+            } else {
+                _mm256_storeu_ps(d + i, trigamma_pos_f32_256(_mm256_blendv_ps(x, one, b)));
+                for (unsigned m = static_cast<unsigned>(mask); m; m &= m - 1) {
+                    const int k = __builtin_ctz(m);
+                    d[i + k] = trigamma(xs[k]);
+                }
+            }
+        }
+    }
+    for (; i < n; ++i) d[i] = trigamma(s[i]);
+}
+#elif defined(__aarch64__)
+static inline float32x4_t trigamma_pos_f32_neon(float32x4_t x) {
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    float32x4_t res = vdupq_n_f32(0.0f);
+    for (int k = 0; k < 6; ++k) {
+        res = vaddq_f32(res, vdivq_f32(one, vmulq_f32(x, x)));
+        x = vaddq_f32(x, one);
+    }
+    const float32x4_t inv = vdivq_f32(one, x);
+    const float32x4_t ixx = vmulq_f32(inv, inv);
+    float32x4_t asym = vfmsq_f32(vdupq_n_f32(1.0f / 30.0f), ixx, vdupq_n_f32(1.0f / 42.0f));
+    asym = vfmsq_f32(vdupq_n_f32(1.0f / 6.0f), ixx, asym);
+    asym = vfmaq_f32(vfmaq_f32(one, vdupq_n_f32(0.5f), inv), ixx, asym);
+    return vfmaq_f32(res, asym, inv);
+}
+
+__attribute__((noinline))
+static void trigamma_f32_neon(const float* s, float* d, int64_t n) {
+    const float32x4_t lo = vdupq_n_f32(0.5f);
+    const float32x4_t hi = vdupq_n_f32(1.0e18f);
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const float32x4_t x0 = vld1q_f32(s + i);
+        const float32x4_t x1 = vld1q_f32(s + i + 4);
+        const uint32x4_t ok0 = vandq_u32(vcgeq_f32(x0, lo), vcltq_f32(x0, hi));
+        const uint32x4_t ok1 = vandq_u32(vcgeq_f32(x1, lo), vcltq_f32(x1, hi));
+        if (__builtin_expect(vminvq_u32(vandq_u32(ok0, ok1)) != 0, 1)) {
+            const float32x4_t y0 = trigamma_pos_f32_neon(x0);
+            const float32x4_t y1 = trigamma_pos_f32_neon(x1);
+            vst1q_f32(d + i,     y0);
+            vst1q_f32(d + i + 4, y1);
+        } else {
+            alignas(16) float xs[4];
+            alignas(16) uint32_t ok_arr[4];
+            if (vmaxvq_u32(ok0) == 0) {
+                vst1q_f32(xs, x0);
+                for (int k = 0; k < 4; ++k) d[i + k] = trigamma(xs[k]);
+            } else {
+                const bool has_bad = (vminvq_u32(ok0) == 0);
+                if (has_bad) { vst1q_f32(xs, x0); vst1q_u32(ok_arr, ok0); }
+                vst1q_f32(d + i, trigamma_pos_f32_neon(vbslq_f32(ok0, x0, one)));
+                if (has_bad) {
+                    for (int k = 0; k < 4; ++k) if (!ok_arr[k]) d[i + k] = trigamma(xs[k]);
+                }
+            }
+            if (vmaxvq_u32(ok1) == 0) {
+                vst1q_f32(xs, x1);
+                for (int k = 0; k < 4; ++k) d[i + 4 + k] = trigamma(xs[k]);
+            } else {
+                const bool has_bad = (vminvq_u32(ok1) == 0);
+                if (has_bad) { vst1q_f32(xs, x1); vst1q_u32(ok_arr, ok1); }
+                vst1q_f32(d + i + 4, trigamma_pos_f32_neon(vbslq_f32(ok1, x1, one)));
+                if (has_bad) {
+                    for (int k = 0; k < 4; ++k) if (!ok_arr[k]) d[i + 4 + k] = trigamma(xs[k]);
+                }
+            }
+        }
+    }
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t x = vld1q_f32(s + i);
+        const uint32x4_t ok = vandq_u32(vcgeq_f32(x, lo), vcltq_f32(x, hi));
+        if (vminvq_u32(ok) != 0) {
+            vst1q_f32(d + i, trigamma_pos_f32_neon(x));
+        } else {
+            alignas(16) float xs[4];
+            alignas(16) uint32_t ok_arr[4];
+            vst1q_f32(xs, x);
+            vst1q_u32(ok_arr, ok);
+            if (vmaxvq_u32(ok) == 0) {
+                for (int k = 0; k < 4; ++k) d[i + k] = trigamma(xs[k]);
+            } else {
+                vst1q_f32(d + i, trigamma_pos_f32_neon(vbslq_f32(ok, x, one)));
+                for (int k = 0; k < 4; ++k) if (!ok_arr[k]) d[i + k] = trigamma(xs[k]);
+            }
+        }
+    }
+    for (; i < n; ++i) d[i] = trigamma(s[i]);
+}
+#endif
+
+static inline void run_trigamma_f32_flat(const float* s, float* d, int64_t numel) {
+    if (numel == 0) return;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const bool use_512 = cpu::vecunary::avx512_available();
+    const bool use_256 = !use_512 && ::tp_cpu_supports_avx2() && ::tp_cpu_supports_fma();
+    if (use_512 || use_256) {
+        if (numel <= GRAIN_SIZE) {
+            if (use_512) trigamma_f32_avx512(s, d, numel);
+            else trigamma_f32_avx2(s, d, numel);
+        } else {
+            parallel_for(0, numel, GRAIN_SIZE, [&](int64_t beg, int64_t end) {
+                if (use_512) trigamma_f32_avx512(s + beg, d + beg, end - beg);
+                else trigamma_f32_avx2(s + beg, d + beg, end - beg);
+            });
+        }
+        return;
+    }
+#elif defined(__aarch64__)
+    if (numel <= GRAIN_SIZE) {
+        trigamma_f32_neon(s, d, numel);
+    } else {
+        parallel_for(0, numel, GRAIN_SIZE, [&](int64_t beg, int64_t end) {
+            trigamma_f32_neon(s + beg, d + beg, end - beg);
+        });
+    }
+    return;
+#endif
+    parallel_for(0, numel, GRAIN_SIZE, [&](int64_t beg, int64_t end) {
+        for (int64_t i = beg; i < end; ++i) d[i] = trigamma(s[i]);
+    });
+}
+
 Tensor polygamma_cpu(int64_t n, const Tensor& x) {
     require_polygamma_order(n);
+    if (n == 1 && x.dtype() == DType::Float32 && x.is_contiguous() && x.device().is_cpu()) {
+        Tensor out = alloc_contiguous_cpu_special(x, DType::Float32);
+        run_trigamma_f32_flat(x.data_ptr<float>(), out.data_ptr<float>(), x.numel());
+        return out;
+    }
     return float_math_kernel(x, PolygammaMap{n}, "polygamma");
 }
 Tensor& polygamma_out_cpu(int64_t n, const Tensor& x, Tensor& out) {
     require_polygamma_order(n);
+    if (n == 1 && x.dtype() == DType::Float32 && out.dtype() == DType::Float32 &&
+        x.is_contiguous() && out.is_contiguous() &&
+        x.device().is_cpu() && out.device().is_cpu() && x.sizes() == out.sizes()) {
+        const int64_t numel = x.numel();
+        const float* s = x.data_ptr<float>();
+        float* d = out.data_ptr<float>();
+        const auto ps = reinterpret_cast<uintptr_t>(s);
+        const auto pd = reinterpret_cast<uintptr_t>(d);
+        const size_t nbytes = static_cast<size_t>(numel) * sizeof(float);
+        if (pd == ps || pd + nbytes <= ps || ps + nbytes <= pd) {
+            run_trigamma_f32_flat(s, d, numel);
+            return out;
+        }
+    }
     return float_math_out_kernel(
         x, out, [n](const Tensor& v) { return polygamma_cpu(n, v); },
         PolygammaMap{n}, "polygamma");

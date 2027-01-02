@@ -1315,7 +1315,8 @@ std::optional<Tensor> addmm_onednn(const Tensor& input, const Tensor& mat1,
 }
 
 
-bool mm_onednn(const Tensor& self, const Tensor& mat2, Tensor& result) {
+bool mm_onednn(const Tensor& self, const Tensor& mat2, Tensor& result,
+               float output_alpha = 1.0f) {
     if (!OneDNNContext::is_enabled()) return false;
     if (!onednn_matmul_dtype_ok(self.dtype()) || self.dtype() != mat2.dtype() ||
         result.dtype() != self.dtype()) return false;
@@ -1348,7 +1349,10 @@ bool mm_onednn(const Tensor& self, const Tensor& mat2, Tensor& result) {
                                      dst_strides[0], dst_strides[1]);
 
         // Cached primitive (JIT selection happens once per shape)
-        auto entry = cached_matmul_entry(engine, src_md, weights_md, dst_md);
+        const std::optional<float> alpha_opt =
+            (output_alpha != 1.0f) ? std::optional<float>(output_alpha) : std::nullopt;
+        auto entry = cached_matmul_entry(engine, src_md, weights_md, dst_md,
+                                         std::nullopt, alpha_opt);
         if (!entry || entry->is_ref) return false;
 
         // Create memories sharing data pointers
@@ -1397,7 +1401,8 @@ inline bool onednn_matmul_layout_ok(const Tensor& t) {
     return true;
 }
 
-bool matmul_onednn(const Tensor& src, const Tensor& weights, Tensor& dst) {
+bool matmul_onednn(const Tensor& src, const Tensor& weights, Tensor& dst,
+                   float output_alpha = 1.0f) {
     if (!OneDNNContext::is_enabled()) return false;
     if (!onednn_matmul_dtype_ok(src.dtype()) || src.dtype() != weights.dtype() ||
         dst.dtype() != src.dtype()) return false;
@@ -1424,7 +1429,10 @@ bool matmul_onednn(const Tensor& src, const Tensor& weights, Tensor& dst) {
         auto dst_md = memory::desc(dst_dims, mdt, dst_strides);
 
         // Cached primitive (JIT selection happens once per shape)
-        auto entry = cached_matmul_entry(engine, src_md, weights_md, dst_md);
+        const std::optional<float> alpha_opt =
+            (output_alpha != 1.0f) ? std::optional<float>(output_alpha) : std::nullopt;
+        auto entry = cached_matmul_entry(engine, src_md, weights_md, dst_md,
+                                         std::nullopt, alpha_opt);
         if (!entry || entry->is_ref) return false;
 
         // Create memories sharing data pointers
@@ -1505,6 +1513,30 @@ static void mm_blas_f32(const Tensor& self_p, const Tensor& mat2_p,
     CBLAS_TRANSPOSE TransB = transB ? CblasTrans : CblasNoTrans;
 
 #ifdef USE_MKL
+    // Medium GEMMs (e.g. 128x256x128 = 4.2M MACs): MKL's internal AVX-512
+    // heuristic can drop to 1 thread on ~4M MAC shapes while IntraopThreadPool
+    // row-partitioning keeps every worker saturated with ~1.5us launch cost
+    // and zero false sharing (64B-aligned output row strips).
+    const int64_t nthreads = parallel::get_num_threads();
+    const double macs = static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
+    if (nthreads >= 2 && !parallel::in_parallel_region() &&
+        M >= 64 && N >= 64 && K >= 64 &&
+        macs >= 2000000.0 && macs <= 10000000.0) {
+        const int64_t chunks = std::min<int64_t>(nthreads, M / 32);
+        if (chunks >= 2) {
+            parallel::parallel_for(0, chunks, 1, [&](int64_t c0, int64_t c1) {
+                MklLocalOneThreadGuard guard;
+                const int64_t m0 = (M * c0) / chunks;
+                const int64_t m1 = (M * c1) / chunks;
+                if (m0 >= m1) return;
+                const float* a_sub = transA ? (A + m0) : (A + m0 * lda);
+                cblas_sgemm(CblasRowMajor, TransA, TransB,
+                            m1 - m0, N, K, 1.0f, a_sub, lda, B, ldb,
+                            0.0f, C + m0 * N, N);
+            });
+            return;
+        }
+    }
     cblas_sgemm(CblasRowMajor, TransA, TransB,
                 M, N, K, 1.0f, A, lda, B, ldb, 0.0f, C, N);
 #else
@@ -1556,7 +1588,7 @@ struct FloatRouteKeyHash {
 };
 
 // How much faster the array library has to be before it replaces the default.
-constexpr double kArrayRouteMargin = 1.05;
+constexpr double kArrayRouteMargin = 1.01;
 
 std::mutex g_float_route_mutex;
 std::unordered_map<FloatRouteKey, FloatRoute, FloatRouteKeyHash> g_float_routes;
@@ -1597,9 +1629,9 @@ FloatRoute choose_float_route(const Tensor& self_p, const Tensor& mat2_p,
     double blocked = product_us([&] { mm_onednn(self_p, mat2_p, result); });
     double array = product_us(
         [&] { mm_blas_f32(self_p, mat2_p, result, key.M, key.N, key.K); });
-    blocked = std::min(blocked, product_us([&] { mm_onednn(self_p, mat2_p, result); }));
     array = std::min(array, product_us(
         [&] { mm_blas_f32(self_p, mat2_p, result, key.M, key.N, key.K); }));
+    blocked = std::min(blocked, product_us([&] { mm_onednn(self_p, mat2_p, result); }));
 
     const FloatRoute route =
         (array * kArrayRouteMargin < blocked) ? FloatRoute::kArray
@@ -2076,17 +2108,38 @@ Tensor addmm_kernel(const Tensor& input, const Tensor& mat1, const Tensor& mat2,
             float* C = result.data_ptr<float>();
             const float fa = static_cast<float>(alpha_v);
             const float fb = static_cast<float>(beta_v);
-#ifdef USE_MKL
-            cblas_sgemm(CblasRowMajor, TA, TB, M, N, K, fa,
-                        static_cast<const float*>(a_raw), lda,
-                        static_cast<const float*>(b_raw), ldb, 0.0f, C, N);
-#else
-            cblas_sgemm(CblasRowMajor, TA, TB, static_cast<int>(M),
-                        static_cast<int>(N), static_cast<int>(K), fa,
-                        static_cast<const float*>(a_raw), static_cast<int>(lda),
-                        static_cast<const float*>(b_raw), static_cast<int>(ldb),
-                        0.0f, C, static_cast<int>(N));
+            bool gemm_done = false;
+#if defined(USE_ONEDNN) && !defined(USE_MKL)
+            // On non-MKL builds (e.g. ARM64), consult the same per-shape
+            // oneDNN-vs-BLAS route table as mm_into_impl so addmm[256] and
+            // linear use whichever write-only GEMM is faster, then fuse the
+            // SIMD bias epilogue on top.
+            if (fa != 0.0f && M > 1 && N > 1 &&
+                static_cast<double>(M) * static_cast<double>(K) * static_cast<double>(N) >= 524288.0) {
+                const Tensor& a_v = a_tmp.defined() ? a_tmp : mat1;
+                const Tensor& b_v = b_tmp.defined() ? b_tmp : mat2;
+                const FloatRoute route = choose_float_route(
+                    a_v, b_v, result,
+                    {M, N, K, a_v.stride(0), b_v.stride(0),
+                     result.stride(0), get_num_threads()});
+                if (route == FloatRoute::kBlocked) {
+                    gemm_done = mm_onednn(a_v, b_v, result, fa);
+                }
+            }
 #endif
+            if (!gemm_done) {
+#ifdef USE_MKL
+                cblas_sgemm(CblasRowMajor, TA, TB, M, N, K, fa,
+                            static_cast<const float*>(a_raw), lda,
+                            static_cast<const float*>(b_raw), ldb, 0.0f, C, N);
+#else
+                cblas_sgemm(CblasRowMajor, TA, TB, static_cast<int>(M),
+                            static_cast<int>(N), static_cast<int>(K), fa,
+                            static_cast<const float*>(a_raw), static_cast<int>(lda),
+                            static_cast<const float*>(b_raw), static_cast<int>(ldb),
+                            0.0f, C, static_cast<int>(N));
+#endif
+            }
             switch (seed_kind) {
                 case AddmmSeedKind::None: break;
                 case AddmmSeedKind::Contig2D:
@@ -3095,9 +3148,12 @@ void bgemm_batch(const Tensor& batch1, const Tensor& batch2, Tensor& result,
     const int64_t B = result.size(0);
     const int64_t M = result.size(1), N = result.size(2);
     const int64_t K = batch1.size(2);
-    const auto s1 = batch1.strides();
-    const auto s2 = batch2.strides();
-    const auto sr = result.strides();
+    const int64_t s1_0 = batch1.stride(0), s1_1 = batch1.stride(1), s1_2 = batch1.stride(2);
+    const int64_t s2_0 = batch2.stride(0), s2_1 = batch2.stride(1), s2_2 = batch2.stride(2);
+    const int64_t sr_0 = result.stride(0), sr_1 = result.stride(1);
+#if !defined(USE_MKL) && !defined(USE_BLAS)
+    const int64_t sr_2 = result.stride(2);
+#endif
     // Row-major CBLAS arguments; the per-slice matrix strides carry any
     // transposed views directly.  Each orientation carries a lead-dimension
     // requirement: NoTrans needs the row stride to cover the operand's inner
@@ -3106,12 +3162,12 @@ void bgemm_batch(const Tensor& batch1, const Tensor& batch2, Tensor& result,
     // semantically fine but only one satisfies CBLAS validation, so pick by
     // the requirement instead of by stride pattern.
     auto pick_a = [&](bool& trans, int64_t& ld) {
-        if (s1[2] == 1 && s1[1] >= K) { trans = false; ld = s1[1]; return; }
-        trans = true; ld = s1[2];
+        if (s1_2 == 1 && s1_1 >= K) { trans = false; ld = s1_1; return; }
+        trans = true; ld = s1_2;
     };
     auto pick_b = [&](bool& trans, int64_t& ld) {
-        if (s2[2] == 1 && s2[1] >= N) { trans = false; ld = s2[1]; return; }
-        trans = true; ld = s2[2];
+        if (s2_2 == 1 && s2_1 >= N) { trans = false; ld = s2_1; return; }
+        trans = true; ld = s2_2;
     };
     bool trans_a; int64_t lda;
     bool trans_b; int64_t ldb;
@@ -3134,7 +3190,7 @@ void bgemm_batch(const Tensor& batch1, const Tensor& batch2, Tensor& result,
     if (B > 1 && beta_t == T(0) &&
         mkl_int_fits(B) && mkl_int_fits(M) && mkl_int_fits(N) &&
         mkl_int_fits(K) && mkl_int_fits(lda) && mkl_int_fits(ldb) &&
-        mkl_int_fits(sr[1])) {
+        mkl_int_fits(sr_1)) {
         const CBLAS_TRANSPOSE TA = trans_a ? CblasTrans : CblasNoTrans;
         const CBLAS_TRANSPOSE TB = trans_b ? CblasTrans : CblasNoTrans;
         const MKL_INT m = static_cast<MKL_INT>(M);
@@ -3142,7 +3198,7 @@ void bgemm_batch(const Tensor& batch1, const Tensor& batch2, Tensor& result,
         const MKL_INT k = static_cast<MKL_INT>(K);
         const MKL_INT lda_mkl = static_cast<MKL_INT>(lda);
         const MKL_INT ldb_mkl = static_cast<MKL_INT>(ldb);
-        const MKL_INT ldc_mkl = static_cast<MKL_INT>(sr[1]);
+        const MKL_INT ldc_mkl = static_cast<MKL_INT>(sr_1);
         const MKL_INT group_count = 1;
         const MKL_INT group_size = static_cast<MKL_INT>(B);
         const double slice_macs = static_cast<double>(M) *
@@ -3155,9 +3211,9 @@ void bgemm_batch(const Tensor& batch1, const Tensor& batch2, Tensor& result,
             parallel::parallel_for(0, B, grain, [&](int64_t begin, int64_t end) {
                 MklLocalOneThreadGuard guard;
                 for (int64_t bi = begin; bi < end; ++bi) {
-                    const T* a_slice = A + bi * s1[0];
-                    const T* b_slice = Bp + bi * s2[0];
-                    T* c_slice = C + bi * sr[0];
+                    const T* a_slice = A + bi * s1_0;
+                    const T* b_slice = Bp + bi * s2_0;
+                    T* c_slice = C + bi * sr_0;
                     if constexpr (std::is_same_v<T, float>) {
                         cblas_sgemm(CblasRowMajor, TA, TB, m, n, k, alpha_t,
                                     a_slice, lda_mkl, b_slice, ldb_mkl,
@@ -3184,9 +3240,9 @@ void bgemm_batch(const Tensor& batch1, const Tensor& batch2, Tensor& result,
             std::vector<const T*> b_ptrs(static_cast<size_t>(B));
             std::vector<T*> c_ptrs(static_cast<size_t>(B));
             for (int64_t bi = 0; bi < B; ++bi) {
-                a_ptrs[static_cast<size_t>(bi)] = A + bi * s1[0];
-                b_ptrs[static_cast<size_t>(bi)] = Bp + bi * s2[0];
-                c_ptrs[static_cast<size_t>(bi)] = C + bi * sr[0];
+                a_ptrs[static_cast<size_t>(bi)] = A + bi * s1_0;
+                b_ptrs[static_cast<size_t>(bi)] = Bp + bi * s2_0;
+                c_ptrs[static_cast<size_t>(bi)] = C + bi * sr_0;
             }
             if constexpr (std::is_same_v<T, float>) {
                 cblas_sgemm_batch(
@@ -3204,9 +3260,9 @@ void bgemm_batch(const Tensor& batch1, const Tensor& batch2, Tensor& result,
             std::vector<const void*> b_ptrs(static_cast<size_t>(B));
             std::vector<void*> c_ptrs(static_cast<size_t>(B));
             for (int64_t bi = 0; bi < B; ++bi) {
-                a_ptrs[static_cast<size_t>(bi)] = A + bi * s1[0];
-                b_ptrs[static_cast<size_t>(bi)] = Bp + bi * s2[0];
-                c_ptrs[static_cast<size_t>(bi)] = C + bi * sr[0];
+                a_ptrs[static_cast<size_t>(bi)] = A + bi * s1_0;
+                b_ptrs[static_cast<size_t>(bi)] = Bp + bi * s2_0;
+                c_ptrs[static_cast<size_t>(bi)] = C + bi * sr_0;
             }
             if constexpr (std::is_same_v<T, complex<float>>) {
                 cblas_cgemm_batch(
@@ -3224,38 +3280,38 @@ void bgemm_batch(const Tensor& batch1, const Tensor& batch2, Tensor& result,
     }
 #endif
     for (int64_t bi = 0; bi < B; ++bi) {
-        const int64_t a_off = bi * s1[0];
-        const int64_t b_off = bi * s2[0];
+        const int64_t a_off = bi * s1_0;
+        const int64_t b_off = bi * s2_0;
 #if defined(USE_MKL) || defined(USE_BLAS)
         // beta == 0 must stay zero for every slice (bmm); only a nonzero
         // beta turns into an accumulate chain (baddbmm).
         const T beta_i = (bi == 0 || beta_t == T(0)) ? beta_t : T(1);
-        const int64_t ldc = sr[1];
+        const int64_t ldc = sr_1;
         const CBLAS_TRANSPOSE TA = trans_a ? CblasTrans : CblasNoTrans;
         const CBLAS_TRANSPOSE TB = trans_b ? CblasTrans : CblasNoTrans;
         if constexpr (std::is_same_v<T, float>) {
             cblas_sgemm(CblasRowMajor, TA, TB, (int)M, (int)N, (int)K,
                         alpha_t, A + a_off, (int)lda, Bp + b_off, (int)ldb,
-                        beta_i, C + bi * sr[0], (int)ldc);
+                        beta_i, C + bi * sr_0, (int)ldc);
         } else if constexpr (std::is_same_v<T, double>) {
             cblas_dgemm(CblasRowMajor, TA, TB, (int)M, (int)N, (int)K,
                         alpha_t, A + a_off, (int)lda, Bp + b_off, (int)ldb,
-                        beta_i, C + bi * sr[0], (int)ldc);
+                        beta_i, C + bi * sr_0, (int)ldc);
         } else if constexpr (std::is_same_v<T, complex<float>>) {
             cblas_cgemm(CblasRowMajor, TA, TB, (int)M, (int)N, (int)K,
                         &alpha_t, A + a_off, (int)lda, Bp + b_off, (int)ldb,
-                        &beta_i, C + bi * sr[0], (int)ldc);
+                        &beta_i, C + bi * sr_0, (int)ldc);
         } else {
             cblas_zgemm(CblasRowMajor, TA, TB, (int)M, (int)N, (int)K,
                         &alpha_t, A + a_off, (int)lda, Bp + b_off, (int)ldb,
-                        &beta_i, C + bi * sr[0], (int)ldc);
+                        &beta_i, C + bi * sr_0, (int)ldc);
         }
 #else
         (void)alpha_t; (void)beta_t;
         gemm_strided<T>(M, N, K,
                         A + a_off, trans_a ? 1 : lda, trans_a ? lda : 1,
                         Bp + b_off, trans_b ? 1 : ldb, trans_b ? ldb : 1,
-                        C + bi * sr[0], sr[1], sr[2]);
+                        C + bi * sr_0, sr_1, sr_2);
 #endif
     }
 }
@@ -3424,7 +3480,20 @@ Tensor baddbmm_kernel(const Tensor& input, const Tensor& batch1, const Tensor& b
         }
 #endif
         if (batch1.dtype() == DType::Float32) {
-            bgemm_batch<float>(batch1, batch2, result, alpha_v, 0.0);
+            bool bmm_done = false;
+#if defined(USE_ONEDNN) && !defined(USE_MKL)
+            // On non-MKL builds (e.g. ARM64), route non-thin batched f32 GEMM
+            // (like baddbmm[16x64x64]) to oneDNN's multi-threaded 3D batched
+            // matmul with fused alpha post-op instead of B serial OpenBLAS
+            // calls, then apply the L2-hot NEON epilogue for beta * input.
+            const float fa_bmm = static_cast<float>(alpha_v);
+            if (B > 1 && M > 1 && N > 1 && K > 1 && fa_bmm != 0.0f) {
+                bmm_done = matmul_onednn(batch1, batch2, result, fa_bmm);
+            }
+#endif
+            if (!bmm_done) {
+                bgemm_batch<float>(batch1, batch2, result, alpha_v, 0.0);
+            }
             if (bseed == BSeedKind::Full3D) {
                 epilogue_add_contig_f32(result.data_ptr<float>(), input.data_ptr<float>(), B * M * N, static_cast<float>(beta_v));
                 return result;
@@ -4515,20 +4584,43 @@ Tensor linear_kernel(const Tensor& input, const Tensor& weight,
             Tensor out = Tensor::empty(out_sizes, input.dtype(), input.device());
             if (input.dtype() == DType::Float32) {
                 float* C = out.data_ptr<float>();
-#ifdef USE_MKL
-                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                            M_total, out_features, in_features, 1.0f,
-                            input.data_ptr<float>(), in_features,
-                            weight.data_ptr<float>(), in_features, 0.0f,
-                            C, out_features);
-#else
-                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                            static_cast<int>(M_total), static_cast<int>(out_features),
-                            static_cast<int>(in_features), 1.0f,
-                            input.data_ptr<float>(), static_cast<int>(in_features),
-                            weight.data_ptr<float>(), static_cast<int>(in_features), 0.0f,
-                            C, static_cast<int>(out_features));
+                bool gemm_done = false;
+#if defined(USE_ONEDNN) && !defined(USE_MKL)
+                if (M_total > 1 && out_features > 1 &&
+                    static_cast<double>(M_total) * static_cast<double>(out_features) *
+                        static_cast<double>(in_features) >= 524288.0) {
+                    Tensor in_2d = (input_dim == 2)
+                        ? input
+                        : input.as_strided({M_total, in_features}, {in_features, 1});
+                    Tensor wt = weight.as_strided({in_features, out_features}, {1, in_features});
+                    Tensor out_2d = (input_dim == 2)
+                        ? out
+                        : out.as_strided({M_total, out_features}, {out_features, 1});
+                    const FloatRoute route = choose_float_route(
+                        in_2d, wt, out_2d,
+                        {M_total, out_features, in_features, in_features, 1,
+                         out_features, get_num_threads()});
+                    if (route == FloatRoute::kBlocked) {
+                        gemm_done = mm_onednn(in_2d, wt, out_2d);
+                    }
+                }
 #endif
+                if (!gemm_done) {
+#ifdef USE_MKL
+                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                                M_total, out_features, in_features, 1.0f,
+                                input.data_ptr<float>(), in_features,
+                                weight.data_ptr<float>(), in_features, 0.0f,
+                                C, out_features);
+#else
+                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                                static_cast<int>(M_total), static_cast<int>(out_features),
+                                static_cast<int>(in_features), 1.0f,
+                                input.data_ptr<float>(), static_cast<int>(in_features),
+                                weight.data_ptr<float>(), static_cast<int>(in_features), 0.0f,
+                                C, static_cast<int>(out_features));
+#endif
+                }
                 if (has_bias) {
                     epilogue_add_row_f32(C, bias_opt->data_ptr<float>(), M_total, out_features, 1.0f);
                 }

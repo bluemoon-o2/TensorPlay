@@ -1,4 +1,5 @@
 #include "Tensor.h"
+#include "Allocator.h"
 #include "DTypeNames.h"
 #include "Complex.h"
 #include "Dispatcher.h"
@@ -1100,11 +1101,324 @@ struct FmaxFminOp {
     }
 };
 
+namespace {
+
+static inline Tensor alloc_contiguous_cpu_cmp(const Tensor& like, DType dt) {
+    const IntArrayRef sz = like.sizes();
+    const size_t nbytes = static_cast<size_t>(like.numel()) * elementSize(dt);
+    Storage storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+    auto out_impl = make_intrusive<TensorImpl>(
+        std::move(storage),
+        std::vector<int64_t>(sz.begin(), sz.end()),
+        dt);
+    return Tensor(std::move(out_impl));
+}
+
+template <bool IsMax>
+static inline float fminmax_scalar_f32(float a, float b) {
+    if (a != a) return b;
+    if (b != b) return a;
+    if constexpr (IsMax) return a < b ? b : a;
+    else return a < b ? a : b;
+}
+
+template <bool IsMax>
+static inline double fminmax_scalar_f64(double a, double b) {
+    if (a != a) return b;
+    if (b != b) return a;
+    if constexpr (IsMax) return a < b ? b : a;
+    else return a < b ? a : b;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+template <bool IsMax>
+__attribute__((target("avx512f"), noinline))
+static void fminmax_f32_avx512(const float* a, const float* b, float* d, int64_t n) {
+    int64_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        const __m512 a0 = _mm512_loadu_ps(a + i),      b0 = _mm512_loadu_ps(b + i);
+        const __m512 a1 = _mm512_loadu_ps(a + i + 16), b1 = _mm512_loadu_ps(b + i + 16);
+        const __m512 a2 = _mm512_loadu_ps(a + i + 32), b2 = _mm512_loadu_ps(b + i + 32);
+        const __m512 a3 = _mm512_loadu_ps(a + i + 48), b3 = _mm512_loadu_ps(b + i + 48);
+        const __m512 m0 = IsMax ? _mm512_max_ps(a0, b0) : _mm512_min_ps(a0, b0);
+        const __m512 m1 = IsMax ? _mm512_max_ps(a1, b1) : _mm512_min_ps(a1, b1);
+        const __m512 m2 = IsMax ? _mm512_max_ps(a2, b2) : _mm512_min_ps(a2, b2);
+        const __m512 m3 = IsMax ? _mm512_max_ps(a3, b3) : _mm512_min_ps(a3, b3);
+        const __m512 r0 = _mm512_mask_mov_ps(m0, _mm512_cmp_ps_mask(b0, b0, _CMP_UNORD_Q), a0);
+        const __m512 r1 = _mm512_mask_mov_ps(m1, _mm512_cmp_ps_mask(b1, b1, _CMP_UNORD_Q), a1);
+        const __m512 r2 = _mm512_mask_mov_ps(m2, _mm512_cmp_ps_mask(b2, b2, _CMP_UNORD_Q), a2);
+        const __m512 r3 = _mm512_mask_mov_ps(m3, _mm512_cmp_ps_mask(b3, b3, _CMP_UNORD_Q), a3);
+        _mm512_storeu_ps(d + i,      r0);
+        _mm512_storeu_ps(d + i + 16, r1);
+        _mm512_storeu_ps(d + i + 32, r2);
+        _mm512_storeu_ps(d + i + 48, r3);
+    }
+    for (; i + 16 <= n; i += 16) {
+        const __m512 va = _mm512_loadu_ps(a + i);
+        const __m512 vb = _mm512_loadu_ps(b + i);
+        const __m512 m = IsMax ? _mm512_max_ps(va, vb) : _mm512_min_ps(va, vb);
+        _mm512_storeu_ps(d + i, _mm512_mask_mov_ps(m, _mm512_cmp_ps_mask(vb, vb, _CMP_UNORD_Q), va));
+    }
+    for (; i < n; ++i) d[i] = fminmax_scalar_f32<IsMax>(a[i], b[i]);
+}
+
+template <bool IsMax>
+__attribute__((target("avx2"), noinline))
+static void fminmax_f32_avx2(const float* a, const float* b, float* d, int64_t n) {
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m256 a0 = _mm256_loadu_ps(a + i),      b0 = _mm256_loadu_ps(b + i);
+        const __m256 a1 = _mm256_loadu_ps(a + i + 8),  b1 = _mm256_loadu_ps(b + i + 8);
+        const __m256 a2 = _mm256_loadu_ps(a + i + 16), b2 = _mm256_loadu_ps(b + i + 16);
+        const __m256 a3 = _mm256_loadu_ps(a + i + 24), b3 = _mm256_loadu_ps(b + i + 24);
+        const __m256 m0 = IsMax ? _mm256_max_ps(a0, b0) : _mm256_min_ps(a0, b0);
+        const __m256 m1 = IsMax ? _mm256_max_ps(a1, b1) : _mm256_min_ps(a1, b1);
+        const __m256 m2 = IsMax ? _mm256_max_ps(a2, b2) : _mm256_min_ps(a2, b2);
+        const __m256 m3 = IsMax ? _mm256_max_ps(a3, b3) : _mm256_min_ps(a3, b3);
+        const __m256 r0 = _mm256_blendv_ps(m0, a0, _mm256_cmp_ps(b0, b0, _CMP_UNORD_Q));
+        const __m256 r1 = _mm256_blendv_ps(m1, a1, _mm256_cmp_ps(b1, b1, _CMP_UNORD_Q));
+        const __m256 r2 = _mm256_blendv_ps(m2, a2, _mm256_cmp_ps(b2, b2, _CMP_UNORD_Q));
+        const __m256 r3 = _mm256_blendv_ps(m3, a3, _mm256_cmp_ps(b3, b3, _CMP_UNORD_Q));
+        _mm256_storeu_ps(d + i,      r0);
+        _mm256_storeu_ps(d + i + 8,  r1);
+        _mm256_storeu_ps(d + i + 16, r2);
+        _mm256_storeu_ps(d + i + 24, r3);
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m256 va = _mm256_loadu_ps(a + i);
+        const __m256 vb = _mm256_loadu_ps(b + i);
+        const __m256 m = IsMax ? _mm256_max_ps(va, vb) : _mm256_min_ps(va, vb);
+        _mm256_storeu_ps(d + i, _mm256_blendv_ps(m, va, _mm256_cmp_ps(vb, vb, _CMP_UNORD_Q)));
+    }
+    for (; i < n; ++i) d[i] = fminmax_scalar_f32<IsMax>(a[i], b[i]);
+}
+
+template <bool IsMax>
+__attribute__((target("avx512f"), noinline))
+static void fminmax_f64_avx512(const double* a, const double* b, double* d, int64_t n) {
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m512d a0 = _mm512_loadu_pd(a + i),      b0 = _mm512_loadu_pd(b + i);
+        const __m512d a1 = _mm512_loadu_pd(a + i + 8),  b1 = _mm512_loadu_pd(b + i + 8);
+        const __m512d a2 = _mm512_loadu_pd(a + i + 16), b2 = _mm512_loadu_pd(b + i + 16);
+        const __m512d a3 = _mm512_loadu_pd(a + i + 24), b3 = _mm512_loadu_pd(b + i + 24);
+        const __m512d m0 = IsMax ? _mm512_max_pd(a0, b0) : _mm512_min_pd(a0, b0);
+        const __m512d m1 = IsMax ? _mm512_max_pd(a1, b1) : _mm512_min_pd(a1, b1);
+        const __m512d m2 = IsMax ? _mm512_max_pd(a2, b2) : _mm512_min_pd(a2, b2);
+        const __m512d m3 = IsMax ? _mm512_max_pd(a3, b3) : _mm512_min_pd(a3, b3);
+        const __m512d r0 = _mm512_mask_mov_pd(m0, _mm512_cmp_pd_mask(b0, b0, _CMP_UNORD_Q), a0);
+        const __m512d r1 = _mm512_mask_mov_pd(m1, _mm512_cmp_pd_mask(b1, b1, _CMP_UNORD_Q), a1);
+        const __m512d r2 = _mm512_mask_mov_pd(m2, _mm512_cmp_pd_mask(b2, b2, _CMP_UNORD_Q), a2);
+        const __m512d r3 = _mm512_mask_mov_pd(m3, _mm512_cmp_pd_mask(b3, b3, _CMP_UNORD_Q), a3);
+        _mm512_storeu_pd(d + i,      r0);
+        _mm512_storeu_pd(d + i + 8,  r1);
+        _mm512_storeu_pd(d + i + 16, r2);
+        _mm512_storeu_pd(d + i + 24, r3);
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m512d va = _mm512_loadu_pd(a + i);
+        const __m512d vb = _mm512_loadu_pd(b + i);
+        const __m512d m = IsMax ? _mm512_max_pd(va, vb) : _mm512_min_pd(va, vb);
+        _mm512_storeu_pd(d + i, _mm512_mask_mov_pd(m, _mm512_cmp_pd_mask(vb, vb, _CMP_UNORD_Q), va));
+    }
+    for (; i < n; ++i) d[i] = fminmax_scalar_f64<IsMax>(a[i], b[i]);
+}
+
+template <bool IsMax>
+__attribute__((target("avx2"), noinline))
+static void fminmax_f64_avx2(const double* a, const double* b, double* d, int64_t n) {
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256d a0 = _mm256_loadu_pd(a + i),      b0 = _mm256_loadu_pd(b + i);
+        const __m256d a1 = _mm256_loadu_pd(a + i + 4),  b1 = _mm256_loadu_pd(b + i + 4);
+        const __m256d a2 = _mm256_loadu_pd(a + i + 8),  b2 = _mm256_loadu_pd(b + i + 8);
+        const __m256d a3 = _mm256_loadu_pd(a + i + 12), b3 = _mm256_loadu_pd(b + i + 12);
+        const __m256d m0 = IsMax ? _mm256_max_pd(a0, b0) : _mm256_min_pd(a0, b0);
+        const __m256d m1 = IsMax ? _mm256_max_pd(a1, b1) : _mm256_min_pd(a1, b1);
+        const __m256d m2 = IsMax ? _mm256_max_pd(a2, b2) : _mm256_min_pd(a2, b2);
+        const __m256d m3 = IsMax ? _mm256_max_pd(a3, b3) : _mm256_min_pd(a3, b3);
+        const __m256d r0 = _mm256_blendv_pd(m0, a0, _mm256_cmp_pd(b0, b0, _CMP_UNORD_Q));
+        const __m256d r1 = _mm256_blendv_pd(m1, a1, _mm256_cmp_pd(b1, b1, _CMP_UNORD_Q));
+        const __m256d r2 = _mm256_blendv_pd(m2, a2, _mm256_cmp_pd(b2, b2, _CMP_UNORD_Q));
+        const __m256d r3 = _mm256_blendv_pd(m3, a3, _mm256_cmp_pd(b3, b3, _CMP_UNORD_Q));
+        _mm256_storeu_pd(d + i,      r0);
+        _mm256_storeu_pd(d + i + 4,  r1);
+        _mm256_storeu_pd(d + i + 8,  r2);
+        _mm256_storeu_pd(d + i + 12, r3);
+    }
+    for (; i + 4 <= n; i += 4) {
+        const __m256d va = _mm256_loadu_pd(a + i);
+        const __m256d vb = _mm256_loadu_pd(b + i);
+        const __m256d m = IsMax ? _mm256_max_pd(va, vb) : _mm256_min_pd(va, vb);
+        _mm256_storeu_pd(d + i, _mm256_blendv_pd(m, va, _mm256_cmp_pd(vb, vb, _CMP_UNORD_Q)));
+    }
+    for (; i < n; ++i) d[i] = fminmax_scalar_f64<IsMax>(a[i], b[i]);
+}
+#elif defined(__aarch64__)
+template <bool IsMax>
+__attribute__((noinline))
+static void fminmax_f32_neon(const float* a, const float* b, float* d, int64_t n) {
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const float32x4_t a0 = vld1q_f32(a + i),      b0 = vld1q_f32(b + i);
+        const float32x4_t a1 = vld1q_f32(a + i + 4),  b1 = vld1q_f32(b + i + 4);
+        const float32x4_t a2 = vld1q_f32(a + i + 8),  b2 = vld1q_f32(b + i + 8);
+        const float32x4_t a3 = vld1q_f32(a + i + 12), b3 = vld1q_f32(b + i + 12);
+        const float32x4_t r0 = IsMax ? vmaxnmq_f32(a0, b0) : vminnmq_f32(a0, b0);
+        const float32x4_t r1 = IsMax ? vmaxnmq_f32(a1, b1) : vminnmq_f32(a1, b1);
+        const float32x4_t r2 = IsMax ? vmaxnmq_f32(a2, b2) : vminnmq_f32(a2, b2);
+        const float32x4_t r3 = IsMax ? vmaxnmq_f32(a3, b3) : vminnmq_f32(a3, b3);
+        vst1q_f32(d + i,      r0);
+        vst1q_f32(d + i + 4,  r1);
+        vst1q_f32(d + i + 8,  r2);
+        vst1q_f32(d + i + 12, r3);
+    }
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t va = vld1q_f32(a + i);
+        const float32x4_t vb = vld1q_f32(b + i);
+        vst1q_f32(d + i, IsMax ? vmaxnmq_f32(va, vb) : vminnmq_f32(va, vb));
+    }
+    for (; i < n; ++i) d[i] = fminmax_scalar_f32<IsMax>(a[i], b[i]);
+}
+
+template <bool IsMax>
+__attribute__((noinline))
+static void fminmax_f64_neon(const double* a, const double* b, double* d, int64_t n) {
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const float64x2_t a0 = vld1q_f64(a + i),     b0 = vld1q_f64(b + i);
+        const float64x2_t a1 = vld1q_f64(a + i + 2), b1 = vld1q_f64(b + i + 2);
+        const float64x2_t a2 = vld1q_f64(a + i + 4), b2 = vld1q_f64(b + i + 4);
+        const float64x2_t a3 = vld1q_f64(a + i + 6), b3 = vld1q_f64(b + i + 6);
+        const float64x2_t r0 = IsMax ? vmaxnmq_f64(a0, b0) : vminnmq_f64(a0, b0);
+        const float64x2_t r1 = IsMax ? vmaxnmq_f64(a1, b1) : vminnmq_f64(a1, b1);
+        const float64x2_t r2 = IsMax ? vmaxnmq_f64(a2, b2) : vminnmq_f64(a2, b2);
+        const float64x2_t r3 = IsMax ? vmaxnmq_f64(a3, b3) : vminnmq_f64(a3, b3);
+        vst1q_f64(d + i,     r0);
+        vst1q_f64(d + i + 2, r1);
+        vst1q_f64(d + i + 4, r2);
+        vst1q_f64(d + i + 6, r3);
+    }
+    for (; i + 2 <= n; i += 2) {
+        const float64x2_t va = vld1q_f64(a + i);
+        const float64x2_t vb = vld1q_f64(b + i);
+        vst1q_f64(d + i, IsMax ? vmaxnmq_f64(va, vb) : vminnmq_f64(va, vb));
+    }
+    for (; i < n; ++i) d[i] = fminmax_scalar_f64<IsMax>(a[i], b[i]);
+}
+#endif
+
+template <bool IsMax>
+static inline void run_fminmax_flat(const Tensor& self, const Tensor& other, Tensor& out) {
+    const int64_t n = self.numel();
+    if (n == 0) return;
+    using tensorplay::parallel::parallel_for;
+    using tensorplay::parallel::GRAIN_SIZE;
+    if (self.dtype() == DType::Float32) {
+        const float* a = self.data_ptr<float>();
+        const float* b = other.data_ptr<float>();
+        float* d = out.data_ptr<float>();
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        const bool use_512 = vecunary::avx512_available();
+        const bool use_256 = !use_512 && vecunary::avx2_available();
+        if (use_512 || use_256) {
+            if (n <= GRAIN_SIZE) {
+                if (use_512) fminmax_f32_avx512<IsMax>(a, b, d, n);
+                else fminmax_f32_avx2<IsMax>(a, b, d, n);
+            } else {
+                parallel_for(0, n, GRAIN_SIZE, [&](int64_t beg, int64_t end) {
+                    if (use_512) fminmax_f32_avx512<IsMax>(a + beg, b + beg, d + beg, end - beg);
+                    else fminmax_f32_avx2<IsMax>(a + beg, b + beg, d + beg, end - beg);
+                });
+            }
+            return;
+        }
+#elif defined(__aarch64__)
+        if (n <= GRAIN_SIZE) {
+            fminmax_f32_neon<IsMax>(a, b, d, n);
+        } else {
+            parallel_for(0, n, GRAIN_SIZE, [&](int64_t beg, int64_t end) {
+                fminmax_f32_neon<IsMax>(a + beg, b + beg, d + beg, end - beg);
+            });
+        }
+        return;
+#endif
+        parallel_for(0, n, GRAIN_SIZE, [&](int64_t beg, int64_t end) {
+            for (int64_t i = beg; i < end; ++i) d[i] = fminmax_scalar_f32<IsMax>(a[i], b[i]);
+        });
+    } else {
+        const double* a = self.data_ptr<double>();
+        const double* b = other.data_ptr<double>();
+        double* d = out.data_ptr<double>();
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        const bool use_512 = vecunary::avx512_available();
+        const bool use_256 = !use_512 && vecunary::avx2_available();
+        if (use_512 || use_256) {
+            if (n <= GRAIN_SIZE) {
+                if (use_512) fminmax_f64_avx512<IsMax>(a, b, d, n);
+                else fminmax_f64_avx2<IsMax>(a, b, d, n);
+            } else {
+                parallel_for(0, n, GRAIN_SIZE, [&](int64_t beg, int64_t end) {
+                    if (use_512) fminmax_f64_avx512<IsMax>(a + beg, b + beg, d + beg, end - beg);
+                    else fminmax_f64_avx2<IsMax>(a + beg, b + beg, d + beg, end - beg);
+                });
+            }
+            return;
+        }
+#elif defined(__aarch64__)
+        if (n <= GRAIN_SIZE) {
+            fminmax_f64_neon<IsMax>(a, b, d, n);
+        } else {
+            parallel_for(0, n, GRAIN_SIZE, [&](int64_t beg, int64_t end) {
+                fminmax_f64_neon<IsMax>(a + beg, b + beg, d + beg, end - beg);
+            });
+        }
+        return;
+#endif
+        parallel_for(0, n, GRAIN_SIZE, [&](int64_t beg, int64_t end) {
+            for (int64_t i = beg; i < end; ++i) d[i] = fminmax_scalar_f64<IsMax>(a[i], b[i]);
+        });
+    }
+}
+
+static inline bool fminmax_flat_takes(const Tensor& a, const Tensor& b) {
+    const DType dt = a.dtype();
+    return (dt == DType::Float32 || dt == DType::Float64) &&
+           b.dtype() == dt && a.is_contiguous() && b.is_contiguous() &&
+           a.device().is_cpu() && b.device().is_cpu() && a.sizes() == b.sizes();
+}
+
+static inline bool fminmax_out_flat_takes(const Tensor& a, const Tensor& b, const Tensor& out) {
+    if (!fminmax_flat_takes(a, b) || !out.is_contiguous() ||
+        out.dtype() != a.dtype() || !out.device().is_cpu() || out.sizes() != a.sizes()) {
+        return false;
+    }
+    const size_t nbytes = static_cast<size_t>(a.numel()) * elementSize(a.dtype());
+    const auto pa = reinterpret_cast<uintptr_t>(a.data_ptr());
+    const auto pb = reinterpret_cast<uintptr_t>(b.data_ptr());
+    const auto pd = reinterpret_cast<uintptr_t>(out.data_ptr());
+    const bool safe_a = (pd == pa) || (pd + nbytes <= pa) || (pa + nbytes <= pd);
+    const bool safe_b = (pd == pb) || (pd + nbytes <= pb) || (pb + nbytes <= pd);
+    return safe_a && safe_b;
+}
+
+}  // namespace
+
 Tensor fmax_cpu(const Tensor& self, const Tensor& other) {
+    if (fminmax_flat_takes(self, other)) {
+        Tensor out = alloc_contiguous_cpu_cmp(self, self.dtype());
+        run_fminmax_flat<true>(self, other, out);
+        return out;
+    }
     return maximum_minimum_kernel_impl(self, other, FmaxFminOp<true>());
 }
 
 Tensor fmin_cpu(const Tensor& self, const Tensor& other) {
+    if (fminmax_flat_takes(self, other)) {
+        Tensor out = alloc_contiguous_cpu_cmp(self, self.dtype());
+        run_fminmax_flat<false>(self, other, out);
+        return out;
+    }
     return maximum_minimum_kernel_impl(self, other, FmaxFminOp<false>());
 }
 
@@ -1125,10 +1439,18 @@ Tensor& minimum_out_cpu(const Tensor& self, const Tensor& other, Tensor& out) {
 }
 
 Tensor& fmax_out_cpu(const Tensor& self, const Tensor& other, Tensor& out) {
+    if (fminmax_out_flat_takes(self, other, out)) {
+        run_fminmax_flat<true>(self, other, out);
+        return out;
+    }
     return maximum_minimum_out_kernel(self, other, out, FmaxFminOp<true>());
 }
 
 Tensor& fmin_out_cpu(const Tensor& self, const Tensor& other, Tensor& out) {
+    if (fminmax_out_flat_takes(self, other, out)) {
+        run_fminmax_flat<false>(self, other, out);
+        return out;
+    }
     return maximum_minimum_out_kernel(self, other, out, FmaxFminOp<false>());
 }
 

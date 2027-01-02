@@ -651,17 +651,17 @@ void block_vnni(const X* x, const int8_t* w, int64_t K, int64_t padded_K,
 }
 #endif  // !defined(TP_NO_AVXVNNI_ASM)
 
-// Fused AVX-512 VNNI 4x4 microkernel + epilogue for quantized linear.
-// Processes 64 bytes per vpdpbusd instruction with 16 zmm accumulators in
-// registers and fuses the affine dequant/requant epilogue without per-tile
-// call overhead.
+// Fused AVX-512 VNNI 4x4 microkernel + vectorized 4-column epilogue for
+// quantized linear. Processes 64 bytes per vpdpbusd instruction with 16 zmm
+// accumulators in registers, reduces 4 columns in-register without stack
+// spills when K <= 65000, and vectorizes the double-precision affine epilogue.
 template<class X, bool OutputFloat>
 __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni"), noinline))
 void linear_rows_avx512_vnni(
-        const X* x, const int8_t* w, const int64_t* offsets,
-        const float* scales, const int64_t* zps, const float* bias,
+        const X* __restrict x, const int8_t* __restrict w, const int64_t* __restrict offsets,
+        const float* __restrict scales, const int64_t* __restrict zps, const float* __restrict bias,
         const quant::PackedGeometry& g,
-        float* dst_float, X* dst_codes,
+        float* __restrict dst_float, X* __restrict dst_codes,
         int64_t row_begin, int64_t row_end,
         double xs, int64_t xz, double inv_ys, int64_t yz,
         bool relu, bool all_wz_zero, bool fast_round) {
@@ -674,6 +674,200 @@ void linear_rows_avx512_vnni(
     const __m512i sign_flip = _mm512_set1_epi8(-128);
     const __m256i sign_flip256 = _mm256_set1_epi8(-128);
     const __m128i sign_flip128 = _mm_set1_epi8(-128);
+
+    // For K <= 65000, every raw uint8*int8 dot product fits strictly inside
+    // int32 (65000 * 255 * 128 = 2.1216e9 < INT32_MAX), enabling pure
+    // in-register horizontal reduction and vectorized 4-column epilogue.
+    if (K <= 65000) {
+        const bool vec_epilogue = !OutputFloat && all_wz_zero && fast_round &&
+                                  g.activation == 0 && g.residual == nullptr &&
+                                  xz >= -1000000 && xz <= 1000000 &&
+                                  yz >= -1000000 && yz <= 1000000;
+        double off_stack[256];
+        std::vector<double> off_heap;
+        double* off_d = off_stack;
+        if (vec_epilogue) {
+            if (N > 256) {
+                off_heap.resize(static_cast<size_t>(N));
+                off_d = off_heap.data();
+            }
+            const int64_t xz_s = xz + shift;
+            for (int64_t col_i = 0; col_i < N; ++col_i) {
+                off_d[col_i] = static_cast<double>(xz_s * offsets[col_i]);
+            }
+        }
+        const __m256d v_xs = _mm256_set1_pd(xs);
+        const __m256d v_inv_ys = _mm256_set1_pd(inv_ys);
+        const __m256d v_yz = _mm256_set1_pd(static_cast<double>(yz));
+        const __m256d v_lo = _mm256_set1_pd(lo);
+        const __m256d v_hi = _mm256_set1_pd(hi);
+        const __m256d v_zero = _mm256_setzero_pd();
+
+        for (int64_t row = row_begin; row < row_end; row += 4) {
+            const int64_t rb = std::min<int64_t>(4, row_end - row);
+            int64_t rsums[4]{0, 0, 0, 0};
+            if (!all_wz_zero) {
+                for (int64_t r = 0; r < rb; ++r) {
+                    const X* xr = x + (row + r) * K;
+                    int64_t s = 0;
+                    for (int64_t k = 0; k < K; ++k) s += xr[k];
+                    rsums[r] = s;
+                }
+            }
+            for (int64_t n = 0; n < N; n += 4) {
+                const int64_t cb = std::min<int64_t>(4, N - n);
+                __m512i acc[4][4];
+                for (int r = 0; r < 4; ++r)
+                    for (int c = 0; c < 4; ++c)
+                        acc[r][c] = _mm512_setzero_si512();
+                int64_t k = 0;
+                for (; k + 64 <= K; k += 64) {
+                    __m512i wv[4];
+                    #pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c) {
+                        wv[c] = c < cb
+                            ? _mm512_loadu_si512(reinterpret_cast<const void*>(w + (n + c) * padded_K + k))
+                            : _mm512_setzero_si512();
+                    }
+                    if (rb == 4) {
+                        #pragma GCC unroll 4
+                        for (int r = 0; r < 4; ++r) {
+                            __m512i xv = _mm512_loadu_si512(reinterpret_cast<const void*>(x + (row + r) * K + k));
+                            if constexpr (std::is_same_v<X, int8_t>) xv = _mm512_xor_si512(xv, sign_flip);
+                            #pragma GCC unroll 4
+                            for (int c = 0; c < 4; ++c)
+                                acc[r][c] = _mm512_dpbusd_epi32(acc[r][c], xv, wv[c]);
+                        }
+                    } else {
+                        for (int64_t r = 0; r < rb; ++r) {
+                            __m512i xv = _mm512_loadu_si512(reinterpret_cast<const void*>(x + (row + r) * K + k));
+                            if constexpr (std::is_same_v<X, int8_t>) xv = _mm512_xor_si512(xv, sign_flip);
+                            #pragma GCC unroll 4
+                            for (int c = 0; c < 4; ++c)
+                                acc[r][c] = _mm512_dpbusd_epi32(acc[r][c], xv, wv[c]);
+                        }
+                    }
+                }
+                __m256i a256[4][4];
+                for (int64_t r = 0; r < rb; ++r) {
+                    #pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c) {
+                        a256[r][c] = _mm256_add_epi32(
+                            _mm512_castsi512_si256(acc[r][c]),
+                            _mm512_extracti64x4_epi64(acc[r][c], 1));
+                    }
+                }
+                if (k + 32 <= K) {
+                    __m256i wv[4];
+                    #pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c)
+                        wv[c] = c < cb ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + (n + c) * padded_K + k)) : _mm256_setzero_si256();
+                    for (int64_t r = 0; r < rb; ++r) {
+                        __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + (row + r) * K + k));
+                        if constexpr (std::is_same_v<X, int8_t>) xv = _mm256_xor_si256(xv, sign_flip256);
+                        #pragma GCC unroll 4
+                        for (int c = 0; c < 4; ++c)
+                            a256[r][c] = _mm256_dpbusd_epi32(a256[r][c], xv, wv[c]);
+                    }
+                    k += 32;
+                }
+                __m128i b128[4][4];
+                for (int64_t r = 0; r < rb; ++r) {
+                    #pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c) {
+                        b128[r][c] = _mm_add_epi32(
+                            _mm256_castsi256_si128(a256[r][c]),
+                            _mm256_extracti128_si256(a256[r][c], 1));
+                    }
+                }
+                if (k + 16 <= K) {
+                    __m128i wv[4];
+                    #pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c)
+                        wv[c] = c < cb ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + (n + c) * padded_K + k)) : _mm_setzero_si128();
+                    for (int64_t r = 0; r < rb; ++r) {
+                        __m128i xv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + (row + r) * K + k));
+                        if constexpr (std::is_same_v<X, int8_t>) xv = _mm_xor_si128(xv, sign_flip128);
+                        #pragma GCC unroll 4
+                        for (int c = 0; c < 4; ++c)
+                            b128[r][c] = _mm_dpbusd_epi32(b128[r][c], xv, wv[c]);
+                    }
+                    k += 16;
+                }
+                __m128i s4[4];
+                for (int64_t r = 0; r < rb; ++r) {
+                    s4[r] = _mm_hadd_epi32(
+                        _mm_hadd_epi32(b128[r][0], b128[r][1]),
+                        _mm_hadd_epi32(b128[r][2], b128[r][3]));
+                }
+                if (__builtin_expect(k < K, 0)) {
+                    for (int64_t r = 0; r < rb; ++r) {
+                        alignas(16) int32_t tail[4]{0, 0, 0, 0};
+                        const X* xr = x + (row + r) * K;
+                        for (int64_t kk = k; kk < K; ++kk) {
+                            const int32_t xv = static_cast<int32_t>(xr[kk]) + static_cast<int32_t>(shift);
+                            for (int64_t c = 0; c < cb; ++c)
+                                tail[c] += xv * static_cast<int32_t>(w[(n + c) * padded_K + kk]);
+                        }
+                        s4[r] = _mm_add_epi32(s4[r], _mm_load_si128(reinterpret_cast<const __m128i*>(tail)));
+                    }
+                }
+                if constexpr (!OutputFloat) {
+                    if (vec_epilogue && cb == 4) {
+                        const __m256d v_off = _mm256_loadu_pd(off_d + n);
+                        const __m256d v_sc = _mm256_cvtps_pd(_mm_loadu_ps(scales + n));
+                        const __m256d v_bias = bias ? _mm256_cvtps_pd(_mm_loadu_ps(bias + n)) : v_zero;
+                        for (int64_t r = 0; r < rb; ++r) {
+                            const __m256d v_acc = _mm256_sub_pd(_mm256_cvtepi32_pd(s4[r]), v_off);
+                            __m256d v_val = _mm256_add_pd(_mm256_mul_pd(_mm256_mul_pd(v_acc, v_xs), v_sc), v_bias);
+                            if (relu) v_val = _mm256_max_pd(v_val, v_zero);
+                            const __m256d v_rnd = _mm256_round_pd(_mm256_mul_pd(v_val, v_inv_ys),
+                                                                  _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                            const __m256d v_clamped = _mm256_min_pd(_mm256_max_pd(_mm256_add_pd(v_rnd, v_yz), v_lo), v_hi);
+                            const __m128i vi32 = _mm256_cvttpd_epi32(v_clamped);
+                            const __m128i vi16 = _mm_packs_epi32(vi32, vi32);
+                            const __m128i vi8 = std::is_same_v<X, uint8_t>
+                                ? _mm_packus_epi16(vi16, vi16)
+                                : _mm_packs_epi16(vi16, vi16);
+                            const uint32_t packed4 = static_cast<uint32_t>(_mm_cvtsi128_si32(vi8));
+                            std::memcpy(dst_codes + (row + r) * N + n, &packed4, 4);
+                        }
+                        continue;
+                    }
+                }
+                alignas(16) int32_t dot4[4];
+                for (int64_t r = 0; r < rb; ++r) {
+                    _mm_store_si128(reinterpret_cast<__m128i*>(dot4), s4[r]);
+                    const int64_t idx_base = (row + r) * N + n;
+                    const int64_t rsum = rsums[r];
+                    for (int64_t c = 0; c < cb; ++c) {
+                        const int64_t col_i = n + c;
+                        const int64_t acc_val = all_wz_zero
+                            ? (static_cast<int64_t>(dot4[c]) - (xz + shift) * offsets[col_i])
+                            : (static_cast<int64_t>(dot4[c]) - (xz + shift) * offsets[col_i] - zps[col_i] * rsum + K * xz * zps[col_i]);
+                        double value = quant::packed_real_value(acc_val, xs, scales[col_i], bias ? bias[col_i] : 0.f, OutputFloat);
+                        if (g.activation != 0 || g.residual != nullptr) value = quant::packed_activation(value, idx_base + c, g);
+                        if (relu && value < 0.0) value = 0.0;
+                        if constexpr (OutputFloat) {
+                            dst_float[idx_base + c] = static_cast<float>(value);
+                        } else {
+                            double rounded;
+                            if (fast_round) {
+                                __m128d v = _mm_set_sd(value * inv_ys);
+                                rounded = _mm_cvtsd_f64(_mm_round_sd(v, v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                            } else {
+                                rounded = std::nearbyint(value * inv_ys);
+                            }
+                            const double code = rounded + static_cast<double>(yz);
+                            const double clamped = code < lo ? lo : (code > hi ? hi : code);
+                            dst_codes[idx_base + c] = static_cast<X>(clamped);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     for (int64_t row = row_begin; row < row_end; row += 4) {
         const int64_t rb = std::min<int64_t>(4, row_end - row);
@@ -807,10 +1001,10 @@ void linear_rows_avx512_vnni(
 template<class X, bool OutputFloat>
 __attribute__((target("avx2,avxvnni"), noinline))
 void linear_rows_avx2_vnni(
-        const X* x, const int8_t* w, const int64_t* offsets,
-        const float* scales, const int64_t* zps, const float* bias,
+        const X* __restrict x, const int8_t* __restrict w, const int64_t* __restrict offsets,
+        const float* __restrict scales, const int64_t* __restrict zps, const float* __restrict bias,
         const quant::PackedGeometry& g,
-        float* dst_float, X* dst_codes,
+        float* __restrict dst_float, X* __restrict dst_codes,
         int64_t row_begin, int64_t row_end,
         double xs, int64_t xz, double inv_ys, int64_t yz,
         bool relu, bool all_wz_zero, bool fast_round) {
@@ -822,6 +1016,160 @@ void linear_rows_avx2_vnni(
     const int64_t N = g.outputs;
     const __m256i sign_flip = _mm256_set1_epi8(-128);
     const __m128i sign_flip128 = _mm_set1_epi8(-128);
+
+    if (K <= 65000) {
+        const bool vec_epilogue = !OutputFloat && all_wz_zero && fast_round &&
+                                  g.activation == 0 && g.residual == nullptr &&
+                                  xz >= -1000000 && xz <= 1000000 &&
+                                  yz >= -1000000 && yz <= 1000000;
+        double off_stack[256];
+        std::vector<double> off_heap;
+        double* off_d = off_stack;
+        if (vec_epilogue) {
+            if (N > 256) {
+                off_heap.resize(static_cast<size_t>(N));
+                off_d = off_heap.data();
+            }
+            const int64_t xz_s = xz + shift;
+            for (int64_t col_i = 0; col_i < N; ++col_i) {
+                off_d[col_i] = static_cast<double>(xz_s * offsets[col_i]);
+            }
+        }
+        const __m256d v_xs = _mm256_set1_pd(xs);
+        const __m256d v_inv_ys = _mm256_set1_pd(inv_ys);
+        const __m256d v_yz = _mm256_set1_pd(static_cast<double>(yz));
+        const __m256d v_lo = _mm256_set1_pd(lo);
+        const __m256d v_hi = _mm256_set1_pd(hi);
+        const __m256d v_zero = _mm256_setzero_pd();
+
+        for (int64_t row = row_begin; row < row_end; row += 2) {
+            const int64_t rb = std::min<int64_t>(2, row_end - row);
+            int64_t rsums[2]{0, 0};
+            if (!all_wz_zero) {
+                for (int64_t r = 0; r < rb; ++r) {
+                    const X* xr = x + (row + r) * K;
+                    int64_t s = 0;
+                    for (int64_t k = 0; k < K; ++k) s += xr[k];
+                    rsums[r] = s;
+                }
+            }
+            for (int64_t n = 0; n < N; n += 4) {
+                const int64_t cb = std::min<int64_t>(4, N - n);
+                __m256i acc[2][4];
+                for (int r = 0; r < 2; ++r)
+                    for (int c = 0; c < 4; ++c)
+                        acc[r][c] = _mm256_setzero_si256();
+                int64_t k = 0;
+                for (; k + 32 <= K; k += 32) {
+                    __m256i wv[4];
+                    #pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c)
+                        wv[c] = c < cb ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + (n + c) * padded_K + k)) : _mm256_setzero_si256();
+                    for (int64_t r = 0; r < rb; ++r) {
+                        __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + (row + r) * K + k));
+                        if constexpr (std::is_same_v<X, int8_t>) xv = _mm256_xor_si256(xv, sign_flip);
+                        #pragma GCC unroll 4
+                        for (int c = 0; c < 4; ++c)
+                            acc[r][c] = _mm256_dpbusd_epi32(acc[r][c], xv, wv[c]);
+                    }
+                }
+                __m128i b128[2][4];
+                for (int64_t r = 0; r < rb; ++r) {
+                    #pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c) {
+                        b128[r][c] = _mm_add_epi32(
+                            _mm256_castsi256_si128(acc[r][c]),
+                            _mm256_extracti128_si256(acc[r][c], 1));
+                    }
+                }
+                if (k + 16 <= K) {
+                    __m128i wv[4];
+                    #pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c)
+                        wv[c] = c < cb ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + (n + c) * padded_K + k)) : _mm_setzero_si128();
+                    for (int64_t r = 0; r < rb; ++r) {
+                        __m128i xv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + (row + r) * K + k));
+                        if constexpr (std::is_same_v<X, int8_t>) xv = _mm_xor_si128(xv, sign_flip128);
+                        #pragma GCC unroll 4
+                        for (int c = 0; c < 4; ++c)
+                            b128[r][c] = _mm_dpbusd_epi32(b128[r][c], xv, wv[c]);
+                    }
+                    k += 16;
+                }
+                __m128i s4[2];
+                for (int64_t r = 0; r < rb; ++r) {
+                    s4[r] = _mm_hadd_epi32(
+                        _mm_hadd_epi32(b128[r][0], b128[r][1]),
+                        _mm_hadd_epi32(b128[r][2], b128[r][3]));
+                }
+                if (__builtin_expect(k < K, 0)) {
+                    for (int64_t r = 0; r < rb; ++r) {
+                        alignas(16) int32_t tail[4]{0, 0, 0, 0};
+                        const X* xr = x + (row + r) * K;
+                        for (int64_t kk = k; kk < K; ++kk) {
+                            const int32_t xv = static_cast<int32_t>(xr[kk]) + static_cast<int32_t>(shift);
+                            for (int64_t c = 0; c < cb; ++c)
+                                tail[c] += xv * static_cast<int32_t>(w[(n + c) * padded_K + kk]);
+                        }
+                        s4[r] = _mm_add_epi32(s4[r], _mm_load_si128(reinterpret_cast<const __m128i*>(tail)));
+                    }
+                }
+                if constexpr (!OutputFloat) {
+                    if (vec_epilogue && cb == 4) {
+                        const __m256d v_off = _mm256_loadu_pd(off_d + n);
+                        const __m256d v_sc = _mm256_cvtps_pd(_mm_loadu_ps(scales + n));
+                        const __m256d v_bias = bias ? _mm256_cvtps_pd(_mm_loadu_ps(bias + n)) : v_zero;
+                        for (int64_t r = 0; r < rb; ++r) {
+                            const __m256d v_acc = _mm256_sub_pd(_mm256_cvtepi32_pd(s4[r]), v_off);
+                            __m256d v_val = _mm256_add_pd(_mm256_mul_pd(_mm256_mul_pd(v_acc, v_xs), v_sc), v_bias);
+                            if (relu) v_val = _mm256_max_pd(v_val, v_zero);
+                            const __m256d v_rnd = _mm256_round_pd(_mm256_mul_pd(v_val, v_inv_ys),
+                                                                  _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                            const __m256d v_clamped = _mm256_min_pd(_mm256_max_pd(_mm256_add_pd(v_rnd, v_yz), v_lo), v_hi);
+                            const __m128i vi32 = _mm256_cvttpd_epi32(v_clamped);
+                            const __m128i vi16 = _mm_packs_epi32(vi32, vi32);
+                            const __m128i vi8 = std::is_same_v<X, uint8_t>
+                                ? _mm_packus_epi16(vi16, vi16)
+                                : _mm_packs_epi16(vi16, vi16);
+                            const uint32_t packed4 = static_cast<uint32_t>(_mm_cvtsi128_si32(vi8));
+                            std::memcpy(dst_codes + (row + r) * N + n, &packed4, 4);
+                        }
+                        continue;
+                    }
+                }
+                alignas(16) int32_t dot4[4];
+                for (int64_t r = 0; r < rb; ++r) {
+                    _mm_store_si128(reinterpret_cast<__m128i*>(dot4), s4[r]);
+                    const int64_t idx_base = (row + r) * N + n;
+                    const int64_t rsum = rsums[r];
+                    for (int64_t c = 0; c < cb; ++c) {
+                        const int64_t col_i = n + c;
+                        const int64_t acc_val = all_wz_zero
+                            ? (static_cast<int64_t>(dot4[c]) - (xz + shift) * offsets[col_i])
+                            : (static_cast<int64_t>(dot4[c]) - (xz + shift) * offsets[col_i] - zps[col_i] * rsum + K * xz * zps[col_i]);
+                        double value = quant::packed_real_value(acc_val, xs, scales[col_i], bias ? bias[col_i] : 0.f, OutputFloat);
+                        if (g.activation != 0 || g.residual != nullptr) value = quant::packed_activation(value, idx_base + c, g);
+                        if (relu && value < 0.0) value = 0.0;
+                        if constexpr (OutputFloat) {
+                            dst_float[idx_base + c] = static_cast<float>(value);
+                        } else {
+                            double rounded;
+                            if (fast_round) {
+                                __m128d v = _mm_set_sd(value * inv_ys);
+                                rounded = _mm_cvtsd_f64(_mm_round_sd(v, v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                            } else {
+                                rounded = std::nearbyint(value * inv_ys);
+                            }
+                            const double code = rounded + static_cast<double>(yz);
+                            const double clamped = code < lo ? lo : (code > hi ? hi : code);
+                            dst_codes[idx_base + c] = static_cast<X>(clamped);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     for (int64_t row = row_begin; row < row_end; row += 2) {
         const int64_t rb = std::min<int64_t>(2, row_end - row);
@@ -922,10 +1270,10 @@ void linear_rows_avx2_vnni(
 template<class X, bool OutputFloat>
 __attribute__((target("avx2"), noinline))
 void linear_rows_avx2(
-        const X* x, const int8_t* w, const int64_t* offsets,
-        const float* scales, const int64_t* zps, const float* bias,
+        const X* __restrict x, const int8_t* __restrict w, const int64_t* __restrict offsets,
+        const float* __restrict scales, const int64_t* __restrict zps, const float* __restrict bias,
         const quant::PackedGeometry& g,
-        float* dst_float, X* dst_codes,
+        float* __restrict dst_float, X* __restrict dst_codes,
         int64_t row_begin, int64_t row_end,
         double xs, int64_t xz, double inv_ys, int64_t yz,
         bool relu, bool all_wz_zero, bool fast_round) {
@@ -934,6 +1282,141 @@ void linear_rows_avx2(
     const int64_t K = g.K;
     const int64_t padded_K = g.padded_K;
     const int64_t N = g.outputs;
+
+    if (K <= 65000) {
+        const bool vec_epilogue = !OutputFloat && all_wz_zero && fast_round &&
+                                  g.activation == 0 && g.residual == nullptr &&
+                                  xz >= -1000000 && xz <= 1000000 &&
+                                  yz >= -1000000 && yz <= 1000000;
+        double off_stack[256];
+        std::vector<double> off_heap;
+        double* off_d = off_stack;
+        if (vec_epilogue) {
+            if (N > 256) {
+                off_heap.resize(static_cast<size_t>(N));
+                off_d = off_heap.data();
+            }
+            for (int64_t col_i = 0; col_i < N; ++col_i) {
+                off_d[col_i] = static_cast<double>(xz * offsets[col_i]);
+            }
+        }
+        const __m256d v_xs = _mm256_set1_pd(xs);
+        const __m256d v_inv_ys = _mm256_set1_pd(inv_ys);
+        const __m256d v_yz = _mm256_set1_pd(static_cast<double>(yz));
+        const __m256d v_lo = _mm256_set1_pd(lo);
+        const __m256d v_hi = _mm256_set1_pd(hi);
+        const __m256d v_zero = _mm256_setzero_pd();
+
+        for (int64_t row = row_begin; row < row_end; row += 2) {
+            const int64_t rb = std::min<int64_t>(2, row_end - row);
+            int64_t rsums[2]{0, 0};
+            if (!all_wz_zero) {
+                for (int64_t r = 0; r < rb; ++r) {
+                    const X* xr = x + (row + r) * K;
+                    int64_t s = 0;
+                    for (int64_t k = 0; k < K; ++k) s += xr[k];
+                    rsums[r] = s;
+                }
+            }
+            for (int64_t n = 0; n < N; n += 4) {
+                const int64_t cb = std::min<int64_t>(4, N - n);
+                __m256i acc[2][4];
+                for (int r = 0; r < 2; ++r)
+                    for (int c = 0; c < 4; ++c)
+                        acc[r][c] = _mm256_setzero_si256();
+                int64_t k = 0;
+                for (; k + 16 <= K; k += 16) {
+                    __m256i wv[4];
+                    #pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c) {
+                        wv[c] = c < cb
+                            ? _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + (n + c) * padded_K + k)))
+                            : _mm256_setzero_si256();
+                    }
+                    for (int64_t r = 0; r < rb; ++r) {
+                        const __m128i xb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + (row + r) * K + k));
+                        const __m256i xv = std::is_same_v<X, uint8_t> ? _mm256_cvtepu8_epi16(xb) : _mm256_cvtepi8_epi16(xb);
+                        #pragma GCC unroll 4
+                        for (int c = 0; c < 4; ++c)
+                            acc[r][c] = _mm256_add_epi32(acc[r][c], _mm256_madd_epi16(xv, wv[c]));
+                    }
+                }
+                __m128i s4[2];
+                for (int64_t r = 0; r < rb; ++r) {
+                    __m128i b0 = _mm_add_epi32(_mm256_castsi256_si128(acc[r][0]), _mm256_extracti128_si256(acc[r][0], 1));
+                    __m128i b1 = _mm_add_epi32(_mm256_castsi256_si128(acc[r][1]), _mm256_extracti128_si256(acc[r][1], 1));
+                    __m128i b2 = _mm_add_epi32(_mm256_castsi256_si128(acc[r][2]), _mm256_extracti128_si256(acc[r][2], 1));
+                    __m128i b3 = _mm_add_epi32(_mm256_castsi256_si128(acc[r][3]), _mm256_extracti128_si256(acc[r][3], 1));
+                    s4[r] = _mm_hadd_epi32(_mm_hadd_epi32(b0, b1), _mm_hadd_epi32(b2, b3));
+                }
+                if (__builtin_expect(k < K, 0)) {
+                    for (int64_t r = 0; r < rb; ++r) {
+                        alignas(16) int32_t tail[4]{0, 0, 0, 0};
+                        const X* xr = x + (row + r) * K;
+                        for (int64_t kk = k; kk < K; ++kk) {
+                            const int32_t xv = static_cast<int32_t>(xr[kk]);
+                            for (int64_t c = 0; c < cb; ++c)
+                                tail[c] += xv * static_cast<int32_t>(w[(n + c) * padded_K + kk]);
+                        }
+                        s4[r] = _mm_add_epi32(s4[r], _mm_load_si128(reinterpret_cast<const __m128i*>(tail)));
+                    }
+                }
+                if constexpr (!OutputFloat) {
+                    if (vec_epilogue && cb == 4) {
+                        const __m256d v_off = _mm256_loadu_pd(off_d + n);
+                        const __m256d v_sc = _mm256_cvtps_pd(_mm_loadu_ps(scales + n));
+                        const __m256d v_bias = bias ? _mm256_cvtps_pd(_mm_loadu_ps(bias + n)) : v_zero;
+                        for (int64_t r = 0; r < rb; ++r) {
+                            const __m256d v_acc = _mm256_sub_pd(_mm256_cvtepi32_pd(s4[r]), v_off);
+                            __m256d v_val = _mm256_add_pd(_mm256_mul_pd(_mm256_mul_pd(v_acc, v_xs), v_sc), v_bias);
+                            if (relu) v_val = _mm256_max_pd(v_val, v_zero);
+                            const __m256d v_rnd = _mm256_round_pd(_mm256_mul_pd(v_val, v_inv_ys),
+                                                                  _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                            const __m256d v_clamped = _mm256_min_pd(_mm256_max_pd(_mm256_add_pd(v_rnd, v_yz), v_lo), v_hi);
+                            const __m128i vi32 = _mm256_cvttpd_epi32(v_clamped);
+                            const __m128i vi16 = _mm_packs_epi32(vi32, vi32);
+                            const __m128i vi8 = std::is_same_v<X, uint8_t>
+                                ? _mm_packus_epi16(vi16, vi16)
+                                : _mm_packs_epi16(vi16, vi16);
+                            const uint32_t packed4 = static_cast<uint32_t>(_mm_cvtsi128_si32(vi8));
+                            std::memcpy(dst_codes + (row + r) * N + n, &packed4, 4);
+                        }
+                        continue;
+                    }
+                }
+                alignas(16) int32_t dot4[4];
+                for (int64_t r = 0; r < rb; ++r) {
+                    _mm_store_si128(reinterpret_cast<__m128i*>(dot4), s4[r]);
+                    const int64_t idx_base = (row + r) * N + n;
+                    const int64_t rsum = rsums[r];
+                    for (int64_t c = 0; c < cb; ++c) {
+                        const int64_t col_i = n + c;
+                        const int64_t acc_val = all_wz_zero
+                            ? (static_cast<int64_t>(dot4[c]) - xz * offsets[col_i])
+                            : (static_cast<int64_t>(dot4[c]) - xz * offsets[col_i] - zps[col_i] * rsum + K * xz * zps[col_i]);
+                        double value = quant::packed_real_value(acc_val, xs, scales[col_i], bias ? bias[col_i] : 0.f, OutputFloat);
+                        if (g.activation != 0 || g.residual != nullptr) value = quant::packed_activation(value, idx_base + c, g);
+                        if (relu && value < 0.0) value = 0.0;
+                        if constexpr (OutputFloat) {
+                            dst_float[idx_base + c] = static_cast<float>(value);
+                        } else {
+                            double rounded;
+                            if (fast_round) {
+                                __m128d v = _mm_set_sd(value * inv_ys);
+                                rounded = _mm_cvtsd_f64(_mm_round_sd(v, v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                            } else {
+                                rounded = std::nearbyint(value * inv_ys);
+                            }
+                            const double code = rounded + static_cast<double>(yz);
+                            const double clamped = code < lo ? lo : (code > hi ? hi : code);
+                            dst_codes[idx_base + c] = static_cast<X>(clamped);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     for (int64_t row = row_begin; row < row_end; row += 2) {
         const int64_t rb = std::min<int64_t>(2, row_end - row);
@@ -1478,23 +1961,77 @@ void run(const Tensor& input, const Tensor& packed, const Tensor& offsets,
         }
     });
 }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2"), noinline))
+int64_t prepack_sum_i8_avx2(const int8_t* src, int64_t K) {
+    const __m256i bias = _mm256_set1_epi8(-128);
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i acc = _mm256_setzero_si256();
+    int64_t k = 0;
+    for (; k + 32 <= K; k += 32) {
+        const __m256i v = _mm256_xor_si256(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + k)), bias);
+        acc = _mm256_add_epi64(acc, _mm256_sad_epu8(v, zero));
+    }
+    alignas(32) uint64_t lanes[4];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), acc);
+    int64_t sum = static_cast<int64_t>(lanes[0] + lanes[1] + lanes[2] + lanes[3]) - k * 128;
+    for (; k < K; ++k) sum += src[k];
+    return sum;
+}
+#elif defined(__aarch64__)
+inline int64_t prepack_sum_i8_neon(const int8_t* src, int64_t K) {
+    int64_t sum = 0;
+    int64_t k = 0;
+    while (k + 16 <= K) {
+        const int64_t stop = std::min<int64_t>(K & ~int64_t(15), k + 16384);
+        int32x4_t acc = vdupq_n_s32(0);
+        for (; k < stop; k += 16) {
+            acc = vpadalq_s16(acc, vpaddlq_s8(vld1q_s8(src + k)));
+        }
+        sum += vaddvq_s32(acc);
+    }
+    for (; k < K; ++k) sum += src[k];
+    return sum;
+}
+#endif
+
 } // namespace
 
 std::tuple<Tensor, Tensor> _quantized_weight_prepack_cpu(const Tensor& weight) {
     const auto [K, padded_K] = quant::packed_weight_shape(weight);
-    const Tensor w = weight.contiguous();
+    const Tensor w = weight.is_contiguous() ? weight : weight.contiguous();
     const int64_t N = weight.size(0);
-    Tensor packed = Tensor::zeros({N, padded_K}, DType::Int8, weight.device());
-    Tensor offsets = Tensor::zeros({N}, DType::Int64, weight.device());
+    Tensor packed = Tensor::empty({N, padded_K}, DType::Int8, weight.device());
+    Tensor offsets = Tensor::empty({N}, DType::Int64, weight.device());
     const int8_t* w_ptr = w.data_ptr<int8_t>();
     int8_t* p_ptr = packed.data_ptr<int8_t>();
     int64_t* off_ptr = offsets.data_ptr<int64_t>();
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool has_avx2 = __builtin_cpu_supports("avx2");
+#endif
     auto run_range = [&](int64_t begin, int64_t end) {
         for (int64_t n = begin; n < end; ++n) {
             const int8_t* src = w_ptr + n * K;
-            if (K) std::memcpy(p_ptr + n * padded_K, src, K);
+            int8_t* dst = p_ptr + n * padded_K;
+            if (K) std::memcpy(dst, src, static_cast<size_t>(K));
+            if (padded_K > K) std::memset(dst + K, 0, static_cast<size_t>(padded_K - K));
             int64_t sum = 0;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (has_avx2 && K >= 32) {
+                sum = prepack_sum_i8_avx2(src, K);
+            } else {
+                for (int64_t k = 0; k < K; ++k) sum += src[k];
+            }
+#elif defined(__aarch64__)
+            if (K >= 16) {
+                sum = prepack_sum_i8_neon(src, K);
+            } else {
+                for (int64_t k = 0; k < K; ++k) sum += src[k];
+            }
+#else
             for (int64_t k = 0; k < K; ++k) sum += src[k];
+#endif
             off_ptr[n] = sum;
         }
     };

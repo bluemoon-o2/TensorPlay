@@ -11,6 +11,9 @@
 #include "Parallel.h"
 
 #include "cpu/vec/vec.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -378,38 +381,65 @@ void row_pairs_distance(const T* __restrict lhs, const T* __restrict rhs_base,
                 _mm_storeu_ps(out + k, s4);
             }
         }
-#elif defined(__aarch64__) && !(defined(CPU_CAPABILITY_SVE128) || defined(CPU_CAPABILITY_SVE256))
+#elif defined(__aarch64__)
+        auto fast_sqrt_pos_neon = [](float32x4_t s) -> float32x4_t {
+            const uint32x4_t lo = vcgtq_f32(s, vdupq_n_f32(1e-35f));
+            const uint32x4_t hi = vcltq_f32(s, vdupq_n_f32(1e35f));
+            if (__builtin_expect(vminvq_u32(vandq_u32(lo, hi)) != 0u, 1)) {
+                float32x4_t r = vrsqrteq_f32(s);
+                r = vmulq_f32(r, vrsqrtsq_f32(vmulq_f32(s, r), r));
+                r = vmulq_f32(r, vrsqrtsq_f32(vmulq_f32(s, r), r));
+                return vmulq_f32(s, r);
+            }
+            return vsqrtq_f32(s);
+        };
         if (width == 16) {
             const float32x4_t lv0 = vld1q_f32(lhs);
             const float32x4_t lv1 = vld1q_f32(lhs + 4);
             const float32x4_t lv2 = vld1q_f32(lhs + 8);
             const float32x4_t lv3 = vld1q_f32(lhs + 12);
+            auto accum16 = [&](const float* r) -> float32x4_t {
+                const float32x4_t d0 = vsubq_f32(lv0, vld1q_f32(r));
+                const float32x4_t d1 = vsubq_f32(lv1, vld1q_f32(r + 4));
+                const float32x4_t d2 = vsubq_f32(lv2, vld1q_f32(r + 8));
+                const float32x4_t d3 = vsubq_f32(lv3, vld1q_f32(r + 12));
+                if constexpr (mode == Norm::Two) {
+                    float32x4_t acc = vmulq_f32(d0, d0);
+                    acc = vfmaq_f32(acc, d1, d1);
+                    acc = vfmaq_f32(acc, d2, d2);
+                    return vfmaq_f32(acc, d3, d3);
+                } else {
+                    return vaddq_f32(vaddq_f32(vabsq_f32(d0), vabsq_f32(d1)),
+                                     vaddq_f32(vabsq_f32(d2), vabsq_f32(d3)));
+                }
+            };
+            for (; k + 8 <= count; k += 8) {
+                const float* rb = rhs_base + k * 16;
+                const float32x4_t a0 = accum16(rb + 0 * 16);
+                const float32x4_t a1 = accum16(rb + 1 * 16);
+                const float32x4_t a2 = accum16(rb + 2 * 16);
+                const float32x4_t a3 = accum16(rb + 3 * 16);
+                const float32x4_t a4 = accum16(rb + 4 * 16);
+                const float32x4_t a5 = accum16(rb + 5 * 16);
+                const float32x4_t a6 = accum16(rb + 6 * 16);
+                const float32x4_t a7 = accum16(rb + 7 * 16);
+                float32x4_t s0 = vpaddq_f32(vpaddq_f32(a0, a1), vpaddq_f32(a2, a3));
+                float32x4_t s1 = vpaddq_f32(vpaddq_f32(a4, a5), vpaddq_f32(a6, a7));
+                if constexpr (mode == Norm::Two) {
+                    s0 = fast_sqrt_pos_neon(s0);
+                    s1 = fast_sqrt_pos_neon(s1);
+                }
+                vst1q_f32(out + k, s0);
+                vst1q_f32(out + k + 4, s1);
+            }
             for (; k + 4 <= count; k += 4) {
-                const float* r0 = rhs_base + (k + 0) * 16;
-                const float* r1 = rhs_base + (k + 1) * 16;
-                const float* r2 = rhs_base + (k + 2) * 16;
-                const float* r3 = rhs_base + (k + 3) * 16;
-                auto accum16 = [&](const float* r) -> float32x4_t {
-                    const float32x4_t d0 = vsubq_f32(lv0, vld1q_f32(r));
-                    const float32x4_t d1 = vsubq_f32(lv1, vld1q_f32(r + 4));
-                    const float32x4_t d2 = vsubq_f32(lv2, vld1q_f32(r + 8));
-                    const float32x4_t d3 = vsubq_f32(lv3, vld1q_f32(r + 12));
-                    if constexpr (mode == Norm::Two) {
-                        float32x4_t acc = vmulq_f32(d0, d0);
-                        acc = vfmaq_f32(acc, d1, d1);
-                        acc = vfmaq_f32(acc, d2, d2);
-                        return vfmaq_f32(acc, d3, d3);
-                    } else {
-                        return vaddq_f32(vaddq_f32(vabsq_f32(d0), vabsq_f32(d1)),
-                                         vaddq_f32(vabsq_f32(d2), vabsq_f32(d3)));
-                    }
-                };
-                const float32x4_t a0 = accum16(r0);
-                const float32x4_t a1 = accum16(r1);
-                const float32x4_t a2 = accum16(r2);
-                const float32x4_t a3 = accum16(r3);
+                const float* rb = rhs_base + k * 16;
+                const float32x4_t a0 = accum16(rb + 0 * 16);
+                const float32x4_t a1 = accum16(rb + 1 * 16);
+                const float32x4_t a2 = accum16(rb + 2 * 16);
+                const float32x4_t a3 = accum16(rb + 3 * 16);
                 float32x4_t s4 = vpaddq_f32(vpaddq_f32(a0, a1), vpaddq_f32(a2, a3));
-                if constexpr (mode == Norm::Two) s4 = vsqrtq_f32(s4);
+                if constexpr (mode == Norm::Two) s4 = fast_sqrt_pos_neon(s4);
                 vst1q_f32(out + k, s4);
             }
         } else if (width >= 4) {
@@ -464,7 +494,7 @@ void row_pairs_distance(const T* __restrict lhs, const T* __restrict rhs_base,
                     }
                     s4 = vaddq_f32(s4, vld1q_f32(tail));
                 }
-                if constexpr (mode == Norm::Two) s4 = vsqrtq_f32(s4);
+                if constexpr (mode == Norm::Two) s4 = fast_sqrt_pos_neon(s4);
                 vst1q_f32(out + k, s4);
             }
         }

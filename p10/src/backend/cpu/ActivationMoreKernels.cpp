@@ -24,6 +24,7 @@
 //     collapses to leaky_relu with the midpoint slope (lower + upper) / 2.
 
 #include "Tensor.h"
+#include "Allocator.h"
 #include "Dispatcher.h"
 #include "Exception.h"
 #include "Scalar.h"
@@ -824,6 +825,17 @@ static void prelu_f32_sweep_elementwise_neon(const float* __restrict x,
 }
 #endif  // __x86_64__ / __aarch64__
 
+static inline Tensor alloc_contiguous_cpu_actm(const Tensor& like, DType dt) {
+    const IntArrayRef sz = like.sizes();
+    const size_t nbytes = static_cast<size_t>(like.numel()) * elementSize(dt);
+    Storage storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+    auto out_impl = make_intrusive<TensorImpl>(
+        std::move(storage),
+        std::vector<int64_t>(sz.begin(), sz.end()),
+        dt);
+    return Tensor(std::move(out_impl));
+}
+
 Tensor _prelu_kernel_cpu(const Tensor& self, const Tensor& weight_in) {
     if (isQuantizedType(self.dtype())) return quantized::prelu(self, weight_in);
 
@@ -831,8 +843,10 @@ Tensor _prelu_kernel_cpu(const Tensor& self, const Tensor& weight_in) {
     // position 1); broadcasting handles the trailing singleton dims.
     Tensor weight =
         weight_in.dtype() == self.dtype() ? weight_in : weight_in.to(self.dtype());
-    Tensor result = Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()),
-                                  self.dtype(), self.device());
+    Tensor result = self.device().is_cpu()
+        ? alloc_contiguous_cpu_actm(self, self.dtype())
+        : Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()),
+                        self.dtype(), self.device());
     const int64_t n = self.numel();
     if (n == 0) return result;
     if (self.is_contiguous() && result.is_contiguous() &&

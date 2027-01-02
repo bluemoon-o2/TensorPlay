@@ -425,9 +425,9 @@ inline bool linalg_has_avx2() {
 __attribute__((target("avx2"), noinline))
 static void transpose_f32_avx2(const float* __restrict__ src,
                                float* __restrict__ dst,
-                               int64_t m, int64_t n) {
+                               int64_t m, int64_t n, int64_t dst_ld) {
     // src is row-major (m x n): src[i * n + j]
-    // dst is col-major (m x n): dst[j * m + i]
+    // dst is col-major with column stride dst_ld: dst[j * dst_ld + i]
     int64_t i = 0;
     for (; i + 8 <= m; i += 8) {
         int64_t j = 0;
@@ -456,31 +456,31 @@ static void transpose_f32_avx2(const float* __restrict__ src,
             __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
             __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
             __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
-            _mm256_storeu_ps(dst + (j + 0) * m + i, _mm256_permute2f128_ps(s0, s4, 0x20));
-            _mm256_storeu_ps(dst + (j + 1) * m + i, _mm256_permute2f128_ps(s1, s5, 0x20));
-            _mm256_storeu_ps(dst + (j + 2) * m + i, _mm256_permute2f128_ps(s2, s6, 0x20));
-            _mm256_storeu_ps(dst + (j + 3) * m + i, _mm256_permute2f128_ps(s3, s7, 0x20));
-            _mm256_storeu_ps(dst + (j + 4) * m + i, _mm256_permute2f128_ps(s0, s4, 0x31));
-            _mm256_storeu_ps(dst + (j + 5) * m + i, _mm256_permute2f128_ps(s1, s5, 0x31));
-            _mm256_storeu_ps(dst + (j + 6) * m + i, _mm256_permute2f128_ps(s2, s6, 0x31));
-            _mm256_storeu_ps(dst + (j + 7) * m + i, _mm256_permute2f128_ps(s3, s7, 0x31));
+            _mm256_storeu_ps(dst + (j + 0) * dst_ld + i, _mm256_permute2f128_ps(s0, s4, 0x20));
+            _mm256_storeu_ps(dst + (j + 1) * dst_ld + i, _mm256_permute2f128_ps(s1, s5, 0x20));
+            _mm256_storeu_ps(dst + (j + 2) * dst_ld + i, _mm256_permute2f128_ps(s2, s6, 0x20));
+            _mm256_storeu_ps(dst + (j + 3) * dst_ld + i, _mm256_permute2f128_ps(s3, s7, 0x20));
+            _mm256_storeu_ps(dst + (j + 4) * dst_ld + i, _mm256_permute2f128_ps(s0, s4, 0x31));
+            _mm256_storeu_ps(dst + (j + 5) * dst_ld + i, _mm256_permute2f128_ps(s1, s5, 0x31));
+            _mm256_storeu_ps(dst + (j + 6) * dst_ld + i, _mm256_permute2f128_ps(s2, s6, 0x31));
+            _mm256_storeu_ps(dst + (j + 7) * dst_ld + i, _mm256_permute2f128_ps(s3, s7, 0x31));
         }
         for (; j < n; ++j) {
             for (int64_t ii = 0; ii < 8; ++ii) {
-                dst[j * m + (i + ii)] = src[(i + ii) * n + j];
+                dst[j * dst_ld + (i + ii)] = src[(i + ii) * n + j];
             }
         }
     }
     for (; i < m; ++i) {
         const float* srow = src + i * n;
-        for (int64_t j = 0; j < n; ++j) dst[j * m + i] = srow[j];
+        for (int64_t j = 0; j < n; ++j) dst[j * dst_ld + i] = srow[j];
     }
 }
 
 __attribute__((target("avx2"), noinline))
 static void transpose_f64_avx2(const double* __restrict__ src,
                                double* __restrict__ dst,
-                               int64_t m, int64_t n) {
+                               int64_t m, int64_t n, int64_t dst_ld) {
     int64_t i = 0;
     for (; i + 4 <= m; i += 4) {
         int64_t j = 0;
@@ -493,26 +493,26 @@ static void transpose_f64_avx2(const double* __restrict__ src,
             __m256d t1 = _mm256_unpackhi_pd(r0, r1);
             __m256d t2 = _mm256_unpacklo_pd(r2, r3);
             __m256d t3 = _mm256_unpackhi_pd(r2, r3);
-            _mm256_storeu_pd(dst + (j + 0) * m + i, _mm256_permute2f128_pd(t0, t2, 0x20));
-            _mm256_storeu_pd(dst + (j + 1) * m + i, _mm256_permute2f128_pd(t1, t3, 0x20));
-            _mm256_storeu_pd(dst + (j + 2) * m + i, _mm256_permute2f128_pd(t0, t2, 0x31));
-            _mm256_storeu_pd(dst + (j + 3) * m + i, _mm256_permute2f128_pd(t1, t3, 0x31));
+            _mm256_storeu_pd(dst + (j + 0) * dst_ld + i, _mm256_permute2f128_pd(t0, t2, 0x20));
+            _mm256_storeu_pd(dst + (j + 1) * dst_ld + i, _mm256_permute2f128_pd(t1, t3, 0x20));
+            _mm256_storeu_pd(dst + (j + 2) * dst_ld + i, _mm256_permute2f128_pd(t0, t2, 0x31));
+            _mm256_storeu_pd(dst + (j + 3) * dst_ld + i, _mm256_permute2f128_pd(t1, t3, 0x31));
         }
         for (; j < n; ++j) {
             for (int64_t ii = 0; ii < 4; ++ii) {
-                dst[j * m + (i + ii)] = src[(i + ii) * n + j];
+                dst[j * dst_ld + (i + ii)] = src[(i + ii) * n + j];
             }
         }
     }
     for (; i < m; ++i) {
         const double* srow = src + i * n;
-        for (int64_t j = 0; j < n; ++j) dst[j * m + i] = srow[j];
+        for (int64_t j = 0; j < n; ++j) dst[j * dst_ld + i] = srow[j];
     }
 }
 #elif defined(__aarch64__)
 static void transpose_f32_neon(const float* __restrict__ src,
                                float* __restrict__ dst,
-                               int64_t m, int64_t n) {
+                               int64_t m, int64_t n, int64_t dst_ld) {
     int64_t i = 0;
     for (; i + 4 <= m; i += 4) {
         int64_t j = 0;
@@ -523,60 +523,61 @@ static void transpose_f32_neon(const float* __restrict__ src,
             float32x4_t r3 = vld1q_f32(src + (i + 3) * n + j);
             float32x4x2_t t01 = vtrnq_f32(r0, r1);
             float32x4x2_t t23 = vtrnq_f32(r2, r3);
-            vst1q_f32(dst + (j + 0) * m + i, vcombine_f32(vget_low_f32(t01.val[0]), vget_low_f32(t23.val[0])));
-            vst1q_f32(dst + (j + 1) * m + i, vcombine_f32(vget_low_f32(t01.val[1]), vget_low_f32(t23.val[1])));
-            vst1q_f32(dst + (j + 2) * m + i, vcombine_f32(vget_high_f32(t01.val[0]), vget_high_f32(t23.val[0])));
-            vst1q_f32(dst + (j + 3) * m + i, vcombine_f32(vget_high_f32(t01.val[1]), vget_high_f32(t23.val[1])));
+            vst1q_f32(dst + (j + 0) * dst_ld + i, vcombine_f32(vget_low_f32(t01.val[0]), vget_low_f32(t23.val[0])));
+            vst1q_f32(dst + (j + 1) * dst_ld + i, vcombine_f32(vget_low_f32(t01.val[1]), vget_low_f32(t23.val[1])));
+            vst1q_f32(dst + (j + 2) * dst_ld + i, vcombine_f32(vget_high_f32(t01.val[0]), vget_high_f32(t23.val[0])));
+            vst1q_f32(dst + (j + 3) * dst_ld + i, vcombine_f32(vget_high_f32(t01.val[1]), vget_high_f32(t23.val[1])));
         }
         for (; j < n; ++j) {
-            for (int64_t ii = 0; ii < 4; ++ii) dst[j * m + (i + ii)] = src[(i + ii) * n + j];
+            for (int64_t ii = 0; ii < 4; ++ii) dst[j * dst_ld + (i + ii)] = src[(i + ii) * n + j];
         }
     }
     for (; i < m; ++i) {
         const float* srow = src + i * n;
-        for (int64_t j = 0; j < n; ++j) dst[j * m + i] = srow[j];
+        for (int64_t j = 0; j < n; ++j) dst[j * dst_ld + i] = srow[j];
     }
 }
 
 static void transpose_f64_neon(const double* __restrict__ src,
                                double* __restrict__ dst,
-                               int64_t m, int64_t n) {
+                               int64_t m, int64_t n, int64_t dst_ld) {
     int64_t i = 0;
     for (; i + 2 <= m; i += 2) {
         int64_t j = 0;
         for (; j + 2 <= n; j += 2) {
             float64x2_t r0 = vld1q_f64(src + (i + 0) * n + j);
             float64x2_t r1 = vld1q_f64(src + (i + 1) * n + j);
-            vst1q_f64(dst + (j + 0) * m + i, vtrn1q_f64(r0, r1));
-            vst1q_f64(dst + (j + 1) * m + i, vtrn2q_f64(r0, r1));
+            vst1q_f64(dst + (j + 0) * dst_ld + i, vtrn1q_f64(r0, r1));
+            vst1q_f64(dst + (j + 1) * dst_ld + i, vtrn2q_f64(r0, r1));
         }
         for (; j < n; ++j) {
-            dst[j * m + i] = src[i * n + j];
-            dst[j * m + i + 1] = src[(i + 1) * n + j];
+            dst[j * dst_ld + i] = src[i * n + j];
+            dst[j * dst_ld + i + 1] = src[(i + 1) * n + j];
         }
     }
     for (; i < m; ++i) {
         const double* srow = src + i * n;
-        for (int64_t j = 0; j < n; ++j) dst[j * m + i] = srow[j];
+        for (int64_t j = 0; j < n; ++j) dst[j * dst_ld + i] = srow[j];
     }
 }
 #endif
 
 template <typename T>
 static void transpose_rm_to_cm(const T* __restrict__ src, T* __restrict__ dst,
-                               int64_t m, int64_t n) {
+                               int64_t m, int64_t n, int64_t dst_ld = -1) {
+    if (dst_ld < 0) dst_ld = m;
     if constexpr (std::is_same_v<T, float>) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        if (linalg_has_avx2()) { transpose_f32_avx2(src, dst, m, n); return; }
+        if (linalg_has_avx2()) { transpose_f32_avx2(src, dst, m, n, dst_ld); return; }
 #elif defined(__aarch64__)
-        transpose_f32_neon(src, dst, m, n);
+        transpose_f32_neon(src, dst, m, n, dst_ld);
         return;
 #endif
     } else if constexpr (std::is_same_v<T, double>) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        if (linalg_has_avx2()) { transpose_f64_avx2(src, dst, m, n); return; }
+        if (linalg_has_avx2()) { transpose_f64_avx2(src, dst, m, n, dst_ld); return; }
 #elif defined(__aarch64__)
-        transpose_f64_neon(src, dst, m, n);
+        transpose_f64_neon(src, dst, m, n, dst_ld);
         return;
 #endif
     }
@@ -587,11 +588,50 @@ static void transpose_rm_to_cm(const T* __restrict__ src, T* __restrict__ dst,
             const int64_t j1 = std::min(j0 + kTile, n);
             for (int64_t i = i0; i < i1; ++i) {
                 for (int64_t j = j0; j < j1; ++j) {
-                    dst[j * m + i] = src[i * n + j];
+                    dst[j * dst_ld + i] = src[i * n + j];
                 }
             }
         }
     }
+}
+
+// Bounded thread-local workspace helpers for LAPACK scratch buffers.
+// Retains up to max_retain_bytes per thread (using exact reserve to avoid 2x
+// vector growth slack); larger transient workspaces allocate into a
+// caller-scoped fallback vector that is freed on return.
+constexpr size_t kMaxLinalgTlsBytes = 4ull << 20; // 4 MiB per worker TLS buffer
+
+template <typename T>
+inline T* acquire_linalg_tls(std::vector<T>& tl, std::vector<T>& fallback,
+                             size_t count,
+                             size_t max_retain_bytes = kMaxLinalgTlsBytes) {
+    const size_t max_elems = std::max<size_t>(1, max_retain_bytes / sizeof(T));
+    if (count > max_elems) {
+        fallback.resize(count);
+        return fallback.data();
+    }
+    if (tl.size() < count) {
+        tl.clear();
+        tl.reserve(count);
+        tl.resize(count);
+    }
+    return tl.data();
+}
+
+template <typename T>
+inline T* acquire_linalg_tls_bytes(std::vector<char>& tl, std::vector<char>& fallback,
+                                   size_t bytes,
+                                   size_t max_retain_bytes = kMaxLinalgTlsBytes) {
+    if (bytes > max_retain_bytes) {
+        fallback.resize(bytes);
+        return reinterpret_cast<T*>(fallback.data());
+    }
+    if (tl.size() < bytes) {
+        tl.clear();
+        tl.reserve(bytes);
+        tl.resize(bytes);
+    }
+    return reinterpret_cast<T*>(tl.data());
 }
 
 #ifdef USE_MKL
@@ -664,6 +704,28 @@ Tensor clone_batched_column_major(const Tensor& src) {
                             transpose_rm_to_cm(s + b * plane, d + b * plane, m, n);
                         }
                     });
+                } else if (bs == 1 && plane >= 32768 && m >= 64 &&
+                           get_num_threads() >= 2 && !in_parallel_region()) {
+                    const int64_t align_r = std::is_same_v<T, float> ? 16 : 8; // 64B cache-line disjoint strips
+                    const int64_t nthreads = get_num_threads();
+                    const int64_t chunks = std::min<int64_t>(nthreads, m / (2 * align_r));
+                    if (chunks >= 2) {
+                        parallel_for(0, chunks, 1, [&](int64_t c0, int64_t c1) {
+                            auto bound = [&](int64_t c) -> int64_t {
+                                if (c <= 0) return 0;
+                                if (c >= chunks) return m;
+                                const int64_t raw = (m * c) / chunks;
+                                return std::min<int64_t>(m, ((raw + align_r - 1) / align_r) * align_r);
+                            };
+                            const int64_t r0 = bound(c0);
+                            const int64_t r1 = bound(c1);
+                            if (r0 < r1) {
+                                transpose_rm_to_cm(s + r0 * n, d + r0, r1 - r0, n, m);
+                            }
+                        });
+                    } else {
+                        transpose_rm_to_cm(s, d, m, n);
+                    }
                 } else {
                     for (int64_t b = 0; b < bs; ++b) {
                         transpose_rm_to_cm(s + b * plane, d + b * plane, m, n);
@@ -863,8 +925,33 @@ void apply_lu_factor(const Tensor& input, const Tensor& pivots, const Tensor& in
     auto run_one = [&](int64_t i) {
         scalar_t* a = &input_data[i * input_matrix_stride];
         int32_t* piv = &pivots_data[i * pivots_stride];
-        std::vector<int64_t> ipiv(pivots_stride);
-        int64_t info = lapack_getrf(m, n, a, leading_dimension, ipiv.data());
+#ifdef USE_MKL
+        if constexpr (sizeof(MKL_INT) == sizeof(int32_t)) {
+            if (m <= INT32_MAX && n <= INT32_MAX && leading_dimension <= INT32_MAX) {
+                MKL_INT mm = static_cast<MKL_INT>(m);
+                MKL_INT nn = static_cast<MKL_INT>(n);
+                MKL_INT lda_m = static_cast<MKL_INT>(leading_dimension);
+                MKL_INT info_m = 0;
+                MKL_INT* ipiv_m = reinterpret_cast<MKL_INT*>(piv);
+                if constexpr (std::is_same_v<scalar_t, float>) {
+                    sgetrf_(&mm, &nn, a, &lda_m, ipiv_m, &info_m);
+                } else if constexpr (std::is_same_v<scalar_t, double>) {
+                    dgetrf_(&mm, &nn, a, &lda_m, ipiv_m, &info_m);
+                } else if constexpr (std::is_same_v<scalar_t, complex<float>>) {
+                    cgetrf_(&mm, &nn, reinterpret_cast<MKL_Complex8*>(a), &lda_m, ipiv_m, &info_m);
+                } else {
+                    zgetrf_(&mm, &nn, reinterpret_cast<MKL_Complex16*>(a), &lda_m, ipiv_m, &info_m);
+                }
+                infos_data[i] = static_cast<int32_t>(info_m);
+                return;
+            }
+        }
+#endif
+        thread_local std::vector<int64_t> tl_ipiv;
+        std::vector<int64_t> ipiv_fallback;
+        int64_t* ipiv = acquire_linalg_tls(tl_ipiv, ipiv_fallback,
+                                           static_cast<size_t>(std::max<int64_t>(1, pivots_stride)));
+        int64_t info = lapack_getrf(m, n, a, leading_dimension, ipiv);
         for (int64_t j = 0; j < pivots_stride; ++j) piv[j] = static_cast<int32_t>(ipiv[j]);
         infos_data[i] = static_cast<int32_t>(info);
     };
@@ -1031,10 +1118,38 @@ void getrs_inplace(char trans, const Tensor& LU, int64_t lu_offset,
     const int64_t nrhs = B.size(-1);
     const int64_t lda = std::max<int64_t>(1, n);
     const int64_t ldb = std::max<int64_t>(1, B.size(-2));
-    std::vector<int64_t> ipiv(pivots_stride);
+#ifdef USE_MKL
+    if constexpr (sizeof(MKL_INT) == sizeof(int32_t)) {
+        if (n <= INT32_MAX && nrhs <= INT32_MAX && lda <= INT32_MAX && ldb <= INT32_MAX) {
+            MKL_INT nn = static_cast<MKL_INT>(n);
+            MKL_INT nr = static_cast<MKL_INT>(nrhs);
+            MKL_INT lda_m = static_cast<MKL_INT>(lda);
+            MKL_INT ldb_m = static_cast<MKL_INT>(ldb);
+            MKL_INT info_m = 0;
+            const MKL_INT* ipiv_m = reinterpret_cast<const MKL_INT*>(pivots);
+            if constexpr (std::is_same_v<scalar_t, float>) {
+                sgetrs_(&trans, &nn, &nr, lu, &lda_m, ipiv_m, b, &ldb_m, &info_m);
+            } else if constexpr (std::is_same_v<scalar_t, double>) {
+                dgetrs_(&trans, &nn, &nr, lu, &lda_m, ipiv_m, b, &ldb_m, &info_m);
+            } else if constexpr (std::is_same_v<scalar_t, complex<float>>) {
+                cgetrs_(&trans, &nn, &nr, reinterpret_cast<const MKL_Complex8*>(lu),
+                        &lda_m, ipiv_m, reinterpret_cast<MKL_Complex8*>(b), &ldb_m, &info_m);
+            } else {
+                zgetrs_(&trans, &nn, &nr, reinterpret_cast<const MKL_Complex16*>(lu),
+                        &lda_m, ipiv_m, reinterpret_cast<MKL_Complex16*>(b), &ldb_m, &info_m);
+            }
+            (void)info_m;
+            return;
+        }
+    }
+#endif
+    thread_local std::vector<int64_t> tl_ipiv;
+    std::vector<int64_t> ipiv_fallback;
+    int64_t* ipiv = acquire_linalg_tls(tl_ipiv, ipiv_fallback,
+                                       static_cast<size_t>(std::max<int64_t>(1, pivots_stride)));
     for (int64_t j = 0; j < pivots_stride; ++j) ipiv[j] = pivots[j];
     int64_t info;
-    info = lapack_getrs(trans, n, nrhs, lu, lda, ipiv.data(), b, ldb);
+    info = lapack_getrs(trans, n, nrhs, lu, lda, ipiv, b, ldb);
     (void)info;  // only reports bad arguments
 }
 
@@ -1059,8 +1174,10 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> linalg_solve_ex_internal_kernel(
                  "linalg.solve: Vector right-hand sides are not supported when left is false");
     }
 
-    const auto batch = broadcast_batch(A, B_2d);
-    Tensor LU_work = clone_batched_column_major(expand_to_batch(A, batch));
+    const bool simple_2d = (A.dim() == 2 && B_2d.dim() == 2);
+    const std::vector<int64_t> batch = simple_2d ? std::vector<int64_t>{}
+                                                 : broadcast_batch(A, B_2d);
+    Tensor LU_work = clone_batched_column_major(simple_2d ? A : expand_to_batch(A, batch));
     const int64_t n = A.size(-2);
     Tensor pivots = empty_pivots(A, batch, n);
     Tensor info = empty_info_like(A, batch);
@@ -1073,26 +1190,28 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> linalg_solve_ex_internal_kernel(
     Tensor work_cm;
     if (rhs_transposed) {
         work_cm = clone_batched_column_major(
-            expand_to_batch(B_2d, batch).conj().transpose(-2, -1));
+            (simple_2d ? B_2d : expand_to_batch(B_2d, batch)).conj().transpose(-2, -1));
     } else {
-        work_cm = clone_batched_column_major(expand_to_batch(B_2d, batch));
+        work_cm = clone_batched_column_major(simple_2d ? B_2d : expand_to_batch(B_2d, batch));
     }
-    const int64_t bs = std::max<int64_t>(1, static_cast<int64_t>(std::accumulate(
-                                              batch.begin(), batch.end(), int64_t{1},
-                                              std::multiplies<int64_t>())));
+    const int64_t bs = simple_2d ? int64_t{1}
+                                 : std::max<int64_t>(1, static_cast<int64_t>(std::accumulate(
+                                       batch.begin(), batch.end(), int64_t{1},
+                                       std::multiplies<int64_t>())));
     const char trans = rhs_transposed
         ? (isComplexType(A.dtype()) ? 'C' : 'T')
         : 'N';
     run_linalg(A.dtype(), [&](auto tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
         const auto* piv = pivots.data_ptr<int32_t>();
+        const auto* info_ptr = info.data_ptr<int32_t>();
         const int64_t piv_stride = pivots.size(-1);
         const int64_t lu_ms = matrix_stride_of(LU_work);
         const int64_t rhs_ms = matrix_stride_of(work_cm);
         for (int64_t i = 0; i < bs; ++i) {
-            if (info.data_ptr<int32_t>()[i] != 0) continue;
+            if (info_ptr[i] != 0) continue;
             getrs_inplace<T>(trans, LU_work, i * lu_ms, &piv[i * piv_stride],
-                             pivots.size(-1), work_cm, i * rhs_ms);
+                             piv_stride, work_cm, i * rhs_ms);
         }
     });
 
@@ -1338,45 +1457,6 @@ Tensor linalg_lu_solve_kernel(const Tensor& LU, const Tensor& pivots,
     Tensor result = work_cm.contiguous();
     if (vector_case) result = result.squeeze(-1);
     return result;
-}
-
-// Bounded thread-local workspace helpers for LAPACK scratch buffers.
-// Retains up to max_retain_bytes per thread (using exact reserve to avoid 2x
-// vector growth slack); larger transient workspaces allocate into a
-// caller-scoped fallback vector that is freed on return.
-constexpr size_t kMaxLinalgTlsBytes = 4ull << 20; // 4 MiB per worker TLS buffer
-
-template <typename T>
-inline T* acquire_linalg_tls(std::vector<T>& tl, std::vector<T>& fallback,
-                             size_t count,
-                             size_t max_retain_bytes = kMaxLinalgTlsBytes) {
-    const size_t max_elems = std::max<size_t>(1, max_retain_bytes / sizeof(T));
-    if (count > max_elems) {
-        fallback.resize(count);
-        return fallback.data();
-    }
-    if (tl.size() < count) {
-        tl.clear();
-        tl.reserve(count);
-        tl.resize(count);
-    }
-    return tl.data();
-}
-
-template <typename T>
-inline T* acquire_linalg_tls_bytes(std::vector<char>& tl, std::vector<char>& fallback,
-                                   size_t bytes,
-                                   size_t max_retain_bytes = kMaxLinalgTlsBytes) {
-    if (bytes > max_retain_bytes) {
-        fallback.resize(bytes);
-        return reinterpret_cast<T*>(fallback.data());
-    }
-    if (tl.size() < bytes) {
-        tl.clear();
-        tl.reserve(bytes);
-        tl.resize(bytes);
-    }
-    return reinterpret_cast<T*>(tl.data());
 }
 
 // ------------------------------------------------------------------ syevd --
@@ -1770,7 +1850,18 @@ bool apply_svd_fast_square_mkl(const Tensor& A, const Tensor& U,
 
     a_dirtied = true;
     const MKL_INT nn = static_cast<MKL_INT>(n);
-    const MKL_INT lw_brd = static_cast<MKL_INT>(2 * n * 32);
+    MKL_INT info = 0;
+    // Query optimal workspace for ?gebrd so AVX-512 never under-blocks.
+    T brd_wq = T(0);
+    MKL_INT lq = -1;
+    if constexpr (std::is_same_v<T, float>) {
+        sgebrd_(&nn, &nn, a_data, &nn, s_data, s_data, s_data, s_data, &brd_wq, &lq, &info);
+    } else {
+        dgebrd_(&nn, &nn, a_data, &nn, s_data, s_data, s_data, s_data, &brd_wq, &lq, &info);
+    }
+    const MKL_INT lw_brd = std::max<MKL_INT>(
+        static_cast<MKL_INT>(2 * n * 32),
+        static_cast<MKL_INT>(brd_wq));
     const size_t seq_work_elems = static_cast<size_t>(std::max<int64_t>(4 * n * n + 4 * n, lw_brd));
 
     thread_local std::vector<char> tl_seq_work;
@@ -1786,26 +1877,31 @@ bool apply_svd_fast_square_mkl(const Tensor& A, const Tensor& U,
     T* tauq = e + n;
     T* taup = tauq + n;
 
-    MKL_INT info = 0;
     {
-        LinalgMklOneThreadGuard guard;
+        // Pin tiny matrices (< 112x112) to 1 MKL thread where OpenMP barriers
+        // dominate; for 112..224 (e.g. 128x128), let MKL run ?gebrd/?bdsdc on
+        // its configured thread team (matching ?gesdd's 2-thread speedup on
+        // Xeon/EPYC) and then run U and Vh ?ormbr concurrently in parallel_for.
+        const bool pin_seq = (n < 112);
+        const int prev_mkl = pin_seq ? MKL_Set_Num_Threads_Local(1) : 0;
         if constexpr (std::is_same_v<T, float>) {
             sgebrd_(&nn, &nn, a_data, &nn, d, e, tauq, taup, work, &lw_brd, &info);
         } else {
             dgebrd_(&nn, &nn, a_data, &nn, d, e, tauq, taup, work, &lw_brd, &info);
         }
-        if (info != 0) return false;
-
-        char uplo = 'U', compq = 'I';
-        T q_dummy = T(0);
-        MKL_INT iq_dummy = 0;
-        if constexpr (std::is_same_v<T, float>) {
-            sbdsdc_(&uplo, &compq, &nn, d, e, u_data, &nn, vh_data, &nn,
-                    &q_dummy, &iq_dummy, work, iwork, &info);
-        } else {
-            dbdsdc_(&uplo, &compq, &nn, d, e, u_data, &nn, vh_data, &nn,
-                    &q_dummy, &iq_dummy, work, iwork, &info);
+        if (info == 0) {
+            char uplo = 'U', compq = 'I';
+            T q_dummy = T(0);
+            MKL_INT iq_dummy = 0;
+            if constexpr (std::is_same_v<T, float>) {
+                sbdsdc_(&uplo, &compq, &nn, d, e, u_data, &nn, vh_data, &nn,
+                        &q_dummy, &iq_dummy, work, iwork, &info);
+            } else {
+                dbdsdc_(&uplo, &compq, &nn, d, e, u_data, &nn, vh_data, &nn,
+                        &q_dummy, &iq_dummy, work, iwork, &info);
+            }
         }
+        if (pin_seq) MKL_Set_Num_Threads_Local(prev_mkl);
         if (info != 0) return false;
     }
     std::memcpy(s_data, d, static_cast<size_t>(n) * sizeof(T));
@@ -2378,6 +2474,160 @@ void apply_qr_geqrt_mkl(T* qr_data, T* r_data, T* q_data,
         run_range(0, batch_size);
     }
 }
+
+// Fast multi-threaded single-matrix QR under MKL:
+// Runs MKL's AVX-512/AVX2-tuned multi-threaded ?geqrf (avoiding single-thread
+// ?geqrt bottleneck on Xeon/EPYC), copies upper-triangular R, then forms Q by
+// partitioning Q's independent columns with exact equal-FLOP load balance and
+// applying triangular blocked ?ormqr/?unmqr (nb=32) across IntraopThreadPool
+// workers with 1 MKL thread per worker (~1.7x faster than ?geqrf+?orgqr).
+template <typename T>
+void apply_qr_geqrf_par_ormqr_mkl(T* qr_data, T* r_data, T* q_data,
+                                  int64_t m, int64_t n, int64_t rrows,
+                                  int64_t qcols) {
+    const int64_t k = std::min(m, n);
+    const MKL_INT mm = static_cast<MKL_INT>(m);
+    const MKL_INT nn = static_cast<MKL_INT>(n);
+    const MKL_INT lda = mm;
+
+    thread_local std::vector<char> tl_tau;
+    std::vector<char> tau_fallback;
+    T* tau = acquire_linalg_tls_bytes<T>(tl_tau, tau_fallback,
+                                         static_cast<size_t>(std::max<int64_t>(1, k)) * sizeof(T));
+
+    // Query and execute multi-threaded MKL ?geqrf.
+    T wq = T(0);
+    MKL_INT lq = -1, info = 0;
+    if constexpr (std::is_same_v<T, float>) {
+        sgeqrf_(&mm, &nn, qr_data, &lda, tau, &wq, &lq, &info);
+    } else if constexpr (std::is_same_v<T, double>) {
+        dgeqrf_(&mm, &nn, qr_data, &lda, tau, &wq, &lq, &info);
+    } else if constexpr (std::is_same_v<T, complex<float>>) {
+        cgeqrf_(&mm, &nn, reinterpret_cast<MKL_Complex8*>(qr_data), &lda,
+                reinterpret_cast<MKL_Complex8*>(tau),
+                reinterpret_cast<MKL_Complex8*>(&wq), &lq, &info);
+    } else {
+        zgeqrf_(&mm, &nn, reinterpret_cast<MKL_Complex16*>(qr_data), &lda,
+                reinterpret_cast<MKL_Complex16*>(tau),
+                reinterpret_cast<MKL_Complex16*>(&wq), &lq, &info);
+    }
+    MKL_INT lwork_rf = 1;
+    if constexpr (LinalgScalarTraits<T>::is_complex) {
+        lwork_rf = std::max<MKL_INT>(nn, static_cast<MKL_INT>(wq.real()));
+    } else {
+        lwork_rf = std::max<MKL_INT>(nn, static_cast<MKL_INT>(wq));
+    }
+    thread_local std::vector<char> tl_rf_work;
+    std::vector<char> rf_work_fallback;
+    T* rf_work = acquire_linalg_tls_bytes<T>(tl_rf_work, rf_work_fallback,
+                                             static_cast<size_t>(lwork_rf) * sizeof(T));
+    if constexpr (std::is_same_v<T, float>) {
+        sgeqrf_(&mm, &nn, qr_data, &lda, tau, rf_work, &lwork_rf, &info);
+    } else if constexpr (std::is_same_v<T, double>) {
+        dgeqrf_(&mm, &nn, qr_data, &lda, tau, rf_work, &lwork_rf, &info);
+    } else if constexpr (std::is_same_v<T, complex<float>>) {
+        cgeqrf_(&mm, &nn, reinterpret_cast<MKL_Complex8*>(qr_data), &lda,
+                reinterpret_cast<MKL_Complex8*>(tau),
+                reinterpret_cast<MKL_Complex8*>(rf_work), &lwork_rf, &info);
+    } else {
+        zgeqrf_(&mm, &nn, reinterpret_cast<MKL_Complex16*>(qr_data), &lda,
+                reinterpret_cast<MKL_Complex16*>(tau),
+                reinterpret_cast<MKL_Complex16*>(rf_work), &lwork_rf, &info);
+    }
+
+    for (int64_t col = 0; col < n; ++col) {
+        const int64_t copy_rows = std::min(rrows, col + 1);
+        std::memcpy(r_data + col * rrows, qr_data + col * m,
+                    sizeof(T) * static_cast<size_t>(copy_rows));
+        if (copy_rows < rrows) {
+            std::fill_n(r_data + col * rrows + copy_rows, rrows - copy_rows, T(0));
+        }
+    }
+
+    // Equal-FLOP column partitioning of Q[:, 0:qcols]: column c interacts with
+    // reflectors 0..min(c, k-1), costing sum_{j<=min(c,k-1)} (m - j).
+    const int64_t nthreads = get_num_threads();
+    const int64_t max_tasks = std::min<int64_t>({nthreads, int64_t{8}, std::max<int64_t>(1, qcols / 32)});
+    int64_t bounds[9] = {};
+    bounds[0] = 0;
+    bounds[max_tasks] = qcols;
+    if (max_tasks > 1) {
+        std::vector<double> pref(static_cast<size_t>(qcols + 1), 0.0);
+        for (int64_t c = 0; c < qcols; ++c) {
+            const double r = static_cast<double>(std::min<int64_t>(c + 1, k));
+            const double w = r * static_cast<double>(m) - 0.5 * r * (r - 1.0);
+            pref[static_cast<size_t>(c + 1)] = pref[static_cast<size_t>(c)] + w;
+        }
+        const double total_w = pref[static_cast<size_t>(qcols)];
+        for (int64_t t = 1; t < max_tasks; ++t) {
+            const double target = total_w * static_cast<double>(t) / static_cast<double>(max_tasks);
+            int64_t pos = static_cast<int64_t>(
+                std::lower_bound(pref.begin(), pref.end(), target) - pref.begin());
+            pos = ((pos + 3) / 4) * 4; // 4-col alignment
+            pos = std::clamp<int64_t>(pos, bounds[t - 1], qcols);
+            bounds[t] = pos;
+        }
+    }
+
+    const int64_t nb_val = 32;
+    int64_t max_slice_cols = 1;
+    for (int64_t t = 0; t < max_tasks; ++t) {
+        max_slice_cols = std::max<int64_t>(max_slice_cols, bounds[t + 1] - bounds[t]);
+    }
+    const MKL_INT lw_orm = static_cast<MKL_INT>(std::max<int64_t>(1, max_slice_cols * nb_val));
+
+    parallel_for(0, max_tasks, 1, [&](int64_t tb, int64_t te) {
+        LinalgMklOneThreadGuard guard;
+        thread_local std::vector<char> tl_orm_work;
+        std::vector<char> orm_work_fallback;
+        T* orm_work = acquire_linalg_tls_bytes<T>(tl_orm_work, orm_work_fallback,
+                                                  static_cast<size_t>(lw_orm) * sizeof(T));
+        char side = 'L', trans = 'N';
+        for (int64_t t = tb; t < te; ++t) {
+            const int64_t c0 = bounds[t];
+            const int64_t c1 = bounds[t + 1];
+            if (c0 >= c1) continue;
+            std::fill_n(q_data + c0 * m, (c1 - c0) * m, T(0));
+            const int64_t diag_end = std::min(c1, m);
+            for (int64_t i = c0; i < diag_end; ++i) {
+                q_data[i * m + i] = T(1);
+            }
+            const int64_t k_lim = std::min(k, c1);
+            if (k_lim <= 0) continue;
+            const int64_t last_j = ((k_lim - 1) / nb_val) * nb_val;
+            for (int64_t j = last_j; j >= 0; j -= nb_val) {
+                const int64_t cs = std::max(c0, j);
+                const MKL_INT cols = static_cast<MKL_INT>(c1 - cs);
+                if (cols <= 0) continue;
+                const MKL_INT kb = static_cast<MKL_INT>(std::min<int64_t>(nb_val, k - j));
+                const MKL_INT rows = static_cast<MKL_INT>(m - j);
+                MKL_INT linfo = 0;
+                T* v_blk = qr_data + j * m + j;
+                T* tau_blk = tau + j;
+                T* q_blk = q_data + cs * m + j;
+                if constexpr (std::is_same_v<T, float>) {
+                    sormqr_(&side, &trans, &rows, &cols, &kb, v_blk, &lda,
+                            tau_blk, q_blk, &lda, orm_work, &lw_orm, &linfo);
+                } else if constexpr (std::is_same_v<T, double>) {
+                    dormqr_(&side, &trans, &rows, &cols, &kb, v_blk, &lda,
+                            tau_blk, q_blk, &lda, orm_work, &lw_orm, &linfo);
+                } else if constexpr (std::is_same_v<T, complex<float>>) {
+                    cunmqr_(&side, &trans, &rows, &cols, &kb,
+                            reinterpret_cast<MKL_Complex8*>(v_blk), &lda,
+                            reinterpret_cast<MKL_Complex8*>(tau_blk),
+                            reinterpret_cast<MKL_Complex8*>(q_blk), &lda,
+                            reinterpret_cast<MKL_Complex8*>(orm_work), &lw_orm, &linfo);
+                } else {
+                    zunmqr_(&side, &trans, &rows, &cols, &kb,
+                            reinterpret_cast<MKL_Complex16*>(v_blk), &lda,
+                            reinterpret_cast<MKL_Complex16*>(tau_blk),
+                            reinterpret_cast<MKL_Complex16*>(q_blk), &lda,
+                            reinterpret_cast<MKL_Complex16*>(orm_work), &lw_orm, &linfo);
+                }
+            }
+        }
+    });
+}
 #endif
 
 std::tuple<Tensor, Tensor> linalg_qr_kernel(const Tensor& A, const std::string& mode) {
@@ -2402,6 +2652,18 @@ std::tuple<Tensor, Tensor> linalg_qr_kernel(const Tensor& A, const std::string& 
                                   A.dtype(), A.device());
 
 #ifdef USE_MKL
+    if (bs == 1 && compute_q && k > 0 && m >= 64 && qcols >= 64 &&
+        m <= INT32_MAX && n <= INT32_MAX && qcols <= INT32_MAX &&
+        get_num_threads() >= 2 && !in_parallel_region()) {
+        Tensor Q_in = empty_column_major(cat_batch(batch, std::vector<int64_t>{m, qcols}),
+                                         A.dtype(), A.device());
+        run_linalg(A.dtype(), [&](auto tag) {
+            using T = std::remove_pointer_t<decltype(tag)>;
+            apply_qr_geqrf_par_ormqr_mkl<T>(QR.data_ptr<T>(), R.data_ptr<T>(),
+                                            Q_in.data_ptr<T>(), m, n, rrows, qcols);
+        });
+        return {Q_in, R};
+    }
     if (bs > 0 && k > 0 && m * n <= 256 * 256) {
         Tensor Q_in = compute_q
             ? empty_column_major(cat_batch(batch, std::vector<int64_t>{m, qcols}),

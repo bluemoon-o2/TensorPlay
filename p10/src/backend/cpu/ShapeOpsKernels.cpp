@@ -48,6 +48,48 @@ inline int64_t wrap_dim(int64_t dim, int64_t ndim) {
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("avx512f"), noinline))
+static void copy_block_avx512(char* __restrict dst, const char* __restrict src,
+                              size_t nbytes) {
+    size_t i = 0;
+    for (; i + 256 <= nbytes; i += 256) {
+        const __m512i v0 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i));
+        const __m512i v1 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i + 64));
+        const __m512i v2 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i + 128));
+        const __m512i v3 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i + 192));
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i), v0);
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 64), v1);
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 128), v2);
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 192), v3);
+    }
+    for (; i + 64 <= nbytes; i += 64) {
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i),
+                            _mm512_loadu_si512(reinterpret_cast<const void*>(src + i)));
+    }
+    if (i < nbytes) std::memcpy(dst + i, src + i, nbytes - i);
+}
+
+__attribute__((target("avx2"), noinline))
+static void copy_block_avx2(char* __restrict dst, const char* __restrict src,
+                            size_t nbytes) {
+    size_t i = 0;
+    for (; i + 128 <= nbytes; i += 128) {
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 32));
+        const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 64));
+        const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 96));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), v0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 32), v1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 64), v2);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 96), v3);
+    }
+    for (; i + 32 <= nbytes; i += 32) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
+                            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i)));
+    }
+    if (i < nbytes) std::memcpy(dst + i, src + i, nbytes - i);
+}
+
+__attribute__((target("avx512f"), noinline))
 static void reverse_row_u32_avx512(const uint32_t* __restrict srow,
                                    uint32_t* __restrict drow, int64_t cols) {
     const __m512i rev = _mm512_set_epi32(
@@ -76,6 +118,63 @@ static void reverse_row_u32_avx2(const uint32_t* __restrict srow,
     for (; j < cols; ++j) drow[j] = srow[cols - 1 - j];
 }
 #elif defined(__aarch64__)
+static inline void zero_bytes_nt_aarch64(char* dst, size_t nbytes) {
+    if (nbytes == 0) return;
+    size_t i = 0;
+    const size_t misalign = reinterpret_cast<uintptr_t>(dst) & 63u;
+    if (misalign != 0u) {
+        const size_t head = std::min(nbytes, size_t{64} - misalign);
+        std::memset(dst, 0, head);
+        i = head;
+    }
+    const uint8x16_t z = vdupq_n_u8(0);
+    for (; i + 128u <= nbytes; i += 128u) {
+        char* p = dst + i;
+        asm volatile(
+            "stnp %q0, %q0, [%1]\n\t"
+            "stnp %q0, %q0, [%1, #32]\n\t"
+            "stnp %q0, %q0, [%1, #64]\n\t"
+            "stnp %q0, %q0, [%1, #96]\n\t"
+            :
+            : "w"(z), "r"(p)
+            : "memory");
+    }
+    for (; i + 64u <= nbytes; i += 64u) {
+        char* p = dst + i;
+        asm volatile(
+            "stnp %q0, %q0, [%1]\n\t"
+            "stnp %q0, %q0, [%1, #32]\n\t"
+            :
+            : "w"(z), "r"(p)
+            : "memory");
+    }
+    if (i < nbytes) {
+        std::memset(dst + i, 0, nbytes - i);
+    }
+    asm volatile("dmb ishst" ::: "memory");
+}
+
+static inline void copy_block_neon(char* __restrict dst, const char* __restrict src,
+                                   size_t nbytes) {
+    const auto* s = reinterpret_cast<const uint8_t*>(src);
+    auto* d = reinterpret_cast<uint8_t*>(dst);
+    size_t i = 0;
+    for (; i + 64u <= nbytes; i += 64u) {
+        const uint8x16_t v0 = vld1q_u8(s + i);
+        const uint8x16_t v1 = vld1q_u8(s + i + 16);
+        const uint8x16_t v2 = vld1q_u8(s + i + 32);
+        const uint8x16_t v3 = vld1q_u8(s + i + 48);
+        vst1q_u8(d + i, v0);
+        vst1q_u8(d + i + 16, v1);
+        vst1q_u8(d + i + 32, v2);
+        vst1q_u8(d + i + 48, v3);
+    }
+    for (; i + 16u <= nbytes; i += 16u) {
+        vst1q_u8(d + i, vld1q_u8(s + i));
+    }
+    if (i < nbytes) std::memcpy(d + i, s + i, nbytes - i);
+}
+
 static inline void reverse_row_u32_neon(const uint32_t* __restrict srow,
                                         uint32_t* __restrict drow, int64_t cols) {
     int64_t j = 0;
@@ -272,41 +371,57 @@ Tensor diag_embed_cpu(const Tensor& self, int64_t offset, int64_t dim1_, int64_t
 
         // Strip size targets ~512 KiB so zeroed rows stay warm in L2 cache
         // while still being large enough for full DC ZVA / ERMS throughput.
+        // On AArch64 for large outputs (>= 8 MiB, e.g. diag[4096] = 64 MiB),
+        // zero the entire worker slice via 64B-aligned non-temporal stnp +
+        // dmb ishst to eliminate Read-For-Ownership DRAM traffic, then scatter
+        // only the sparse diagonal elements.
         const int64_t strip_rows = std::max<int64_t>(
             1, static_cast<int64_t>((512u * 1024u) / std::max<size_t>(row_bytes, 1u)));
+        auto write_diag_span = [&](int64_t dr0, int64_t dr1) {
+            if (dr0 >= dr1) return;
+            if (elem_bytes == 4) {
+                const auto* sp = reinterpret_cast<const uint32_t*>(src_bytes);
+                auto* dp = reinterpret_cast<uint32_t*>(dst_bytes);
+                for (int64_t r = dr0; r < dr1; ++r) {
+                    const int64_t i = r - row_start;
+                    dp[r * new_dim_len + (col_start + i)] = sp[i];
+                }
+            } else if (elem_bytes == 8) {
+                const auto* sp = reinterpret_cast<const uint64_t*>(src_bytes);
+                auto* dp = reinterpret_cast<uint64_t*>(dst_bytes);
+                for (int64_t r = dr0; r < dr1; ++r) {
+                    const int64_t i = r - row_start;
+                    dp[r * new_dim_len + (col_start + i)] = sp[i];
+                }
+            } else {
+                for (int64_t r = dr0; r < dr1; ++r) {
+                    const int64_t i = r - row_start;
+                    std::memcpy(
+                        dst_bytes + (static_cast<size_t>(r) * static_cast<size_t>(new_dim_len) +
+                                     static_cast<size_t>(col_start + i)) * elem_bytes,
+                        src_bytes + static_cast<size_t>(i) * elem_bytes,
+                        elem_bytes);
+                }
+            }
+        };
 
         auto fill_rows = [&](int64_t rb, int64_t re) {
+#if defined(__aarch64__)
+            if (total_bytes >= (size_t{8} << 20)) {
+                zero_bytes_nt_aarch64(
+                    dst_bytes + static_cast<size_t>(rb) * row_bytes,
+                    static_cast<size_t>(re - rb) * row_bytes);
+                write_diag_span(std::max(rb, row_start),
+                                std::min(re, row_start + len));
+                return;
+            }
+#endif
             for (int64_t s0 = rb; s0 < re; s0 += strip_rows) {
                 const int64_t s1 = std::min(re, s0 + strip_rows);
                 std::memset(dst_bytes + static_cast<size_t>(s0) * row_bytes, 0,
                             static_cast<size_t>(s1 - s0) * row_bytes);
-                const int64_t dr0 = std::max(s0, row_start);
-                const int64_t dr1 = std::min(s1, row_start + len);
-                if (dr0 >= dr1) continue;
-                if (elem_bytes == 4) {
-                    const auto* sp = reinterpret_cast<const uint32_t*>(src_bytes);
-                    auto* dp = reinterpret_cast<uint32_t*>(dst_bytes);
-                    for (int64_t r = dr0; r < dr1; ++r) {
-                        const int64_t i = r - row_start;
-                        dp[r * new_dim_len + (col_start + i)] = sp[i];
-                    }
-                } else if (elem_bytes == 8) {
-                    const auto* sp = reinterpret_cast<const uint64_t*>(src_bytes);
-                    auto* dp = reinterpret_cast<uint64_t*>(dst_bytes);
-                    for (int64_t r = dr0; r < dr1; ++r) {
-                        const int64_t i = r - row_start;
-                        dp[r * new_dim_len + (col_start + i)] = sp[i];
-                    }
-                } else {
-                    for (int64_t r = dr0; r < dr1; ++r) {
-                        const int64_t i = r - row_start;
-                        std::memcpy(
-                            dst_bytes + (static_cast<size_t>(r) * static_cast<size_t>(new_dim_len) +
-                                         static_cast<size_t>(col_start + i)) * elem_bytes,
-                            src_bytes + static_cast<size_t>(i) * elem_bytes,
-                            elem_bytes);
-                    }
-                }
+                write_diag_span(std::max(s0, row_start),
+                                std::min(s1, row_start + len));
             }
         };
 
@@ -483,6 +598,22 @@ Tensor flip_cpu(const Tensor& self, const std::vector<int64_t>& dims) {
         const int64_t total_blocks = outer * dim_size;
         const size_t total_bytes = static_cast<size_t>(total_blocks) * block_bytes;
         constexpr size_t kFlipSerialBytes = 131072;  // 128 KiB
+        auto copy_one_block = [&](char* d, const char* s) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (block_bytes >= 1024u && block_bytes <= 16384u) {
+                static const bool has_avx512 = ::tp_cpu_supports_avx512();
+                static const bool has_avx2 = ::tp_cpu_supports_avx2();
+                if (has_avx512) { copy_block_avx512(d, s, block_bytes); return; }
+                if (has_avx2)   { copy_block_avx2(d, s, block_bytes); return; }
+            }
+#elif defined(__aarch64__)
+            if (block_bytes >= 256u && block_bytes <= 16384u) {
+                copy_block_neon(d, s, block_bytes);
+                return;
+            }
+#endif
+            std::memcpy(d, s, block_bytes);
+        };
         auto copy_block_range = [&](int64_t begin, int64_t end) {
             if (outer == 1) {
                 for (int64_t block = begin; block < end; ++block) {
@@ -491,15 +622,14 @@ Tensor flip_cpu(const Tensor& self, const std::vector<int64_t>& dims) {
                     if (block + 1 < end) {
                         const char* next_s =
                             src + static_cast<size_t>(src_b - 1) * block_bytes;
-                        __builtin_prefetch(next_s, 0, 3);
-                        if (block_bytes > 64) __builtin_prefetch(next_s + 64, 0, 3);
-                        if (block_bytes > 128) __builtin_prefetch(next_s + 128, 0, 3);
-                        if (block_bytes > 192) __builtin_prefetch(next_s + 192, 0, 3);
+                        __builtin_prefetch(next_s, 0, 0);
+                        if (block_bytes > 64) __builtin_prefetch(next_s + 64, 0, 0);
+                        if (block_bytes > 128) __builtin_prefetch(next_s + 128, 0, 0);
+                        if (block_bytes > 192) __builtin_prefetch(next_s + 192, 0, 0);
                     }
 #endif
-                    std::memcpy(dst + static_cast<size_t>(block) * block_bytes,
-                                src + static_cast<size_t>(src_b) * block_bytes,
-                                block_bytes);
+                    copy_one_block(dst + static_cast<size_t>(block) * block_bytes,
+                                   src + static_cast<size_t>(src_b) * block_bytes);
                 }
                 return;
             }
@@ -514,15 +644,14 @@ Tensor flip_cpu(const Tensor& self, const std::vector<int64_t>& dims) {
                     const char* next_s =
                         src + static_cast<size_t>(next_o * dim_size + (dim_size - 1 - next_d)) *
                                   block_bytes;
-                    __builtin_prefetch(next_s, 0, 3);
-                    if (block_bytes > 64) __builtin_prefetch(next_s + 64, 0, 3);
-                    if (block_bytes > 128) __builtin_prefetch(next_s + 128, 0, 3);
-                    if (block_bytes > 192) __builtin_prefetch(next_s + 192, 0, 3);
+                    __builtin_prefetch(next_s, 0, 0);
+                    if (block_bytes > 64) __builtin_prefetch(next_s + 64, 0, 0);
+                    if (block_bytes > 128) __builtin_prefetch(next_s + 128, 0, 0);
+                    if (block_bytes > 192) __builtin_prefetch(next_s + 192, 0, 0);
                 }
 #endif
-                std::memcpy(dst + static_cast<size_t>(block) * block_bytes,
-                            src + static_cast<size_t>(src_b) * block_bytes,
-                            block_bytes);
+                copy_one_block(dst + static_cast<size_t>(block) * block_bytes,
+                               src + static_cast<size_t>(src_b) * block_bytes);
                 if (++d == dim_size) {
                     d = 0;
                     ++o;
@@ -667,36 +796,47 @@ Tensor roll_cpu(const Tensor& self, const std::vector<int64_t>& shifts, const st
     const int64_t start = (size - shift) % size;
     // Equivalent to cat({narrow(dim, start, size-start), narrow(dim, 0, start)}):
     // destination coord c along dim reads source coord (c + start) % size.
-    Tensor sc = self.contiguous();
+    Tensor sc_owned;
+    const Tensor& sc = self.is_contiguous() ? self : (sc_owned = self.contiguous());
     Tensor out = empty_transform_output(sc);
+    const IntArrayRef sh = sc.sizes();
     int64_t outer = 1, inner = 1;
-    outer_inner(static_cast<std::vector<int64_t>>(sc.shape()), dim, outer,
-                inner);
+    for (int64_t i = 0; i < dim; ++i) outer *= sh[static_cast<size_t>(i)];
+    for (int64_t i = dim + 1; i < nd; ++i) inner *= sh[static_cast<size_t>(i)];
     const size_t element_bytes = sc.itemsize();
-    const size_t row_bytes = static_cast<size_t>(size) * inner * element_bytes;
-    const size_t first_bytes = static_cast<size_t>(size - start) * inner *
+    const size_t row_bytes = static_cast<size_t>(size) * static_cast<size_t>(inner) * element_bytes;
+    const size_t first_bytes = static_cast<size_t>(size - start) * static_cast<size_t>(inner) *
         element_bytes;
-    const size_t second_bytes = static_cast<size_t>(start) * inner *
+    const size_t second_bytes = static_cast<size_t>(start) * static_cast<size_t>(inner) *
         element_bytes;
     const char* src = static_cast<const char*>(sc.data_ptr());
     char* dst = static_cast<char*>(out.data_ptr());
-    if (outer == 1 && row_bytes >= 65536) {
-        // Parallel flat-roll copy across the two contiguous byte ranges.
-        constexpr size_t kByteGrain = 32768;
-        if (first_bytes > 0) {
-            parallel_for(0, static_cast<int64_t>(first_bytes),
-                         static_cast<int64_t>(kByteGrain),
-                         [&](int64_t b, int64_t e) {
-                std::memcpy(dst + b, src + second_bytes + b,
-                            static_cast<size_t>(e - b));
-            });
-        }
-        if (second_bytes > 0) {
-            parallel_for(0, static_cast<int64_t>(second_bytes),
-                         static_cast<int64_t>(kByteGrain),
-                         [&](int64_t b, int64_t e) {
-                std::memcpy(dst + first_bytes + b, src + b,
-                            static_cast<size_t>(e - b));
+    if (outer == 1) {
+        const int64_t nthreads = get_num_threads();
+        if (row_bytes < 131072u || nthreads <= 1 || in_parallel_region()) {
+            if (first_bytes > 0) std::memcpy(dst, src + second_bytes, first_bytes);
+            if (second_bytes > 0) std::memcpy(dst + first_bytes, src, second_bytes);
+        } else {
+            // Single parallel_for over 64B-aligned output byte chunks covering
+            // both [0, first_bytes) and [first_bytes, row_bytes) with zero
+            // false sharing and only one thread-pool wakeup.
+            const int64_t nchunks = std::max<int64_t>(
+                1, std::min<int64_t>(nthreads, static_cast<int64_t>(row_bytes / 65536u)));
+            const size_t raw_chunk =
+                (row_bytes + static_cast<size_t>(nchunks) - 1u) / static_cast<size_t>(nchunks);
+            const size_t chunk = (raw_chunk + 63u) & ~size_t(63u);
+            parallel_for(0, nchunks, 1, [&](int64_t cb, int64_t ce) {
+                const size_t b = static_cast<size_t>(cb) * chunk;
+                if (b >= row_bytes) return;
+                const size_t e = std::min(row_bytes, static_cast<size_t>(ce) * chunk);
+                if (b < first_bytes) {
+                    const size_t e1 = std::min(e, first_bytes);
+                    std::memcpy(dst + b, src + second_bytes + b, e1 - b);
+                }
+                if (e > first_bytes) {
+                    const size_t b2 = std::max(b, first_bytes);
+                    std::memcpy(dst + b2, src + (b2 - first_bytes), e - b2);
+                }
             });
         }
     } else {
@@ -704,10 +844,10 @@ Tensor roll_cpu(const Tensor& self, const std::vector<int64_t>& shifts, const st
         const int64_t row_grain = std::max<int64_t>(1, GRAIN_SIZE / row_elems);
         parallel_for(0, outer, row_grain, [&](int64_t begin, int64_t end) {
             for (int64_t row = begin; row < end; ++row) {
-                const char* row_src = src + row * row_bytes;
-                char* row_dst = dst + row * row_bytes;
-                std::memcpy(row_dst, row_src + second_bytes, first_bytes);
-                std::memcpy(row_dst + first_bytes, row_src, second_bytes);
+                const char* row_src = src + static_cast<size_t>(row) * row_bytes;
+                char* row_dst = dst + static_cast<size_t>(row) * row_bytes;
+                if (first_bytes > 0) std::memcpy(row_dst, row_src + second_bytes, first_bytes);
+                if (second_bytes > 0) std::memcpy(row_dst + first_bytes, row_src, second_bytes);
             }
         });
     }
@@ -744,6 +884,16 @@ Tensor rot90_cpu(const Tensor& self, int64_t k, const std::vector<int64_t>& dims
         std::vector<int64_t> strides(xst.begin(), xst.end());
         std::swap(sizes[static_cast<size_t>(a)], sizes[static_cast<size_t>(b)]);
         std::swap(strides[static_cast<size_t>(a)], strides[static_cast<size_t>(b)]);
+        if (!isQuantizedType(x.dtype()) && !x.is_sparse() && !x.is_nested() &&
+            !x.is_conj() && !x.unsafeGetTensorImpl()->has_quantizer()) {
+            auto impl = make_intrusive<TensorImpl>(
+                x.unsafeGetTensorImpl()->storage(),
+                std::move(sizes),
+                std::move(strides),
+                x.dtype(),
+                x.storage_offset());
+            return Tensor(std::move(impl));
+        }
         return x.as_strided(sizes, strides);
     };
     switch (k) {

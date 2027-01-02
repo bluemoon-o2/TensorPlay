@@ -92,15 +92,310 @@ Tensor pow_scalar_kernel(const Tensor& self, const Scalar& exponent) {
 
 
 
-// The angle of a real number: zero at or above zero, pi below it.
+// The angle of a real number: zero at or above zero, pi below it, NaN stays NaN.
 static constexpr auto angle_real_map = [](auto x) {
+    if (x != x) return static_cast<double>(x);
     if (x >= 0) return 0.0;
     return 3.14159265358979323846;
 };
 
+namespace {
+
+static inline Tensor alloc_contiguous_cpu_cpl(const Tensor& like, DType dt) {
+    const IntArrayRef sz = like.sizes();
+    const size_t nbytes = static_cast<size_t>(like.numel()) * elementSize(dt);
+    Storage storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+    auto out_impl = make_intrusive<TensorImpl>(
+        std::move(storage),
+        std::vector<int64_t>(sz.begin(), sz.end()),
+        dt);
+    return Tensor(std::move(out_impl));
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f"), noinline))
+static void angle_real_f32_avx512(const float* s, float* d, int64_t n) {
+    const __m512 zero = _mm512_setzero_ps();
+    const __m512 vpi = _mm512_set1_ps(3.14159265358979323846f);
+    int64_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        const __m512 x0 = _mm512_loadu_ps(s + i);
+        const __m512 x1 = _mm512_loadu_ps(s + i + 16);
+        const __m512 x2 = _mm512_loadu_ps(s + i + 32);
+        const __m512 x3 = _mm512_loadu_ps(s + i + 48);
+        const __m512 r0 = _mm512_mask_mov_ps(_mm512_maskz_mov_ps(_mm512_cmp_ps_mask(x0, zero, _CMP_LT_OQ), vpi),
+                                             _mm512_cmp_ps_mask(x0, x0, _CMP_UNORD_Q), x0);
+        const __m512 r1 = _mm512_mask_mov_ps(_mm512_maskz_mov_ps(_mm512_cmp_ps_mask(x1, zero, _CMP_LT_OQ), vpi),
+                                             _mm512_cmp_ps_mask(x1, x1, _CMP_UNORD_Q), x1);
+        const __m512 r2 = _mm512_mask_mov_ps(_mm512_maskz_mov_ps(_mm512_cmp_ps_mask(x2, zero, _CMP_LT_OQ), vpi),
+                                             _mm512_cmp_ps_mask(x2, x2, _CMP_UNORD_Q), x2);
+        const __m512 r3 = _mm512_mask_mov_ps(_mm512_maskz_mov_ps(_mm512_cmp_ps_mask(x3, zero, _CMP_LT_OQ), vpi),
+                                             _mm512_cmp_ps_mask(x3, x3, _CMP_UNORD_Q), x3);
+        _mm512_storeu_ps(d + i,      r0);
+        _mm512_storeu_ps(d + i + 16, r1);
+        _mm512_storeu_ps(d + i + 32, r2);
+        _mm512_storeu_ps(d + i + 48, r3);
+    }
+    for (; i + 16 <= n; i += 16) {
+        const __m512 x = _mm512_loadu_ps(s + i);
+        const __m512 r = _mm512_mask_mov_ps(_mm512_maskz_mov_ps(_mm512_cmp_ps_mask(x, zero, _CMP_LT_OQ), vpi),
+                                            _mm512_cmp_ps_mask(x, x, _CMP_UNORD_Q), x);
+        _mm512_storeu_ps(d + i, r);
+    }
+    for (; i < n; ++i) {
+        const float x = s[i];
+        d[i] = (x != x) ? x : (x < 0.0f ? 3.14159265358979323846f : 0.0f);
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+static void angle_real_f32_avx2(const float* s, float* d, int64_t n) {
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 vpi = _mm256_set1_ps(3.14159265358979323846f);
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m256 x0 = _mm256_loadu_ps(s + i);
+        const __m256 x1 = _mm256_loadu_ps(s + i + 8);
+        const __m256 x2 = _mm256_loadu_ps(s + i + 16);
+        const __m256 x3 = _mm256_loadu_ps(s + i + 24);
+        const __m256 r0 = _mm256_or_ps(_mm256_and_ps(_mm256_cmp_ps(x0, zero, _CMP_LT_OQ), vpi),
+                                       _mm256_and_ps(_mm256_cmp_ps(x0, x0, _CMP_UNORD_Q), x0));
+        const __m256 r1 = _mm256_or_ps(_mm256_and_ps(_mm256_cmp_ps(x1, zero, _CMP_LT_OQ), vpi),
+                                       _mm256_and_ps(_mm256_cmp_ps(x1, x1, _CMP_UNORD_Q), x1));
+        const __m256 r2 = _mm256_or_ps(_mm256_and_ps(_mm256_cmp_ps(x2, zero, _CMP_LT_OQ), vpi),
+                                       _mm256_and_ps(_mm256_cmp_ps(x2, x2, _CMP_UNORD_Q), x2));
+        const __m256 r3 = _mm256_or_ps(_mm256_and_ps(_mm256_cmp_ps(x3, zero, _CMP_LT_OQ), vpi),
+                                       _mm256_and_ps(_mm256_cmp_ps(x3, x3, _CMP_UNORD_Q), x3));
+        _mm256_storeu_ps(d + i,      r0);
+        _mm256_storeu_ps(d + i + 8,  r1);
+        _mm256_storeu_ps(d + i + 16, r2);
+        _mm256_storeu_ps(d + i + 24, r3);
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m256 x = _mm256_loadu_ps(s + i);
+        _mm256_storeu_ps(d + i, _mm256_or_ps(_mm256_and_ps(_mm256_cmp_ps(x, zero, _CMP_LT_OQ), vpi),
+                                             _mm256_and_ps(_mm256_cmp_ps(x, x, _CMP_UNORD_Q), x)));
+    }
+    for (; i < n; ++i) {
+        const float x = s[i];
+        d[i] = (x != x) ? x : (x < 0.0f ? 3.14159265358979323846f : 0.0f);
+    }
+}
+
+__attribute__((target("avx512f"), noinline))
+static void angle_real_f64_avx512(const double* s, double* d, int64_t n) {
+    const __m512d zero = _mm512_setzero_pd();
+    const __m512d vpi = _mm512_set1_pd(3.14159265358979323846);
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m512d x0 = _mm512_loadu_pd(s + i);
+        const __m512d x1 = _mm512_loadu_pd(s + i + 8);
+        const __m512d x2 = _mm512_loadu_pd(s + i + 16);
+        const __m512d x3 = _mm512_loadu_pd(s + i + 24);
+        const __m512d r0 = _mm512_mask_mov_pd(_mm512_maskz_mov_pd(_mm512_cmp_pd_mask(x0, zero, _CMP_LT_OQ), vpi),
+                                              _mm512_cmp_pd_mask(x0, x0, _CMP_UNORD_Q), x0);
+        const __m512d r1 = _mm512_mask_mov_pd(_mm512_maskz_mov_pd(_mm512_cmp_pd_mask(x1, zero, _CMP_LT_OQ), vpi),
+                                              _mm512_cmp_pd_mask(x1, x1, _CMP_UNORD_Q), x1);
+        const __m512d r2 = _mm512_mask_mov_pd(_mm512_maskz_mov_pd(_mm512_cmp_pd_mask(x2, zero, _CMP_LT_OQ), vpi),
+                                              _mm512_cmp_pd_mask(x2, x2, _CMP_UNORD_Q), x2);
+        const __m512d r3 = _mm512_mask_mov_pd(_mm512_maskz_mov_pd(_mm512_cmp_pd_mask(x3, zero, _CMP_LT_OQ), vpi),
+                                              _mm512_cmp_pd_mask(x3, x3, _CMP_UNORD_Q), x3);
+        _mm512_storeu_pd(d + i,      r0);
+        _mm512_storeu_pd(d + i + 8,  r1);
+        _mm512_storeu_pd(d + i + 16, r2);
+        _mm512_storeu_pd(d + i + 24, r3);
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m512d x = _mm512_loadu_pd(s + i);
+        const __m512d r = _mm512_mask_mov_pd(_mm512_maskz_mov_pd(_mm512_cmp_pd_mask(x, zero, _CMP_LT_OQ), vpi),
+                                             _mm512_cmp_pd_mask(x, x, _CMP_UNORD_Q), x);
+        _mm512_storeu_pd(d + i, r);
+    }
+    for (; i < n; ++i) {
+        const double x = s[i];
+        d[i] = (x != x) ? x : (x < 0.0 ? 3.14159265358979323846 : 0.0);
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+static void angle_real_f64_avx2(const double* s, double* d, int64_t n) {
+    const __m256d zero = _mm256_setzero_pd();
+    const __m256d vpi = _mm256_set1_pd(3.14159265358979323846);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256d x0 = _mm256_loadu_pd(s + i);
+        const __m256d x1 = _mm256_loadu_pd(s + i + 4);
+        const __m256d x2 = _mm256_loadu_pd(s + i + 8);
+        const __m256d x3 = _mm256_loadu_pd(s + i + 12);
+        const __m256d r0 = _mm256_or_pd(_mm256_and_pd(_mm256_cmp_pd(x0, zero, _CMP_LT_OQ), vpi),
+                                        _mm256_and_pd(_mm256_cmp_pd(x0, x0, _CMP_UNORD_Q), x0));
+        const __m256d r1 = _mm256_or_pd(_mm256_and_pd(_mm256_cmp_pd(x1, zero, _CMP_LT_OQ), vpi),
+                                        _mm256_and_pd(_mm256_cmp_pd(x1, x1, _CMP_UNORD_Q), x1));
+        const __m256d r2 = _mm256_or_pd(_mm256_and_pd(_mm256_cmp_pd(x2, zero, _CMP_LT_OQ), vpi),
+                                        _mm256_and_pd(_mm256_cmp_pd(x2, x2, _CMP_UNORD_Q), x2));
+        const __m256d r3 = _mm256_or_pd(_mm256_and_pd(_mm256_cmp_pd(x3, zero, _CMP_LT_OQ), vpi),
+                                        _mm256_and_pd(_mm256_cmp_pd(x3, x3, _CMP_UNORD_Q), x3));
+        _mm256_storeu_pd(d + i,      r0);
+        _mm256_storeu_pd(d + i + 4,  r1);
+        _mm256_storeu_pd(d + i + 8,  r2);
+        _mm256_storeu_pd(d + i + 12, r3);
+    }
+    for (; i + 4 <= n; i += 4) {
+        const __m256d x = _mm256_loadu_pd(s + i);
+        _mm256_storeu_pd(d + i, _mm256_or_pd(_mm256_and_pd(_mm256_cmp_pd(x, zero, _CMP_LT_OQ), vpi),
+                                             _mm256_and_pd(_mm256_cmp_pd(x, x, _CMP_UNORD_Q), x)));
+    }
+    for (; i < n; ++i) {
+        const double x = s[i];
+        d[i] = (x != x) ? x : (x < 0.0 ? 3.14159265358979323846 : 0.0);
+    }
+}
+#elif defined(__aarch64__)
+__attribute__((noinline))
+static void angle_real_f32_neon(const float* s, float* d, int64_t n) {
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const uint32x4_t vpi_u = vreinterpretq_u32_f32(vdupq_n_f32(3.14159265358979323846f));
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const float32x4_t x0 = vld1q_f32(s + i);
+        const float32x4_t x1 = vld1q_f32(s + i + 4);
+        const float32x4_t x2 = vld1q_f32(s + i + 8);
+        const float32x4_t x3 = vld1q_f32(s + i + 12);
+        const float32x4_t r0 = vbslq_f32(vceqq_f32(x0, x0), vreinterpretq_f32_u32(vandq_u32(vcltq_f32(x0, zero), vpi_u)), x0);
+        const float32x4_t r1 = vbslq_f32(vceqq_f32(x1, x1), vreinterpretq_f32_u32(vandq_u32(vcltq_f32(x1, zero), vpi_u)), x1);
+        const float32x4_t r2 = vbslq_f32(vceqq_f32(x2, x2), vreinterpretq_f32_u32(vandq_u32(vcltq_f32(x2, zero), vpi_u)), x2);
+        const float32x4_t r3 = vbslq_f32(vceqq_f32(x3, x3), vreinterpretq_f32_u32(vandq_u32(vcltq_f32(x3, zero), vpi_u)), x3);
+        vst1q_f32(d + i,      r0);
+        vst1q_f32(d + i + 4,  r1);
+        vst1q_f32(d + i + 8,  r2);
+        vst1q_f32(d + i + 12, r3);
+    }
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t x = vld1q_f32(s + i);
+        vst1q_f32(d + i, vbslq_f32(vceqq_f32(x, x), vreinterpretq_f32_u32(vandq_u32(vcltq_f32(x, zero), vpi_u)), x));
+    }
+    for (; i < n; ++i) {
+        const float x = s[i];
+        d[i] = (x != x) ? x : (x < 0.0f ? 3.14159265358979323846f : 0.0f);
+    }
+}
+
+__attribute__((noinline))
+static void angle_real_f64_neon(const double* s, double* d, int64_t n) {
+    const float64x2_t zero = vdupq_n_f64(0.0);
+    const uint64x2_t vpi_u = vreinterpretq_u64_f64(vdupq_n_f64(3.14159265358979323846));
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const float64x2_t x0 = vld1q_f64(s + i);
+        const float64x2_t x1 = vld1q_f64(s + i + 2);
+        const float64x2_t x2 = vld1q_f64(s + i + 4);
+        const float64x2_t x3 = vld1q_f64(s + i + 6);
+        const float64x2_t r0 = vbslq_f64(vceqq_f64(x0, x0), vreinterpretq_f64_u64(vandq_u64(vcltq_f64(x0, zero), vpi_u)), x0);
+        const float64x2_t r1 = vbslq_f64(vceqq_f64(x1, x1), vreinterpretq_f64_u64(vandq_u64(vcltq_f64(x1, zero), vpi_u)), x1);
+        const float64x2_t r2 = vbslq_f64(vceqq_f64(x2, x2), vreinterpretq_f64_u64(vandq_u64(vcltq_f64(x2, zero), vpi_u)), x2);
+        const float64x2_t r3 = vbslq_f64(vceqq_f64(x3, x3), vreinterpretq_f64_u64(vandq_u64(vcltq_f64(x3, zero), vpi_u)), x3);
+        vst1q_f64(d + i,     r0);
+        vst1q_f64(d + i + 2, r1);
+        vst1q_f64(d + i + 4, r2);
+        vst1q_f64(d + i + 6, r3);
+    }
+    for (; i + 2 <= n; i += 2) {
+        const float64x2_t x = vld1q_f64(s + i);
+        vst1q_f64(d + i, vbslq_f64(vceqq_f64(x, x), vreinterpretq_f64_u64(vandq_u64(vcltq_f64(x, zero), vpi_u)), x));
+    }
+    for (; i < n; ++i) {
+        const double x = s[i];
+        d[i] = (x != x) ? x : (x < 0.0 ? 3.14159265358979323846 : 0.0);
+    }
+}
+#endif
+
+static inline void run_angle_real_flat(const Tensor& self, Tensor& out) {
+    const int64_t n = self.numel();
+    if (n == 0) return;
+    if (self.dtype() == DType::Float32) {
+        const float* s = self.data_ptr<float>();
+        float* d = out.data_ptr<float>();
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        const bool use_512 = vecunary::avx512_available();
+        const bool use_256 = !use_512 && vecunary::avx2_available();
+        if (use_512 || use_256) {
+            if (n <= kUnaryGrain) {
+                if (use_512) angle_real_f32_avx512(s, d, n);
+                else angle_real_f32_avx2(s, d, n);
+            } else {
+                parallel_for(0, n, kUnaryGrain, [&](int64_t beg, int64_t end) {
+                    if (use_512) angle_real_f32_avx512(s + beg, d + beg, end - beg);
+                    else angle_real_f32_avx2(s + beg, d + beg, end - beg);
+                });
+            }
+            return;
+        }
+#elif defined(__aarch64__)
+        if (n <= kUnaryGrain) {
+            angle_real_f32_neon(s, d, n);
+        } else {
+            parallel_for(0, n, kUnaryGrain, [&](int64_t beg, int64_t end) {
+                angle_real_f32_neon(s + beg, d + beg, end - beg);
+            });
+        }
+        return;
+#endif
+        parallel_for(0, n, kUnaryGrain, [&](int64_t beg, int64_t end) {
+            for (int64_t i = beg; i < end; ++i) {
+                const float x = s[i];
+                d[i] = (x != x) ? x : (x < 0.0f ? 3.14159265358979323846f : 0.0f);
+            }
+        });
+    } else {
+        const double* s = self.data_ptr<double>();
+        double* d = out.data_ptr<double>();
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        const bool use_512 = vecunary::avx512_available();
+        const bool use_256 = !use_512 && vecunary::avx2_available();
+        if (use_512 || use_256) {
+            if (n <= kUnaryGrain) {
+                if (use_512) angle_real_f64_avx512(s, d, n);
+                else angle_real_f64_avx2(s, d, n);
+            } else {
+                parallel_for(0, n, kUnaryGrain, [&](int64_t beg, int64_t end) {
+                    if (use_512) angle_real_f64_avx512(s + beg, d + beg, end - beg);
+                    else angle_real_f64_avx2(s + beg, d + beg, end - beg);
+                });
+            }
+            return;
+        }
+#elif defined(__aarch64__)
+        if (n <= kUnaryGrain) {
+            angle_real_f64_neon(s, d, n);
+        } else {
+            parallel_for(0, n, kUnaryGrain, [&](int64_t beg, int64_t end) {
+                angle_real_f64_neon(s + beg, d + beg, end - beg);
+            });
+        }
+        return;
+#endif
+        parallel_for(0, n, kUnaryGrain, [&](int64_t beg, int64_t end) {
+            for (int64_t i = beg; i < end; ++i) {
+                const double x = s[i];
+                d[i] = (x != x) ? x : (x < 0.0 ? 3.14159265358979323846 : 0.0);
+            }
+        });
+    }
+}
+
+}  // namespace
+
 Tensor angle_kernel(const Tensor& self) {
     reject_boolean_operand(self);
-    if (isComplexType(self.dtype())) {
+    const DType dt = self.dtype();
+    if ((dt == DType::Float32 || dt == DType::Float64) &&
+        self.is_contiguous() && self.device().is_cpu()) {
+        Tensor out = alloc_contiguous_cpu_cpl(self, dt);
+        run_angle_real_flat(self, out);
+        return out;
+    }
+    if (isComplexType(dt)) {
         if ((self.dtype() == DType::ComplexFloat ||
              self.dtype() == DType::ComplexDouble) &&
             self.is_contiguous() && self.numel() > 0 &&
@@ -176,6 +471,19 @@ Tensor angle_kernel(const Tensor& self) {
 }
 
 Tensor& angle_out_cpu(const Tensor& self, Tensor& out) {
+    reject_boolean_operand(self);
+    const DType dt = self.dtype();
+    if ((dt == DType::Float32 || dt == DType::Float64) &&
+        out.dtype() == dt && self.is_contiguous() && out.is_contiguous() &&
+        self.device().is_cpu() && out.device().is_cpu() && self.sizes() == out.sizes()) {
+        const size_t nbytes = static_cast<size_t>(self.numel()) * elementSize(dt);
+        const auto ps = reinterpret_cast<uintptr_t>(self.data_ptr());
+        const auto pd = reinterpret_cast<uintptr_t>(out.data_ptr());
+        if (pd == ps || pd + nbytes <= ps || ps + nbytes <= pd) {
+            run_angle_real_flat(self, out);
+            return out;
+        }
+    }
     return unary_float_out_kernel(self, out, angle_kernel, angle_real_map,
                                   vecunary::VOp::None);
 }

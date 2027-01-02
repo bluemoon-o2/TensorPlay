@@ -101,19 +101,49 @@ Tensor mean_dim_kernel(const Tensor& self, const std::vector<int64_t>& dims, boo
     DType out_dtype = (dtype == DType::Undefined) ? (isFloatingOrComplexType(self.dtype()) ? self.dtype() : DType::Float32) : dtype;
 
     int64_t count = 1;
-    std::vector<int64_t> shape = static_cast<std::vector<int64_t>>(self.shape());
+    const IntArrayRef shape = self.sizes();
+    const int64_t nd = static_cast<int64_t>(shape.size());
     for (int64_t d : dims) {
-        if (d < 0) d += shape.size();
-        count *= shape.empty() ? 1 : shape[d];
+        if (d < 0) d += nd;
+        count *= (nd == 0) ? 1 : shape[static_cast<size_t>(d)];
     }
+
+    auto inline_div_fp = [count](Tensor& s) -> bool {
+        const int64_t sn = s.numel();
+        if (sn <= 0 || sn > 16384 || !s.is_contiguous()) return false;
+        const bool is_pow2 = count > 0 && (count & (count - 1)) == 0;
+        if (s.dtype() == DType::Float32) {
+            float* p = s.data_ptr<float>();
+            if (is_pow2) {
+                const float inv = 1.0f / static_cast<float>(count);
+                for (int64_t i = 0; i < sn; ++i) p[i] *= inv;
+            } else {
+                const float denom = static_cast<float>(count);
+                for (int64_t i = 0; i < sn; ++i) p[i] /= denom;
+            }
+            return true;
+        }
+        if (s.dtype() == DType::Float64) {
+            double* p = s.data_ptr<double>();
+            if (is_pow2) {
+                const double inv = 1.0 / static_cast<double>(count);
+                for (int64_t i = 0; i < sn; ++i) p[i] *= inv;
+            } else {
+                const double denom = static_cast<double>(count);
+                for (int64_t i = 0; i < sn; ++i) p[i] /= denom;
+            }
+            return true;
+        }
+        return false;
+    };
 
     if (mean_needs_opmath(out_dtype)) {
         Tensor s = sum_dim_kernel(self, dims, keepdim, DType::Float32);
-        s /= Scalar(count);
+        if (!inline_div_fp(s)) s /= Scalar(count);
         return s.to(out_dtype);
     }
     Tensor s = sum_dim_kernel(self, dims, keepdim, out_dtype);
-    s /= Scalar(count);
+    if (!inline_div_fp(s)) s /= Scalar(count);
     return s;
 }
 

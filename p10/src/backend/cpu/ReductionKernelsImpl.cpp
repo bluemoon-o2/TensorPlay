@@ -473,6 +473,50 @@ static inline double sumsq_f64_chunk_neon(const double* x, int64_t b, int64_t e)
     for (; i < e; ++i) s += x[i] * x[i];
     return s;
 }
+
+static inline float sumabs_f32_chunk_neon(const float* x, int64_t b, int64_t e) {
+    float32x4_t a0 = vdupq_n_f32(0.f), a1 = a0, a2 = a0, a3 = a0;
+    float32x4_t a4 = a0, a5 = a0, a6 = a0, a7 = a0;
+    int64_t i = b;
+    for (; i + 32 <= e; i += 32) {
+        a0 = vaddq_f32(a0, vabsq_f32(vld1q_f32(x + i +  0)));
+        a1 = vaddq_f32(a1, vabsq_f32(vld1q_f32(x + i +  4)));
+        a2 = vaddq_f32(a2, vabsq_f32(vld1q_f32(x + i +  8)));
+        a3 = vaddq_f32(a3, vabsq_f32(vld1q_f32(x + i + 12)));
+        a4 = vaddq_f32(a4, vabsq_f32(vld1q_f32(x + i + 16)));
+        a5 = vaddq_f32(a5, vabsq_f32(vld1q_f32(x + i + 20)));
+        a6 = vaddq_f32(a6, vabsq_f32(vld1q_f32(x + i + 24)));
+        a7 = vaddq_f32(a7, vabsq_f32(vld1q_f32(x + i + 28)));
+    }
+    float32x4_t acc = vaddq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)),
+                                vaddq_f32(vaddq_f32(a4, a5), vaddq_f32(a6, a7)));
+    for (; i + 4 <= e; i += 4) acc = vaddq_f32(acc, vabsq_f32(vld1q_f32(x + i)));
+    float s = vaddvq_f32(acc);
+    for (; i < e; ++i) s += std::abs(x[i]);
+    return s;
+}
+
+static inline double sumabs_f64_chunk_neon(const double* x, int64_t b, int64_t e) {
+    float64x2_t a0 = vdupq_n_f64(0.0), a1 = a0, a2 = a0, a3 = a0;
+    float64x2_t a4 = a0, a5 = a0, a6 = a0, a7 = a0;
+    int64_t i = b;
+    for (; i + 16 <= e; i += 16) {
+        a0 = vaddq_f64(a0, vabsq_f64(vld1q_f64(x + i +  0)));
+        a1 = vaddq_f64(a1, vabsq_f64(vld1q_f64(x + i +  2)));
+        a2 = vaddq_f64(a2, vabsq_f64(vld1q_f64(x + i +  4)));
+        a3 = vaddq_f64(a3, vabsq_f64(vld1q_f64(x + i +  6)));
+        a4 = vaddq_f64(a4, vabsq_f64(vld1q_f64(x + i +  8)));
+        a5 = vaddq_f64(a5, vabsq_f64(vld1q_f64(x + i + 10)));
+        a6 = vaddq_f64(a6, vabsq_f64(vld1q_f64(x + i + 12)));
+        a7 = vaddq_f64(a7, vabsq_f64(vld1q_f64(x + i + 14)));
+    }
+    float64x2_t acc = vaddq_f64(vaddq_f64(vaddq_f64(a0, a1), vaddq_f64(a2, a3)),
+                                vaddq_f64(vaddq_f64(a4, a5), vaddq_f64(a6, a7)));
+    for (; i + 2 <= e; i += 2) acc = vaddq_f64(acc, vabsq_f64(vld1q_f64(x + i)));
+    double s = vgetq_lane_f64(acc, 0) + vgetq_lane_f64(acc, 1);
+    for (; i < e; ++i) s += std::abs(x[i]);
+    return s;
+}
 #endif
 
 // Streams the raw sum of squares over a contiguous buffer; returns false when
@@ -2273,23 +2317,47 @@ Tensor norm_dim_kernel_impl(const Tensor& self,
             if (self.dtype() == DType::Float32) {
                 const float* in = self.data_ptr<float>();
                 float* op = out.data_ptr<float>();
-                parallel_for(0, outer, row_grain, [&](int64_t b, int64_t e) {
+                auto run = [&](int64_t b, int64_t e) {
                     for (int64_t r = b; r < e; ++r) {
+#if defined(__aarch64__)
+                        op[r] = p == 2.0
+                            ? std::sqrt(sumsq_f32_chunk_neon(in + r * row, 0, row))
+                            : sumabs_f32_chunk_neon(in + r * row, 0, row);
+#else
                         op[r] = p == 2.0
                             ? std::sqrt(vec::sum_of_squares(in + r * row, 0, row))
                             : vec::sum_of_abs(in + r * row, 0, row);
+#endif
                     }
-                });
+                };
+                if (outer * row <= GRAIN_SIZE || outer <= 1 ||
+                    get_num_threads() <= 1 || in_parallel_region()) {
+                    run(0, outer);
+                } else {
+                    parallel_for(0, outer, row_grain, run);
+                }
             } else if (self.dtype() == DType::Float64) {
                 const double* in = self.data_ptr<double>();
                 double* op = out.data_ptr<double>();
-                parallel_for(0, outer, row_grain, [&](int64_t b, int64_t e) {
+                auto run = [&](int64_t b, int64_t e) {
                     for (int64_t r = b; r < e; ++r) {
+#if defined(__aarch64__)
+                        op[r] = p == 2.0
+                            ? std::sqrt(sumsq_f64_chunk_neon(in + r * row, 0, row))
+                            : sumabs_f64_chunk_neon(in + r * row, 0, row);
+#else
                         op[r] = p == 2.0
                             ? std::sqrt(vec::sum_of_squares(in + r * row, 0, row))
                             : vec::sum_of_abs(in + r * row, 0, row);
+#endif
                     }
-                });
+                };
+                if (outer * row <= GRAIN_SIZE || outer <= 1 ||
+                    get_num_threads() <= 1 || in_parallel_region()) {
+                    run(0, outer);
+                } else {
+                    parallel_for(0, outer, row_grain, run);
+                }
             } else {
                 TP_THROW(RuntimeError,
                          "norm_dim trailing fast path reached unsupported dtype");
@@ -2386,17 +2454,22 @@ double sum_f64_chunk_avx512(const double* x, int64_t b, int64_t e) {
 
 __attribute__((target("avx512f")))
 float product_f32_chunk_avx512(const float* x, int64_t b, int64_t e) {
-    __m512 a0 = _mm512_set1_ps(1.0f), a1 = a0;
-    __m512 a2 = a0, a3 = a0;
+    __m512 a0 = _mm512_set1_ps(1.0f), a1 = a0, a2 = a0, a3 = a0;
+    __m512 a4 = a0, a5 = a0, a6 = a0, a7 = a0;
     int64_t i = b;
-    for (; i + 64 <= e; i += 64) {
+    for (; i + 128 <= e; i += 128) {
         a0 = _mm512_mul_ps(a0, _mm512_loadu_ps(x + i));
         a1 = _mm512_mul_ps(a1, _mm512_loadu_ps(x + i + 16));
         a2 = _mm512_mul_ps(a2, _mm512_loadu_ps(x + i + 32));
         a3 = _mm512_mul_ps(a3, _mm512_loadu_ps(x + i + 48));
+        a4 = _mm512_mul_ps(a4, _mm512_loadu_ps(x + i + 64));
+        a5 = _mm512_mul_ps(a5, _mm512_loadu_ps(x + i + 80));
+        a6 = _mm512_mul_ps(a6, _mm512_loadu_ps(x + i + 96));
+        a7 = _mm512_mul_ps(a7, _mm512_loadu_ps(x + i + 112));
     }
-    __m512 acc = _mm512_mul_ps(_mm512_mul_ps(a0, a1),
-                               _mm512_mul_ps(a2, a3));
+    __m512 acc = _mm512_mul_ps(
+        _mm512_mul_ps(_mm512_mul_ps(a0, a1), _mm512_mul_ps(a2, a3)),
+        _mm512_mul_ps(_mm512_mul_ps(a4, a5), _mm512_mul_ps(a6, a7)));
     for (; i + 16 <= e; i += 16)
         acc = _mm512_mul_ps(acc, _mm512_loadu_ps(x + i));
     alignas(64) float lanes[16];
@@ -2409,13 +2482,15 @@ float product_f32_chunk_avx512(const float* x, int64_t b, int64_t e) {
 
 __attribute__((target("avx512f")))
 double product_f64_chunk_avx512(const double* x, int64_t b, int64_t e) {
-    __m512d a0 = _mm512_set1_pd(1.0), a1 = a0;
+    __m512d a0 = _mm512_set1_pd(1.0), a1 = a0, a2 = a0, a3 = a0;
     int64_t i = b;
-    for (; i + 16 <= e; i += 16) {
+    for (; i + 32 <= e; i += 32) {
         a0 = _mm512_mul_pd(a0, _mm512_loadu_pd(x + i));
         a1 = _mm512_mul_pd(a1, _mm512_loadu_pd(x + i + 8));
+        a2 = _mm512_mul_pd(a2, _mm512_loadu_pd(x + i + 16));
+        a3 = _mm512_mul_pd(a3, _mm512_loadu_pd(x + i + 24));
     }
-    __m512d acc = _mm512_mul_pd(a0, a1);
+    __m512d acc = _mm512_mul_pd(_mm512_mul_pd(a0, a1), _mm512_mul_pd(a2, a3));
     for (; i + 8 <= e; i += 8)
         acc = _mm512_mul_pd(acc, _mm512_loadu_pd(x + i));
     alignas(64) double lanes[8];
@@ -2478,15 +2553,22 @@ static T product_real_parallel(const T* x, int64_t n, int64_t grain,
     struct alignas(64) ThreadPartial {
         T value = T(1);
     };
-    std::vector<ThreadPartial> partials(static_cast<size_t>(nthreads));
+    ThreadPartial stack_partials[64];
+    std::vector<ThreadPartial> heap_partials;
+    ThreadPartial* partials = stack_partials;
+    const size_t nslots = static_cast<size_t>(nthreads);
+    if (nslots > 64u) {
+        heap_partials.resize(nslots);
+        partials = heap_partials.data();
+    }
     tensorplay::parallel::parallel_for(0, n, grain, [&](int64_t b, int64_t e) {
         const size_t tid =
             static_cast<size_t>(tensorplay::parallel::get_thread_num());
         partials[tid].value *= chunk_fn(x, b, e);
     });
     T product = T(1);
-    for (const auto& p : partials) {
-        product *= p.value;
+    for (size_t t = 0; t < nslots; ++t) {
+        product *= partials[t].value;
     }
     return product;
 }
@@ -6344,6 +6426,99 @@ static inline std::pair<float, int64_t> extremum_f32_row_neon(
         }
         return {best, best_idx};
     }
+    // Two-pass L1/L2-hot NEON extremum for rows up to 1 MiB (262144 floats):
+    // Pass 1 uses 8-acc native NaN-propagating vmaxq/vminq (1 inst/vec);
+    // Pass 2 scans L1-hot data 16 floats/iter to find the exact first match
+    // (returning input[idx] to preserve -0.0f sign bit and exact NaN payload).
+    if (n <= 262144) {
+        const float init = IsMax ? -std::numeric_limits<float>::infinity()
+                                 : std::numeric_limits<float>::infinity();
+        const float32x4_t seed = vdupq_n_f32(init);
+        float32x4_t a0 = seed, a1 = seed, a2 = seed, a3 = seed;
+        float32x4_t a4 = seed, a5 = seed, a6 = seed, a7 = seed;
+        int64_t i = 0;
+        for (; i + 32 <= n; i += 32) {
+            const float32x4_t v0 = vld1q_f32(input + i +  0);
+            const float32x4_t v1 = vld1q_f32(input + i +  4);
+            const float32x4_t v2 = vld1q_f32(input + i +  8);
+            const float32x4_t v3 = vld1q_f32(input + i + 12);
+            const float32x4_t v4 = vld1q_f32(input + i + 16);
+            const float32x4_t v5 = vld1q_f32(input + i + 20);
+            const float32x4_t v6 = vld1q_f32(input + i + 24);
+            const float32x4_t v7 = vld1q_f32(input + i + 28);
+            if constexpr (IsMax) {
+                a0 = vmaxq_f32(a0, v0); a1 = vmaxq_f32(a1, v1);
+                a2 = vmaxq_f32(a2, v2); a3 = vmaxq_f32(a3, v3);
+                a4 = vmaxq_f32(a4, v4); a5 = vmaxq_f32(a5, v5);
+                a6 = vmaxq_f32(a6, v6); a7 = vmaxq_f32(a7, v7);
+            } else {
+                a0 = vminq_f32(a0, v0); a1 = vminq_f32(a1, v1);
+                a2 = vminq_f32(a2, v2); a3 = vminq_f32(a3, v3);
+                a4 = vminq_f32(a4, v4); a5 = vminq_f32(a5, v5);
+                a6 = vminq_f32(a6, v6); a7 = vminq_f32(a7, v7);
+            }
+        }
+        for (; i + 4 <= n; i += 4) {
+            const float32x4_t v = vld1q_f32(input + i);
+            a0 = IsMax ? vmaxq_f32(a0, v) : vminq_f32(a0, v);
+        }
+        float best;
+        if constexpr (IsMax) {
+            a0 = vmaxq_f32(vmaxq_f32(a0, a1), vmaxq_f32(a2, a3));
+            a4 = vmaxq_f32(vmaxq_f32(a4, a5), vmaxq_f32(a6, a7));
+            best = vmaxvq_f32(vmaxq_f32(a0, a4));
+            for (; i < n; ++i) {
+                if (std::isnan(input[i]) || input[i] > best) best = input[i];
+            }
+        } else {
+            a0 = vminq_f32(vminq_f32(a0, a1), vminq_f32(a2, a3));
+            a4 = vminq_f32(vminq_f32(a4, a5), vminq_f32(a6, a7));
+            best = vminvq_f32(vminq_f32(a0, a4));
+            for (; i < n; ++i) {
+                if (std::isnan(input[i]) || input[i] < best) best = input[i];
+            }
+        }
+        if (__builtin_expect(!std::isnan(best), 1)) {
+            const float32x4_t vbest = vdupq_n_f32(best);
+            int64_t j = 0;
+            for (; j + 16 <= n; j += 16) {
+                const uint32x4_t m0 = vceqq_f32(vld1q_f32(input + j +  0), vbest);
+                const uint32x4_t m1 = vceqq_f32(vld1q_f32(input + j +  4), vbest);
+                const uint32x4_t m2 = vceqq_f32(vld1q_f32(input + j +  8), vbest);
+                const uint32x4_t m3 = vceqq_f32(vld1q_f32(input + j + 12), vbest);
+                const uint32x4_t any = vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3));
+                if (__builtin_expect(vmaxvq_u32(any) != 0u, 0)) {
+                    for (int64_t k = j; k < j + 16; ++k) {
+                        if (input[k] == best) return {input[k], k};
+                    }
+                }
+            }
+            for (; j < n; ++j) {
+                if (input[j] == best) return {input[j], j};
+            }
+            return {best, 0};
+        } else {
+            int64_t j = 0;
+            for (; j + 16 <= n; j += 16) {
+                const float32x4_t v0 = vld1q_f32(input + j +  0);
+                const float32x4_t v1 = vld1q_f32(input + j +  4);
+                const float32x4_t v2 = vld1q_f32(input + j +  8);
+                const float32x4_t v3 = vld1q_f32(input + j + 12);
+                const uint32x4_t ok = vandq_u32(
+                    vandq_u32(vceqq_f32(v0, v0), vceqq_f32(v1, v1)),
+                    vandq_u32(vceqq_f32(v2, v2), vceqq_f32(v3, v3)));
+                if (__builtin_expect(vminvq_u32(ok) == 0u, 0)) {
+                    for (int64_t k = j; k < j + 16; ++k) {
+                        if (std::isnan(input[k])) return {input[k], k};
+                    }
+                }
+            }
+            for (; j < n; ++j) {
+                if (std::isnan(input[j])) return {input[j], j};
+            }
+            return {best, 0};
+        }
+    }
     const int32_t init0[4] = {0, 1, 2, 3};
     const int32_t init1[4] = {4, 5, 6, 7};
     float32x4_t best0 = vld1q_f32(input);
@@ -6425,6 +6600,80 @@ static inline std::pair<double, int64_t> extremum_f64_row_neon(
             }
         }
         return {best, best_idx};
+    }
+    if (n <= 131072) {
+        const double init = IsMax ? -std::numeric_limits<double>::infinity()
+                                  : std::numeric_limits<double>::infinity();
+        const float64x2_t seed = vdupq_n_f64(init);
+        float64x2_t a0 = seed, a1 = seed, a2 = seed, a3 = seed;
+        float64x2_t a4 = seed, a5 = seed, a6 = seed, a7 = seed;
+        int64_t i = 0;
+        for (; i + 16 <= n; i += 16) {
+            const float64x2_t v0 = vld1q_f64(input + i +  0);
+            const float64x2_t v1 = vld1q_f64(input + i +  2);
+            const float64x2_t v2 = vld1q_f64(input + i +  4);
+            const float64x2_t v3 = vld1q_f64(input + i +  6);
+            const float64x2_t v4 = vld1q_f64(input + i +  8);
+            const float64x2_t v5 = vld1q_f64(input + i + 10);
+            const float64x2_t v6 = vld1q_f64(input + i + 12);
+            const float64x2_t v7 = vld1q_f64(input + i + 14);
+            if constexpr (IsMax) {
+                a0 = vmaxq_f64(a0, v0); a1 = vmaxq_f64(a1, v1);
+                a2 = vmaxq_f64(a2, v2); a3 = vmaxq_f64(a3, v3);
+                a4 = vmaxq_f64(a4, v4); a5 = vmaxq_f64(a5, v5);
+                a6 = vmaxq_f64(a6, v6); a7 = vmaxq_f64(a7, v7);
+            } else {
+                a0 = vminq_f64(a0, v0); a1 = vminq_f64(a1, v1);
+                a2 = vminq_f64(a2, v2); a3 = vminq_f64(a3, v3);
+                a4 = vminq_f64(a4, v4); a5 = vminq_f64(a5, v5);
+                a6 = vminq_f64(a6, v6); a7 = vminq_f64(a7, v7);
+            }
+        }
+        for (; i + 2 <= n; i += 2) {
+            const float64x2_t v = vld1q_f64(input + i);
+            a0 = IsMax ? vmaxq_f64(a0, v) : vminq_f64(a0, v);
+        }
+        double best;
+        if constexpr (IsMax) {
+            a0 = vmaxq_f64(vmaxq_f64(a0, a1), vmaxq_f64(a2, a3));
+            a4 = vmaxq_f64(vmaxq_f64(a4, a5), vmaxq_f64(a6, a7));
+            best = vmaxvq_f64(vmaxq_f64(a0, a4));
+            for (; i < n; ++i) {
+                if (std::isnan(input[i]) || input[i] > best) best = input[i];
+            }
+        } else {
+            a0 = vminq_f64(vminq_f64(a0, a1), vminq_f64(a2, a3));
+            a4 = vminq_f64(vminq_f64(a4, a5), vminq_f64(a6, a7));
+            best = vminvq_f64(vminq_f64(a0, a4));
+            for (; i < n; ++i) {
+                if (std::isnan(input[i]) || input[i] < best) best = input[i];
+            }
+        }
+        if (__builtin_expect(!std::isnan(best), 1)) {
+            const float64x2_t vbest = vdupq_n_f64(best);
+            int64_t j = 0;
+            for (; j + 8 <= n; j += 8) {
+                const uint64x2_t m0 = vceqq_f64(vld1q_f64(input + j + 0), vbest);
+                const uint64x2_t m1 = vceqq_f64(vld1q_f64(input + j + 2), vbest);
+                const uint64x2_t m2 = vceqq_f64(vld1q_f64(input + j + 4), vbest);
+                const uint64x2_t m3 = vceqq_f64(vld1q_f64(input + j + 6), vbest);
+                const uint64x2_t any = vorrq_u64(vorrq_u64(m0, m1), vorrq_u64(m2, m3));
+                if (__builtin_expect(vmaxvq_u32(vreinterpretq_u32_u64(any)) != 0u, 0)) {
+                    for (int64_t k = j; k < j + 8; ++k) {
+                        if (input[k] == best) return {input[k], k};
+                    }
+                }
+            }
+            for (; j < n; ++j) {
+                if (input[j] == best) return {input[j], j};
+            }
+            return {best, 0};
+        } else {
+            for (int64_t j = 0; j < n; ++j) {
+                if (std::isnan(input[j])) return {input[j], j};
+            }
+            return {best, 0};
+        }
     }
     const int64_t init0[2] = {0, 1};
     const int64_t init1[2] = {2, 3};
@@ -6543,13 +6792,207 @@ static std::optional<Tensor> try_sum_leading_rows_neon(
     }
     const int64_t rows = input.size(0);
     const int64_t cols = input.numel() / rows;
-    if (rows < 2 || cols < 16 || cols > 65536) {
+    if (rows < 2 || cols < 16) {
         return std::nullopt;
     }
     Tensor out = Tensor::empty(out_shape, dt, input.device());
     const int64_t nthreads = std::max<int64_t>(1, get_num_threads());
     const bool use_parallel =
         (rows * cols >= 65536) && (nthreads > 1) && !in_parallel_region();
+
+    // Column-partitioned register accumulation: each thread owns disjoint
+    // 64B-aligned output columns and accumulates 64 floats / 32 doubles in
+    // 16 NEON registers across all rows, writing to `dst` ONCE per strip
+    // (zero heap scratch, zero intermediate stores, zero merge pass).
+    if (cols >= 32 && rows >= 8) {
+        if (dt == DType::Float32) {
+            const float* src = input.data_ptr<float>();
+            float* dst = out.data_ptr<float>();
+            auto run_cols = [&](int64_t cb, int64_t ce) {
+                int64_t c = cb;
+                const bool do_pf = (cols >= 256);
+                for (; c + 64 <= ce; c += 64) {
+                    const float* r0 = src + c;
+                    float32x4_t a0  = vld1q_f32(r0 +  0), a1  = vld1q_f32(r0 +  4);
+                    float32x4_t a2  = vld1q_f32(r0 +  8), a3  = vld1q_f32(r0 + 12);
+                    float32x4_t a4  = vld1q_f32(r0 + 16), a5  = vld1q_f32(r0 + 20);
+                    float32x4_t a6  = vld1q_f32(r0 + 24), a7  = vld1q_f32(r0 + 28);
+                    float32x4_t a8  = vld1q_f32(r0 + 32), a9  = vld1q_f32(r0 + 36);
+                    float32x4_t a10 = vld1q_f32(r0 + 40), a11 = vld1q_f32(r0 + 44);
+                    float32x4_t a12 = vld1q_f32(r0 + 48), a13 = vld1q_f32(r0 + 52);
+                    float32x4_t a14 = vld1q_f32(r0 + 56), a15 = vld1q_f32(r0 + 60);
+                    for (int64_t r = 1; r < rows; ++r) {
+                        const float* rp = src + r * cols + c;
+                        if (do_pf && r + 4 < rows) {
+                            const float* pf = rp + 4 * cols;
+                            __builtin_prefetch(pf +  0, 0, 0);
+                            __builtin_prefetch(pf + 16, 0, 0);
+                            __builtin_prefetch(pf + 32, 0, 0);
+                            __builtin_prefetch(pf + 48, 0, 0);
+                        }
+                        a0  = vaddq_f32(a0,  vld1q_f32(rp +  0));
+                        a1  = vaddq_f32(a1,  vld1q_f32(rp +  4));
+                        a2  = vaddq_f32(a2,  vld1q_f32(rp +  8));
+                        a3  = vaddq_f32(a3,  vld1q_f32(rp + 12));
+                        a4  = vaddq_f32(a4,  vld1q_f32(rp + 16));
+                        a5  = vaddq_f32(a5,  vld1q_f32(rp + 20));
+                        a6  = vaddq_f32(a6,  vld1q_f32(rp + 24));
+                        a7  = vaddq_f32(a7,  vld1q_f32(rp + 28));
+                        a8  = vaddq_f32(a8,  vld1q_f32(rp + 32));
+                        a9  = vaddq_f32(a9,  vld1q_f32(rp + 36));
+                        a10 = vaddq_f32(a10, vld1q_f32(rp + 40));
+                        a11 = vaddq_f32(a11, vld1q_f32(rp + 44));
+                        a12 = vaddq_f32(a12, vld1q_f32(rp + 48));
+                        a13 = vaddq_f32(a13, vld1q_f32(rp + 52));
+                        a14 = vaddq_f32(a14, vld1q_f32(rp + 56));
+                        a15 = vaddq_f32(a15, vld1q_f32(rp + 60));
+                    }
+                    vst1q_f32(dst + c +  0, a0);  vst1q_f32(dst + c +  4, a1);
+                    vst1q_f32(dst + c +  8, a2);  vst1q_f32(dst + c + 12, a3);
+                    vst1q_f32(dst + c + 16, a4);  vst1q_f32(dst + c + 20, a5);
+                    vst1q_f32(dst + c + 24, a6);  vst1q_f32(dst + c + 28, a7);
+                    vst1q_f32(dst + c + 32, a8);  vst1q_f32(dst + c + 36, a9);
+                    vst1q_f32(dst + c + 40, a10); vst1q_f32(dst + c + 44, a11);
+                    vst1q_f32(dst + c + 48, a12); vst1q_f32(dst + c + 52, a13);
+                    vst1q_f32(dst + c + 56, a14); vst1q_f32(dst + c + 60, a15);
+                }
+                for (; c + 16 <= ce; c += 16) {
+                    const float* r0 = src + c;
+                    float32x4_t a0 = vld1q_f32(r0 + 0), a1 = vld1q_f32(r0 + 4);
+                    float32x4_t a2 = vld1q_f32(r0 + 8), a3 = vld1q_f32(r0 + 12);
+                    for (int64_t r = 1; r < rows; ++r) {
+                        const float* rp = src + r * cols + c;
+                        a0 = vaddq_f32(a0, vld1q_f32(rp + 0));
+                        a1 = vaddq_f32(a1, vld1q_f32(rp + 4));
+                        a2 = vaddq_f32(a2, vld1q_f32(rp + 8));
+                        a3 = vaddq_f32(a3, vld1q_f32(rp + 12));
+                    }
+                    vst1q_f32(dst + c + 0, a0);  vst1q_f32(dst + c + 4, a1);
+                    vst1q_f32(dst + c + 8, a2);  vst1q_f32(dst + c + 12, a3);
+                }
+                for (; c + 4 <= ce; c += 4) {
+                    float32x4_t a0 = vld1q_f32(src + c);
+                    for (int64_t r = 1; r < rows; ++r) {
+                        a0 = vaddq_f32(a0, vld1q_f32(src + r * cols + c));
+                    }
+                    vst1q_f32(dst + c, a0);
+                }
+                for (; c < ce; ++c) {
+                    float s = src[c];
+                    for (int64_t r = 1; r < rows; ++r) s += src[r * cols + c];
+                    dst[c] = s;
+                }
+            };
+            const int64_t nblocks = (cols + 15) / 16;  // 64B-aligned column blocks
+            if (use_parallel && nblocks >= 2) {
+                const int64_t nchunks = std::min<int64_t>(nthreads, nblocks);
+                parallel_for(0, nchunks, 1, [&](int64_t t0, int64_t t1) {
+                    const int64_t b0 = (nblocks * t0) / nchunks;
+                    const int64_t b1 = (nblocks * t1) / nchunks;
+                    const int64_t cb = b0 * 16;
+                    const int64_t ce = std::min(cols, b1 * 16);
+                    if (cb < ce) run_cols(cb, ce);
+                });
+            } else {
+                run_cols(0, cols);
+            }
+            return out;
+        }
+
+        const double* src = input.data_ptr<double>();
+        double* dst = out.data_ptr<double>();
+        auto run_cols = [&](int64_t cb, int64_t ce) {
+            int64_t c = cb;
+            const bool do_pf = (cols >= 128);
+            for (; c + 32 <= ce; c += 32) {
+                const double* r0 = src + c;
+                float64x2_t a0  = vld1q_f64(r0 +  0), a1  = vld1q_f64(r0 +  2);
+                float64x2_t a2  = vld1q_f64(r0 +  4), a3  = vld1q_f64(r0 +  6);
+                float64x2_t a4  = vld1q_f64(r0 +  8), a5  = vld1q_f64(r0 + 10);
+                float64x2_t a6  = vld1q_f64(r0 + 12), a7  = vld1q_f64(r0 + 14);
+                float64x2_t a8  = vld1q_f64(r0 + 16), a9  = vld1q_f64(r0 + 18);
+                float64x2_t a10 = vld1q_f64(r0 + 20), a11 = vld1q_f64(r0 + 22);
+                float64x2_t a12 = vld1q_f64(r0 + 24), a13 = vld1q_f64(r0 + 26);
+                float64x2_t a14 = vld1q_f64(r0 + 28), a15 = vld1q_f64(r0 + 30);
+                for (int64_t r = 1; r < rows; ++r) {
+                    const double* rp = src + r * cols + c;
+                    if (do_pf && r + 4 < rows) {
+                        const double* pf = rp + 4 * cols;
+                        __builtin_prefetch(pf +  0, 0, 0);
+                        __builtin_prefetch(pf +  8, 0, 0);
+                        __builtin_prefetch(pf + 16, 0, 0);
+                        __builtin_prefetch(pf + 24, 0, 0);
+                    }
+                    a0  = vaddq_f64(a0,  vld1q_f64(rp +  0));
+                    a1  = vaddq_f64(a1,  vld1q_f64(rp +  2));
+                    a2  = vaddq_f64(a2,  vld1q_f64(rp +  4));
+                    a3  = vaddq_f64(a3,  vld1q_f64(rp +  6));
+                    a4  = vaddq_f64(a4,  vld1q_f64(rp +  8));
+                    a5  = vaddq_f64(a5,  vld1q_f64(rp + 10));
+                    a6  = vaddq_f64(a6,  vld1q_f64(rp + 12));
+                    a7  = vaddq_f64(a7,  vld1q_f64(rp + 14));
+                    a8  = vaddq_f64(a8,  vld1q_f64(rp + 16));
+                    a9  = vaddq_f64(a9,  vld1q_f64(rp + 18));
+                    a10 = vaddq_f64(a10, vld1q_f64(rp + 20));
+                    a11 = vaddq_f64(a11, vld1q_f64(rp + 22));
+                    a12 = vaddq_f64(a12, vld1q_f64(rp + 24));
+                    a13 = vaddq_f64(a13, vld1q_f64(rp + 26));
+                    a14 = vaddq_f64(a14, vld1q_f64(rp + 28));
+                    a15 = vaddq_f64(a15, vld1q_f64(rp + 30));
+                }
+                vst1q_f64(dst + c +  0, a0);  vst1q_f64(dst + c +  2, a1);
+                vst1q_f64(dst + c +  4, a2);  vst1q_f64(dst + c +  6, a3);
+                vst1q_f64(dst + c +  8, a4);  vst1q_f64(dst + c + 10, a5);
+                vst1q_f64(dst + c + 12, a6);  vst1q_f64(dst + c + 14, a7);
+                vst1q_f64(dst + c + 16, a8);  vst1q_f64(dst + c + 18, a9);
+                vst1q_f64(dst + c + 20, a10); vst1q_f64(dst + c + 22, a11);
+                vst1q_f64(dst + c + 24, a12); vst1q_f64(dst + c + 26, a13);
+                vst1q_f64(dst + c + 28, a14); vst1q_f64(dst + c + 30, a15);
+            }
+            for (; c + 8 <= ce; c += 8) {
+                const double* r0 = src + c;
+                float64x2_t a0 = vld1q_f64(r0 + 0), a1 = vld1q_f64(r0 + 2);
+                float64x2_t a2 = vld1q_f64(r0 + 4), a3 = vld1q_f64(r0 + 6);
+                for (int64_t r = 1; r < rows; ++r) {
+                    const double* rp = src + r * cols + c;
+                    a0 = vaddq_f64(a0, vld1q_f64(rp + 0));
+                    a1 = vaddq_f64(a1, vld1q_f64(rp + 2));
+                    a2 = vaddq_f64(a2, vld1q_f64(rp + 4));
+                    a3 = vaddq_f64(a3, vld1q_f64(rp + 6));
+                }
+                vst1q_f64(dst + c + 0, a0); vst1q_f64(dst + c + 2, a1);
+                vst1q_f64(dst + c + 4, a2); vst1q_f64(dst + c + 6, a3);
+            }
+            for (; c + 2 <= ce; c += 2) {
+                float64x2_t a0 = vld1q_f64(src + c);
+                for (int64_t r = 1; r < rows; ++r) {
+                    a0 = vaddq_f64(a0, vld1q_f64(src + r * cols + c));
+                }
+                vst1q_f64(dst + c, a0);
+            }
+            for (; c < ce; ++c) {
+                double s = src[c];
+                for (int64_t r = 1; r < rows; ++r) s += src[r * cols + c];
+                dst[c] = s;
+            }
+        };
+        const int64_t nblocks = (cols + 7) / 8;  // 64B-aligned column blocks
+        if (use_parallel && nblocks >= 2) {
+            const int64_t nchunks = std::min<int64_t>(nthreads, nblocks);
+            parallel_for(0, nchunks, 1, [&](int64_t t0, int64_t t1) {
+                const int64_t b0 = (nblocks * t0) / nchunks;
+                const int64_t b1 = (nblocks * t1) / nchunks;
+                const int64_t cb = b0 * 8;
+                const int64_t ce = std::min(cols, b1 * 8);
+                if (cb < ce) run_cols(cb, ce);
+            });
+        } else {
+            run_cols(0, cols);
+        }
+        return out;
+    }
+
+    if (cols > 65536) return std::nullopt;
     const int64_t parts = use_parallel ? std::min<int64_t>(nthreads, rows) : 1;
 
     if (dt == DType::Float32) {
@@ -6573,13 +7016,23 @@ static std::optional<Tensor> try_sum_leading_rows_neon(
             }
             return out;
         }
-        std::vector<float> buf(static_cast<size_t>(parts * cols), 0.0f);
+        float stack_buf[2048];
+        std::vector<float> heap_buf;
+        float* buf_ptr = stack_buf;
+        const size_t need = static_cast<size_t>(parts * cols);
+        if (need > 2048u) {
+            heap_buf.assign(need, 0.0f);
+            buf_ptr = heap_buf.data();
+        }
         parallel_for(0, parts, 1, [&](int64_t p0, int64_t p1) {
             for (int64_t p = p0; p < p1; ++p) {
                 const int64_t r_begin = (rows * p) / parts;
                 const int64_t r_end = (rows * (p + 1)) / parts;
-                float* acc = buf.data() + p * cols;
-                if (r_begin >= r_end) continue;
+                float* acc = buf_ptr + p * cols;
+                if (r_begin >= r_end) {
+                    std::memset(acc, 0, static_cast<size_t>(cols) * sizeof(float));
+                    continue;
+                }
                 std::memcpy(acc, src + r_begin * cols, static_cast<size_t>(cols) * sizeof(float));
                 for (int64_t r = r_begin + 1; r < r_end; ++r) {
                     const float* rowp = src + r * cols;
@@ -6597,9 +7050,9 @@ static std::optional<Tensor> try_sum_leading_rows_neon(
                 }
             }
         });
-        std::memcpy(dst, buf.data(), static_cast<size_t>(cols) * sizeof(float));
+        std::memcpy(dst, buf_ptr, static_cast<size_t>(cols) * sizeof(float));
         for (int64_t p = 1; p < parts; ++p) {
-            const float* acc = buf.data() + p * cols;
+            const float* acc = buf_ptr + p * cols;
             int64_t c = 0;
             for (; c + 16 <= cols; c += 16) {
                 vst1q_f32(dst + c,      vaddq_f32(vld1q_f32(dst + c),      vld1q_f32(acc + c)));
@@ -6635,13 +7088,23 @@ static std::optional<Tensor> try_sum_leading_rows_neon(
         }
         return out;
     }
-    std::vector<double> buf(static_cast<size_t>(parts * cols), 0.0);
+    double stack_buf[1024];
+    std::vector<double> heap_buf;
+    double* buf_ptr = stack_buf;
+    const size_t need = static_cast<size_t>(parts * cols);
+    if (need > 1024u) {
+        heap_buf.assign(need, 0.0);
+        buf_ptr = heap_buf.data();
+    }
     parallel_for(0, parts, 1, [&](int64_t p0, int64_t p1) {
         for (int64_t p = p0; p < p1; ++p) {
             const int64_t r_begin = (rows * p) / parts;
             const int64_t r_end = (rows * (p + 1)) / parts;
-            double* acc = buf.data() + p * cols;
-            if (r_begin >= r_end) continue;
+            double* acc = buf_ptr + p * cols;
+            if (r_begin >= r_end) {
+                std::memset(acc, 0, static_cast<size_t>(cols) * sizeof(double));
+                continue;
+            }
             std::memcpy(acc, src + r_begin * cols, static_cast<size_t>(cols) * sizeof(double));
             for (int64_t r = r_begin + 1; r < r_end; ++r) {
                 const double* rowp = src + r * cols;
@@ -6659,9 +7122,9 @@ static std::optional<Tensor> try_sum_leading_rows_neon(
             }
         }
     });
-    std::memcpy(dst, buf.data(), static_cast<size_t>(cols) * sizeof(double));
+    std::memcpy(dst, buf_ptr, static_cast<size_t>(cols) * sizeof(double));
     for (int64_t p = 1; p < parts; ++p) {
-        const double* acc = buf.data() + p * cols;
+        const double* acc = buf_ptr + p * cols;
         int64_t c = 0;
         for (; c + 8 <= cols; c += 8) {
             vst1q_f64(dst + c,     vaddq_f64(vld1q_f64(dst + c),     vld1q_f64(acc + c)));
@@ -10696,11 +11159,12 @@ Tensor prod_kernel_impl(const Tensor& self, DType dtype) {
     }
     
     Tensor out = Tensor::empty({}, out_dtype, self.device());
-    
-    Tensor self_contig = self.contiguous();
-    if (self_contig.dtype() != out_dtype) {
-        self_contig = self_contig.to(out_dtype);
-    }
+
+    Tensor self_owned;
+    const Tensor& self_c = self.is_contiguous() ? self : (self_owned = self.contiguous());
+    Tensor self_casted;
+    const Tensor& self_contig =
+        (self_c.dtype() == out_dtype) ? self_c : (self_casted = self_c.to(out_dtype));
 
 #if defined(__x86_64__)
     if (self_contig.is_contiguous() && self_contig.numel() > 0) {

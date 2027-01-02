@@ -14,6 +14,8 @@
 #include "cpu/vec/intrinsics.h"
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 namespace tensorplay {
@@ -379,6 +381,38 @@ Tensor unsqueeze_kernel(const Tensor& self, int64_t dim) {
 
 namespace {
 
+#if defined(__aarch64__)
+static inline void copy_bytes_nt_aarch64_nofence(char* __restrict dst,
+                                                 const char* __restrict src,
+                                                 size_t nbytes) {
+    if (nbytes == 0) return;
+    size_t i = 0;
+    const size_t misalign = reinterpret_cast<uintptr_t>(dst) & 63u;
+    if (misalign != 0u) {
+        const size_t head = std::min(nbytes, size_t{64} - misalign);
+        std::memcpy(dst, src, head);
+        i = head;
+    }
+    const auto* s = reinterpret_cast<const uint8_t*>(src);
+    for (; i + 64u <= nbytes; i += 64u) {
+        const uint8x16_t v0 = vld1q_u8(s + i);
+        const uint8x16_t v1 = vld1q_u8(s + i + 16);
+        const uint8x16_t v2 = vld1q_u8(s + i + 32);
+        const uint8x16_t v3 = vld1q_u8(s + i + 48);
+        char* p = dst + i;
+        asm volatile(
+            "stnp %q0, %q1, [%4]\n\t"
+            "stnp %q2, %q3, [%4, #32]\n\t"
+            :
+            : "w"(v0), "w"(v1), "w"(v2), "w"(v3), "r"(p)
+            : "memory");
+    }
+    if (i < nbytes) {
+        std::memcpy(dst + i, src + i, nbytes - i);
+    }
+}
+#endif
+
 // Concatenation along a dimension whose slices are contiguous byte runs. Each
 // input contributes `sizes[k] * inner_bytes` consecutive bytes per outer index.
 // Small total copies run serially with stack metadata (zero heap allocations);
@@ -458,6 +492,9 @@ void cat_runs_bytes(char* dst, const char* const* srcs, const int64_t* sizes,
             1, std::min<int64_t>(nthreads, total_bytes / 65536));
         const int64_t raw_chunk = (total_bytes + nchunks - 1) / nchunks;
         const int64_t chunk = (raw_chunk + 63) & ~int64_t(63);
+#if defined(__aarch64__)
+        const bool use_nt = (total_bytes >= (int64_t{8} << 20));
+#endif
         parallel::parallel_for(0, nchunks, 1, [&](int64_t cb, int64_t ce) {
             const int64_t byte_b = cb * chunk;
             if (byte_b >= total_bytes) return;
@@ -473,8 +510,19 @@ void cat_runs_bytes(char* dst, const char* const* srcs, const int64_t* sizes,
                     const int64_t off_in_run = in_row - dst_offs[k];
                     const int64_t avail = rb - off_in_run;
                     const int64_t take = std::min(avail, byte_e - pos);
+#if defined(__aarch64__)
+                    if (use_nt) {
+                        copy_bytes_nt_aarch64_nofence(
+                            dst + pos, srcs[k] + o * rb + off_in_run,
+                            static_cast<size_t>(take));
+                    } else {
+                        std::memcpy(dst + pos, srcs[k] + o * rb + off_in_run,
+                                    static_cast<size_t>(take));
+                    }
+#else
                     std::memcpy(dst + pos, srcs[k] + o * rb + off_in_run,
                                 static_cast<size_t>(take));
+#endif
                     pos += take;
                     in_row += take;
                 }
@@ -484,6 +532,11 @@ void cat_runs_bytes(char* dst, const char* const* srcs, const int64_t* sizes,
                     in_row = 0;
                 }
             }
+#if defined(__aarch64__)
+            if (use_nt) {
+                asm volatile("dmb ishst" ::: "memory");
+            }
+#endif
         });
         return;
     }
@@ -492,6 +545,9 @@ void cat_runs_bytes(char* dst, const char* const* srcs, const int64_t* sizes,
     // contiguous destination rows with zero false sharing and minimal overhead.
     const int64_t outer_grain = std::max<int64_t>(
         1, kSerialBytes / std::max<int64_t>(out_row_bytes, 1));
+#if defined(__aarch64__)
+    const bool use_nt = (total_bytes >= (int64_t{8} << 20));
+#endif
     if (nsrc == 2) {
         const int64_t rb0 = run_bytes[0];
         const int64_t rb1 = run_bytes[1];
@@ -501,6 +557,19 @@ void cat_runs_bytes(char* dst, const char* const* srcs, const int64_t* sizes,
             const char* s0 = base0 + b * rb0;
             const char* s1 = base1 + b * rb1;
             char* d = dst + b * out_row_bytes;
+#if defined(__aarch64__)
+            if (use_nt) {
+                for (int64_t o = b; o < e; ++o) {
+                    if (rb0 > 0) copy_bytes_nt_aarch64_nofence(d, s0, static_cast<size_t>(rb0));
+                    if (rb1 > 0) copy_bytes_nt_aarch64_nofence(d + rb0, s1, static_cast<size_t>(rb1));
+                    s0 += rb0;
+                    s1 += rb1;
+                    d += out_row_bytes;
+                }
+                asm volatile("dmb ishst" ::: "memory");
+                return;
+            }
+#endif
             for (int64_t o = b; o < e; ++o) {
                 if (rb0 > 0) std::memcpy(d, s0, static_cast<size_t>(rb0));
                 if (rb1 > 0) std::memcpy(d + rb0, s1, static_cast<size_t>(rb1));
@@ -512,6 +581,24 @@ void cat_runs_bytes(char* dst, const char* const* srcs, const int64_t* sizes,
         return;
     }
     parallel::parallel_for(0, outer, outer_grain, [&](int64_t b, int64_t e) {
+#if defined(__aarch64__)
+        if (use_nt) {
+            for (int64_t o = b; o < e; ++o) {
+                char* row_dst = dst + o * out_row_bytes;
+                for (int64_t k = 0; k < nsrc; ++k) {
+                    const int64_t rb = run_bytes[k];
+                    if (rb > 0) {
+                        copy_bytes_nt_aarch64_nofence(
+                            row_dst + dst_offs[k],
+                            srcs[k] + o * rb,
+                            static_cast<size_t>(rb));
+                    }
+                }
+            }
+            asm volatile("dmb ishst" ::: "memory");
+            return;
+        }
+#endif
         for (int64_t o = b; o < e; ++o) {
             char* row_dst = dst + o * out_row_bytes;
             for (int64_t k = 0; k < nsrc; ++k) {
@@ -616,7 +703,7 @@ Tensor cat_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
         if (!join_detail::should_skip(tensors[i])) { valid = static_cast<int64_t>(i); break; }
     }
 
-    std::vector<int64_t> out_shape{0};
+    std::vector<int64_t> out_shape;
     if (valid >= 0) {
         const Tensor& first = tensors[static_cast<size_t>(valid)];
         const IntArrayRef first_sizes = first.sizes();
@@ -647,6 +734,8 @@ Tensor cat_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
         }
         out_shape.assign(first_sizes.begin(), first_sizes.end());
         out_shape[static_cast<size_t>(dim)] = size_at_dim;
+    } else {
+        out_shape.push_back(0);
     }
 
     Tensor out = Tensor::empty(out_shape, out_dtype, first_dev);
