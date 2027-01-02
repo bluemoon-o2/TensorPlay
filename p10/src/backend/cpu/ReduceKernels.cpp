@@ -253,10 +253,7 @@ void aminmax_f32_chunk_avx512(const float* __restrict p, int64_t n, float& out_m
         __m512 mn1 = _mm512_loadu_ps(p + 16), mx1 = mn1;
         __m512 mn2 = _mm512_loadu_ps(p + 32), mx2 = mn2;
         __m512 mn3 = _mm512_loadu_ps(p + 48), mx3 = mn3;
-        __mmask16 nan_k = _mm512_cmp_ps_mask(
-            _mm512_add_ps(_mm512_add_ps(mn0, mn1), _mm512_add_ps(mn2, mn3)),
-            _mm512_add_ps(_mm512_add_ps(mn0, mn1), _mm512_add_ps(mn2, mn3)),
-            _CMP_UNORD_Q);
+        __m512 nan_acc = _mm512_add_ps(_mm512_add_ps(mn0, mn1), _mm512_add_ps(mn2, mn3));
         i = 64;
         for (; i + 64 <= n; i += 64) {
             const __m512 v0 = _mm512_loadu_ps(p + i);
@@ -267,8 +264,7 @@ void aminmax_f32_chunk_avx512(const float* __restrict p, int64_t n, float& out_m
             mn1 = _mm512_min_ps(mn1, v1); mx1 = _mm512_max_ps(mx1, v1);
             mn2 = _mm512_min_ps(mn2, v2); mx2 = _mm512_max_ps(mx2, v2);
             mn3 = _mm512_min_ps(mn3, v3); mx3 = _mm512_max_ps(mx3, v3);
-            const __m512 s = _mm512_add_ps(_mm512_add_ps(v0, v1), _mm512_add_ps(v2, v3));
-            nan_k |= _mm512_cmp_ps_mask(s, s, _CMP_UNORD_Q);
+            nan_acc = _mm512_add_ps(nan_acc, _mm512_add_ps(_mm512_add_ps(v0, v1), _mm512_add_ps(v2, v3)));
         }
         mn0 = _mm512_min_ps(_mm512_min_ps(mn0, mn1), _mm512_min_ps(mn2, mn3));
         mx0 = _mm512_max_ps(_mm512_max_ps(mx0, mx1), _mm512_max_ps(mx2, mx3));
@@ -276,9 +272,9 @@ void aminmax_f32_chunk_avx512(const float* __restrict p, int64_t n, float& out_m
             const __m512 v = _mm512_loadu_ps(p + i);
             mn0 = _mm512_min_ps(mn0, v);
             mx0 = _mm512_max_ps(mx0, v);
-            nan_k |= _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
+            nan_acc = _mm512_add_ps(nan_acc, v);
         }
-        if (__builtin_expect(nan_k != 0, 0)) {
+        if (__builtin_expect(_mm512_cmp_ps_mask(nan_acc, nan_acc, _CMP_UNORD_Q) != 0, 0)) {
             for (int64_t j = 0; j < n; ++j) {
                 if (std::isnan(p[j])) { out_min = p[j]; out_max = p[j]; return; }
             }
@@ -313,8 +309,7 @@ void aminmax_f32_chunk_avx2(const float* __restrict p, int64_t n, float& out_min
         __m256 mn1 = _mm256_loadu_ps(p + 8),  mx1 = mn1;
         __m256 mn2 = _mm256_loadu_ps(p + 16), mx2 = mn2;
         __m256 mn3 = _mm256_loadu_ps(p + 24), mx3 = mn3;
-        __m256 s0 = _mm256_add_ps(_mm256_add_ps(mn0, mn1), _mm256_add_ps(mn2, mn3));
-        __m256 nan_v = _mm256_cmp_ps(s0, s0, _CMP_UNORD_Q);
+        __m256 nan_acc = _mm256_add_ps(_mm256_add_ps(mn0, mn1), _mm256_add_ps(mn2, mn3));
         i = 32;
         for (; i + 32 <= n; i += 32) {
             const __m256 v0 = _mm256_loadu_ps(p + i);
@@ -325,8 +320,7 @@ void aminmax_f32_chunk_avx2(const float* __restrict p, int64_t n, float& out_min
             mn1 = _mm256_min_ps(mn1, v1); mx1 = _mm256_max_ps(mx1, v1);
             mn2 = _mm256_min_ps(mn2, v2); mx2 = _mm256_max_ps(mx2, v2);
             mn3 = _mm256_min_ps(mn3, v3); mx3 = _mm256_max_ps(mx3, v3);
-            const __m256 s = _mm256_add_ps(_mm256_add_ps(v0, v1), _mm256_add_ps(v2, v3));
-            nan_v = _mm256_or_ps(nan_v, _mm256_cmp_ps(s, s, _CMP_UNORD_Q));
+            nan_acc = _mm256_add_ps(nan_acc, _mm256_add_ps(_mm256_add_ps(v0, v1), _mm256_add_ps(v2, v3)));
         }
         mn0 = _mm256_min_ps(_mm256_min_ps(mn0, mn1), _mm256_min_ps(mn2, mn3));
         mx0 = _mm256_max_ps(_mm256_max_ps(mx0, mx1), _mm256_max_ps(mx2, mx3));
@@ -334,9 +328,9 @@ void aminmax_f32_chunk_avx2(const float* __restrict p, int64_t n, float& out_min
             const __m256 v = _mm256_loadu_ps(p + i);
             mn0 = _mm256_min_ps(mn0, v);
             mx0 = _mm256_max_ps(mx0, v);
-            nan_v = _mm256_or_ps(nan_v, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
+            nan_acc = _mm256_add_ps(nan_acc, v);
         }
-        if (__builtin_expect(_mm256_movemask_ps(nan_v) != 0, 0)) {
+        if (__builtin_expect(_mm256_movemask_ps(_mm256_cmp_ps(nan_acc, nan_acc, _CMP_UNORD_Q)) != 0, 0)) {
             for (int64_t j = 0; j < n; ++j) {
                 if (std::isnan(p[j])) { out_min = p[j]; out_max = p[j]; return; }
             }
@@ -458,32 +452,37 @@ std::tuple<Tensor, Tensor> aminmax_cpu(
         };
         float lo = 0.0f, hi = 0.0f;
         constexpr int64_t kChunk = 32768;
-        if (n <= kChunk) {
+        const int64_t nthreads = in_parallel_region() ? 1 : std::max<int64_t>(1, get_num_threads());
+        const int64_t n_parts = std::min<int64_t>(nthreads, (n + kChunk - 1) / kChunk);
+        if (n_parts <= 1) {
             run_chunk(p, n, lo, hi);
         } else {
-            const int64_t n_chunks = (n + kChunk - 1) / kChunk;
-            float lo_stack[64], hi_stack[64];
-            std::vector<float> lo_heap, hi_heap;
-            float* los = lo_stack;
-            float* his = hi_stack;
-            if (n_chunks > 64) {
-                lo_heap.resize(static_cast<size_t>(n_chunks));
-                hi_heap.resize(static_cast<size_t>(n_chunks));
-                los = lo_heap.data();
-                his = hi_heap.data();
+            struct alignas(64) PartMinMax { float lo, hi; };
+            PartMinMax part_stack[64];
+            std::vector<PartMinMax> part_heap;
+            PartMinMax* parts = part_stack;
+            if (n_parts > 64) {
+                part_heap.resize(static_cast<size_t>(n_parts));
+                parts = part_heap.data();
             }
-            parallel_for(0, n_chunks, 1, [&](int64_t cb, int64_t ce) {
-                for (int64_t ci = cb; ci < ce; ++ci) {
-                    const int64_t b = ci * kChunk;
-                    const int64_t e = std::min<int64_t>(b + kChunk, n);
-                    run_chunk(p + b, e - b, los[ci], his[ci]);
+            const int64_t stride_elems = ((n + n_parts - 1) / n_parts + 63) & ~int64_t(63);
+            parallel_for(0, n_parts, 1, [&](int64_t pb, int64_t pe) {
+                for (int64_t pi = pb; pi < pe; ++pi) {
+                    const int64_t b = pi * stride_elems;
+                    if (b >= n) {
+                        parts[pi].lo = p[0];
+                        parts[pi].hi = p[0];
+                        continue;
+                    }
+                    const int64_t e = std::min<int64_t>(b + stride_elems, n);
+                    run_chunk(p + b, e - b, parts[pi].lo, parts[pi].hi);
                 }
             });
-            lo = los[0];
-            hi = his[0];
-            for (int64_t ci = 1; ci < n_chunks; ++ci) {
-                if (std::isnan(los[ci]) || los[ci] < lo) lo = los[ci];
-                if (std::isnan(his[ci]) || his[ci] > hi) hi = his[ci];
+            lo = parts[0].lo;
+            hi = parts[0].hi;
+            for (int64_t pi = 1; pi < n_parts; ++pi) {
+                if (std::isnan(parts[pi].lo) || parts[pi].lo < lo) lo = parts[pi].lo;
+                if (std::isnan(parts[pi].hi) || parts[pi].hi > hi) hi = parts[pi].hi;
             }
         }
         const std::vector<int64_t> out_shape =

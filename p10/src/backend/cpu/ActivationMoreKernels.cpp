@@ -725,63 +725,70 @@ static void prelu_f32_sweep_neon(const float* __restrict x, float* __restrict d,
                                  float w, int64_t n) {
     int64_t i = 0;
     const float32x4_t vw = vdupq_n_f32(w);
+    const float* s = x;
+    float* dp = d;
+    const float* const end = x + (n & ~int64_t(15));
+    const bool do_pf = (n > 131072);
     if (w > 0.0f && w <= 1.0f) {
-        for (; i + 16 <= n; i += 16) {
-            __builtin_prefetch(x + i + 64, 0, 1);
-            const float32x4_t x0 = vld1q_f32(x + i);
-            const float32x4_t x1 = vld1q_f32(x + i + 4);
-            const float32x4_t x2 = vld1q_f32(x + i + 8);
-            const float32x4_t x3 = vld1q_f32(x + i + 12);
+        for (; s < end; s += 16, dp += 16) {
+            if (do_pf) __builtin_prefetch(s + 128, 0, 1);
+            const float32x4_t x0 = vld1q_f32(s);
+            const float32x4_t x1 = vld1q_f32(s + 4);
+            const float32x4_t x2 = vld1q_f32(s + 8);
+            const float32x4_t x3 = vld1q_f32(s + 12);
             const float32x4_t r0 = vmaxq_f32(vmulq_f32(x0, vw), x0);
             const float32x4_t r1 = vmaxq_f32(vmulq_f32(x1, vw), x1);
             const float32x4_t r2 = vmaxq_f32(vmulq_f32(x2, vw), x2);
             const float32x4_t r3 = vmaxq_f32(vmulq_f32(x3, vw), x3);
-            vst1q_f32(d + i,      r0);
-            vst1q_f32(d + i + 4,  r1);
-            vst1q_f32(d + i + 8,  r2);
-            vst1q_f32(d + i + 12, r3);
+            vst1q_f32(dp,      r0);
+            vst1q_f32(dp + 4,  r1);
+            vst1q_f32(dp + 8,  r2);
+            vst1q_f32(dp + 12, r3);
         }
+        i = static_cast<int64_t>(end - x);
         for (; i + 4 <= n; i += 4) {
             const float32x4_t v = vld1q_f32(x + i);
             vst1q_f32(d + i, vmaxq_f32(vmulq_f32(v, vw), v));
         }
     } else if (w > 1.0f && std::isfinite(w)) {
-        for (; i + 16 <= n; i += 16) {
-            __builtin_prefetch(x + i + 64, 0, 1);
-            const float32x4_t x0 = vld1q_f32(x + i);
-            const float32x4_t x1 = vld1q_f32(x + i + 4);
-            const float32x4_t x2 = vld1q_f32(x + i + 8);
-            const float32x4_t x3 = vld1q_f32(x + i + 12);
+        for (; s < end; s += 16, dp += 16) {
+            if (do_pf) __builtin_prefetch(s + 128, 0, 1);
+            const float32x4_t x0 = vld1q_f32(s);
+            const float32x4_t x1 = vld1q_f32(s + 4);
+            const float32x4_t x2 = vld1q_f32(s + 8);
+            const float32x4_t x3 = vld1q_f32(s + 12);
             const float32x4_t r0 = vminq_f32(vmulq_f32(x0, vw), x0);
             const float32x4_t r1 = vminq_f32(vmulq_f32(x1, vw), x1);
             const float32x4_t r2 = vminq_f32(vmulq_f32(x2, vw), x2);
             const float32x4_t r3 = vminq_f32(vmulq_f32(x3, vw), x3);
-            vst1q_f32(d + i,      r0);
-            vst1q_f32(d + i + 4,  r1);
-            vst1q_f32(d + i + 8,  r2);
-            vst1q_f32(d + i + 12, r3);
+            vst1q_f32(dp,      r0);
+            vst1q_f32(dp + 4,  r1);
+            vst1q_f32(dp + 8,  r2);
+            vst1q_f32(dp + 12, r3);
         }
+        i = static_cast<int64_t>(end - x);
         for (; i + 4 <= n; i += 4) {
             const float32x4_t v = vld1q_f32(x + i);
             vst1q_f32(d + i, vminq_f32(vmulq_f32(v, vw), v));
         }
     } else {
         const float32x4_t zero = vdupq_n_f32(0.0f);
-        for (; i + 16 <= n; i += 16) {
-            __builtin_prefetch(x + i + 64, 0, 1);
-            const float32x4_t x0 = vld1q_f32(x + i);
-            const float32x4_t x1 = vld1q_f32(x + i + 4);
-            const float32x4_t x2 = vld1q_f32(x + i + 8);
-            const float32x4_t x3 = vld1q_f32(x + i + 12);
+        for (; s < end; s += 16, dp += 16) {
+            if (do_pf) __builtin_prefetch(s + 128, 0, 1);
+            const float32x4_t x0 = vld1q_f32(s);
+            const float32x4_t x1 = vld1q_f32(s + 4);
+            const float32x4_t x2 = vld1q_f32(s + 8);
+            const float32x4_t x3 = vld1q_f32(s + 12);
             const float32x4_t r0 = vbslq_f32(vcgtq_f32(x0, zero), x0, vmulq_f32(x0, vw));
             const float32x4_t r1 = vbslq_f32(vcgtq_f32(x1, zero), x1, vmulq_f32(x1, vw));
             const float32x4_t r2 = vbslq_f32(vcgtq_f32(x2, zero), x2, vmulq_f32(x2, vw));
             const float32x4_t r3 = vbslq_f32(vcgtq_f32(x3, zero), x3, vmulq_f32(x3, vw));
-            vst1q_f32(d + i,      r0);
-            vst1q_f32(d + i + 4,  r1);
-            vst1q_f32(d + i + 8,  r2);
-            vst1q_f32(d + i + 12, r3);
+            vst1q_f32(dp,      r0);
+            vst1q_f32(dp + 4,  r1);
+            vst1q_f32(dp + 8,  r2);
+            vst1q_f32(dp + 12, r3);
         }
+        i = static_cast<int64_t>(end - x);
         for (; i + 4 <= n; i += 4) {
             const float32x4_t v = vld1q_f32(x + i);
             vst1q_f32(d + i, vbslq_f32(vcgtq_f32(v, zero), v, vmulq_f32(v, vw)));

@@ -965,6 +965,30 @@ static inline __m256 v_log1p_f32_fast(__m256 x) {
     return _mm256_blendv_ps(wide, poly, small);
 }
 
+#define TP_F32_SIMPLE_LOOP_8_PINNED(EXPR)                                \
+    {                                                                    \
+        for (; i + 32 <= n; i += 32) {                                   \
+            __m256 x0 = _mm256_loadu_ps(s + i);                          \
+            __m256 x1 = _mm256_loadu_ps(s + i + 8);                      \
+            __m256 x2 = _mm256_loadu_ps(s + i + 16);                     \
+            __m256 x3 = _mm256_loadu_ps(s + i + 24);                     \
+            asm("" : "+x"(x0), "+x"(x1), "+x"(x2), "+x"(x3));            \
+            __m256 x = x0; const __m256 y0 = (EXPR);                     \
+            x = x1;        const __m256 y1 = (EXPR);                     \
+            x = x2;        const __m256 y2 = (EXPR);                     \
+            x = x3;        const __m256 y3 = (EXPR);                     \
+            _mm256_storeu_ps(d + i,      y0);                            \
+            _mm256_storeu_ps(d + i + 8,  y1);                            \
+            _mm256_storeu_ps(d + i + 16, y2);                            \
+            _mm256_storeu_ps(d + i + 24, y3);                            \
+        }                                                                \
+        for (; i + 8 <= n; i += 8) {                                     \
+            __m256 x = _mm256_loadu_ps(s + i);                           \
+            asm("" : "+x"(x));                                           \
+            _mm256_storeu_ps(d + i, (EXPR));                             \
+        }                                                                \
+    }
+
 // Compact L1i-hot simple bandwidth-bound AVX2 loops (disjoint & aliased variants).
 #define TP_F32_SIMPLE_SWITCH_AVX2                                                 \
     const __m256 one = _mm256_set1_ps(1.0f);                                      \
@@ -979,9 +1003,9 @@ static inline __m256 v_log1p_f32_fast(__m256 x) {
             TP_F32_SIMPLE_LOOP_8(_mm256_xor_ps(x, signbit));                      \
             break;                                                                \
         case VOp::Sign:                                                           \
-            TP_F32_SIMPLE_LOOP_8(_mm256_and_ps(                                   \
-                _mm256_cmp_ps(x, zero, _CMP_NEQ_OQ),                              \
-                _mm256_or_ps(_mm256_and_ps(x, signbit), one)));                   \
+            TP_F32_SIMPLE_LOOP_8_PINNED(_mm256_cvtepi32_ps(_mm256_sub_epi32(      \
+                _mm256_castps_si256(_mm256_cmp_ps(x, zero, _CMP_LT_OQ)),          \
+                _mm256_castps_si256(_mm256_cmp_ps(x, zero, _CMP_GT_OQ)))));       \
             break;                                                                \
         case VOp::Square:                                                         \
             TP_F32_SIMPLE_LOOP_8(_mm256_mul_ps(x, x));                            \
@@ -1001,7 +1025,7 @@ static inline __m256 v_log1p_f32_fast(__m256 x) {
                 _mm256_round_ps(x, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)); \
             break;                                                                \
         case VOp::Frac:                                                           \
-            TP_F32_SIMPLE_LOOP_8(_mm256_sub_ps(                                   \
+            TP_F32_SIMPLE_LOOP_8_PINNED(_mm256_sub_ps(                            \
                 x, _mm256_round_ps(x, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC)));  \
             break;                                                                \
         case VOp::Relu:                                                           \
@@ -1099,6 +1123,7 @@ static void f32_simple_chunk_avx2_alias(VOp op, VParams prm,
     TP_F32_SIMPLE_SWITCH_AVX2
 }
 #undef TP_F32_SIMPLE_SWITCH_AVX2
+#undef TP_F32_SIMPLE_LOOP_8_PINNED
 
 __attribute__((target("avx2,fma"), noinline))
 static void f32_chunk_avx2(VOp op, VParams prm, const float* src, float* dst, int64_t b, int64_t e) {
@@ -3419,6 +3444,30 @@ inline __m512 apply16_f32(VOp op, VParams prm, __m512 x) {
         }                                                                 \
     }
 
+#define TP_F32_SIMPLE_LOOP_16_PINNED(EXPR)                                \
+    {                                                                     \
+        for (; i + 64 <= n; i += 64) {                                    \
+            __m512 x0 = _mm512_loadu_ps(s + i);                           \
+            __m512 x1 = _mm512_loadu_ps(s + i + 16);                      \
+            __m512 x2 = _mm512_loadu_ps(s + i + 32);                      \
+            __m512 x3 = _mm512_loadu_ps(s + i + 48);                      \
+            asm("" : "+v"(x0), "+v"(x1), "+v"(x2), "+v"(x3));             \
+            __m512 x = x0; const __m512 y0 = (EXPR);                      \
+            x = x1;        const __m512 y1 = (EXPR);                      \
+            x = x2;        const __m512 y2 = (EXPR);                      \
+            x = x3;        const __m512 y3 = (EXPR);                      \
+            _mm512_storeu_ps(d + i,      y0);                             \
+            _mm512_storeu_ps(d + i + 16, y1);                             \
+            _mm512_storeu_ps(d + i + 32, y2);                             \
+            _mm512_storeu_ps(d + i + 48, y3);                             \
+        }                                                                 \
+        for (; i + 16 <= n; i += 16) {                                    \
+            __m512 x = _mm512_loadu_ps(s + i);                            \
+            asm("" : "+v"(x));                                            \
+            _mm512_storeu_ps(d + i, (EXPR));                              \
+        }                                                                 \
+    }
+
 // Compact L1i-hot simple bandwidth-bound AVX-512 loops (disjoint & aliased).
 #define TP_F32_SIMPLE_SWITCH_AVX512                                               \
     const __m512 one = _mm512_set1_ps(1.0f);                                      \
@@ -3433,7 +3482,7 @@ inline __m512 apply16_f32(VOp op, VParams prm, __m512 x) {
             TP_F32_SIMPLE_LOOP_16(_mm512_xor_ps(x, signbit));                     \
             break;                                                                \
         case VOp::Sign:                                                           \
-            TP_F32_SIMPLE_LOOP_16(_mm512_maskz_or_ps(                             \
+            TP_F32_SIMPLE_LOOP_16_PINNED(_mm512_maskz_or_ps(                      \
                 _mm512_cmp_ps_mask(x, zero, _CMP_NEQ_OQ),                         \
                 _mm512_and_ps(x, signbit), one));                                 \
             break;                                                                \
@@ -3455,7 +3504,7 @@ inline __m512 apply16_f32(VOp op, VParams prm, __m512 x) {
                 _mm512_roundscale_ps(x, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)); \
             break;                                                                \
         case VOp::Frac:                                                           \
-            TP_F32_SIMPLE_LOOP_16(_mm512_sub_ps(                                  \
+            TP_F32_SIMPLE_LOOP_16_PINNED(_mm512_sub_ps(                           \
                 x, _mm512_roundscale_ps(x, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC))); \
             break;                                                                \
         case VOp::Relu:                                                           \
@@ -3553,6 +3602,7 @@ static void f32_simple_chunk_avx512_alias(VOp op, VParams prm,
     TP_F32_SIMPLE_SWITCH_AVX512
 }
 #undef TP_F32_SIMPLE_SWITCH_AVX512
+#undef TP_F32_SIMPLE_LOOP_16_PINNED
 
 __attribute__((target("avx512f,avx512dq"), noinline))
 static void f32_chunk_avx512(VOp op, VParams prm, const float* src, float* dst, int64_t b, int64_t e) {
@@ -6056,16 +6106,19 @@ static inline float32x4_t neon_erfinv_poly_ge5(float32x4_t x, float32x4_t w) {
 // sqrt / reciprocal / rsqrt: unsigned-exponent check [2^-118, 2^117) rejects
 // <=0, subnormals, >=2^117, Inf, and NaN in 8 integer ops per 16 floats and
 // falls back to exact hardware vsqrtq_f32 / vdivq_f32 for those blocks.
-#define TP_NEON_SQRT_BODY(S_PTR, D_PTR)                                        \
+#define TP_NEON_SQRT_BODY(S_PTR, D_PTR, IS_RESTRICT)                           \
     const uint32x4_t lo_u = vdupq_n_u32(0x04800000u);                          \
     constexpr uint32_t kSpan = 0x75800000u;                                    \
-    int64_t i = 0;                                                             \
-    for (; i + 16 <= n; i += 16) {                                             \
-        __builtin_prefetch((S_PTR) + i + 64, 0, 1);                            \
-        const float32x4_t x0 = vld1q_f32((S_PTR) + i);                         \
-        const float32x4_t x1 = vld1q_f32((S_PTR) + i + 4);                     \
-        const float32x4_t x2 = vld1q_f32((S_PTR) + i + 8);                     \
-        const float32x4_t x3 = vld1q_f32((S_PTR) + i + 12);                    \
+    const float* sp = (S_PTR);                                                 \
+    float* dp = (D_PTR);                                                       \
+    const float* const end = (S_PTR) + (n & ~int64_t(15));                     \
+    const bool do_pf = (IS_RESTRICT) && (n > 131072);                          \
+    for (; sp < end; sp += 16, dp += 16) {                                     \
+        if (do_pf) __builtin_prefetch(sp + 128, 0, 1);                         \
+        const float32x4_t x0 = vld1q_f32(sp);                                  \
+        const float32x4_t x1 = vld1q_f32(sp + 4);                              \
+        const float32x4_t x2 = vld1q_f32(sp + 8);                              \
+        const float32x4_t x3 = vld1q_f32(sp + 12);                             \
         const uint32x4_t d0 = vsubq_u32(vreinterpretq_u32_f32(x0), lo_u);      \
         const uint32x4_t d1 = vsubq_u32(vreinterpretq_u32_f32(x1), lo_u);      \
         const uint32x4_t d2 = vsubq_u32(vreinterpretq_u32_f32(x2), lo_u);      \
@@ -6084,43 +6137,47 @@ static inline float32x4_t neon_erfinv_poly_ge5(float32x4_t x, float32x4_t w) {
             y1 = vmulq_f32(y1, vrsqrtsq_f32(vmulq_f32(x1, y1), y1));           \
             y2 = vmulq_f32(y2, vrsqrtsq_f32(vmulq_f32(x2, y2), y2));           \
             y3 = vmulq_f32(y3, vrsqrtsq_f32(vmulq_f32(x3, y3), y3));           \
-            vst1q_f32((D_PTR) + i,      vmulq_f32(x0, y0));                    \
-            vst1q_f32((D_PTR) + i + 4,  vmulq_f32(x1, y1));                    \
-            vst1q_f32((D_PTR) + i + 8,  vmulq_f32(x2, y2));                    \
-            vst1q_f32((D_PTR) + i + 12, vmulq_f32(x3, y3));                    \
+            vst1q_f32(dp,      vmulq_f32(x0, y0));                             \
+            vst1q_f32(dp + 4,  vmulq_f32(x1, y1));                             \
+            vst1q_f32(dp + 8,  vmulq_f32(x2, y2));                             \
+            vst1q_f32(dp + 12, vmulq_f32(x3, y3));                             \
         } else {                                                               \
-            vst1q_f32((D_PTR) + i,      vsqrtq_f32(x0));                       \
-            vst1q_f32((D_PTR) + i + 4,  vsqrtq_f32(x1));                       \
-            vst1q_f32((D_PTR) + i + 8,  vsqrtq_f32(x2));                       \
-            vst1q_f32((D_PTR) + i + 12, vsqrtq_f32(x3));                       \
+            vst1q_f32(dp,      vsqrtq_f32(x0));                                \
+            vst1q_f32(dp + 4,  vsqrtq_f32(x1));                                \
+            vst1q_f32(dp + 8,  vsqrtq_f32(x2));                                \
+            vst1q_f32(dp + 12, vsqrtq_f32(x3));                                \
         }                                                                      \
     }                                                                          \
+    int64_t i = static_cast<int64_t>(end - (S_PTR));                           \
     for (; i + 4 <= n; i += 4) vst1q_f32((D_PTR) + i, vsqrtq_f32(vld1q_f32((S_PTR) + i))); \
     for (; i < n; ++i) (D_PTR)[i] = std::sqrt((S_PTR)[i]);
 
 __attribute__((noinline))
 static void neon_sqrt_f32_chunk_restrict(const float* __restrict s,
                                          float* __restrict d, int64_t n) {
-    TP_NEON_SQRT_BODY(s, d)
+    TP_NEON_SQRT_BODY(s, d, true)
 }
 
 __attribute__((noinline))
 static void neon_sqrt_f32_chunk_alias(const float* s, float* d, int64_t n) {
-    TP_NEON_SQRT_BODY(s, d)
+    TP_NEON_SQRT_BODY(s, d, false)
 }
 #undef TP_NEON_SQRT_BODY
 
-#define TP_NEON_RCP_BODY(S_PTR, D_PTR)                                         \
+#define TP_NEON_RCP_BODY(S_PTR, D_PTR, IS_RESTRICT)                            \
     const uint32x4_t lo_u = vdupq_n_u32(0x04800000u);                          \
     const float32x4_t one = vdupq_n_f32(1.0f);                                 \
     constexpr uint32_t kSpan = 0x75800000u;                                    \
-    int64_t i = 0;                                                             \
-    for (; i + 16 <= n; i += 16) {                                             \
-        __builtin_prefetch((S_PTR) + i + 64, 0, 1);                            \
-        const float32x4_t x0 = vld1q_f32((S_PTR) + i);                         \
-        const float32x4_t x1 = vld1q_f32((S_PTR) + i + 4);                     \
-        const float32x4_t x2 = vld1q_f32((S_PTR) + i + 8);                     \
-        const float32x4_t x3 = vld1q_f32((S_PTR) + i + 12);                    \
+    const float* sp = (S_PTR);                                                 \
+    float* dp = (D_PTR);                                                       \
+    const float* const end = (S_PTR) + (n & ~int64_t(15));                     \
+    const bool do_pf = (IS_RESTRICT) && (n > 131072);                          \
+    for (; sp < end; sp += 16, dp += 16) {                                     \
+        if (do_pf) __builtin_prefetch(sp + 128, 0, 1);                         \
+        const float32x4_t x0 = vld1q_f32(sp);                                  \
+        const float32x4_t x1 = vld1q_f32(sp + 4);                              \
+        const float32x4_t x2 = vld1q_f32(sp + 8);                              \
+        const float32x4_t x3 = vld1q_f32(sp + 12);                             \
         const uint32x4_t d0 = vsubq_u32(vreinterpretq_u32_f32(vabsq_f32(x0)), lo_u); \
         const uint32x4_t d1 = vsubq_u32(vreinterpretq_u32_f32(vabsq_f32(x1)), lo_u); \
         const uint32x4_t d2 = vsubq_u32(vreinterpretq_u32_f32(vabsq_f32(x2)), lo_u); \
@@ -6139,29 +6196,30 @@ static void neon_sqrt_f32_chunk_alias(const float* s, float* d, int64_t n) {
             r1 = vmulq_f32(r1, vrecpsq_f32(x1, r1));                           \
             r2 = vmulq_f32(r2, vrecpsq_f32(x2, r2));                           \
             r3 = vmulq_f32(r3, vrecpsq_f32(x3, r3));                           \
-            vst1q_f32((D_PTR) + i,      r0);                                   \
-            vst1q_f32((D_PTR) + i + 4,  r1);                                   \
-            vst1q_f32((D_PTR) + i + 8,  r2);                                   \
-            vst1q_f32((D_PTR) + i + 12, r3);                                   \
+            vst1q_f32(dp,      r0);                                            \
+            vst1q_f32(dp + 4,  r1);                                            \
+            vst1q_f32(dp + 8,  r2);                                            \
+            vst1q_f32(dp + 12, r3);                                            \
         } else {                                                               \
-            vst1q_f32((D_PTR) + i,      vdivq_f32(one, x0));                   \
-            vst1q_f32((D_PTR) + i + 4,  vdivq_f32(one, x1));                   \
-            vst1q_f32((D_PTR) + i + 8,  vdivq_f32(one, x2));                   \
-            vst1q_f32((D_PTR) + i + 12, vdivq_f32(one, x3));                   \
+            vst1q_f32(dp,      vdivq_f32(one, x0));                            \
+            vst1q_f32(dp + 4,  vdivq_f32(one, x1));                            \
+            vst1q_f32(dp + 8,  vdivq_f32(one, x2));                            \
+            vst1q_f32(dp + 12, vdivq_f32(one, x3));                            \
         }                                                                      \
     }                                                                          \
+    int64_t i = static_cast<int64_t>(end - (S_PTR));                           \
     for (; i + 4 <= n; i += 4) vst1q_f32((D_PTR) + i, vdivq_f32(one, vld1q_f32((S_PTR) + i))); \
     for (; i < n; ++i) (D_PTR)[i] = 1.0f / (S_PTR)[i];
 
 __attribute__((noinline))
 static void neon_rcp_f32_chunk_restrict(const float* __restrict s,
                                         float* __restrict d, int64_t n) {
-    TP_NEON_RCP_BODY(s, d)
+    TP_NEON_RCP_BODY(s, d, true)
 }
 
 __attribute__((noinline))
 static void neon_rcp_f32_chunk_alias(const float* s, float* d, int64_t n) {
-    TP_NEON_RCP_BODY(s, d)
+    TP_NEON_RCP_BODY(s, d, false)
 }
 #undef TP_NEON_RCP_BODY
 
@@ -6170,13 +6228,16 @@ static void neon_rsqrt_f32_chunk(const float* s, float* d, int64_t n) {
     const uint32x4_t lo_u = vdupq_n_u32(0x04800000u);
     const float32x4_t one = vdupq_n_f32(1.0f);
     constexpr uint32_t kSpan = 0x75800000u;
-    int64_t i = 0;
-    for (; i + 16 <= n; i += 16) {
-        __builtin_prefetch(s + i + 64, 0, 1);
-        const float32x4_t x0 = vld1q_f32(s + i);
-        const float32x4_t x1 = vld1q_f32(s + i + 4);
-        const float32x4_t x2 = vld1q_f32(s + i + 8);
-        const float32x4_t x3 = vld1q_f32(s + i + 12);
+    const float* sp = s;
+    float* dp = d;
+    const float* const end = s + (n & ~int64_t(15));
+    const bool do_pf = (n > 131072) && ((d + n <= s) || (s + n <= d));
+    for (; sp < end; sp += 16, dp += 16) {
+        if (do_pf) __builtin_prefetch(sp + 128, 0, 1);
+        const float32x4_t x0 = vld1q_f32(sp);
+        const float32x4_t x1 = vld1q_f32(sp + 4);
+        const float32x4_t x2 = vld1q_f32(sp + 8);
+        const float32x4_t x3 = vld1q_f32(sp + 12);
         const uint32x4_t d0 = vsubq_u32(vreinterpretq_u32_f32(x0), lo_u);
         const uint32x4_t d1 = vsubq_u32(vreinterpretq_u32_f32(x1), lo_u);
         const uint32x4_t d2 = vsubq_u32(vreinterpretq_u32_f32(x2), lo_u);
@@ -6195,17 +6256,18 @@ static void neon_rsqrt_f32_chunk(const float* s, float* d, int64_t n) {
             y1 = vmulq_f32(y1, vrsqrtsq_f32(vmulq_f32(x1, y1), y1));
             y2 = vmulq_f32(y2, vrsqrtsq_f32(vmulq_f32(x2, y2), y2));
             y3 = vmulq_f32(y3, vrsqrtsq_f32(vmulq_f32(x3, y3), y3));
-            vst1q_f32(d + i,      y0);
-            vst1q_f32(d + i + 4,  y1);
-            vst1q_f32(d + i + 8,  y2);
-            vst1q_f32(d + i + 12, y3);
+            vst1q_f32(dp,      y0);
+            vst1q_f32(dp + 4,  y1);
+            vst1q_f32(dp + 8,  y2);
+            vst1q_f32(dp + 12, y3);
         } else {
-            vst1q_f32(d + i,      vdivq_f32(one, vsqrtq_f32(x0)));
-            vst1q_f32(d + i + 4,  vdivq_f32(one, vsqrtq_f32(x1)));
-            vst1q_f32(d + i + 8,  vdivq_f32(one, vsqrtq_f32(x2)));
-            vst1q_f32(d + i + 12, vdivq_f32(one, vsqrtq_f32(x3)));
+            vst1q_f32(dp,      vdivq_f32(one, vsqrtq_f32(x0)));
+            vst1q_f32(dp + 4,  vdivq_f32(one, vsqrtq_f32(x1)));
+            vst1q_f32(dp + 8,  vdivq_f32(one, vsqrtq_f32(x2)));
+            vst1q_f32(dp + 12, vdivq_f32(one, vsqrtq_f32(x3)));
         }
     }
+    int64_t i = static_cast<int64_t>(end - s);
     for (; i + 4 <= n; i += 4) vst1q_f32(d + i, vdivq_f32(one, vsqrtq_f32(vld1q_f32(s + i))));
     for (; i < n; ++i) d[i] = 1.0f / std::sqrt(s[i]);
 }
@@ -6244,22 +6306,90 @@ static void neon_rsqrt_f32_chunk(const float* s, float* d, int64_t n) {
         }                                                                  \
     }
 
-#define TP_NEON_LOOP_4X(EXPR)                                              \
+// Pointer-walking 4x NEON loop for aliased (in-place) sweeps: zero prfm so
+// L2-resident 256k in-place ops never waste load-pipe slots.
+#define TP_NEON_LOOP_4X_ALIAS(EXPR)                                        \
     {                                                                      \
-        for (; i + 16 <= n; i += 16) {                                     \
-            __builtin_prefetch(s + i + 64, 0, 1);                          \
-            const float32x4_t x0 = vld1q_f32(s + i);                       \
-            const float32x4_t x1 = vld1q_f32(s + i + 4);                   \
-            const float32x4_t x2 = vld1q_f32(s + i + 8);                   \
-            const float32x4_t x3 = vld1q_f32(s + i + 12);                  \
+        const float* sp = s;                                               \
+        float* dp = d;                                                     \
+        const float* const end = s + (n & ~int64_t(15));                   \
+        for (; sp < end; sp += 16, dp += 16) {                             \
+            const float32x4_t x0 = vld1q_f32(sp);                          \
+            const float32x4_t x1 = vld1q_f32(sp + 4);                      \
+            const float32x4_t x2 = vld1q_f32(sp + 8);                      \
+            const float32x4_t x3 = vld1q_f32(sp + 12);                     \
             float32x4_t x = x0; const float32x4_t y0 = (EXPR);             \
             x = x1;             const float32x4_t y1 = (EXPR);             \
             x = x2;             const float32x4_t y2 = (EXPR);             \
             x = x3;             const float32x4_t y3 = (EXPR);             \
-            vst1q_f32(d + i,      y0);                                     \
-            vst1q_f32(d + i + 4,  y1);                                     \
-            vst1q_f32(d + i + 8,  y2);                                     \
-            vst1q_f32(d + i + 12, y3);                                     \
+            vst1q_f32(dp,      y0);                                        \
+            vst1q_f32(dp + 4,  y1);                                        \
+            vst1q_f32(dp + 8,  y2);                                        \
+            vst1q_f32(dp + 12, y3);                                        \
+        }                                                                  \
+        i = static_cast<int64_t>(end - s);                                 \
+        for (; i + 4 <= n; i += 4) {                                       \
+            float32x4_t x = vld1q_f32(s + i);                              \
+            vst1q_f32(d + i, (EXPR));                                      \
+        }                                                                  \
+    }
+
+// Software-pipelined 4x NEON loop for disjoint (out-of-place) sweeps: loads
+// the next 64B cache line before storing the previous 64B (matching glibc's
+// aarch64 memcpy ldp/stp pipeline), omitting prfm on L2-resident <=131072
+// chunks (256k/2T) and prefetching 512B ahead on DRAM-streaming >131072 chunks.
+#define TP_NEON_LOOP_4X_RESTRICT(EXPR)                                     \
+    {                                                                      \
+        if (n >= 32) {                                                     \
+            const float* sp = s;                                           \
+            float* dp = d;                                                 \
+            const float* const end = s + (n & ~int64_t(15));               \
+            float32x4_t x0 = vld1q_f32(sp);                                \
+            float32x4_t x1 = vld1q_f32(sp + 4);                            \
+            float32x4_t x2 = vld1q_f32(sp + 8);                            \
+            float32x4_t x3 = vld1q_f32(sp + 12);                           \
+            sp += 16;                                                      \
+            if (n > 131072) {                                              \
+                for (; sp < end; sp += 16, dp += 16) {                     \
+                    __builtin_prefetch(sp + 128, 0, 1);                    \
+                    float32x4_t x = x0; const float32x4_t y0 = (EXPR);     \
+                    x = x1;             const float32x4_t y1 = (EXPR);     \
+                    x = x2;             const float32x4_t y2 = (EXPR);     \
+                    x = x3;             const float32x4_t y3 = (EXPR);     \
+                    x0 = vld1q_f32(sp);                                    \
+                    x1 = vld1q_f32(sp + 4);                                \
+                    x2 = vld1q_f32(sp + 8);                                \
+                    x3 = vld1q_f32(sp + 12);                               \
+                    vst1q_f32(dp,      y0);                                \
+                    vst1q_f32(dp + 4,  y1);                                \
+                    vst1q_f32(dp + 8,  y2);                                \
+                    vst1q_f32(dp + 12, y3);                                \
+                }                                                          \
+            } else {                                                       \
+                for (; sp < end; sp += 16, dp += 16) {                     \
+                    float32x4_t x = x0; const float32x4_t y0 = (EXPR);     \
+                    x = x1;             const float32x4_t y1 = (EXPR);     \
+                    x = x2;             const float32x4_t y2 = (EXPR);     \
+                    x = x3;             const float32x4_t y3 = (EXPR);     \
+                    x0 = vld1q_f32(sp);                                    \
+                    x1 = vld1q_f32(sp + 4);                                \
+                    x2 = vld1q_f32(sp + 8);                                \
+                    x3 = vld1q_f32(sp + 12);                               \
+                    vst1q_f32(dp,      y0);                                \
+                    vst1q_f32(dp + 4,  y1);                                \
+                    vst1q_f32(dp + 8,  y2);                                \
+                    vst1q_f32(dp + 12, y3);                                \
+                }                                                          \
+            }                                                              \
+            float32x4_t x = x0; const float32x4_t y0 = (EXPR);             \
+            x = x1;             const float32x4_t y1 = (EXPR);             \
+            x = x2;             const float32x4_t y2 = (EXPR);             \
+            x = x3;             const float32x4_t y3 = (EXPR);             \
+            vst1q_f32(dp,      y0);                                        \
+            vst1q_f32(dp + 4,  y1);                                        \
+            vst1q_f32(dp + 8,  y2);                                        \
+            vst1q_f32(dp + 12, y3);                                        \
+            i = static_cast<int64_t>(end - s);                             \
         }                                                                  \
         for (; i + 4 <= n; i += 4) {                                       \
             float32x4_t x = vld1q_f32(s + i);                              \
@@ -6267,70 +6397,70 @@ static void neon_rsqrt_f32_chunk(const float* s, float* d, int64_t n) {
         }                                                                  \
     }
 
+#define TP_NEON_LOOP_4X(EXPR) TP_NEON_LOOP_4X_ALIAS(EXPR)
+
+#define TP_NEON_SIMPLE_LOOP_4X(EXPR)                                       \
+    if constexpr (IS_RESTRICT) { TP_NEON_LOOP_4X_RESTRICT(EXPR); }         \
+    else { TP_NEON_LOOP_4X_ALIAS(EXPR); }
+
 // Compact simple bandwidth-bound NEON loops with disjoint (__restrict) and
-// aliased variants: cache-line 4x unroll (64B = 2 ldp + 4 ops + 2 stp +
-// prefetch) avoids Neoverse N1 128B store-buffer bursts and callee-saved
-// v8-v15 spills while saturating both ASIMD pipes.
+// aliased variants.
 #define TP_F32_SIMPLE_SWITCH_NEON(IS_RESTRICT)                             \
     const float32x4_t z = vdupq_n_f32(0.0f);                               \
     int64_t i = 0;                                                         \
     switch (op) {                                                          \
         case VOp::Abs:                                                     \
-            TP_NEON_LOOP_4X(vabsq_f32(x));                                 \
+            TP_NEON_SIMPLE_LOOP_4X(vabsq_f32(x));                          \
             break;                                                         \
         case VOp::Neg:                                                     \
-            TP_NEON_LOOP_4X(vnegq_f32(x));                                 \
+            TP_NEON_SIMPLE_LOOP_4X(vnegq_f32(x));                          \
             break;                                                         \
         case VOp::Square:                                                  \
-            TP_NEON_LOOP_4X(vmulq_f32(x, x));                              \
+            TP_NEON_SIMPLE_LOOP_4X(vmulq_f32(x, x));                       \
             break;                                                         \
         case VOp::Relu:                                                    \
-            TP_NEON_LOOP_4X(vmaxq_f32(z, x));                              \
+            TP_NEON_SIMPLE_LOOP_4X(vmaxq_f32(z, x));                       \
             break;                                                         \
         case VOp::Floor:                                                   \
-            TP_NEON_LOOP_4X(vrndmq_f32(x));                                \
+            TP_NEON_SIMPLE_LOOP_4X(vrndmq_f32(x));                         \
             break;                                                         \
         case VOp::Ceil:                                                    \
-            TP_NEON_LOOP_4X(vrndpq_f32(x));                                \
+            TP_NEON_SIMPLE_LOOP_4X(vrndpq_f32(x));                         \
             break;                                                         \
         case VOp::Trunc:                                                   \
-            TP_NEON_LOOP_4X(vrndq_f32(x));                                 \
+            TP_NEON_SIMPLE_LOOP_4X(vrndq_f32(x));                          \
             break;                                                         \
         case VOp::Round:                                                   \
-            TP_NEON_LOOP_4X(vrndnq_f32(x));                                \
+            TP_NEON_SIMPLE_LOOP_4X(vrndnq_f32(x));                         \
             break;                                                         \
         case VOp::Frac:                                                    \
-            TP_NEON_LOOP_4X(vsubq_f32(x, vrndq_f32(x)));                   \
+            TP_NEON_SIMPLE_LOOP_4X(vsubq_f32(x, vrndq_f32(x)));            \
             break;                                                         \
-        case VOp::Sign: {                                                  \
-            const uint32x4_t sign_mask = vdupq_n_u32(0x80000000u);         \
-            const uint32x4_t one_bits = vdupq_n_u32(0x3f800000u);          \
-            TP_NEON_LOOP_4X(vreinterpretq_f32_u32(vandq_u32(               \
-                vcagtq_f32(x, z),                                          \
-                vorrq_u32(vandq_u32(vreinterpretq_u32_f32(x), sign_mask),  \
-                          one_bits))));                                    \
+        case VOp::Sign:                                                    \
+            TP_NEON_SIMPLE_LOOP_4X(vcvtq_f32_s32(vsubq_s32(                \
+                vreinterpretq_s32_u32(vcltzq_f32(x)),                      \
+                vreinterpretq_s32_u32(vcgtzq_f32(x)))));                   \
             break;                                                         \
-        }                                                                  \
         case VOp::Relu6: {                                                 \
             const float32x4_t six = vdupq_n_f32(6.0f);                     \
-            TP_NEON_LOOP_4X(vminq_f32(six, vmaxq_f32(z, x)));              \
+            TP_NEON_SIMPLE_LOOP_4X(vminq_f32(six, vmaxq_f32(z, x)));       \
             break;                                                         \
         }                                                                  \
         case VOp::Hardtanh: {                                              \
             const float32x4_t lo = vdupq_n_f32(static_cast<float>(prm.p0));\
             const float32x4_t hi = vdupq_n_f32(static_cast<float>(prm.p1));\
-            TP_NEON_LOOP_4X(vminq_f32(hi, vmaxq_f32(lo, x)));              \
+            TP_NEON_SIMPLE_LOOP_4X(vminq_f32(hi, vmaxq_f32(lo, x)));       \
             break;                                                         \
         }                                                                  \
         case VOp::LeakyRelu: {                                             \
             const float sl_f = static_cast<float>(prm.p0);                 \
             const float32x4_t sl = vdupq_n_f32(sl_f);                      \
             if (sl_f > 0.0f && sl_f <= 1.0f) {                             \
-                TP_NEON_LOOP_4X(vmaxq_f32(vmulq_f32(x, sl), x));           \
+                TP_NEON_SIMPLE_LOOP_4X(vmaxq_f32(vmulq_f32(x, sl), x));    \
             } else if (sl_f > 1.0f && std::isfinite(sl_f)) {               \
-                TP_NEON_LOOP_4X(vminq_f32(vmulq_f32(x, sl), x));           \
+                TP_NEON_SIMPLE_LOOP_4X(vminq_f32(vmulq_f32(x, sl), x));    \
             } else {                                                       \
-                TP_NEON_LOOP_4X(vbslq_f32(vcltq_f32(x, z), vmulq_f32(x, sl), x)); \
+                TP_NEON_SIMPLE_LOOP_4X(vbslq_f32(vcltq_f32(x, z), vmulq_f32(x, sl), x)); \
             }                                                              \
             break;                                                         \
         }                                                                  \
@@ -6338,7 +6468,7 @@ static void neon_rsqrt_f32_chunk(const float* s, float* d, int64_t n) {
             const float32x4_t three = vdupq_n_f32(3.0f);                   \
             const float32x4_t six = vdupq_n_f32(6.0f);                     \
             const float32x4_t inv6 = vdupq_n_f32(1.0f / 6.0f);             \
-            TP_NEON_LOOP_4X(vmulq_f32(                                     \
+            TP_NEON_SIMPLE_LOOP_4X(vmulq_f32(                              \
                 vmulq_f32(x, vminq_f32(six, vmaxq_f32(z, vaddq_f32(x, three)))), inv6)); \
             break;                                                         \
         }                                                                  \
@@ -6346,7 +6476,7 @@ static void neon_rsqrt_f32_chunk(const float* s, float* d, int64_t n) {
             const float32x4_t one = vdupq_n_f32(1.0f);                     \
             const float32x4_t inv6 = vdupq_n_f32(1.0f / 6.0f);             \
             const float32x4_t half = vdupq_n_f32(0.5f);                    \
-            TP_NEON_LOOP_4X(vminq_f32(                                     \
+            TP_NEON_SIMPLE_LOOP_4X(vminq_f32(                              \
                 one, vmaxq_f32(z, vfmaq_f32(half, x, inv6))));             \
             break;                                                         \
         }                                                                  \
@@ -6361,18 +6491,18 @@ static void neon_rsqrt_f32_chunk(const float* s, float* d, int64_t n) {
         case VOp::Threshold: {                                             \
             const float32x4_t thr = vdupq_n_f32(static_cast<float>(prm.p0)); \
             const float32x4_t val = vdupq_n_f32(static_cast<float>(prm.p1)); \
-            TP_NEON_LOOP_4X(vbslq_f32(vcleq_f32(x, thr), val, x));         \
+            TP_NEON_SIMPLE_LOOP_4X(vbslq_f32(vcleq_f32(x, thr), val, x));  \
             break;                                                         \
         }                                                                  \
         case VOp::Hardshrink: {                                            \
             const float32x4_t hi = vdupq_n_f32(static_cast<float>(prm.p0));\
-            TP_NEON_LOOP_4X(vbslq_f32(vcleq_f32(vabsq_f32(x), hi), z, x)); \
+            TP_NEON_SIMPLE_LOOP_4X(vbslq_f32(vcleq_f32(vabsq_f32(x), hi), z, x)); \
             break;                                                         \
         }                                                                  \
         case VOp::Softshrink: {                                            \
             const float32x4_t lam = vdupq_n_f32(static_cast<float>(prm.p0)); \
             const float32x4_t nlam = vdupq_n_f32(static_cast<float>(-prm.p0)); \
-            TP_NEON_LOOP_4X(vbslq_f32(                                     \
+            TP_NEON_SIMPLE_LOOP_4X(vbslq_f32(                              \
                 vcgtq_f32(x, lam), vsubq_f32(x, lam),                      \
                 vbslq_f32(vcltq_f32(x, nlam), vaddq_f32(x, lam), vmulq_f32(x, z)))); \
             break;                                                         \
@@ -6394,6 +6524,7 @@ static void f32_simple_chunk_neon_alias(VOp op, VParams prm,
     TP_F32_SIMPLE_SWITCH_NEON(false)
 }
 #undef TP_F32_SIMPLE_SWITCH_NEON
+#undef TP_NEON_SIMPLE_LOOP_4X
 
 template <NeonLogBase Base>
 static inline void neon_log_range_loop(const float* s, float* d, int64_t n, int64_t& i) {
@@ -7411,6 +7542,8 @@ void f32_chunk_neon(VOp op, VParams prm, const float* src, float* dst, int64_t b
     }
 #undef TP_NEON_LOOP_8X
 #undef TP_NEON_LOOP_4X
+#undef TP_NEON_LOOP_4X_ALIAS
+#undef TP_NEON_LOOP_4X_RESTRICT
 
     for (; i + 4 <= n; i += 4) {
         vst1q_f32(d + i, neon_eval_f32(op, prm, vld1q_f32(s + i)));

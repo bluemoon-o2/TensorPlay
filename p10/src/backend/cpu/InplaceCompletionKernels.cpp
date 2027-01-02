@@ -264,6 +264,7 @@ Tensor& erfc_inplace_kernel(Tensor& self) {
 }
 
 Tensor& erfinv_inplace_kernel(Tensor& self) {
+    if (inplace_unary_vec_fast(self, vecunary::VOp::ErfInv)) return self;
     NoGradGuard __tp_nograd;
     tensorplay::detail::redispatch_erfinv_out_function(self, self);
     return self;
@@ -447,6 +448,10 @@ Tensor& logical_xor_inplace_kernel(Tensor& self, const Tensor& other) {
 }
 
 Tensor& logit_inplace_kernel(Tensor& self, const std::optional<Scalar>& eps) {
+    const double e = eps.has_value() ? eps->toDouble() : -1.0;
+    if (inplace_unary_vec_fast(self, vecunary::VOp::Logit, vecunary::VParams{e, 0.0, 0.0})) {
+        return self;
+    }
     NoGradGuard __tp_nograd;
     self.copy_(self.logit(eps));
     return self;
@@ -465,16 +470,16 @@ Tensor& mish_inplace_kernel(Tensor& self) {
     return self;
 }
 
-// In-place NaN/±inf replacement for contiguous float32: checks 4 vectors at a
-// time for non-finite exponent bits (0x7f800000) and skips writing finite
-// blocks completely (halving memory traffic on finite tensors). Compares
-// original v against ±inf so nan_c == ±inf is not rewritten.
+// In-place NaN/±inf replacement for contiguous float32: pure FP-domain
+// finite-block check (`sum = (v0+v1)+(v2+v3); diff = sum - sum; unord(diff)`),
+// avoiding integer-domain crossings and skipping all stores on finite blocks
+// (halving memory traffic on finite tensors). Compares original v against ±inf
+// so nan_c == ±inf is not rewritten.
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("avx512f"), noinline))
 static void nan_to_num_f32_sweep_avx512(float* dp, int64_t n, float nan_c,
                                         float pv, float nv) {
     int64_t i = 0;
-    const __m512i exp_mask = _mm512_set1_epi32(0x7f800000);
     const __m512 vnan = _mm512_set1_ps(nan_c);
     const __m512 vpos = _mm512_set1_ps(std::numeric_limits<float>::infinity());
     const __m512 vneg = _mm512_set1_ps(-std::numeric_limits<float>::infinity());
@@ -492,12 +497,9 @@ static void nan_to_num_f32_sweep_avx512(float* dp, int64_t n, float nan_c,
         const __m512 v1 = _mm512_loadu_ps(dp + i + 16);
         const __m512 v2 = _mm512_loadu_ps(dp + i + 32);
         const __m512 v3 = _mm512_loadu_ps(dp + i + 48);
-        const __mmask16 bad =
-            _mm512_cmpeq_epi32_mask(_mm512_and_epi32(_mm512_castps_si512(v0), exp_mask), exp_mask) |
-            _mm512_cmpeq_epi32_mask(_mm512_and_epi32(_mm512_castps_si512(v1), exp_mask), exp_mask) |
-            _mm512_cmpeq_epi32_mask(_mm512_and_epi32(_mm512_castps_si512(v2), exp_mask), exp_mask) |
-            _mm512_cmpeq_epi32_mask(_mm512_and_epi32(_mm512_castps_si512(v3), exp_mask), exp_mask);
-        if (__builtin_expect(bad != 0, 0)) {
+        const __m512 sum = _mm512_add_ps(_mm512_add_ps(v0, v1), _mm512_add_ps(v2, v3));
+        const __m512 diff = _mm512_sub_ps(sum, sum);
+        if (__builtin_expect(_mm512_cmp_ps_mask(diff, diff, _CMP_UNORD_Q) != 0, 0)) {
             __m512 r0, r1, r2, r3;
             TP_NTN512_IP_FIX(r0, v0);
             TP_NTN512_IP_FIX(r1, v1);
@@ -511,7 +513,8 @@ static void nan_to_num_f32_sweep_avx512(float* dp, int64_t n, float nan_c,
     }
     for (; i + 16 <= n; i += 16) {
         const __m512 v = _mm512_loadu_ps(dp + i);
-        if (_mm512_cmpeq_epi32_mask(_mm512_and_epi32(_mm512_castps_si512(v), exp_mask), exp_mask) != 0) {
+        const __m512 diff = _mm512_sub_ps(v, v);
+        if (_mm512_cmp_ps_mask(diff, diff, _CMP_UNORD_Q) != 0) {
             __m512 r;
             TP_NTN512_IP_FIX(r, v);
             _mm512_storeu_ps(dp + i, r);
@@ -530,8 +533,6 @@ __attribute__((target("avx2"), noinline))
 static void nan_to_num_f32_sweep(float* dp, int64_t n, float nan_c,
                                  float pv, float nv) {
     int64_t i = 0;
-    const __m256i exp_mask = _mm256_set1_epi32(0x7f800000);
-    const __m256i exp_inc = _mm256_set1_epi32(0x00800000);
     const __m256 vnan = _mm256_set1_ps(nan_c);
     const __m256 vpos = _mm256_set1_ps(std::numeric_limits<float>::infinity());
     const __m256 vneg = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
@@ -549,12 +550,9 @@ static void nan_to_num_f32_sweep(float* dp, int64_t n, float nan_c,
         const __m256 v1 = _mm256_loadu_ps(dp + i + 8);
         const __m256 v2 = _mm256_loadu_ps(dp + i + 16);
         const __m256 v3 = _mm256_loadu_ps(dp + i + 24);
-        const __m256i b0 = _mm256_add_epi32(_mm256_and_si256(_mm256_castps_si256(v0), exp_mask), exp_inc);
-        const __m256i b1 = _mm256_add_epi32(_mm256_and_si256(_mm256_castps_si256(v1), exp_mask), exp_inc);
-        const __m256i b2 = _mm256_add_epi32(_mm256_and_si256(_mm256_castps_si256(v2), exp_mask), exp_inc);
-        const __m256i b3 = _mm256_add_epi32(_mm256_and_si256(_mm256_castps_si256(v3), exp_mask), exp_inc);
-        const __m256i any_bad = _mm256_or_si256(_mm256_or_si256(b0, b1), _mm256_or_si256(b2, b3));
-        if (__builtin_expect(_mm256_movemask_ps(_mm256_castsi256_ps(any_bad)) != 0, 0)) {
+        const __m256 sum = _mm256_add_ps(_mm256_add_ps(v0, v1), _mm256_add_ps(v2, v3));
+        const __m256 diff = _mm256_sub_ps(sum, sum);
+        if (__builtin_expect(_mm256_movemask_ps(_mm256_cmp_ps(diff, diff, _CMP_UNORD_Q)) != 0, 0)) {
             __m256 r0, r1, r2, r3;
             TP_NTN256_IP_FIX(r0, v0);
             TP_NTN256_IP_FIX(r1, v1);
@@ -568,8 +566,8 @@ static void nan_to_num_f32_sweep(float* dp, int64_t n, float nan_c,
     }
     for (; i + 8 <= n; i += 8) {
         const __m256 v = _mm256_loadu_ps(dp + i);
-        const __m256i b = _mm256_add_epi32(_mm256_and_si256(_mm256_castps_si256(v), exp_mask), exp_inc);
-        if (_mm256_movemask_ps(_mm256_castsi256_ps(b)) != 0) {
+        const __m256 diff = _mm256_sub_ps(v, v);
+        if (_mm256_movemask_ps(_mm256_cmp_ps(diff, diff, _CMP_UNORD_Q)) != 0) {
             __m256 r;
             TP_NTN256_IP_FIX(r, v);
             _mm256_storeu_ps(dp + i, r);
@@ -594,35 +592,36 @@ static inline float32x4_t nan_to_num_ip_fix_neon(float32x4_t v, float32x4_t vnan
     return r;
 }
 
+__attribute__((noinline))
 static void nan_to_num_f32_sweep_neon(float* dp, int64_t n, float nan_c,
                                       float pv, float nv) {
     int64_t i = 0;
-    const uint32x4_t exp_mask = vdupq_n_u32(0x7f800000u);
     const float32x4_t vnan = vdupq_n_f32(nan_c);
     const float32x4_t vpos = vdupq_n_f32(std::numeric_limits<float>::infinity());
     const float32x4_t vneg = vdupq_n_f32(-std::numeric_limits<float>::infinity());
     const float32x4_t vpv = vdupq_n_f32(pv);
     const float32x4_t vnv = vdupq_n_f32(nv);
-    for (; i + 16 <= n; i += 16) {
-        const float32x4_t v0 = vld1q_f32(dp + i);
-        const float32x4_t v1 = vld1q_f32(dp + i + 4);
-        const float32x4_t v2 = vld1q_f32(dp + i + 8);
-        const float32x4_t v3 = vld1q_f32(dp + i + 12);
-        const uint32x4_t b0 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v0), exp_mask), exp_mask);
-        const uint32x4_t b1 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v1), exp_mask), exp_mask);
-        const uint32x4_t b2 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v2), exp_mask), exp_mask);
-        const uint32x4_t b3 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v3), exp_mask), exp_mask);
-        if (__builtin_expect(vmaxvq_u32(vorrq_u32(vorrq_u32(b0, b1), vorrq_u32(b2, b3))) != 0, 0)) {
-            vst1q_f32(dp + i,      nan_to_num_ip_fix_neon(v0, vnan, vpos, vneg, vpv, vnv));
-            vst1q_f32(dp + i + 4,  nan_to_num_ip_fix_neon(v1, vnan, vpos, vneg, vpv, vnv));
-            vst1q_f32(dp + i + 8,  nan_to_num_ip_fix_neon(v2, vnan, vpos, vneg, vpv, vnv));
-            vst1q_f32(dp + i + 12, nan_to_num_ip_fix_neon(v3, vnan, vpos, vneg, vpv, vnv));
+    float* p = dp;
+    const float* const end = dp + (n & ~int64_t(15));
+    for (; p < end; p += 16) {
+        const float32x4_t v0 = vld1q_f32(p);
+        const float32x4_t v1 = vld1q_f32(p + 4);
+        const float32x4_t v2 = vld1q_f32(p + 8);
+        const float32x4_t v3 = vld1q_f32(p + 12);
+        const float32x4_t sum = vaddq_f32(vaddq_f32(v0, v1), vaddq_f32(v2, v3));
+        const float32x4_t diff = vsubq_f32(sum, sum);
+        if (__builtin_expect(vminvq_u32(vceqq_f32(diff, diff)) == 0, 0)) {
+            vst1q_f32(p,      nan_to_num_ip_fix_neon(v0, vnan, vpos, vneg, vpv, vnv));
+            vst1q_f32(p + 4,  nan_to_num_ip_fix_neon(v1, vnan, vpos, vneg, vpv, vnv));
+            vst1q_f32(p + 8,  nan_to_num_ip_fix_neon(v2, vnan, vpos, vneg, vpv, vnv));
+            vst1q_f32(p + 12, nan_to_num_ip_fix_neon(v3, vnan, vpos, vneg, vpv, vnv));
         }
     }
+    i = static_cast<int64_t>(end - dp);
     for (; i + 4 <= n; i += 4) {
         const float32x4_t v = vld1q_f32(dp + i);
-        const uint32x4_t b = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v), exp_mask), exp_mask);
-        if (vmaxvq_u32(b) != 0) {
+        const float32x4_t diff = vsubq_f32(v, v);
+        if (vminvq_u32(vceqq_f32(diff, diff)) == 0) {
             vst1q_f32(dp + i, nan_to_num_ip_fix_neon(v, vnan, vpos, vneg, vpv, vnv));
         }
     }

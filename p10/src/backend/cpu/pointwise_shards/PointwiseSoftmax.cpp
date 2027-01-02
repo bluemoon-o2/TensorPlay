@@ -1,4 +1,5 @@
 #include "backend/cpu/PointwiseKernelsCommon.h"
+#include "Allocator.h"
 #include "cpu/VecUnaryPrimitives.h"
 
 #if defined(__aarch64__)
@@ -750,6 +751,17 @@ inline void row_logmode_f64_neon(const double* x, double* out, double m, double 
 }  // namespace softmax_row
 
 
+static inline Tensor alloc_contiguous_cpu_softmax(const Tensor& like, DType dt) {
+    const IntArrayRef sz = like.sizes();
+    const size_t nbytes = static_cast<size_t>(like.numel()) * elementSize(dt);
+    Storage storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+    auto impl = make_intrusive<TensorImpl>(
+        std::move(storage),
+        std::vector<int64_t>(sz.begin(), sz.end()),
+        dt);
+    return Tensor(std::move(impl));
+}
+
 template <bool LogMode>
 static Tensor softmax_fused_kernel_impl(const Tensor& self, int64_t dim, DType out_dtype,
                                         const Tensor* destination = nullptr) {
@@ -764,7 +776,8 @@ static Tensor softmax_fused_kernel_impl(const Tensor& self, int64_t dim, DType o
         Tensor row = self.to(out_dtype).view({1});
         return softmax_fused_kernel_impl<LogMode>(row, 0, out_dtype).view({});
     }
-    Tensor input = self.to(out_dtype);
+    Tensor input_buf;
+    const Tensor& input = (self.dtype() == out_dtype) ? self : (input_buf = self.to(out_dtype));
     int64_t d = dim < 0 ? dim + input.dim() : dim;
     if (d < 0 || d >= input.dim()) {
         TP_THROW(IndexError, format_dim_range(input.dim(), dim));
@@ -775,12 +788,12 @@ static Tensor softmax_fused_kernel_impl(const Tensor& self, int64_t dim, DType o
         // is the empty payload the shape names.
         return destination != nullptr
             ? *destination
-            : Tensor::empty(static_cast<std::vector<int64_t>>(input.shape()),
-                            out_dtype, input.device());
+            : alloc_contiguous_cpu_softmax(input, out_dtype);
     }
 
-    bool innermost = input.is_contiguous() && (d == input.dim() - 1);
-    if (!innermost && input.is_contiguous()) {
+    const bool is_contig = input.is_contiguous();
+    bool innermost = is_contig && (d == input.dim() - 1);
+    if (!innermost && is_contig) {
         // Strided softmax over contiguous rows of length `size` with stride
         // `stride` (the softmax dim is not last).  One streaming pass per row,
         // no transpose materialization.
@@ -790,8 +803,7 @@ static Tensor softmax_fused_kernel_impl(const Tensor& self, int64_t dim, DType o
         // this shape is filled by the walk instead of receiving a copy of it.
         Tensor result = destination != nullptr
             ? *destination
-            : Tensor::empty(static_cast<std::vector<int64_t>>(input.shape()), out_dtype,
-                            input.device());
+            : alloc_contiguous_cpu_softmax(input, out_dtype);
 
         // Iterate rows as (a, b) with a in [0, before), b in [0, after);
         // row data lives at a*(size*stride) + b + k*stride.
@@ -825,8 +837,7 @@ static Tensor softmax_fused_kernel_impl(const Tensor& self, int64_t dim, DType o
 
     Tensor result = destination != nullptr
         ? *destination
-        : Tensor::empty(static_cast<std::vector<int64_t>>(input.shape()), out_dtype,
-                        input.device());
+        : alloc_contiguous_cpu_softmax(input, out_dtype);
     int64_t rows = input.numel() / input.size(-1);
     int64_t size = input.size(-1);
 

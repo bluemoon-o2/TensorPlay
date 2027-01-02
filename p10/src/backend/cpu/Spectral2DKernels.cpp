@@ -13,6 +13,13 @@
 #include <cstring>
 #include <utility>
 #include <vector>
+#if defined(USE_MKL)
+#include <mkl_dfti.h>
+#include <atomic>
+#include <climits>
+#include <memory>
+#include <mutex>
+#endif
 
 namespace tensorplay {
 namespace cpu {
@@ -294,6 +301,241 @@ Tensor c2r_plane(const Tensor& input, int64_t output_width, FFTNorm norm,
     return output;
 }
 
+#if defined(USE_MKL)
+// Direct 2D contiguous last-2-dims MKL DFTI fast path.
+// Eliminates the generic _fft_*_cpu path's duplicate output allocation,
+// permute/reshape dispatcher round-trips, heap-allocated PlanKey vectors,
+// and shared-descriptor contention via per-worker single-threaded plans.
+struct Direct2DDftiDeleter {
+    void operator()(DFTI_DESCRIPTOR* d) const {
+        if (d != nullptr) DftiFreeDescriptor(&d);
+    }
+};
+
+enum class Direct2DDftiKind : uint8_t { C2C_Fwd, C2C_Bwd, R2C };
+
+struct Direct2DDftiKey {
+    int64_t h = 0;
+    int64_t w = 0;
+    int64_t batch = 0;
+    int32_t norm = 0;
+    int32_t nthreads = 1;
+    Direct2DDftiKind kind = Direct2DDftiKind::C2C_Fwd;
+    bool is_double = false;
+
+    bool operator==(const Direct2DDftiKey& o) const {
+        return h == o.h && w == o.w && batch == o.batch &&
+               norm == o.norm && nthreads == o.nthreads &&
+               kind == o.kind && is_double == o.is_double;
+    }
+};
+
+class Direct2DDftiCache {
+public:
+    std::shared_ptr<DFTI_DESCRIPTOR> get(const Direct2DDftiKey& key) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].first == key) {
+                if (i != 0) {
+                    auto hit = std::move(entries_[i]);
+                    entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
+                    entries_.insert(entries_.begin(), std::move(hit));
+                }
+                return entries_.front().second;
+            }
+        }
+        return nullptr;
+    }
+
+    void put(const Direct2DDftiKey& key, std::shared_ptr<DFTI_DESCRIPTOR> desc) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (auto& e : entries_) {
+            if (e.first == key) return;
+        }
+        entries_.insert(entries_.begin(), {key, std::move(desc)});
+        if (entries_.size() > 32) entries_.pop_back();
+    }
+
+private:
+    std::mutex mtx_;
+    std::vector<std::pair<Direct2DDftiKey, std::shared_ptr<DFTI_DESCRIPTOR>>> entries_;
+};
+
+Direct2DDftiCache& direct_2d_dfti_cache() {
+    static Direct2DDftiCache* cache = new Direct2DDftiCache();
+    return *cache;
+}
+
+std::shared_ptr<DFTI_DESCRIPTOR> create_direct_2d_dfti(const Direct2DDftiKey& key) {
+    const DFTI_CONFIG_VALUE prec = key.is_double ? DFTI_DOUBLE : DFTI_SINGLE;
+    const DFTI_CONFIG_VALUE domain =
+        (key.kind == Direct2DDftiKind::R2C) ? DFTI_REAL : DFTI_COMPLEX;
+    MKL_LONG dims[2] = {static_cast<MKL_LONG>(key.h), static_cast<MKL_LONG>(key.w)};
+    DFTI_DESCRIPTOR* raw = nullptr;
+    if (DftiCreateDescriptor(&raw, prec, domain, 2, dims) != DFTI_NO_ERROR) {
+        return nullptr;
+    }
+    std::shared_ptr<DFTI_DESCRIPTOR> created(raw, Direct2DDftiDeleter{});
+    const int64_t out_w = (key.kind == Direct2DDftiKind::R2C) ? (key.w / 2 + 1) : key.w;
+    const int64_t in_dist = key.h * key.w;
+    const int64_t out_dist = key.h * out_w;
+    MKL_LONG in_strides[3] = {0, static_cast<MKL_LONG>(key.w), 1};
+    MKL_LONG out_strides[3] = {0, static_cast<MKL_LONG>(out_w), 1};
+    if (DftiSetValue(created.get(), DFTI_PLACEMENT, DFTI_NOT_INPLACE) != DFTI_NO_ERROR ||
+        DftiSetValue(created.get(), DFTI_NUMBER_OF_TRANSFORMS, static_cast<MKL_LONG>(key.batch)) != DFTI_NO_ERROR ||
+        DftiSetValue(created.get(), DFTI_INPUT_DISTANCE, static_cast<MKL_LONG>(in_dist)) != DFTI_NO_ERROR ||
+        DftiSetValue(created.get(), DFTI_OUTPUT_DISTANCE, static_cast<MKL_LONG>(out_dist)) != DFTI_NO_ERROR ||
+        DftiSetValue(created.get(), DFTI_INPUT_STRIDES, in_strides) != DFTI_NO_ERROR ||
+        DftiSetValue(created.get(), DFTI_OUTPUT_STRIDES, out_strides) != DFTI_NO_ERROR ||
+        DftiSetValue(created.get(), DFTI_THREAD_LIMIT, static_cast<MKL_LONG>(key.nthreads)) != DFTI_NO_ERROR) {
+        return nullptr;
+    }
+    if (domain == DFTI_REAL) {
+        if (DftiSetValue(created.get(), DFTI_CONJUGATE_EVEN_STORAGE, DFTI_COMPLEX_COMPLEX) != DFTI_NO_ERROR) {
+            return nullptr;
+        }
+    }
+    const auto mode = static_cast<FFTNorm>(key.norm);
+    if (mode != FFTNorm::none) {
+        const double total = static_cast<double>(key.h) * static_cast<double>(key.w);
+        const double sc = (mode == FFTNorm::by_root_n)
+            ? (1.0 / std::sqrt(total))
+            : (1.0 / total);
+        const bool forward = (key.kind != Direct2DDftiKind::C2C_Bwd);
+        if (DftiSetValue(created.get(),
+                         forward ? DFTI_FORWARD_SCALE : DFTI_BACKWARD_SCALE,
+                         sc) != DFTI_NO_ERROR) {
+            return nullptr;
+        }
+    }
+    if (DftiCommitDescriptor(created.get()) != DFTI_NO_ERROR) {
+        return nullptr;
+    }
+    return created;
+}
+
+bool run_mkl_2d_last2(const Tensor& x, Tensor& out, int64_t h_eff, int64_t w_eff,
+                      FFTNorm norm, Direct2DDftiKind kind) {
+    if (h_eff < 2 || w_eff < 2 || x.numel() == 0 ||
+        !x.is_contiguous() || !out.is_contiguous() || x.dim() < 2) {
+        return false;
+    }
+    const int64_t out_w = (kind == Direct2DDftiKind::R2C) ? (w_eff / 2 + 1) : w_eff;
+    if (x.size(x.dim() - 2) != h_eff || x.size(x.dim() - 1) != w_eff ||
+        out.size(out.dim() - 2) != h_eff || out.size(out.dim() - 1) != out_w) {
+        return false;
+    }
+    const int64_t in_plane = h_eff * w_eff;
+    const int64_t out_plane = h_eff * out_w;
+    if (in_plane <= 0 || out_plane <= 0) return false;
+    const int64_t batch = x.numel() / in_plane;
+    if (batch <= 0) return false;
+    const bool is_double = (x.dtype() == DType::Float64 || x.dtype() == DType::ComplexDouble);
+    const bool forward = (kind != Direct2DDftiKind::C2C_Bwd);
+    const int32_t nthreads = std::max(1, tensorplay::parallel::get_num_threads());
+    const bool in_par = tensorplay::parallel::in_parallel_region();
+
+    if (batch >= nthreads && nthreads >= 2 && !in_par &&
+        batch <= INT64_MAX / in_plane && batch * in_plane >= 16384) {
+        const size_t real_sz = is_double ? sizeof(double) : sizeof(float);
+        const size_t in_elem = (kind == Direct2DDftiKind::R2C) ? real_sz : (2 * real_sz);
+        const size_t out_elem = 2 * real_sz;
+        const char* in_base = static_cast<const char*>(x.data_ptr());
+        char* out_base = static_cast<char*>(out.data_ptr());
+        std::atomic<bool> failed{false};
+
+        tensorplay::parallel::parallel_for(0, nthreads, 1, [&](int64_t t0, int64_t t1) {
+            thread_local std::vector<std::pair<Direct2DDftiKey, std::shared_ptr<DFTI_DESCRIPTOR>>> tl_lru;
+            for (int64_t t = t0; t < t1; ++t) {
+                const int64_t b0 = (batch * t) / nthreads;
+                const int64_t b1 = (batch * (t + 1)) / nthreads;
+                const int64_t chunk = b1 - b0;
+                if (chunk <= 0) continue;
+
+                Direct2DDftiKey key;
+                key.h = h_eff;
+                key.w = w_eff;
+                key.batch = chunk;
+                key.norm = static_cast<int32_t>(norm);
+                key.nthreads = 1;
+                key.kind = kind;
+                key.is_double = is_double;
+
+                DFTI_DESCRIPTOR* desc_raw = nullptr;
+                for (size_t i = 0; i < tl_lru.size(); ++i) {
+                    if (tl_lru[i].first == key) {
+                        desc_raw = tl_lru[i].second.get();
+                        if (i != 0) {
+                            auto hit = std::move(tl_lru[i]);
+                            tl_lru.erase(tl_lru.begin() + static_cast<std::ptrdiff_t>(i));
+                            tl_lru.insert(tl_lru.begin(), std::move(hit));
+                        }
+                        break;
+                    }
+                }
+                if (!desc_raw) {
+                    auto created = create_direct_2d_dfti(key);
+                    if (!created) {
+                        failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    desc_raw = created.get();
+                    tl_lru.insert(tl_lru.begin(), {key, std::move(created)});
+                    if (tl_lru.size() > 4) tl_lru.pop_back();
+                }
+
+                void* in_ptr = const_cast<void*>(static_cast<const void*>(
+                    in_base + static_cast<size_t>(b0 * in_plane) * in_elem));
+                void* out_ptr = static_cast<void*>(
+                    out_base + static_cast<size_t>(b0 * out_plane) * out_elem);
+                const MKL_LONG st = forward
+                    ? DftiComputeForward(desc_raw, in_ptr, out_ptr)
+                    : DftiComputeBackward(desc_raw, in_ptr, out_ptr);
+                if (st != DFTI_NO_ERROR) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        });
+        return !failed.load(std::memory_order_relaxed);
+    }
+
+    Direct2DDftiKey key;
+    key.h = h_eff;
+    key.w = w_eff;
+    key.batch = batch;
+    key.norm = static_cast<int32_t>(norm);
+    key.nthreads = in_par ? 1 : nthreads;
+    key.kind = kind;
+    key.is_double = is_double;
+
+    struct Tl2DDftiSlot {
+        Direct2DDftiKey key;
+        std::shared_ptr<DFTI_DESCRIPTOR> desc;
+    };
+    thread_local Tl2DDftiSlot tl_slot;
+    DFTI_DESCRIPTOR* desc_raw = nullptr;
+    if (tl_slot.desc && tl_slot.key == key) {
+        desc_raw = tl_slot.desc.get();
+    } else {
+        auto desc = direct_2d_dfti_cache().get(key);
+        if (!desc) {
+            desc = create_direct_2d_dfti(key);
+            if (!desc) return false;
+            direct_2d_dfti_cache().put(key, desc);
+        }
+        tl_slot.key = key;
+        tl_slot.desc = std::move(desc);
+        desc_raw = tl_slot.desc.get();
+    }
+
+    const MKL_LONG st = forward
+        ? DftiComputeForward(desc_raw, const_cast<void*>(x.data_ptr()), out.data_ptr())
+        : DftiComputeBackward(desc_raw, const_cast<void*>(x.data_ptr()), out.data_ptr());
+    return st == DFTI_NO_ERROR;
+}
+#endif
+
 template <typename T>
 Tensor fft2_c2c_impl(const Tensor& self, const FFT2Args& args,
                      FFTNorm norm, bool forward) {
@@ -301,6 +543,14 @@ Tensor fft2_c2c_impl(const Tensor& self, const FFT2Args& args,
     auto [moved, inverse] = move_fft_dims_last(input, args.first_dim, args.last_dim);
     Tensor resized = resize_fft_plane(moved, args.first_size, args.last_size);
 #if defined(USE_MKL)
+    if (resized.is_contiguous() && args.first_size >= 2 && args.last_size >= 2 &&
+        resized.numel() > 0) {
+        Tensor output = Tensor::empty(sizes_of(resized), resized.dtype(), resized.device());
+        if (run_mkl_2d_last2(resized, output, args.first_size, args.last_size, norm,
+                             forward ? Direct2DDftiKind::C2C_Fwd : Direct2DDftiKind::C2C_Bwd)) {
+            return finish_fft_layout(std::move(output), inverse);
+        }
+    }
     const std::vector<int64_t> dims{resized.dim() - 2, resized.dim() - 1};
     Tensor output = _fft_c2c_cpu(resized, dims, static_cast<int64_t>(norm), forward);
 #else
@@ -323,6 +573,25 @@ Tensor fft2_r2c_impl(const Tensor& self, const FFT2Args& args,
                                                args.first_dim, args.last_dim);
     Tensor resized = resize_fft_plane(moved, args.first_size, args.last_size);
 #if defined(USE_MKL)
+    if (resized.is_contiguous() && args.first_size >= 2 && args.last_size >= 2 &&
+        resized.numel() > 0) {
+        const int64_t out_w = args.last_size / 2 + 1;
+        const DType out_dt = complex_dtype(resized.dtype());
+        Tensor output;
+        if (resized.dim() == 3) {
+            output = Tensor::empty({resized.size(0), args.first_size, out_w}, out_dt, resized.device());
+        } else if (resized.dim() == 2) {
+            output = Tensor::empty({args.first_size, out_w}, out_dt, resized.device());
+        } else {
+            auto out_sizes = sizes_of(resized);
+            out_sizes.back() = out_w;
+            output = Tensor::empty(out_sizes, out_dt, resized.device());
+        }
+        if (run_mkl_2d_last2(resized, output, args.first_size, args.last_size, norm,
+                             Direct2DDftiKind::R2C)) {
+            return finish_fft_layout(std::move(output), inverse);
+        }
+    }
     const std::vector<int64_t> dims{resized.dim() - 2, resized.dim() - 1};
     Tensor output = _fft_r2c_cpu(resized, dims, static_cast<int64_t>(norm), /*onesided=*/true);
 #else

@@ -1315,64 +1315,99 @@ std::optional<Tensor> addmm_onednn(const Tensor& input, const Tensor& mat1,
 }
 
 
+// Execute a oneDNN matmul primitive with a stack-allocated C argument array
+// to avoid per-call std::unordered_map<int, memory> heap allocations.
+inline void onednn_matmul_exec(const matmul& prim, const stream& s,
+                               const memory& src, const memory& weights,
+                               const memory& dst,
+                               const memory* scratch_opt = nullptr) {
+    dnnl_exec_arg_t c_args[4];
+    int nargs = 0;
+    c_args[nargs++] = {DNNL_ARG_SRC, src.get()};
+    c_args[nargs++] = {DNNL_ARG_WEIGHTS, weights.get()};
+    c_args[nargs++] = {DNNL_ARG_DST, dst.get()};
+    if (scratch_opt != nullptr) {
+        c_args[nargs++] = {DNNL_ARG_SCRATCHPAD, scratch_opt->get()};
+    }
+    dnnl_status_t st = dnnl_primitive_execute(prim.get(), s.get(), nargs, c_args);
+    if (st != dnnl_success) {
+        throw dnnl::error(st, "could not execute a primitive");
+    }
+}
+
 bool mm_onednn(const Tensor& self, const Tensor& mat2, Tensor& result,
                float output_alpha = 1.0f) {
     if (!OneDNNContext::is_enabled()) return false;
     if (!onednn_matmul_dtype_ok(self.dtype()) || self.dtype() != mat2.dtype() ||
         result.dtype() != self.dtype()) return false;
 
-    // Dimensions
-    int64_t M = self.size(0);
-    int64_t K = self.size(1);
-    int64_t N = mat2.size(1);
+    const int64_t M = self.size(0);
+    const int64_t K = self.size(1);
+    const int64_t N = mat2.size(1);
+    const int64_t s0 = self.stride(0), s1 = self.stride(1);
+    const int64_t w0 = mat2.stride(0), w1 = mat2.stride(1);
+    const int64_t d0 = result.stride(0), d1 = result.stride(1);
 
     try {
         auto& engine = OneDNNContext::get_engine();
         auto& stream = OneDNNContext::get_stream();
-
         const memory::data_type dt = onednn_matmul_dt(self.dtype());
 
-        // Memory descriptors with explicit strides
-        memory::dims src_dims = {M, K};
-        memory::dims src_strides = {self.stride(0), self.stride(1)};
-        auto src_md = onednn_2d_desc(src_dims, dt,
-                                     src_strides[0], src_strides[1]);
+        struct TlMm2dKey {
+            int64_t M = 0, K = 0, N = 0;
+            int64_t s0 = 0, s1 = 0, w0 = 0, w1 = 0, d0 = 0, d1 = 0;
+            int dt_i = 0;
+            uint32_t alpha_bits = 0;
+            bool operator==(const TlMm2dKey& o) const {
+                return M == o.M && K == o.K && N == o.N &&
+                       s0 == o.s0 && s1 == o.s1 && w0 == o.w0 && w1 == o.w1 &&
+                       d0 == o.d0 && d1 == o.d1 && dt_i == o.dt_i &&
+                       alpha_bits == o.alpha_bits;
+            }
+        };
+        struct TlMm2dSlot {
+            TlMm2dKey key;
+            std::shared_ptr<CachedMatmulEntry> entry;
+            memory::desc src_md;
+            memory::desc weights_md;
+            memory::desc dst_md;
+        };
+        uint32_t alpha_bits = 0;
+        std::memcpy(&alpha_bits, &output_alpha, sizeof(alpha_bits));
+        const TlMm2dKey tl_key{M, K, N, s0, s1, w0, w1, d0, d1,
+                               static_cast<int>(dt), alpha_bits};
+        thread_local TlMm2dSlot tl_slot;
 
-        memory::dims weights_dims = {K, N};
-        memory::dims weights_strides = {mat2.stride(0), mat2.stride(1)};
-        auto weights_md = onednn_2d_desc(weights_dims, dt,
-                                         weights_strides[0], weights_strides[1]);
+        if (!tl_slot.entry || !(tl_slot.key == tl_key)) {
+            auto src_md = onednn_2d_desc({M, K}, dt, s0, s1);
+            auto weights_md = onednn_2d_desc({K, N}, dt, w0, w1);
+            auto dst_md = onednn_2d_desc({M, N}, dt, d0, d1);
+            const std::optional<float> alpha_opt =
+                (output_alpha != 1.0f) ? std::optional<float>(output_alpha) : std::nullopt;
+            auto entry = cached_matmul_entry(engine, src_md, weights_md, dst_md,
+                                             std::nullopt, alpha_opt);
+            if (!entry || entry->is_ref) return false;
+            tl_slot.key = tl_key;
+            tl_slot.entry = std::move(entry);
+            tl_slot.src_md = std::move(src_md);
+            tl_slot.weights_md = std::move(weights_md);
+            tl_slot.dst_md = std::move(dst_md);
+        }
 
-        memory::dims dst_dims = {M, N};
-        memory::dims dst_strides = {result.stride(0), result.stride(1)};
-        auto dst_md = onednn_2d_desc(dst_dims, dt,
-                                     dst_strides[0], dst_strides[1]);
-
-        // Cached primitive (JIT selection happens once per shape)
-        const std::optional<float> alpha_opt =
-            (output_alpha != 1.0f) ? std::optional<float>(output_alpha) : std::nullopt;
-        auto entry = cached_matmul_entry(engine, src_md, weights_md, dst_md,
-                                         std::nullopt, alpha_opt);
-        if (!entry || entry->is_ref) return false;
-
-        // Create memories sharing data pointers
-        auto src_mem = memory(src_md, engine, self.data_ptr());
-        auto weights_mem = memory(weights_md, engine, mat2.data_ptr());
-        auto dst_mem = memory(dst_md, engine, result.data_ptr());
+        const auto& entry = tl_slot.entry;
+        auto src_mem = memory(tl_slot.src_md, engine, self.data_ptr());
+        auto weights_mem = memory(tl_slot.weights_md, engine, mat2.data_ptr());
+        auto dst_mem = memory(tl_slot.dst_md, engine, result.data_ptr());
 
         std::vector<uint8_t> sp_fallback;
-        std::unordered_map<int, memory> args = {
-            {DNNL_ARG_SRC, src_mem},
-            {DNNL_ARG_WEIGHTS, weights_mem},
-            {DNNL_ARG_DST, dst_mem}
-        };
+        memory sp_mem;
+        const memory* sp_ptr = nullptr;
         if (entry->scratchpad_bytes > 0) {
-            args.emplace(DNNL_ARG_SCRATCHPAD,
-                         memory(entry->scratchpad_md, engine,
-                                mm_tl_scratchpad(entry->scratchpad_bytes, sp_fallback)));
+            sp_mem = memory(entry->scratchpad_md, engine,
+                            mm_tl_scratchpad(entry->scratchpad_bytes, sp_fallback));
+            sp_ptr = &sp_mem;
         }
-        entry->prim.execute(stream, args);
-
+        onednn_matmul_exec(entry->prim, stream, src_mem, weights_mem, dst_mem, sp_ptr);
         stream.wait();
         return true;
     } catch (dnnl::error& e) {
@@ -1602,10 +1637,24 @@ double product_us(const std::function<void()>& once) {
 
 FloatRoute choose_float_route(const Tensor& self_p, const Tensor& mat2_p,
                               Tensor& result, const FloatRouteKey& key) {
+    struct TlRouteSlot {
+        FloatRouteKey key{};
+        FloatRoute route = FloatRoute::kBlocked;
+        bool valid = false;
+    };
+    thread_local TlRouteSlot tl_route;
+    if (tl_route.valid && tl_route.key == key) {
+        return tl_route.route;
+    }
     {
         std::lock_guard<std::mutex> lk(g_float_route_mutex);
         auto it = g_float_routes.find(key);
-        if (it != g_float_routes.end()) return it->second;
+        if (it != g_float_routes.end()) {
+            tl_route.key = key;
+            tl_route.route = it->second;
+            tl_route.valid = true;
+            return it->second;
+        }
     }
     // A shape timed while the team is already busy measures the interference
     // rather than the kernel, and a caller nested in another kernel cannot
@@ -1624,6 +1673,9 @@ FloatRoute choose_float_route(const Tensor& self_p, const Tensor& mat2_p,
         std::lock_guard<std::mutex> lk(g_float_route_mutex);
         if (g_float_routes.size() >= 4096) g_float_routes.clear();
         g_float_routes.emplace(key, FloatRoute::kArray);
+        tl_route.key = key;
+        tl_route.route = FloatRoute::kArray;
+        tl_route.valid = true;
         return FloatRoute::kArray;
     }
     double blocked = product_us([&] { mm_onednn(self_p, mat2_p, result); });
@@ -1636,9 +1688,14 @@ FloatRoute choose_float_route(const Tensor& self_p, const Tensor& mat2_p,
     const FloatRoute route =
         (array * kArrayRouteMargin < blocked) ? FloatRoute::kArray
                                               : FloatRoute::kBlocked;
-    std::lock_guard<std::mutex> lk(g_float_route_mutex);
-    if (g_float_routes.size() >= 4096) g_float_routes.clear();
-    g_float_routes.emplace(key, route);
+    {
+        std::lock_guard<std::mutex> lk(g_float_route_mutex);
+        if (g_float_routes.size() >= 4096) g_float_routes.clear();
+        g_float_routes.emplace(key, route);
+    }
+    tl_route.key = key;
+    tl_route.route = route;
+    tl_route.valid = true;
     return route;
 }
 
@@ -2101,7 +2158,11 @@ Tensor addmm_kernel(const Tensor& input, const Tensor& mat1, const Tensor& mat2,
             b_raw = b_tmp.data_ptr();
         }
 
-        Tensor result = Tensor::empty({M, N}, mat1.dtype(), mat1.device());
+        Storage result_storage(
+            static_cast<size_t>(M) * static_cast<size_t>(N) * elementSize(mat1.dtype()),
+            getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+        Tensor result(make_intrusive<TensorImpl>(
+            std::move(result_storage), std::vector<int64_t>{M, N}, mat1.dtype()));
         const CBLAS_TRANSPOSE TA = transA ? CblasTrans : CblasNoTrans;
         const CBLAS_TRANSPOSE TB = transB ? CblasTrans : CblasNoTrans;
         if (mat1.dtype() == DType::Float32) {
@@ -4527,7 +4588,10 @@ Tensor outer_kernel(const Tensor& self, const Tensor& vec2) {
     if (self.dtype() == vec2.dtype() && self.is_contiguous() &&
         vec2.is_contiguous() && (rows == 0 || cols <= INT64_MAX / rows)) {
         if (self.dtype() == DType::Float32) {
-            Tensor out = Tensor::empty({rows, cols}, DType::Float32, self.device());
+            Storage out_st(static_cast<size_t>(rows) * static_cast<size_t>(cols) * sizeof(float),
+                           getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+            Tensor out(make_intrusive<TensorImpl>(
+                std::move(out_st), std::vector<int64_t>{rows, cols}, DType::Float32));
             if (rows > 0 && cols > 0) {
                 const float* __restrict__ a = self.data_ptr<float>();
                 const float* __restrict__ b = vec2.data_ptr<float>();
@@ -4544,13 +4608,33 @@ Tensor outer_kernel(const Tensor& self, const Tensor& vec2) {
                             float* dst = o + r * cols;
                             int64_t c = 0;
                             // Align to a 64-byte cache line and emit full 64-byte
-                            // stnp pairs so boundary lines shared with adjacent
-                            // workers only ever see coherent normal stores.
+                            // stnp pairs (128B/iter unrolled) so boundary lines shared
+                            // with adjacent workers only ever see coherent normal stores.
                             while (c < cols && (reinterpret_cast<uintptr_t>(dst + c) & 63u) != 0) {
                                 dst[c] = ar * b[c];
                                 ++c;
                             }
                             if ((reinterpret_cast<uintptr_t>(dst + c) & 63u) == 0) {
+                                for (; c + 32 <= cols; c += 32) {
+                                    const float32x4_t r0v = vmulq_f32(av, vld1q_f32(b + c));
+                                    const float32x4_t r1v = vmulq_f32(av, vld1q_f32(b + c + 4));
+                                    const float32x4_t r2v = vmulq_f32(av, vld1q_f32(b + c + 8));
+                                    const float32x4_t r3v = vmulq_f32(av, vld1q_f32(b + c + 12));
+                                    const float32x4_t r4v = vmulq_f32(av, vld1q_f32(b + c + 16));
+                                    const float32x4_t r5v = vmulq_f32(av, vld1q_f32(b + c + 20));
+                                    const float32x4_t r6v = vmulq_f32(av, vld1q_f32(b + c + 24));
+                                    const float32x4_t r7v = vmulq_f32(av, vld1q_f32(b + c + 28));
+                                    asm volatile(
+                                        "stnp %q0, %q1, [%8]\n\t"
+                                        "stnp %q2, %q3, [%8, #32]\n\t"
+                                        "stnp %q4, %q5, [%8, #64]\n\t"
+                                        "stnp %q6, %q7, [%8, #96]\n\t"
+                                        :
+                                        : "w"(r0v), "w"(r1v), "w"(r2v), "w"(r3v),
+                                          "w"(r4v), "w"(r5v), "w"(r6v), "w"(r7v),
+                                          "r"(dst + c)
+                                        : "memory");
+                                }
                                 for (; c + 16 <= cols; c += 16) {
                                     const float32x4_t r0v = vmulq_f32(av, vld1q_f32(b + c));
                                     const float32x4_t r1v = vmulq_f32(av, vld1q_f32(b + c + 4));

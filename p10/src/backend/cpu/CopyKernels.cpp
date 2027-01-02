@@ -1268,7 +1268,40 @@ static inline void prefetch_embedding_row(const char* base, size_t row_bytes) {
 __attribute__((target("avx512f"), noinline))
 static void f32_to_f16_avx512(const float* __restrict src, uint8_t* __restrict dst_bytes,
                               int64_t n) {
+    // Store each 256-bit vcvtps2ph result directly instead of packing with
+    // vinserti64x4, which competes with vcvtps2ph on Xeon Port 5.
     int64_t i = 0;
+    const int64_t pf_end = (n > 256) ? ((n - 256) & ~int64_t(127)) : 0;
+    for (; i < pf_end; i += 128) {
+        __builtin_prefetch(src + i + 256, 0, 3);
+        __builtin_prefetch(src + i + 272, 0, 3);
+        __builtin_prefetch(src + i + 288, 0, 3);
+        __builtin_prefetch(src + i + 304, 0, 3);
+        const __m256i h0 = _mm512_cvtps_ph(
+            _mm512_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m256i h1 = _mm512_cvtps_ph(
+            _mm512_loadu_ps(src + i + 16), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m256i h2 = _mm512_cvtps_ph(
+            _mm512_loadu_ps(src + i + 32), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m256i h3 = _mm512_cvtps_ph(
+            _mm512_loadu_ps(src + i + 48), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_bytes + i * 2), h0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_bytes + (i + 16) * 2), h1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_bytes + (i + 32) * 2), h2);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_bytes + (i + 48) * 2), h3);
+        const __m256i h4 = _mm512_cvtps_ph(
+            _mm512_loadu_ps(src + i + 64), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m256i h5 = _mm512_cvtps_ph(
+            _mm512_loadu_ps(src + i + 80), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m256i h6 = _mm512_cvtps_ph(
+            _mm512_loadu_ps(src + i + 96), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m256i h7 = _mm512_cvtps_ph(
+            _mm512_loadu_ps(src + i + 112), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_bytes + (i + 64) * 2), h4);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_bytes + (i + 80) * 2), h5);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_bytes + (i + 96) * 2), h6);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_bytes + (i + 112) * 2), h7);
+    }
     for (; i + 64 <= n; i += 64) {
         const __m256i h0 = _mm512_cvtps_ph(
             _mm512_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
@@ -1278,10 +1311,10 @@ static void f32_to_f16_avx512(const float* __restrict src, uint8_t* __restrict d
             _mm512_loadu_ps(src + i + 32), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
         const __m256i h3 = _mm512_cvtps_ph(
             _mm512_loadu_ps(src + i + 48), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        const __m512i p01 = _mm512_inserti64x4(_mm512_castsi256_si512(h0), h1, 1);
-        const __m512i p23 = _mm512_inserti64x4(_mm512_castsi256_si512(h2), h3, 1);
-        _mm512_storeu_si512(reinterpret_cast<void*>(dst_bytes + i * 2), p01);
-        _mm512_storeu_si512(reinterpret_cast<void*>(dst_bytes + (i + 32) * 2), p23);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_bytes + i * 2), h0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_bytes + (i + 16) * 2), h1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_bytes + (i + 32) * 2), h2);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_bytes + (i + 48) * 2), h3);
     }
     for (; i + 16 <= n; i += 16) {
         const __m256i h = _mm512_cvtps_ph(
@@ -1298,6 +1331,37 @@ __attribute__((target("avx2,f16c"), noinline))
 static void f32_to_f16_avx2(const float* __restrict src, uint8_t* __restrict dst_bytes,
                             int64_t n) {
     int64_t i = 0;
+    const int64_t pf_end = (n > 192) ? ((n - 192) & ~int64_t(63)) : 0;
+    for (; i < pf_end; i += 64) {
+        __builtin_prefetch(src + i + 128, 0, 3);
+        __builtin_prefetch(src + i + 144, 0, 3);
+        __builtin_prefetch(src + i + 160, 0, 3);
+        __builtin_prefetch(src + i + 176, 0, 3);
+        const __m128i h0 = _mm256_cvtps_ph(
+            _mm256_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m128i h1 = _mm256_cvtps_ph(
+            _mm256_loadu_ps(src + i + 8), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m128i h2 = _mm256_cvtps_ph(
+            _mm256_loadu_ps(src + i + 16), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m128i h3 = _mm256_cvtps_ph(
+            _mm256_loadu_ps(src + i + 24), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_bytes + i * 2), h0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_bytes + (i + 8) * 2), h1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_bytes + (i + 16) * 2), h2);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_bytes + (i + 24) * 2), h3);
+        const __m128i h4 = _mm256_cvtps_ph(
+            _mm256_loadu_ps(src + i + 32), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m128i h5 = _mm256_cvtps_ph(
+            _mm256_loadu_ps(src + i + 40), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m128i h6 = _mm256_cvtps_ph(
+            _mm256_loadu_ps(src + i + 48), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m128i h7 = _mm256_cvtps_ph(
+            _mm256_loadu_ps(src + i + 56), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_bytes + (i + 32) * 2), h4);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_bytes + (i + 40) * 2), h5);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_bytes + (i + 48) * 2), h6);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_bytes + (i + 56) * 2), h7);
+    }
     for (; i + 32 <= n; i += 32) {
         const __m128i h0 = _mm256_cvtps_ph(
             _mm256_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
@@ -1716,6 +1780,29 @@ Tensor& copy_kernel(Tensor& self, const Tensor& src_in, bool non_blocking) {
         }
     }
 
+    // Hoisted CPU-to-CPU fast paths before non-CPU device checks:
+    // same-dtype contiguous copy, cache-blocked SIMD transpose, and dense f32<->f16 / f32->i64 casts.
+    if (src.device().is_cpu()) {
+        if (self.dtype() == src.dtype()) {
+            if (is_row_major_contiguous_fast(self) &&
+                is_row_major_contiguous_fast(src)) {
+                const size_t nbytes = static_cast<size_t>(self.numel()) * self.itemsize();
+                fast_copy_bytes(self.data_ptr(), src.data_ptr(), nbytes);
+                return self;
+            }
+            if (try_batched_transpose_copy(self, src)) {
+                return self;
+            }
+        } else {
+            if (try_fast_f32_f16_copy(self, src)) {
+                return self;
+            }
+            if (try_fast_f32_i64_copy(self, src)) {
+                return self;
+            }
+        }
+    }
+
     if (src.device().is_cuda()) {
 #ifdef USE_CUDA
         cuda::CUDAGuard device_guard(src.device());
@@ -1815,30 +1902,6 @@ Tensor& copy_kernel(Tensor& self, const Tensor& src_in, bool non_blocking) {
     if (!src.device().is_cpu()) {
         throw std::runtime_error("copy_kernel only supports CPU, CUDA, Vulkan, MPS or "
                                  "out-of-tree device source");
-    }
-
-    // Fast path 1 & 2: same-dtype row-major contiguous copy or cache-blocked
-    // SIMD transpose (2D, 3D/4D NCHW<->NHWC, permute-copy, movedim-copy).
-    if (self.dtype() == src.dtype()) {
-        if (is_row_major_contiguous_fast(self) &&
-            is_row_major_contiguous_fast(src)) {
-            const size_t nbytes = static_cast<size_t>(self.numel()) * self.itemsize();
-            fast_copy_bytes(self.data_ptr(), src.data_ptr(), nbytes);
-            return self;
-        }
-        if (try_batched_transpose_copy(self, src)) {
-            return self;
-        }
-    } else {
-        // Fast path 3: zero-alloc 4x-unrolled AVX-512 / AVX2+F16C / NEON
-        // Float32 <-> Float16 contiguous conversion (e.g. half[256k]).
-        if (try_fast_f32_f16_copy(self, src)) {
-            return self;
-        }
-        // Fast path 4: Float32 -> Int64 contiguous conversion (e.g. long[256k]).
-        if (try_fast_f32_i64_copy(self, src)) {
-            return self;
-        }
     }
 
     if (self.dtype() == src.dtype() && self.dim() == 2 && self.numel() >= 60 * 60 &&

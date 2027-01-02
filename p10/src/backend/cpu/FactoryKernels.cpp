@@ -203,6 +203,22 @@ DType infer_full_dtype(const Scalar& fill_value) {
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("avx512f"), noinline))
+void zero_span_avx512(char* dst, size_t nbytes) {
+    const __m512i z = _mm512_setzero_si512();
+    size_t i = 0;
+    for (; i + 256u <= nbytes; i += 256u) {
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i), z);
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 64), z);
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 128), z);
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 192), z);
+    }
+    for (; i + 64u <= nbytes; i += 64u) {
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i), z);
+    }
+    if (i < nbytes) std::memset(dst + i, 0, nbytes - i);
+}
+
+__attribute__((target("avx512f"), noinline))
 void fill_span_avx512(float* data, int64_t begin, int64_t end, float value) {
     const __m512 block = _mm512_set1_ps(value);
     int64_t at = begin;
@@ -1016,6 +1032,57 @@ Tensor full_like_kernel(const Tensor& self, const Scalar& fill_value, DType dtyp
 
 
 Tensor& zero_kernel(Tensor& self) {
+    if (!isQuantizedType(self.dtype()) &&
+        self.dtype() != DType::Float8_e8m0fnu &&
+        subByteElementPerByte(self.dtype()) == 1 &&
+        self.is_contiguous()) {
+        const int64_t n = self.numel();
+        if (n == 0) return self;
+        const size_t nbytes = static_cast<size_t>(n) * self.itemsize();
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        // For in-place L2/L3-resident buffers up to 2 MiB on AVX-512 x86_64,
+        // parallel 4x-unrolled temporal AVX-512 zero-stores beat glibc memset
+        // (matching fill_[256k]'s store stream without ERMS/NT setup overhead).
+        if (nbytes <= (size_t{2} << 20)) {
+            static const bool has_avx512 = tp_cpu_supports_avx512();
+            if (has_avx512) {
+                auto* base = static_cast<char*>(self.data_ptr());
+                constexpr size_t kMinParallel = 131072;  // 128 KiB
+                const int64_t nthreads = tensorplay::parallel::get_num_threads();
+#if defined(_OPENMP)
+                const bool allow_parallel =
+                    (nbytes > kMinParallel) && (nthreads > 1) && !omp_in_parallel() &&
+                    !tensorplay::parallel::in_parallel_region();
+#else
+                const bool allow_parallel =
+                    (nbytes > kMinParallel) && (nthreads > 1) &&
+                    !tensorplay::parallel::in_parallel_region();
+#endif
+                if (allow_parallel) {
+                    const int64_t nchunks = std::max<int64_t>(
+                        1, std::min<int64_t>(nthreads, static_cast<int64_t>(nbytes / 65536u)));
+                    if (nchunks > 1) {
+                        const size_t raw_chunk =
+                            (nbytes + static_cast<size_t>(nchunks) - 1u) / static_cast<size_t>(nchunks);
+                        const size_t chunk = (raw_chunk + 63u) & ~size_t(63u);
+                        tensorplay::parallel::parallel_for(
+                            0, nchunks, 1, [base, nbytes, chunk](int64_t begin, int64_t end) {
+                                const size_t off = static_cast<size_t>(begin) * chunk;
+                                if (off >= nbytes) return;
+                                const size_t end_off = std::min(nbytes, static_cast<size_t>(end) * chunk);
+                                zero_span_avx512(base + off, end_off - off);
+                            });
+                        return self;
+                    }
+                }
+                zero_span_avx512(base, nbytes);
+                return self;
+            }
+        }
+#endif
+        zero_fill(self.data_ptr(), nbytes);
+        return self;
+    }
     return fill_kernel(self, 0);
 }
 

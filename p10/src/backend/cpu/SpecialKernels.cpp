@@ -256,11 +256,6 @@ Tensor legendre_polynomial_p_cpu(const Tensor& x, const Tensor& n) {
 // Two-tensor specials
 // ---------------------------------------------------------------------------
 
-Tensor zeta_cpu(const Tensor& s, const Tensor& q) {
-    return binary_float_kernel(s, q, [](auto a, auto b) {
-        return zeta(a, b);
-    }, "zeta");
-}
 static inline Tensor alloc_contiguous_cpu_special(const Tensor& like, DType dt) {
     const IntArrayRef sz = like.sizes();
     const size_t nbytes = static_cast<size_t>(like.numel()) * elementSize(dt);
@@ -846,6 +841,312 @@ static inline void run_igamma_f32_flat(const float* ap, const float* xp, float* 
             dp[i] = IsGamma ? calc_igamma(ap[i], xp[i]) : calc_igammac(ap[i], xp[i]);
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// Vectorized Float32 Hurwitz zeta(x, q) = sum_{k=0}^{inf} (q + k)^{-x}.
+//
+// Stack-local 256-element tile bucketing isolates the main finite domain
+// (1.001 < x < 12, 0.05 < q < 32), where every term's exponent -x*log(q+k)
+// stays strictly inside (-44, +36) (zero overflow/underflow) and 6 direct
+// terms + 5 Bernoulli Euler-Maclaurin terms match Cephes double zeta() to
+// < 2e-6 relative error.  Pole/domain/boundary/NaN/Inf lanes either return
+// in O(1) (x < 1 -> NaN, x == 1 -> +Inf) or fall back to exact scalar zeta().
+// ---------------------------------------------------------------------------
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f,avx512dq"), noinline))
+static void zeta_f32_avx512(const float* sp, const float* qp,
+                            float* __restrict dp, int64_t n) {
+    constexpr int kTile = 256;
+    alignas(64) float bx[kTile], bq[kTile], by[kTile];
+    int bidx[kTile];
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 half = _mm512_set1_ps(0.5f);
+    const __m512 two = _mm512_set1_ps(2.0f);
+    const __m512 three = _mm512_set1_ps(3.0f);
+    const __m512 four = _mm512_set1_ps(4.0f);
+    const __m512 five = _mm512_set1_ps(5.0f);
+    const __m512 six = _mm512_set1_ps(6.0f);
+    const __m512 seven = _mm512_set1_ps(7.0f);
+    const __m512 eight = _mm512_set1_ps(8.0f);
+    const __m512 c0 = _mm512_set1_ps(1.0f / 12.0f);
+    const __m512 c1 = _mm512_set1_ps(-1.0f / 720.0f);
+    const __m512 c2 = _mm512_set1_ps(1.0f / 30240.0f);
+    const __m512 c3 = _mm512_set1_ps(-1.0f / 1209600.0f);
+    const __m512 c4 = _mm512_set1_ps(1.0f / 47900160.0f);
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+
+    for (int64_t base = 0; base < n; base += kTile) {
+        const int len = static_cast<int>(std::min<int64_t>(kTile, n - base));
+        int nb = 0;
+        for (int j = 0; j < len; ++j) {
+            const float x = sp[base + j];
+            const float qv = qp[base + j];
+            if (x > 1.001f && x < 12.0f && qv > 0.05f && qv < 32.0f) {
+                bx[nb] = x;
+                bq[nb] = qv;
+                bidx[nb] = j;
+                ++nb;
+            } else if (x < 1.0f) {
+                dp[base + j] = qnan;
+            } else if (x == 1.0f) {
+                dp[base + j] = pinf;
+            } else {
+                dp[base + j] = zeta<float>(x, qv);
+            }
+        }
+        if (nb == 0) continue;
+        const int nbp = (nb + 15) & ~15;
+        for (int k = nb; k < nbp; ++k) { bx[k] = 2.0f; bq[k] = 1.0f; }
+        for (int k = 0; k < nbp; k += 16) {
+            const __m512 x = _mm512_load_ps(bx + k);
+            const __m512 q = _mm512_load_ps(bq + k);
+            const __m512 nx = _mm512_sub_ps(_mm512_setzero_ps(), x);
+            __m512 acc = igam_exp_f32_512(_mm512_mul_ps(nx, igam_log_f32_512(q)));
+            acc = _mm512_add_ps(acc, igam_exp_f32_512(_mm512_mul_ps(nx, igam_log_f32_512(_mm512_add_ps(q, one)))));
+            acc = _mm512_add_ps(acc, igam_exp_f32_512(_mm512_mul_ps(nx, igam_log_f32_512(_mm512_add_ps(q, two)))));
+            acc = _mm512_add_ps(acc, igam_exp_f32_512(_mm512_mul_ps(nx, igam_log_f32_512(_mm512_add_ps(q, three)))));
+            acc = _mm512_add_ps(acc, igam_exp_f32_512(_mm512_mul_ps(nx, igam_log_f32_512(_mm512_add_ps(q, four)))));
+            const __m512 w = _mm512_add_ps(q, five);
+            __m512 b = igam_exp_f32_512(_mm512_mul_ps(nx, igam_log_f32_512(w)));
+            acc = _mm512_add_ps(acc, b);
+            const __m512 inv_w = _mm512_div_ps(one, w);
+            const __m512 inv_w2 = _mm512_mul_ps(inv_w, inv_w);
+            acc = _mm512_add_ps(acc, _mm512_div_ps(_mm512_mul_ps(b, w), _mm512_sub_ps(x, one)));
+            acc = _mm512_fnmadd_ps(half, b, acc);
+            __m512 a = x;
+            b = _mm512_mul_ps(b, inv_w);
+            acc = _mm512_fmadd_ps(_mm512_mul_ps(a, b), c0, acc);
+            a = _mm512_mul_ps(a, _mm512_mul_ps(_mm512_add_ps(x, one), _mm512_add_ps(x, two)));
+            b = _mm512_mul_ps(b, inv_w2);
+            acc = _mm512_fmadd_ps(_mm512_mul_ps(a, b), c1, acc);
+            a = _mm512_mul_ps(a, _mm512_mul_ps(_mm512_add_ps(x, three), _mm512_add_ps(x, four)));
+            b = _mm512_mul_ps(b, inv_w2);
+            acc = _mm512_fmadd_ps(_mm512_mul_ps(a, b), c2, acc);
+            a = _mm512_mul_ps(a, _mm512_mul_ps(_mm512_add_ps(x, five), _mm512_add_ps(x, six)));
+            b = _mm512_mul_ps(b, inv_w2);
+            acc = _mm512_fmadd_ps(_mm512_mul_ps(a, b), c3, acc);
+            a = _mm512_mul_ps(a, _mm512_mul_ps(_mm512_add_ps(x, seven), _mm512_add_ps(x, eight)));
+            b = _mm512_mul_ps(b, inv_w2);
+            acc = _mm512_fmadd_ps(_mm512_mul_ps(a, b), c4, acc);
+            _mm512_store_ps(by + k, acc);
+        }
+        for (int k = 0; k < nb; ++k) dp[base + bidx[k]] = by[k];
+    }
+}
+
+__attribute__((target("avx2,fma"), noinline))
+static void zeta_f32_avx2(const float* sp, const float* qp,
+                          float* __restrict dp, int64_t n) {
+    constexpr int kTile = 256;
+    alignas(32) float bx[kTile], bq[kTile], by[kTile];
+    int bidx[kTile];
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 half = _mm256_set1_ps(0.5f);
+    const __m256 two = _mm256_set1_ps(2.0f);
+    const __m256 three = _mm256_set1_ps(3.0f);
+    const __m256 four = _mm256_set1_ps(4.0f);
+    const __m256 five = _mm256_set1_ps(5.0f);
+    const __m256 six = _mm256_set1_ps(6.0f);
+    const __m256 seven = _mm256_set1_ps(7.0f);
+    const __m256 eight = _mm256_set1_ps(8.0f);
+    const __m256 c0 = _mm256_set1_ps(1.0f / 12.0f);
+    const __m256 c1 = _mm256_set1_ps(-1.0f / 720.0f);
+    const __m256 c2 = _mm256_set1_ps(1.0f / 30240.0f);
+    const __m256 c3 = _mm256_set1_ps(-1.0f / 1209600.0f);
+    const __m256 c4 = _mm256_set1_ps(1.0f / 47900160.0f);
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+
+    for (int64_t base = 0; base < n; base += kTile) {
+        const int len = static_cast<int>(std::min<int64_t>(kTile, n - base));
+        int nb = 0;
+        for (int j = 0; j < len; ++j) {
+            const float x = sp[base + j];
+            const float qv = qp[base + j];
+            if (x > 1.001f && x < 12.0f && qv > 0.05f && qv < 32.0f) {
+                bx[nb] = x;
+                bq[nb] = qv;
+                bidx[nb] = j;
+                ++nb;
+            } else if (x < 1.0f) {
+                dp[base + j] = qnan;
+            } else if (x == 1.0f) {
+                dp[base + j] = pinf;
+            } else {
+                dp[base + j] = zeta<float>(x, qv);
+            }
+        }
+        if (nb == 0) continue;
+        const int nbp = (nb + 7) & ~7;
+        for (int k = nb; k < nbp; ++k) { bx[k] = 2.0f; bq[k] = 1.0f; }
+        for (int k = 0; k < nbp; k += 8) {
+            const __m256 x = _mm256_load_ps(bx + k);
+            const __m256 q = _mm256_load_ps(bq + k);
+            const __m256 nx = _mm256_sub_ps(_mm256_setzero_ps(), x);
+            __m256 acc = igam_exp_f32_256(_mm256_mul_ps(nx, igam_log_f32_256(q)));
+            acc = _mm256_add_ps(acc, igam_exp_f32_256(_mm256_mul_ps(nx, igam_log_f32_256(_mm256_add_ps(q, one)))));
+            acc = _mm256_add_ps(acc, igam_exp_f32_256(_mm256_mul_ps(nx, igam_log_f32_256(_mm256_add_ps(q, two)))));
+            acc = _mm256_add_ps(acc, igam_exp_f32_256(_mm256_mul_ps(nx, igam_log_f32_256(_mm256_add_ps(q, three)))));
+            acc = _mm256_add_ps(acc, igam_exp_f32_256(_mm256_mul_ps(nx, igam_log_f32_256(_mm256_add_ps(q, four)))));
+            const __m256 w = _mm256_add_ps(q, five);
+            __m256 b = igam_exp_f32_256(_mm256_mul_ps(nx, igam_log_f32_256(w)));
+            acc = _mm256_add_ps(acc, b);
+            const __m256 inv_w = _mm256_div_ps(one, w);
+            const __m256 inv_w2 = _mm256_mul_ps(inv_w, inv_w);
+            acc = _mm256_add_ps(acc, _mm256_div_ps(_mm256_mul_ps(b, w), _mm256_sub_ps(x, one)));
+            acc = _mm256_fnmadd_ps(half, b, acc);
+            __m256 a = x;
+            b = _mm256_mul_ps(b, inv_w);
+            acc = _mm256_fmadd_ps(_mm256_mul_ps(a, b), c0, acc);
+            a = _mm256_mul_ps(a, _mm256_mul_ps(_mm256_add_ps(x, one), _mm256_add_ps(x, two)));
+            b = _mm256_mul_ps(b, inv_w2);
+            acc = _mm256_fmadd_ps(_mm256_mul_ps(a, b), c1, acc);
+            a = _mm256_mul_ps(a, _mm256_mul_ps(_mm256_add_ps(x, three), _mm256_add_ps(x, four)));
+            b = _mm256_mul_ps(b, inv_w2);
+            acc = _mm256_fmadd_ps(_mm256_mul_ps(a, b), c2, acc);
+            a = _mm256_mul_ps(a, _mm256_mul_ps(_mm256_add_ps(x, five), _mm256_add_ps(x, six)));
+            b = _mm256_mul_ps(b, inv_w2);
+            acc = _mm256_fmadd_ps(_mm256_mul_ps(a, b), c3, acc);
+            a = _mm256_mul_ps(a, _mm256_mul_ps(_mm256_add_ps(x, seven), _mm256_add_ps(x, eight)));
+            b = _mm256_mul_ps(b, inv_w2);
+            acc = _mm256_fmadd_ps(_mm256_mul_ps(a, b), c4, acc);
+            _mm256_store_ps(by + k, acc);
+        }
+        for (int k = 0; k < nb; ++k) dp[base + bidx[k]] = by[k];
+    }
+}
+#elif defined(__aarch64__)
+__attribute__((noinline))
+static void zeta_f32_neon(const float* sp, const float* qp,
+                          float* __restrict dp, int64_t n) {
+    constexpr int kTile = 256;
+    alignas(16) float bx[kTile], bq[kTile], by[kTile];
+    int bidx[kTile];
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t half = vdupq_n_f32(0.5f);
+    const float32x4_t two = vdupq_n_f32(2.0f);
+    const float32x4_t three = vdupq_n_f32(3.0f);
+    const float32x4_t four = vdupq_n_f32(4.0f);
+    const float32x4_t five = vdupq_n_f32(5.0f);
+    const float32x4_t six = vdupq_n_f32(6.0f);
+    const float32x4_t seven = vdupq_n_f32(7.0f);
+    const float32x4_t eight = vdupq_n_f32(8.0f);
+    const float32x4_t c0 = vdupq_n_f32(1.0f / 12.0f);
+    const float32x4_t c1 = vdupq_n_f32(-1.0f / 720.0f);
+    const float32x4_t c2 = vdupq_n_f32(1.0f / 30240.0f);
+    const float32x4_t c3 = vdupq_n_f32(-1.0f / 1209600.0f);
+    const float32x4_t c4 = vdupq_n_f32(1.0f / 47900160.0f);
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+
+    for (int64_t base = 0; base < n; base += kTile) {
+        const int len = static_cast<int>(std::min<int64_t>(kTile, n - base));
+        int nb = 0;
+        for (int j = 0; j < len; ++j) {
+            const float x = sp[base + j];
+            const float qv = qp[base + j];
+            if (x > 1.001f && x < 12.0f && qv > 0.05f && qv < 32.0f) {
+                bx[nb] = x;
+                bq[nb] = qv;
+                bidx[nb] = j;
+                ++nb;
+            } else if (x < 1.0f) {
+                dp[base + j] = qnan;
+            } else if (x == 1.0f) {
+                dp[base + j] = pinf;
+            } else {
+                dp[base + j] = zeta<float>(x, qv);
+            }
+        }
+        if (nb == 0) continue;
+        const int nbp = (nb + 3) & ~3;
+        for (int k = nb; k < nbp; ++k) { bx[k] = 2.0f; bq[k] = 1.0f; }
+        for (int k = 0; k < nbp; k += 4) {
+            const float32x4_t x = vld1q_f32(bx + k);
+            const float32x4_t q = vld1q_f32(bq + k);
+            const float32x4_t nx = vnegq_f32(x);
+            float32x4_t acc = igam_exp_f32_neon(vmulq_f32(nx, igam_log_f32_neon(q)));
+            acc = vaddq_f32(acc, igam_exp_f32_neon(vmulq_f32(nx, igam_log_f32_neon(vaddq_f32(q, one)))));
+            acc = vaddq_f32(acc, igam_exp_f32_neon(vmulq_f32(nx, igam_log_f32_neon(vaddq_f32(q, two)))));
+            acc = vaddq_f32(acc, igam_exp_f32_neon(vmulq_f32(nx, igam_log_f32_neon(vaddq_f32(q, three)))));
+            acc = vaddq_f32(acc, igam_exp_f32_neon(vmulq_f32(nx, igam_log_f32_neon(vaddq_f32(q, four)))));
+            const float32x4_t w = vaddq_f32(q, five);
+            float32x4_t b = igam_exp_f32_neon(vmulq_f32(nx, igam_log_f32_neon(w)));
+            acc = vaddq_f32(acc, b);
+            const float32x4_t inv_w = vdivq_f32(one, w);
+            const float32x4_t inv_w2 = vmulq_f32(inv_w, inv_w);
+            acc = vaddq_f32(acc, vdivq_f32(vmulq_f32(b, w), vsubq_f32(x, one)));
+            acc = vfmsq_f32(acc, half, b);
+            float32x4_t a = x;
+            b = vmulq_f32(b, inv_w);
+            acc = vfmaq_f32(acc, vmulq_f32(a, b), c0);
+            a = vmulq_f32(a, vmulq_f32(vaddq_f32(x, one), vaddq_f32(x, two)));
+            b = vmulq_f32(b, inv_w2);
+            acc = vfmaq_f32(acc, vmulq_f32(a, b), c1);
+            a = vmulq_f32(a, vmulq_f32(vaddq_f32(x, three), vaddq_f32(x, four)));
+            b = vmulq_f32(b, inv_w2);
+            acc = vfmaq_f32(acc, vmulq_f32(a, b), c2);
+            a = vmulq_f32(a, vmulq_f32(vaddq_f32(x, five), vaddq_f32(x, six)));
+            b = vmulq_f32(b, inv_w2);
+            acc = vfmaq_f32(acc, vmulq_f32(a, b), c3);
+            a = vmulq_f32(a, vmulq_f32(vaddq_f32(x, seven), vaddq_f32(x, eight)));
+            b = vmulq_f32(b, inv_w2);
+            acc = vfmaq_f32(acc, vmulq_f32(a, b), c4);
+            vst1q_f32(by + k, acc);
+        }
+        for (int k = 0; k < nb; ++k) dp[base + bidx[k]] = by[k];
+    }
+}
+#endif
+
+static inline void run_zeta_f32_flat(const float* sp, const float* qp, float* dp, int64_t numel) {
+    if (numel == 0) return;
+    constexpr int64_t kZetaGrain = 2048;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const bool use_512 = cpu::vecunary::avx512_available();
+    const bool use_256 = !use_512 && ::tp_cpu_supports_avx2() && ::tp_cpu_supports_fma();
+    if (use_512 || use_256) {
+        if (numel <= kZetaGrain) {
+            if (use_512) zeta_f32_avx512(sp, qp, dp, numel);
+            else zeta_f32_avx2(sp, qp, dp, numel);
+        } else {
+            parallel_for(0, numel, kZetaGrain, [&](int64_t beg, int64_t end) {
+                if (use_512) zeta_f32_avx512(sp + beg, qp + beg, dp + beg, end - beg);
+                else zeta_f32_avx2(sp + beg, qp + beg, dp + beg, end - beg);
+            });
+        }
+        return;
+    }
+#elif defined(__aarch64__)
+    if (numel <= kZetaGrain) {
+        zeta_f32_neon(sp, qp, dp, numel);
+    } else {
+        parallel_for(0, numel, kZetaGrain, [&](int64_t beg, int64_t end) {
+            zeta_f32_neon(sp + beg, qp + beg, dp + beg, end - beg);
+        });
+    }
+    return;
+#endif
+    parallel_for(0, numel, kZetaGrain, [&](int64_t beg, int64_t end) {
+        for (int64_t i = beg; i < end; ++i) dp[i] = zeta<float>(sp[i], qp[i]);
+    });
+}
+
+Tensor zeta_cpu(const Tensor& s, const Tensor& q) {
+    if (s.dtype() == DType::Float32 && q.dtype() == DType::Float32 &&
+        s.is_contiguous() && q.is_contiguous() &&
+        s.device().is_cpu() && q.device().is_cpu() && s.sizes() == q.sizes()) {
+        Tensor out = alloc_contiguous_cpu_special(s, DType::Float32);
+        run_zeta_f32_flat(s.data_ptr<float>(), q.data_ptr<float>(),
+                          out.data_ptr<float>(), s.numel());
+        return out;
+    }
+    return binary_float_kernel(s, q, [](auto a, auto b) {
+        return zeta(a, b);
+    }, "zeta");
 }
 
 Tensor gammainc_cpu(const Tensor& a, const Tensor& x) {

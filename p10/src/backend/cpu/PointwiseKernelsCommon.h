@@ -125,6 +125,17 @@ inline bool pointwise_keep_channels_last(const Tensor& t) {
 }
 
 inline Tensor empty_like_in_input_order(const Tensor& t, DType dt) {
+    if (t.is_contiguous() && t.device().is_cpu() &&
+        (t.dim() != 4 || !t.is_contiguous(MemoryFormat::ChannelsLast))) {
+        const IntArrayRef sz = t.sizes();
+        const size_t nbytes = static_cast<size_t>(t.numel()) * elementSize(dt);
+        Storage storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+        auto out_impl = make_intrusive<TensorImpl>(
+            std::move(storage),
+            std::vector<int64_t>(sz.begin(), sz.end()),
+            dt);
+        return Tensor(std::move(out_impl));
+    }
     const auto sizes = static_cast<std::vector<int64_t>>(t.shape());
     Tensor result = Tensor::empty(sizes, dt, t.device());
     if (pointwise_keep_channels_last(t)) {
@@ -317,16 +328,50 @@ Tensor unary_op_kernel(const Tensor& self, Func func,
                        vecunary::VOp vec_op = vecunary::VOp::None,
                        vecunary::VParams vec_prm = {},
                        const Tensor* destination = nullptr) {
+    const DType dt = self.dtype();
+    if (vec_op != vecunary::VOp::None && vecunary::vec_ready() &&
+        (dt == DType::Float32 || dt == DType::Float64) &&
+        self.is_contiguous() && self.device().is_cpu() &&
+        (destination == nullptr || destination->is_contiguous()) &&
+        (self.dim() != 4 || !self.is_contiguous(MemoryFormat::ChannelsLast))) {
+        Tensor result = destination != nullptr
+            ? *destination
+            : empty_like_in_input_order(self, dt);
+        const int64_t n = self.numel();
+        if (n == 0) return result;
+        if (dt == DType::Float32) {
+            const float* src = self.data_ptr<float>();
+            float* dst = result.data_ptr<float>();
+            if (n <= kUnaryGrain) {
+                vecunary::run_f32(vec_op, vec_prm, src, dst, 0, n);
+            } else {
+                parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+                    vecunary::run_f32(vec_op, vec_prm, src, dst, begin, end);
+                });
+            }
+        } else {
+            const double* src = self.data_ptr<double>();
+            double* dst = result.data_ptr<double>();
+            if (n <= kUnaryGrain) {
+                vecunary::run_f64(vec_op, vec_prm, src, dst, 0, n);
+            } else {
+                parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+                    vecunary::run_f64(vec_op, vec_prm, src, dst, begin, end);
+                });
+            }
+        }
+        return result;
+    }
+
     // A caller that has already judged its own destination hands it over, so the
     // pass writes where the values have to end up instead of being copied there.
     Tensor result = destination != nullptr
         ? *destination
-        : empty_like_in_input_order(self, self.dtype());
+        : empty_like_in_input_order(self, dt);
     int64_t n = self.numel();
 
     // f16 needs F16C for its widen/narrow pair; bf16 shifts, so plain AVX2
     // suffices.  Anything outside these four dtypes takes the scalar lambda.
-    const DType dt = self.dtype();
     const bool vec_ok = vecunary::vec_ready() && vec_op != vecunary::VOp::None
         && (dt == DType::Float32 || dt == DType::Float64
             || (dt == DType::Float16 && vecunary::f16c_available())
@@ -424,7 +469,42 @@ Tensor unary_float_op_kernel(const Tensor& self, Func func,
                              vecunary::VOp vec_op = vecunary::VOp::None,
                              vecunary::VParams vec_prm = {},
                              const Tensor* destination = nullptr) {
-    DType out_dtype = self.dtype();
+    const DType in_dt = self.dtype();
+    if (vec_op != vecunary::VOp::None && vecunary::vec_ready() &&
+        (in_dt == DType::Float32 || in_dt == DType::Float64) &&
+        self.is_contiguous() && self.device().is_cpu() &&
+        (destination == nullptr || destination->is_contiguous()) &&
+        (self.dim() != 4 || !self.is_contiguous(MemoryFormat::ChannelsLast))) {
+        Tensor result = destination != nullptr
+            ? *destination
+            : empty_like_in_input_order(self, in_dt);
+        const int64_t n = self.numel();
+        if (n == 0) return result;
+        if (in_dt == DType::Float32) {
+            const float* src = self.data_ptr<float>();
+            float* dst = result.data_ptr<float>();
+            if (n <= kUnaryGrain) {
+                vecunary::run_f32(vec_op, vec_prm, src, dst, 0, n);
+            } else {
+                parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+                    vecunary::run_f32(vec_op, vec_prm, src, dst, begin, end);
+                });
+            }
+        } else {
+            const double* src = self.data_ptr<double>();
+            double* dst = result.data_ptr<double>();
+            if (n <= kUnaryGrain) {
+                vecunary::run_f64(vec_op, vec_prm, src, dst, 0, n);
+            } else {
+                parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+                    vecunary::run_f64(vec_op, vec_prm, src, dst, begin, end);
+                });
+            }
+        }
+        return result;
+    }
+
+    DType out_dtype = in_dt;
     if (isIntegralType(out_dtype, /*includeBool=*/true)) {
         out_dtype = DType::Float32;
     }

@@ -494,22 +494,20 @@ static void bitwise_shift_i32_avx2(const int32_t* __restrict a,
 #elif defined(__aarch64__)
 __attribute__((noinline))
 static void bitwise_not_bytes_neon(const uint8_t* s, uint8_t* d, int64_t n) {
-    int64_t i = 0;
-    for (; i + 64 <= n; i += 64) {
-        __builtin_prefetch(s + i + 256, 0, 1);
-        const uint8x16_t v0 = vld1q_u8(s + i);
-        const uint8x16_t v1 = vld1q_u8(s + i + 16);
-        const uint8x16_t v2 = vld1q_u8(s + i + 32);
-        const uint8x16_t v3 = vld1q_u8(s + i + 48);
-        const uint8x16_t r0 = vmvnq_u8(v0);
-        const uint8x16_t r1 = vmvnq_u8(v1);
-        const uint8x16_t r2 = vmvnq_u8(v2);
-        const uint8x16_t r3 = vmvnq_u8(v3);
-        vst1q_u8(d + i,      r0);
-        vst1q_u8(d + i + 16, r1);
-        vst1q_u8(d + i + 32, r2);
-        vst1q_u8(d + i + 48, r3);
+    const uint8_t* sp = s;
+    uint8_t* dp = d;
+    const uint8_t* const end = s + (n & ~int64_t(63));
+    for (; sp < end; sp += 64, dp += 64) {
+        const uint8x16_t v0 = vld1q_u8(sp);
+        const uint8x16_t v1 = vld1q_u8(sp + 16);
+        const uint8x16_t v2 = vld1q_u8(sp + 32);
+        const uint8x16_t v3 = vld1q_u8(sp + 48);
+        vst1q_u8(dp,      vmvnq_u8(v0));
+        vst1q_u8(dp + 16, vmvnq_u8(v1));
+        vst1q_u8(dp + 32, vmvnq_u8(v2));
+        vst1q_u8(dp + 48, vmvnq_u8(v3));
     }
+    int64_t i = static_cast<int64_t>(end - s);
     for (; i + 16 <= n; i += 16) vst1q_u8(d + i, vmvnq_u8(vld1q_u8(s + i)));
     for (; i < n; ++i) d[i] = static_cast<uint8_t>(~s[i]);
 }
@@ -518,20 +516,52 @@ __attribute__((noinline))
 static void bitwise_not_bytes_neon_restrict(const uint8_t* __restrict s,
                                             uint8_t* __restrict d, int64_t n) {
     int64_t i = 0;
-    for (; i + 64 <= n; i += 64) {
-        __builtin_prefetch(s + i + 256, 0, 1);
-        const uint8x16_t v0 = vld1q_u8(s + i);
-        const uint8x16_t v1 = vld1q_u8(s + i + 16);
-        const uint8x16_t v2 = vld1q_u8(s + i + 32);
-        const uint8x16_t v3 = vld1q_u8(s + i + 48);
-        const uint8x16_t r0 = vmvnq_u8(v0);
-        const uint8x16_t r1 = vmvnq_u8(v1);
-        const uint8x16_t r2 = vmvnq_u8(v2);
-        const uint8x16_t r3 = vmvnq_u8(v3);
-        vst1q_u8(d + i,      r0);
-        vst1q_u8(d + i + 16, r1);
-        vst1q_u8(d + i + 32, r2);
-        vst1q_u8(d + i + 48, r3);
+    if (n >= 128) {
+        const uint8_t* sp = s;
+        uint8_t* dp = d;
+        const uint8_t* const end = s + (n & ~int64_t(63));
+        uint8x16_t v0 = vld1q_u8(sp);
+        uint8x16_t v1 = vld1q_u8(sp + 16);
+        uint8x16_t v2 = vld1q_u8(sp + 32);
+        uint8x16_t v3 = vld1q_u8(sp + 48);
+        sp += 64;
+        if (n > 524288) {
+            for (; sp < end; sp += 64, dp += 64) {
+                __builtin_prefetch(sp + 512, 0, 1);
+                const uint8x16_t r0 = vmvnq_u8(v0);
+                const uint8x16_t r1 = vmvnq_u8(v1);
+                const uint8x16_t r2 = vmvnq_u8(v2);
+                const uint8x16_t r3 = vmvnq_u8(v3);
+                v0 = vld1q_u8(sp);
+                v1 = vld1q_u8(sp + 16);
+                v2 = vld1q_u8(sp + 32);
+                v3 = vld1q_u8(sp + 48);
+                vst1q_u8(dp,      r0);
+                vst1q_u8(dp + 16, r1);
+                vst1q_u8(dp + 32, r2);
+                vst1q_u8(dp + 48, r3);
+            }
+        } else {
+            for (; sp < end; sp += 64, dp += 64) {
+                const uint8x16_t r0 = vmvnq_u8(v0);
+                const uint8x16_t r1 = vmvnq_u8(v1);
+                const uint8x16_t r2 = vmvnq_u8(v2);
+                const uint8x16_t r3 = vmvnq_u8(v3);
+                v0 = vld1q_u8(sp);
+                v1 = vld1q_u8(sp + 16);
+                v2 = vld1q_u8(sp + 32);
+                v3 = vld1q_u8(sp + 48);
+                vst1q_u8(dp,      r0);
+                vst1q_u8(dp + 16, r1);
+                vst1q_u8(dp + 32, r2);
+                vst1q_u8(dp + 48, r3);
+            }
+        }
+        vst1q_u8(dp,      vmvnq_u8(v0));
+        vst1q_u8(dp + 16, vmvnq_u8(v1));
+        vst1q_u8(dp + 32, vmvnq_u8(v2));
+        vst1q_u8(dp + 48, vmvnq_u8(v3));
+        i = static_cast<int64_t>(end - s);
     }
     for (; i + 16 <= n; i += 16) vst1q_u8(d + i, vmvnq_u8(vld1q_u8(s + i)));
     for (; i < n; ++i) d[i] = static_cast<uint8_t>(~s[i]);

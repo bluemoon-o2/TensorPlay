@@ -424,54 +424,38 @@ inline bool normsq_reduced(const void*, int64_t, DType, int64_t, double*) {
 #endif
 
 #if defined(__aarch64__)
-static inline float sumsq_f32_chunk_neon(const float* __restrict x, int64_t b, int64_t e) {
+static inline float sumsq_f32_chunk_neon(const float* __restrict x, int64_t b, int64_t e,
+                                         const float* slice_end = nullptr) {
     float32x4_t a0 = vdupq_n_f32(0.f), a1 = a0, a2 = a0, a3 = a0;
-    float32x4_t a4 = a0, a5 = a0, a6 = a0, a7 = a0;
     const float* p = x + b;
     const float* const end = x + e;
-    const float* const end32_pf =
-        (end - p >= 160) ? (p + (((end - p) - 160) & ~int64_t(31))) : p;
-    const float* const end32 = p + ((end - p) & ~int64_t(31));
-    for (; p < end32_pf; p += 32) {
+    const float* const pf_cap = (slice_end != nullptr) ? slice_end : end;
+    const int64_t avail_pf = pf_cap - p;
+    const int64_t pf_n = (avail_pf > 128) ? std::min<int64_t>(end - p, avail_pf - 128) : int64_t{0};
+    const float* const end16_pf = p + (pf_n & ~int64_t(15));
+    const float* const end16 = p + ((end - p) & ~int64_t(15));
+    for (; p < end16_pf; p += 16) {
         __builtin_prefetch(p + 128, 0, 3);
-        __builtin_prefetch(p + 144, 0, 3);
         const float32x4_t v0 = vld1q_f32(p +  0);
         const float32x4_t v1 = vld1q_f32(p +  4);
-        a0 = vfmaq_f32(a0, v0, v0);
-        a1 = vfmaq_f32(a1, v1, v1);
         const float32x4_t v2 = vld1q_f32(p +  8);
         const float32x4_t v3 = vld1q_f32(p + 12);
+        a0 = vfmaq_f32(a0, v0, v0);
+        a1 = vfmaq_f32(a1, v1, v1);
         a2 = vfmaq_f32(a2, v2, v2);
         a3 = vfmaq_f32(a3, v3, v3);
-        const float32x4_t v4 = vld1q_f32(p + 16);
-        const float32x4_t v5 = vld1q_f32(p + 20);
-        a4 = vfmaq_f32(a4, v4, v4);
-        a5 = vfmaq_f32(a5, v5, v5);
-        const float32x4_t v6 = vld1q_f32(p + 24);
-        const float32x4_t v7 = vld1q_f32(p + 28);
-        a6 = vfmaq_f32(a6, v6, v6);
-        a7 = vfmaq_f32(a7, v7, v7);
     }
-    for (; p < end32; p += 32) {
+    for (; p < end16; p += 16) {
         const float32x4_t v0 = vld1q_f32(p +  0);
         const float32x4_t v1 = vld1q_f32(p +  4);
-        a0 = vfmaq_f32(a0, v0, v0);
-        a1 = vfmaq_f32(a1, v1, v1);
         const float32x4_t v2 = vld1q_f32(p +  8);
         const float32x4_t v3 = vld1q_f32(p + 12);
+        a0 = vfmaq_f32(a0, v0, v0);
+        a1 = vfmaq_f32(a1, v1, v1);
         a2 = vfmaq_f32(a2, v2, v2);
         a3 = vfmaq_f32(a3, v3, v3);
-        const float32x4_t v4 = vld1q_f32(p + 16);
-        const float32x4_t v5 = vld1q_f32(p + 20);
-        a4 = vfmaq_f32(a4, v4, v4);
-        a5 = vfmaq_f32(a5, v5, v5);
-        const float32x4_t v6 = vld1q_f32(p + 24);
-        const float32x4_t v7 = vld1q_f32(p + 28);
-        a6 = vfmaq_f32(a6, v6, v6);
-        a7 = vfmaq_f32(a7, v7, v7);
     }
-    float32x4_t acc = vaddq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)),
-                                vaddq_f32(vaddq_f32(a4, a5), vaddq_f32(a6, a7)));
+    float32x4_t acc = vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3));
     for (; p + 4 <= end; p += 4) {
         const float32x4_t v = vld1q_f32(p);
         acc = vfmaq_f32(acc, v, v);
@@ -481,54 +465,38 @@ static inline float sumsq_f32_chunk_neon(const float* __restrict x, int64_t b, i
     return s;
 }
 
-static inline double sumsq_f64_chunk_neon(const double* __restrict x, int64_t b, int64_t e) {
+static inline double sumsq_f64_chunk_neon(const double* __restrict x, int64_t b, int64_t e,
+                                          const double* slice_end = nullptr) {
     float64x2_t a0 = vdupq_n_f64(0.0), a1 = a0, a2 = a0, a3 = a0;
-    float64x2_t a4 = a0, a5 = a0, a6 = a0, a7 = a0;
     const double* p = x + b;
     const double* const end = x + e;
-    const double* const end16_pf =
-        (end - p >= 80) ? (p + (((end - p) - 80) & ~int64_t(15))) : p;
-    const double* const end16 = p + ((end - p) & ~int64_t(15));
-    for (; p < end16_pf; p += 16) {
+    const double* const pf_cap = (slice_end != nullptr) ? slice_end : end;
+    const int64_t avail_pf = pf_cap - p;
+    const int64_t pf_n = (avail_pf > 64) ? std::min<int64_t>(end - p, avail_pf - 64) : int64_t{0};
+    const double* const end8_pf = p + (pf_n & ~int64_t(7));
+    const double* const end8 = p + ((end - p) & ~int64_t(7));
+    for (; p < end8_pf; p += 8) {
         __builtin_prefetch(p + 64, 0, 3);
-        __builtin_prefetch(p + 72, 0, 3);
-        const float64x2_t v0 = vld1q_f64(p +  0);
-        const float64x2_t v1 = vld1q_f64(p +  2);
+        const float64x2_t v0 = vld1q_f64(p + 0);
+        const float64x2_t v1 = vld1q_f64(p + 2);
+        const float64x2_t v2 = vld1q_f64(p + 4);
+        const float64x2_t v3 = vld1q_f64(p + 6);
         a0 = vfmaq_f64(a0, v0, v0);
         a1 = vfmaq_f64(a1, v1, v1);
-        const float64x2_t v2 = vld1q_f64(p +  4);
-        const float64x2_t v3 = vld1q_f64(p +  6);
         a2 = vfmaq_f64(a2, v2, v2);
         a3 = vfmaq_f64(a3, v3, v3);
-        const float64x2_t v4 = vld1q_f64(p +  8);
-        const float64x2_t v5 = vld1q_f64(p + 10);
-        a4 = vfmaq_f64(a4, v4, v4);
-        a5 = vfmaq_f64(a5, v5, v5);
-        const float64x2_t v6 = vld1q_f64(p + 12);
-        const float64x2_t v7 = vld1q_f64(p + 14);
-        a6 = vfmaq_f64(a6, v6, v6);
-        a7 = vfmaq_f64(a7, v7, v7);
     }
-    for (; p < end16; p += 16) {
-        const float64x2_t v0 = vld1q_f64(p +  0);
-        const float64x2_t v1 = vld1q_f64(p +  2);
+    for (; p < end8; p += 8) {
+        const float64x2_t v0 = vld1q_f64(p + 0);
+        const float64x2_t v1 = vld1q_f64(p + 2);
+        const float64x2_t v2 = vld1q_f64(p + 4);
+        const float64x2_t v3 = vld1q_f64(p + 6);
         a0 = vfmaq_f64(a0, v0, v0);
         a1 = vfmaq_f64(a1, v1, v1);
-        const float64x2_t v2 = vld1q_f64(p +  4);
-        const float64x2_t v3 = vld1q_f64(p +  6);
         a2 = vfmaq_f64(a2, v2, v2);
         a3 = vfmaq_f64(a3, v3, v3);
-        const float64x2_t v4 = vld1q_f64(p +  8);
-        const float64x2_t v5 = vld1q_f64(p + 10);
-        a4 = vfmaq_f64(a4, v4, v4);
-        a5 = vfmaq_f64(a5, v5, v5);
-        const float64x2_t v6 = vld1q_f64(p + 12);
-        const float64x2_t v7 = vld1q_f64(p + 14);
-        a6 = vfmaq_f64(a6, v6, v6);
-        a7 = vfmaq_f64(a7, v7, v7);
     }
-    float64x2_t acc = vaddq_f64(vaddq_f64(vaddq_f64(a0, a1), vaddq_f64(a2, a3)),
-                                vaddq_f64(vaddq_f64(a4, a5), vaddq_f64(a6, a7)));
+    float64x2_t acc = vaddq_f64(vaddq_f64(a0, a1), vaddq_f64(a2, a3));
     for (; p + 2 <= end; p += 2) {
         const float64x2_t v = vld1q_f64(p);
         acc = vfmaq_f64(acc, v, v);
@@ -538,12 +506,15 @@ static inline double sumsq_f64_chunk_neon(const double* __restrict x, int64_t b,
     return s;
 }
 
-static inline float sumabs_f32_chunk_neon(const float* __restrict x, int64_t b, int64_t e) {
+static inline float sumabs_f32_chunk_neon(const float* __restrict x, int64_t b, int64_t e,
+                                          const float* slice_end = nullptr) {
     float32x4_t a0 = vdupq_n_f32(0.f), a1 = a0, a2 = a0, a3 = a0;
     const float* p = x + b;
     const float* const end = x + e;
-    const float* const end16_pf =
-        (end - p >= 144) ? (p + (((end - p) - 144) & ~int64_t(15))) : p;
+    const float* const pf_cap = (slice_end != nullptr) ? slice_end : end;
+    const int64_t avail_pf = pf_cap - p;
+    const int64_t pf_n = (avail_pf > 128) ? std::min<int64_t>(end - p, avail_pf - 128) : int64_t{0};
+    const float* const end16_pf = p + (pf_n & ~int64_t(15));
     const float* const end16 = p + ((end - p) & ~int64_t(15));
     for (; p < end16_pf; p += 16) {
         __builtin_prefetch(p + 128, 0, 3);
@@ -565,12 +536,15 @@ static inline float sumabs_f32_chunk_neon(const float* __restrict x, int64_t b, 
     return s;
 }
 
-static inline double sumabs_f64_chunk_neon(const double* __restrict x, int64_t b, int64_t e) {
+static inline double sumabs_f64_chunk_neon(const double* __restrict x, int64_t b, int64_t e,
+                                           const double* slice_end = nullptr) {
     float64x2_t a0 = vdupq_n_f64(0.0), a1 = a0, a2 = a0, a3 = a0;
     const double* p = x + b;
     const double* const end = x + e;
-    const double* const end8_pf =
-        (end - p >= 72) ? (p + (((end - p) - 72) & ~int64_t(7))) : p;
+    const double* const pf_cap = (slice_end != nullptr) ? slice_end : end;
+    const int64_t avail_pf = pf_cap - p;
+    const int64_t pf_n = (avail_pf > 64) ? std::min<int64_t>(end - p, avail_pf - 64) : int64_t{0};
+    const double* const end8_pf = p + (pf_n & ~int64_t(7));
     const double* const end8 = p + ((end - p) & ~int64_t(7));
     for (; p < end8_pf; p += 8) {
         __builtin_prefetch(p + 64, 0, 3);
@@ -2391,11 +2365,14 @@ Tensor norm_dim_kernel_impl(const Tensor& self,
                 const float* __restrict in = self.data_ptr<float>();
                 float* __restrict op = out.data_ptr<float>();
                 auto run = [&](int64_t b, int64_t e) {
+#if defined(__aarch64__)
+                    const float* const slice_end = in + e * row;
+#endif
                     for (int64_t r = b; r < e; ++r) {
 #if defined(__aarch64__)
                         op[r] = p == 2.0
-                            ? std::sqrt(sumsq_f32_chunk_neon(in + r * row, 0, row))
-                            : sumabs_f32_chunk_neon(in + r * row, 0, row);
+                            ? std::sqrt(sumsq_f32_chunk_neon(in + r * row, 0, row, slice_end))
+                            : sumabs_f32_chunk_neon(in + r * row, 0, row, slice_end);
 #else
                         op[r] = p == 2.0
                             ? std::sqrt(vec::sum_of_squares(in + r * row, 0, row))
@@ -2413,11 +2390,14 @@ Tensor norm_dim_kernel_impl(const Tensor& self,
                 const double* __restrict in = self.data_ptr<double>();
                 double* __restrict op = out.data_ptr<double>();
                 auto run = [&](int64_t b, int64_t e) {
+#if defined(__aarch64__)
+                    const double* const slice_end = in + e * row;
+#endif
                     for (int64_t r = b; r < e; ++r) {
 #if defined(__aarch64__)
                         op[r] = p == 2.0
-                            ? std::sqrt(sumsq_f64_chunk_neon(in + r * row, 0, row))
-                            : sumabs_f64_chunk_neon(in + r * row, 0, row);
+                            ? std::sqrt(sumsq_f64_chunk_neon(in + r * row, 0, row, slice_end))
+                            : sumabs_f64_chunk_neon(in + r * row, 0, row, slice_end);
 #else
                         op[r] = p == 2.0
                             ? std::sqrt(vec::sum_of_squares(in + r * row, 0, row))
@@ -7209,34 +7189,36 @@ static std::optional<Tensor> try_sum_lastdim_neon(
     const bool use_parallel =
         (input.numel() > GRAIN_SIZE) && (rows > 1) &&
         (get_num_threads() > 1) && !in_parallel_region();
-    const bool stream_pf = (static_cast<size_t>(input.numel()) * elementSize(dt)) > (size_t{4} << 20);
+    const bool large_buf = (static_cast<size_t>(input.numel()) * elementSize(dt)) > (size_t{4} << 20);
 
     if (dt == DType::Float32) {
         const float* __restrict src = input.data_ptr<float>();
         float* __restrict dst = out.data_ptr<float>();
         auto run = [&](int64_t rb, int64_t re) {
             const float* const slice_end = src + re * cols;
+            const int64_t pf_dist = large_buf ? 256 : 128;
             for (int64_t r = rb; r < re; ++r) {
                 const float* p = src + r * cols;
                 const float* const row_end = p + cols;
                 const float* const end16 = p + (cols & ~int64_t(15));
+                const int64_t avail_pf = slice_end - p;
+                const int64_t pf_n = (avail_pf > pf_dist)
+                    ? std::min<int64_t>(cols, avail_pf - pf_dist)
+                    : int64_t{0};
+                const float* const end16_pf = p + (pf_n & ~int64_t(15));
                 float32x4_t a0 = vdupq_n_f32(0.f), a1 = a0, a2 = a0, a3 = a0;
-                if (stream_pf) {
-                    for (; p < end16; p += 16) {
-                        if (p + 128 < slice_end) __builtin_prefetch(p + 128, 0, 0);
-                        a0 = vaddq_f32(a0, vld1q_f32(p +  0));
-                        a1 = vaddq_f32(a1, vld1q_f32(p +  4));
-                        a2 = vaddq_f32(a2, vld1q_f32(p +  8));
-                        a3 = vaddq_f32(a3, vld1q_f32(p + 12));
-                    }
-                } else {
-                    for (; p < end16; p += 16) {
-                        if (p + 128 < slice_end) __builtin_prefetch(p + 128, 0, 3);
-                        a0 = vaddq_f32(a0, vld1q_f32(p +  0));
-                        a1 = vaddq_f32(a1, vld1q_f32(p +  4));
-                        a2 = vaddq_f32(a2, vld1q_f32(p +  8));
-                        a3 = vaddq_f32(a3, vld1q_f32(p + 12));
-                    }
+                for (; p < end16_pf; p += 16) {
+                    __builtin_prefetch(p + pf_dist, 0, 3);
+                    a0 = vaddq_f32(a0, vld1q_f32(p +  0));
+                    a1 = vaddq_f32(a1, vld1q_f32(p +  4));
+                    a2 = vaddq_f32(a2, vld1q_f32(p +  8));
+                    a3 = vaddq_f32(a3, vld1q_f32(p + 12));
+                }
+                for (; p < end16; p += 16) {
+                    a0 = vaddq_f32(a0, vld1q_f32(p +  0));
+                    a1 = vaddq_f32(a1, vld1q_f32(p +  4));
+                    a2 = vaddq_f32(a2, vld1q_f32(p +  8));
+                    a3 = vaddq_f32(a3, vld1q_f32(p + 12));
                 }
                 float32x4_t acc = vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3));
                 for (; p + 4 <= row_end; p += 4) acc = vaddq_f32(acc, vld1q_f32(p));
@@ -7254,13 +7236,25 @@ static std::optional<Tensor> try_sum_lastdim_neon(
     double* __restrict dst = out.data_ptr<double>();
     auto run = [&](int64_t rb, int64_t re) {
         const double* const slice_end = src + re * cols;
+        const int64_t pf_dist = large_buf ? 128 : 64;
         for (int64_t r = rb; r < re; ++r) {
             const double* p = src + r * cols;
             const double* const row_end = p + cols;
             const double* const end8 = p + (cols & ~int64_t(7));
+            const int64_t avail_pf = slice_end - p;
+            const int64_t pf_n = (avail_pf > pf_dist)
+                ? std::min<int64_t>(cols, avail_pf - pf_dist)
+                : int64_t{0};
+            const double* const end8_pf = p + (pf_n & ~int64_t(7));
             float64x2_t a0 = vdupq_n_f64(0.0), a1 = a0, a2 = a0, a3 = a0;
+            for (; p < end8_pf; p += 8) {
+                __builtin_prefetch(p + pf_dist, 0, 3);
+                a0 = vaddq_f64(a0, vld1q_f64(p + 0));
+                a1 = vaddq_f64(a1, vld1q_f64(p + 2));
+                a2 = vaddq_f64(a2, vld1q_f64(p + 4));
+                a3 = vaddq_f64(a3, vld1q_f64(p + 6));
+            }
             for (; p < end8; p += 8) {
-                if (p + 64 < slice_end) __builtin_prefetch(p + 64, 0, 3);
                 a0 = vaddq_f64(a0, vld1q_f64(p + 0));
                 a1 = vaddq_f64(a1, vld1q_f64(p + 2));
                 a2 = vaddq_f64(a2, vld1q_f64(p + 4));
@@ -7288,37 +7282,25 @@ static bool try_product_real_neon(const void* xv, int64_t n, DType dt,
         auto chunk_prod = [x](int64_t b, int64_t e) -> float {
             const float32x4_t one = vdupq_n_f32(1.0f);
             float32x4_t p0 = one, p1 = one, p2 = one, p3 = one;
-            float32x4_t p4 = one, p5 = one, p6 = one, p7 = one;
             const float* p = x + b;
             const float* const end = x + e;
-            const float* const end32_pf =
-                (end - p >= 160) ? (p + (((end - p) - 160) & ~int64_t(31))) : p;
-            const float* const end32 = p + ((end - p) & ~int64_t(31));
-            for (; p < end32_pf; p += 32) {
+            const float* const end16_pf =
+                (end - p >= 144) ? (p + (((end - p) - 144) & ~int64_t(15))) : p;
+            const float* const end16 = p + ((end - p) & ~int64_t(15));
+            for (; p < end16_pf; p += 16) {
                 __builtin_prefetch(p + 128, 0, 3);
-                __builtin_prefetch(p + 144, 0, 3);
                 p0 = vmulq_f32(p0, vld1q_f32(p +  0));
                 p1 = vmulq_f32(p1, vld1q_f32(p +  4));
                 p2 = vmulq_f32(p2, vld1q_f32(p +  8));
                 p3 = vmulq_f32(p3, vld1q_f32(p + 12));
-                p4 = vmulq_f32(p4, vld1q_f32(p + 16));
-                p5 = vmulq_f32(p5, vld1q_f32(p + 20));
-                p6 = vmulq_f32(p6, vld1q_f32(p + 24));
-                p7 = vmulq_f32(p7, vld1q_f32(p + 28));
             }
-            for (; p < end32; p += 32) {
+            for (; p < end16; p += 16) {
                 p0 = vmulq_f32(p0, vld1q_f32(p +  0));
                 p1 = vmulq_f32(p1, vld1q_f32(p +  4));
                 p2 = vmulq_f32(p2, vld1q_f32(p +  8));
                 p3 = vmulq_f32(p3, vld1q_f32(p + 12));
-                p4 = vmulq_f32(p4, vld1q_f32(p + 16));
-                p5 = vmulq_f32(p5, vld1q_f32(p + 20));
-                p6 = vmulq_f32(p6, vld1q_f32(p + 24));
-                p7 = vmulq_f32(p7, vld1q_f32(p + 28));
             }
-            float32x4_t acc = vmulq_f32(
-                vmulq_f32(vmulq_f32(p0, p1), vmulq_f32(p2, p3)),
-                vmulq_f32(vmulq_f32(p4, p5), vmulq_f32(p6, p7)));
+            float32x4_t acc = vmulq_f32(vmulq_f32(p0, p1), vmulq_f32(p2, p3));
             for (; p + 4 <= end; p += 4) acc = vmulq_f32(acc, vld1q_f32(p));
             alignas(16) float lanes[4];
             vst1q_f32(lanes, acc);
@@ -7350,37 +7332,25 @@ static bool try_product_real_neon(const void* xv, int64_t n, DType dt,
     auto chunk_prod = [x](int64_t b, int64_t e) -> double {
         const float64x2_t one = vdupq_n_f64(1.0);
         float64x2_t p0 = one, p1 = one, p2 = one, p3 = one;
-        float64x2_t p4 = one, p5 = one, p6 = one, p7 = one;
         const double* p = x + b;
         const double* const end = x + e;
-        const double* const end16_pf =
-            (end - p >= 80) ? (p + (((end - p) - 80) & ~int64_t(15))) : p;
-        const double* const end16 = p + ((end - p) & ~int64_t(15));
-        for (; p < end16_pf; p += 16) {
+        const double* const end8_pf =
+            (end - p >= 72) ? (p + (((end - p) - 72) & ~int64_t(7))) : p;
+        const double* const end8 = p + ((end - p) & ~int64_t(7));
+        for (; p < end8_pf; p += 8) {
             __builtin_prefetch(p + 64, 0, 3);
-            __builtin_prefetch(p + 72, 0, 3);
-            p0 = vmulq_f64(p0, vld1q_f64(p +  0));
-            p1 = vmulq_f64(p1, vld1q_f64(p +  2));
-            p2 = vmulq_f64(p2, vld1q_f64(p +  4));
-            p3 = vmulq_f64(p3, vld1q_f64(p +  6));
-            p4 = vmulq_f64(p4, vld1q_f64(p +  8));
-            p5 = vmulq_f64(p5, vld1q_f64(p + 10));
-            p6 = vmulq_f64(p6, vld1q_f64(p + 12));
-            p7 = vmulq_f64(p7, vld1q_f64(p + 14));
+            p0 = vmulq_f64(p0, vld1q_f64(p + 0));
+            p1 = vmulq_f64(p1, vld1q_f64(p + 2));
+            p2 = vmulq_f64(p2, vld1q_f64(p + 4));
+            p3 = vmulq_f64(p3, vld1q_f64(p + 6));
         }
-        for (; p < end16; p += 16) {
-            p0 = vmulq_f64(p0, vld1q_f64(p +  0));
-            p1 = vmulq_f64(p1, vld1q_f64(p +  2));
-            p2 = vmulq_f64(p2, vld1q_f64(p +  4));
-            p3 = vmulq_f64(p3, vld1q_f64(p +  6));
-            p4 = vmulq_f64(p4, vld1q_f64(p +  8));
-            p5 = vmulq_f64(p5, vld1q_f64(p + 10));
-            p6 = vmulq_f64(p6, vld1q_f64(p + 12));
-            p7 = vmulq_f64(p7, vld1q_f64(p + 14));
+        for (; p < end8; p += 8) {
+            p0 = vmulq_f64(p0, vld1q_f64(p + 0));
+            p1 = vmulq_f64(p1, vld1q_f64(p + 2));
+            p2 = vmulq_f64(p2, vld1q_f64(p + 4));
+            p3 = vmulq_f64(p3, vld1q_f64(p + 6));
         }
-        float64x2_t acc = vmulq_f64(
-            vmulq_f64(vmulq_f64(p0, p1), vmulq_f64(p2, p3)),
-            vmulq_f64(vmulq_f64(p4, p5), vmulq_f64(p6, p7)));
+        float64x2_t acc = vmulq_f64(vmulq_f64(p0, p1), vmulq_f64(p2, p3));
         for (; p + 2 <= end; p += 2) acc = vmulq_f64(acc, vld1q_f64(p));
         double prod = vgetq_lane_f64(acc, 0) * vgetq_lane_f64(acc, 1);
         for (; p < end; ++p) prod *= *p;

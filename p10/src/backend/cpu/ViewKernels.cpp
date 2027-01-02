@@ -441,64 +441,6 @@ static inline void copy_bytes_nt_aarch64_nofence(char* __restrict dst,
     }
 }
 
-static inline void copy_bytes_neon_128(char* __restrict dst,
-                                       const char* __restrict src,
-                                       size_t nbytes) {
-    if (nbytes == 0) return;
-    size_t i = 0;
-    const size_t misalign = reinterpret_cast<uintptr_t>(dst) & 63u;
-    if (misalign != 0u) {
-        const size_t head = std::min(nbytes, size_t{64} - misalign);
-        std::memcpy(dst, src, head);
-        i = head;
-    }
-    const auto* s = reinterpret_cast<const uint8_t*>(src);
-    const size_t pf_limit = (nbytes > 576u) ? (nbytes - 576u) : 0u;
-    for (; i + 128u <= nbytes; i += 128u) {
-        if (i < pf_limit) {
-            __builtin_prefetch(s + i + 512, 0, 3);
-            __builtin_prefetch(s + i + 576, 0, 3);
-        }
-        const uint8x16_t v0 = vld1q_u8(s + i);
-        const uint8x16_t v1 = vld1q_u8(s + i + 16);
-        const uint8x16_t v2 = vld1q_u8(s + i + 32);
-        const uint8x16_t v3 = vld1q_u8(s + i + 48);
-        const uint8x16_t v4 = vld1q_u8(s + i + 64);
-        const uint8x16_t v5 = vld1q_u8(s + i + 80);
-        const uint8x16_t v6 = vld1q_u8(s + i + 96);
-        const uint8x16_t v7 = vld1q_u8(s + i + 112);
-        char* p = dst + i;
-        asm volatile(
-            "stp %q0, %q1, [%4]\n\t"
-            "stp %q2, %q3, [%4, #32]\n\t"
-            :
-            : "w"(v0), "w"(v1), "w"(v2), "w"(v3), "r"(p)
-            : "memory");
-        asm volatile(
-            "stp %q0, %q1, [%4, #64]\n\t"
-            "stp %q2, %q3, [%4, #96]\n\t"
-            :
-            : "w"(v4), "w"(v5), "w"(v6), "w"(v7), "r"(p)
-            : "memory");
-    }
-    for (; i + 64u <= nbytes; i += 64u) {
-        const uint8x16_t v0 = vld1q_u8(s + i);
-        const uint8x16_t v1 = vld1q_u8(s + i + 16);
-        const uint8x16_t v2 = vld1q_u8(s + i + 32);
-        const uint8x16_t v3 = vld1q_u8(s + i + 48);
-        char* p = dst + i;
-        asm volatile(
-            "stp %q0, %q1, [%4]\n\t"
-            "stp %q2, %q3, [%4, #32]\n\t"
-            :
-            : "w"(v0), "w"(v1), "w"(v2), "w"(v3), "r"(p)
-            : "memory");
-    }
-    if (i < nbytes) {
-        std::memcpy(dst + i, src + i, nbytes - i);
-    }
-}
-
 static inline void copy_small_neon(char* __restrict dst,
                                    const char* __restrict src,
                                    size_t nbytes) {
@@ -769,31 +711,20 @@ inline void fast_clone_copy_bytes(void* dst, const void* src, size_t nbytes) {
     auto* d = static_cast<char*>(dst);
     const auto* s = static_cast<const char*>(src);
     if (nbytes < kParallelBytes || nthreads <= 1 || parallel::in_parallel_region()) {
-#if defined(__aarch64__)
-        if (nbytes >= 65536u) {
-            copy_bytes_neon_128(d, s, nbytes);
-            return;
-        }
-#endif
         std::memcpy(dst, src, nbytes);
         return;
     }
     const int64_t nchunks = std::max<int64_t>(
         1, std::min<int64_t>(nthreads, static_cast<int64_t>(nbytes / 65536u)));
     if (nchunks <= 1) {
-#if defined(__aarch64__)
-        copy_bytes_neon_128(d, s, nbytes);
-        return;
-#else
         std::memcpy(dst, src, nbytes);
         return;
-#endif
     }
     const size_t raw_chunk =
         (nbytes + static_cast<size_t>(nchunks) - 1u) / static_cast<size_t>(nchunks);
     const size_t chunk = (raw_chunk + 63u) & ~size_t(63u);
 #if defined(__aarch64__)
-    const bool use_nt = (nbytes >= (size_t{2} << 20));
+    const bool use_nt = (nbytes >= (size_t{4} << 20));
 #endif
     parallel::parallel_for(0, nchunks, 1, [&](int64_t b, int64_t e) {
         const size_t off = static_cast<size_t>(b) * chunk;
@@ -805,7 +736,7 @@ inline void fast_clone_copy_bytes(void* dst, const void* src, size_t nbytes) {
             copy_bytes_nt_aarch64_nofence(d + off, s + off, len);
             asm volatile("dmb ishst" ::: "memory");
         } else {
-            copy_bytes_neon_128(d + off, s + off, len);
+            std::memcpy(d + off, s + off, len);
         }
 #else
         std::memcpy(d + off, s + off, len);

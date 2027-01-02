@@ -962,11 +962,12 @@ inline bool scan_half_columns(const Tensor& src, Tensor& result, DType out_dtype
         (r3) = _mm_movehl_ps(_t3, _t2);                            \
     } while (0)
 
+template <bool Product>
 __attribute__((target("avx512f"), noinline))
-static void cumsum_f32_rows_avx512(const float* __restrict src,
-                                   float* __restrict dst,
-                                   int64_t row_begin, int64_t row_end,
-                                   int64_t d_size) {
+static void cumscan_f32_rows_avx512(const float* __restrict src,
+                                    float* __restrict dst,
+                                    int64_t row_begin, int64_t row_end,
+                                    int64_t d_size) {
     int64_t r = row_begin;
     for (; r + 8 <= row_end; r += 8) {
         const float* s0 = src + (r + 0) * d_size; const float* s1 = src + (r + 1) * d_size;
@@ -977,7 +978,7 @@ static void cumsum_f32_rows_avx512(const float* __restrict src,
         float* d2 = dst + (r + 2) * d_size; float* d3 = dst + (r + 3) * d_size;
         float* d4 = dst + (r + 4) * d_size; float* d5 = dst + (r + 5) * d_size;
         float* d6 = dst + (r + 6) * d_size; float* d7 = dst + (r + 7) * d_size;
-        __m512d acc = _mm512_setzero_pd();
+        __m512d acc = Product ? _mm512_set1_pd(1.0) : _mm512_setzero_pd();
         int64_t j = 0;
         for (; j + 4 <= d_size; j += 4) {
             __m128 a0 = _mm_loadu_ps(s0 + j), a1 = _mm_loadu_ps(s1 + j);
@@ -989,7 +990,11 @@ static void cumsum_f32_rows_avx512(const float* __restrict src,
 #define TP_STEP_AVX512(lo, hi)                                                       \
             do {                                                                     \
                 const __m256 _v8 = _mm256_insertf128_ps(_mm256_castps128_ps256(lo), (hi), 1); \
-                acc = _mm512_add_pd(acc, _mm512_cvtps_pd(_v8));                      \
+                if constexpr (Product) {                                             \
+                    acc = _mm512_mul_pd(acc, _mm512_cvtps_pd(_v8));                  \
+                } else {                                                             \
+                    acc = _mm512_add_pd(acc, _mm512_cvtps_pd(_v8));                  \
+                }                                                                    \
                 const __m256 _o8 = _mm512_cvtpd_ps(acc);                             \
                 (lo) = _mm256_castps256_ps128(_o8);                                  \
                 (hi) = _mm256_extractf128_ps(_o8, 1);                                \
@@ -1014,7 +1019,8 @@ static void cumsum_f32_rows_avx512(const float* __restrict src,
                 float* dk = dst + (r + k) * d_size;
                 double c = carry[k];
                 for (int64_t jj = j; jj < d_size; ++jj) {
-                    c += static_cast<double>(sk[jj]);
+                    if constexpr (Product) c *= static_cast<double>(sk[jj]);
+                    else c += static_cast<double>(sk[jj]);
                     dk[jj] = static_cast<float>(c);
                 }
             }
@@ -1023,19 +1029,21 @@ static void cumsum_f32_rows_avx512(const float* __restrict src,
     for (; r < row_end; ++r) {
         const float* s = src + r * d_size;
         float* d = dst + r * d_size;
-        double acc = 0.0;
+        double acc = Product ? 1.0 : 0.0;
         for (int64_t j = 0; j < d_size; ++j) {
-            acc += static_cast<double>(s[j]);
+            if constexpr (Product) acc *= static_cast<double>(s[j]);
+            else acc += static_cast<double>(s[j]);
             d[j] = static_cast<float>(acc);
         }
     }
 }
 
+template <bool Product>
 __attribute__((target("avx2"), noinline))
-static void cumsum_f32_rows_avx2(const float* __restrict src,
-                                 float* __restrict dst,
-                                 int64_t row_begin, int64_t row_end,
-                                 int64_t d_size) {
+static void cumscan_f32_rows_avx2(const float* __restrict src,
+                                  float* __restrict dst,
+                                  int64_t row_begin, int64_t row_end,
+                                  int64_t d_size) {
     int64_t r = row_begin;
     for (; r + 8 <= row_end; r += 8) {
         const float* s0 = src + (r + 0) * d_size; const float* s1 = src + (r + 1) * d_size;
@@ -1046,8 +1054,8 @@ static void cumsum_f32_rows_avx2(const float* __restrict src,
         float* d2 = dst + (r + 2) * d_size; float* d3 = dst + (r + 3) * d_size;
         float* d4 = dst + (r + 4) * d_size; float* d5 = dst + (r + 5) * d_size;
         float* d6 = dst + (r + 6) * d_size; float* d7 = dst + (r + 7) * d_size;
-        __m256d accA = _mm256_setzero_pd();
-        __m256d accB = _mm256_setzero_pd();
+        __m256d accA = Product ? _mm256_set1_pd(1.0) : _mm256_setzero_pd();
+        __m256d accB = accA;
         int64_t j = 0;
         for (; j + 4 <= d_size; j += 4) {
             __m128 a0 = _mm_loadu_ps(s0 + j), a1 = _mm_loadu_ps(s1 + j);
@@ -1056,14 +1064,23 @@ static void cumsum_f32_rows_avx2(const float* __restrict src,
             __m128 b2 = _mm_loadu_ps(s6 + j), b3 = _mm_loadu_ps(s7 + j);
             TP_T4X4_SSE(a0, a1, a2, a3);
             TP_T4X4_SSE(b0, b1, b2, b3);
-            accA = _mm256_add_pd(accA, _mm256_cvtps_pd(a0)); a0 = _mm256_cvtpd_ps(accA);
-            accB = _mm256_add_pd(accB, _mm256_cvtps_pd(b0)); b0 = _mm256_cvtpd_ps(accB);
-            accA = _mm256_add_pd(accA, _mm256_cvtps_pd(a1)); a1 = _mm256_cvtpd_ps(accA);
-            accB = _mm256_add_pd(accB, _mm256_cvtps_pd(b1)); b1 = _mm256_cvtpd_ps(accB);
-            accA = _mm256_add_pd(accA, _mm256_cvtps_pd(a2)); a2 = _mm256_cvtpd_ps(accA);
-            accB = _mm256_add_pd(accB, _mm256_cvtps_pd(b2)); b2 = _mm256_cvtpd_ps(accB);
-            accA = _mm256_add_pd(accA, _mm256_cvtps_pd(a3)); a3 = _mm256_cvtpd_ps(accA);
-            accB = _mm256_add_pd(accB, _mm256_cvtps_pd(b3)); b3 = _mm256_cvtpd_ps(accB);
+#define TP_STEP_AVX2(av, bv)                                              \
+            do {                                                          \
+                if constexpr (Product) {                                  \
+                    accA = _mm256_mul_pd(accA, _mm256_cvtps_pd(av));      \
+                    accB = _mm256_mul_pd(accB, _mm256_cvtps_pd(bv));      \
+                } else {                                                  \
+                    accA = _mm256_add_pd(accA, _mm256_cvtps_pd(av));      \
+                    accB = _mm256_add_pd(accB, _mm256_cvtps_pd(bv));      \
+                }                                                         \
+                (av) = _mm256_cvtpd_ps(accA);                             \
+                (bv) = _mm256_cvtpd_ps(accB);                             \
+            } while (0)
+            TP_STEP_AVX2(a0, b0);
+            TP_STEP_AVX2(a1, b1);
+            TP_STEP_AVX2(a2, b2);
+            TP_STEP_AVX2(a3, b3);
+#undef TP_STEP_AVX2
             TP_T4X4_SSE(a0, a1, a2, a3);
             TP_T4X4_SSE(b0, b1, b2, b3);
             _mm_storeu_ps(d0 + j, a0); _mm_storeu_ps(d1 + j, a1);
@@ -1080,7 +1097,8 @@ static void cumsum_f32_rows_avx2(const float* __restrict src,
                 float* dk = dst + (r + k) * d_size;
                 double c = carry[k];
                 for (int64_t jj = j; jj < d_size; ++jj) {
-                    c += static_cast<double>(sk[jj]);
+                    if constexpr (Product) c *= static_cast<double>(sk[jj]);
+                    else c += static_cast<double>(sk[jj]);
                     dk[jj] = static_cast<float>(c);
                 }
             }
@@ -1089,19 +1107,21 @@ static void cumsum_f32_rows_avx2(const float* __restrict src,
     for (; r < row_end; ++r) {
         const float* s = src + r * d_size;
         float* d = dst + r * d_size;
-        double acc = 0.0;
+        double acc = Product ? 1.0 : 0.0;
         for (int64_t j = 0; j < d_size; ++j) {
-            acc += static_cast<double>(s[j]);
+            if constexpr (Product) acc *= static_cast<double>(s[j]);
+            else acc += static_cast<double>(s[j]);
             d[j] = static_cast<float>(acc);
         }
     }
 }
 #undef TP_T4X4_SSE
 #elif defined(__aarch64__)
-static inline void cumsum_f32_rows_neon(const float* __restrict src,
-                                        float* __restrict dst,
-                                        int64_t row_begin, int64_t row_end,
-                                        int64_t d_size) {
+template <bool Product>
+static inline void cumscan_f32_rows_neon(const float* __restrict src,
+                                         float* __restrict dst,
+                                         int64_t row_begin, int64_t row_end,
+                                         int64_t d_size) {
     auto t4x4 = [](float32x4_t& r0, float32x4_t& r1,
                    float32x4_t& r2, float32x4_t& r3) {
         const float32x4_t t0 = vtrn1q_f32(r0, r1);
@@ -1123,7 +1143,7 @@ static inline void cumsum_f32_rows_neon(const float* __restrict src,
         float* d2 = dst + (r + 2) * d_size; float* d3 = dst + (r + 3) * d_size;
         float* d4 = dst + (r + 4) * d_size; float* d5 = dst + (r + 5) * d_size;
         float* d6 = dst + (r + 6) * d_size; float* d7 = dst + (r + 7) * d_size;
-        float64x2_t acc0 = vdupq_n_f64(0.0), acc1 = acc0;
+        float64x2_t acc0 = vdupq_n_f64(Product ? 1.0 : 0.0), acc1 = acc0;
         float64x2_t acc2 = acc0, acc3 = acc0;
         int64_t j = 0;
         for (; j + 4 <= d_size; j += 4) {
@@ -1134,10 +1154,17 @@ static inline void cumsum_f32_rows_neon(const float* __restrict src,
             t4x4(a0, a1, a2, a3);
             t4x4(b0, b1, b2, b3);
             auto step = [&](float32x4_t& av, float32x4_t& bv) {
-                acc0 = vaddq_f64(acc0, vcvt_f64_f32(vget_low_f32(av)));
-                acc1 = vaddq_f64(acc1, vcvt_f64_f32(vget_high_f32(av)));
-                acc2 = vaddq_f64(acc2, vcvt_f64_f32(vget_low_f32(bv)));
-                acc3 = vaddq_f64(acc3, vcvt_f64_f32(vget_high_f32(bv)));
+                if constexpr (Product) {
+                    acc0 = vmulq_f64(acc0, vcvt_f64_f32(vget_low_f32(av)));
+                    acc1 = vmulq_f64(acc1, vcvt_f64_f32(vget_high_f32(av)));
+                    acc2 = vmulq_f64(acc2, vcvt_f64_f32(vget_low_f32(bv)));
+                    acc3 = vmulq_f64(acc3, vcvt_f64_f32(vget_high_f32(bv)));
+                } else {
+                    acc0 = vaddq_f64(acc0, vcvt_f64_f32(vget_low_f32(av)));
+                    acc1 = vaddq_f64(acc1, vcvt_f64_f32(vget_high_f32(av)));
+                    acc2 = vaddq_f64(acc2, vcvt_f64_f32(vget_low_f32(bv)));
+                    acc3 = vaddq_f64(acc3, vcvt_f64_f32(vget_high_f32(bv)));
+                }
                 av = vcombine_f32(vcvt_f32_f64(acc0), vcvt_f32_f64(acc1));
                 bv = vcombine_f32(vcvt_f32_f64(acc2), vcvt_f32_f64(acc3));
             };
@@ -1164,7 +1191,8 @@ static inline void cumsum_f32_rows_neon(const float* __restrict src,
                 float* dk = dst + (r + k) * d_size;
                 double c = carry[k];
                 for (int64_t jj = j; jj < d_size; ++jj) {
-                    c += static_cast<double>(sk[jj]);
+                    if constexpr (Product) c *= static_cast<double>(sk[jj]);
+                    else c += static_cast<double>(sk[jj]);
                     dk[jj] = static_cast<float>(c);
                 }
             }
@@ -1173,14 +1201,76 @@ static inline void cumsum_f32_rows_neon(const float* __restrict src,
     for (; r < row_end; ++r) {
         const float* s = src + r * d_size;
         float* d = dst + r * d_size;
-        double acc = 0.0;
+        double acc = Product ? 1.0 : 0.0;
         for (int64_t j = 0; j < d_size; ++j) {
-            acc += static_cast<double>(s[j]);
+            if constexpr (Product) acc *= static_cast<double>(s[j]);
+            else acc += static_cast<double>(s[j]);
             d[j] = static_cast<float>(acc);
         }
     }
 }
 #endif
+
+template <bool Product>
+static inline bool try_cumscan_f32_lastdim(const Tensor& src, Tensor& result,
+                                           DType out_dtype, int64_t outer,
+                                           int64_t inner, int64_t d_size) {
+    if (out_dtype != DType::Float32 || inner != 1 || outer < 8 || d_size < 16) {
+        return false;
+    }
+    const float* sp = src.data_ptr<float>();
+    float* dp = result.data_ptr<float>();
+    const int64_t raw_grain = std::max<int64_t>(8, GRAIN_SIZE / d_size);
+    const int64_t row_grain = (raw_grain + 7) & ~int64_t(7);
+    const bool use_par =
+        (outer * d_size > GRAIN_SIZE) && (outer > row_grain) &&
+        (get_num_threads() > 1) && !in_parallel_region();
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool has_avx512 = __builtin_cpu_supports("avx512f") != 0;
+    static const bool has_avx2 = __builtin_cpu_supports("avx2") != 0;
+    if (has_avx512) {
+        if (use_par) {
+            parallel_for(0, outer, row_grain, [&](int64_t b, int64_t e) {
+                cumscan_f32_rows_avx512<Product>(sp, dp, b, e, d_size);
+            });
+        } else {
+            cumscan_f32_rows_avx512<Product>(sp, dp, 0, outer, d_size);
+        }
+        return true;
+    }
+    if (has_avx2) {
+        if (use_par) {
+            parallel_for(0, outer, row_grain, [&](int64_t b, int64_t e) {
+                cumscan_f32_rows_avx2<Product>(sp, dp, b, e, d_size);
+            });
+        } else {
+            cumscan_f32_rows_avx2<Product>(sp, dp, 0, outer, d_size);
+        }
+        return true;
+    }
+#elif defined(__aarch64__)
+    if (use_par) {
+        parallel_for(0, outer, row_grain, [&](int64_t b, int64_t e) {
+            cumscan_f32_rows_neon<Product>(sp, dp, b, e, d_size);
+        });
+    } else {
+        cumscan_f32_rows_neon<Product>(sp, dp, 0, outer, d_size);
+    }
+    return true;
+#endif
+    return false;
+}
+
+static inline Tensor alloc_scan_out_cpu(const Tensor& src, DType out_dtype) {
+    std::vector<int64_t> shape = static_cast<std::vector<int64_t>>(src.shape());
+    if (src.device().is_cpu() && subByteElementPerByte(out_dtype) == 1) {
+        const size_t nbytes = static_cast<size_t>(src.numel()) * elementSize(out_dtype);
+        Storage storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+        return Tensor(make_intrusive<TensorImpl>(
+            std::move(storage), std::move(shape), out_dtype));
+    }
+    return Tensor::empty(shape, out_dtype, src.device());
+}
 
 Tensor cumsum_cpu(const Tensor& self, int64_t dim, std::optional<DType> dtype) {
     int64_t nd = self.dim();
@@ -1204,56 +1294,14 @@ Tensor cumsum_cpu(const Tensor& self, int64_t dim, std::optional<DType> dtype) {
         return complex_scan_cpu<tensorplay::complex<float>, false>(compute_src, dim)
             .to(out_dtype);
     }
-    Tensor result = Tensor::empty(static_cast<std::vector<int64_t>>(src.shape()), out_dtype, src.device());
+    Tensor result = alloc_scan_out_cpu(src, out_dtype);
     int64_t d_size = src.size(dim);
     if (d_size == 0 || src.numel() == 0) return result;
     int64_t outer = 1, inner = 1;
     outer_inner(static_cast<std::vector<int64_t>>(src.shape()), dim, outer, inner);
 
-    // Bit-exact 8-row transposed FP64-accumulated SIMD cumsum along the last dim:
-    // eliminates scalar carry latency stalls while preserving exact left-to-right
-    // FP64 accumulation order for every row.
-    if (out_dtype == DType::Float32 && inner == 1 && outer >= 8 && d_size >= 16) {
-        const float* sp = src.data_ptr<float>();
-        float* dp = result.data_ptr<float>();
-        const int64_t raw_grain = std::max<int64_t>(8, GRAIN_SIZE / d_size);
-        const int64_t row_grain = (raw_grain + 7) & ~int64_t(7);
-        const bool use_par =
-            (outer * d_size > GRAIN_SIZE) && (outer > row_grain) &&
-            (get_num_threads() > 1) && !in_parallel_region();
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        static const bool has_avx512 = __builtin_cpu_supports("avx512f") != 0;
-        static const bool has_avx2 = __builtin_cpu_supports("avx2") != 0;
-        if (has_avx512) {
-            if (use_par) {
-                parallel_for(0, outer, row_grain, [&](int64_t b, int64_t e) {
-                    cumsum_f32_rows_avx512(sp, dp, b, e, d_size);
-                });
-            } else {
-                cumsum_f32_rows_avx512(sp, dp, 0, outer, d_size);
-            }
-            return result;
-        }
-        if (has_avx2) {
-            if (use_par) {
-                parallel_for(0, outer, row_grain, [&](int64_t b, int64_t e) {
-                    cumsum_f32_rows_avx2(sp, dp, b, e, d_size);
-                });
-            } else {
-                cumsum_f32_rows_avx2(sp, dp, 0, outer, d_size);
-            }
-            return result;
-        }
-#elif defined(__aarch64__)
-        if (use_par) {
-            parallel_for(0, outer, row_grain, [&](int64_t b, int64_t e) {
-                cumsum_f32_rows_neon(sp, dp, b, e, d_size);
-            });
-        } else {
-            cumsum_f32_rows_neon(sp, dp, 0, outer, d_size);
-        }
+    if (try_cumscan_f32_lastdim<false>(src, result, out_dtype, outer, inner, d_size)) {
         return result;
-#endif
     }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -1375,6 +1423,260 @@ Tensor repeat_interleave_indices_cpu(
     }
 }
 
+namespace {
+
+static inline void repeat_u32_range(uint32_t* __restrict dst,
+                                    const uint32_t* __restrict src,
+                                    int64_t begin, int64_t end,
+                                    int64_t repeats) {
+    if (repeats == 1) {
+        std::memcpy(dst + begin, src + begin,
+                    static_cast<size_t>(end - begin) * sizeof(uint32_t));
+        return;
+    }
+    int64_t i = begin;
+#if defined(__aarch64__)
+    if (repeats == 2) {
+        for (; i + 4 <= end; i += 4) {
+            const uint32x4_t x = vld1q_u32(src + i);
+            const uint32x4x2_t v = {{x, x}};
+            vst2q_u32(dst + i * 2, v);
+        }
+    } else if (repeats == 3) {
+        for (; i + 4 <= end; i += 4) {
+            const uint32x4_t x = vld1q_u32(src + i);
+            const uint32x4x3_t v = {{x, x, x}};
+            vst3q_u32(dst + i * 3, v);
+        }
+    } else if (repeats == 4) {
+        for (; i + 4 <= end; i += 4) {
+            const uint32x4_t x = vld1q_u32(src + i);
+            const uint32x4x4_t v = {{x, x, x, x}};
+            vst4q_u32(dst + i * 4, v);
+        }
+    }
+#elif defined(__x86_64__)
+    if (repeats == 2) {
+        for (; i + 4 <= end; i += 4) {
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i * 2), _mm_unpacklo_epi32(v, v));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i * 2 + 4), _mm_unpackhi_epi32(v, v));
+        }
+    } else if (repeats == 3) {
+        for (; i + 4 <= end; i += 4) {
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+            const __m128i o0 = _mm_shuffle_epi32(v, _MM_SHUFFLE(1, 0, 0, 0));
+            const __m128i o1 = _mm_shuffle_epi32(v, _MM_SHUFFLE(2, 2, 1, 1));
+            const __m128i o2 = _mm_shuffle_epi32(v, _MM_SHUFFLE(3, 3, 3, 2));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i * 3), o0);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i * 3 + 4), o1);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i * 3 + 8), o2);
+        }
+    } else if (repeats == 4) {
+        for (; i + 4 <= end; i += 4) {
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i * 4),      _mm_shuffle_epi32(v, _MM_SHUFFLE(0, 0, 0, 0)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i * 4 + 4),  _mm_shuffle_epi32(v, _MM_SHUFFLE(1, 1, 1, 1)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i * 4 + 8),  _mm_shuffle_epi32(v, _MM_SHUFFLE(2, 2, 2, 2)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i * 4 + 12), _mm_shuffle_epi32(v, _MM_SHUFFLE(3, 3, 3, 3)));
+        }
+    }
+#endif
+    for (; i < end; ++i) {
+        const uint32_t v = src[i];
+        uint32_t* d = dst + i * repeats;
+        for (int64_t r = 0; r < repeats; ++r) d[r] = v;
+    }
+}
+
+template <typename cell_t>
+static inline void repeat_cell_range(cell_t* __restrict dst,
+                                     const cell_t* __restrict src,
+                                     int64_t begin, int64_t end,
+                                     int64_t repeats) {
+    if (repeats == 1) {
+        std::memcpy(dst + begin, src + begin,
+                    static_cast<size_t>(end - begin) * sizeof(cell_t));
+        return;
+    }
+    for (int64_t i = begin; i < end; ++i) {
+        const cell_t v = src[i];
+        cell_t* d = dst + i * repeats;
+        for (int64_t r = 0; r < repeats; ++r) d[r] = v;
+    }
+}
+
+Tensor repeat_interleave_int_composite_fallback(
+        const Tensor& self, int64_t repeats,
+        std::optional<int64_t> dim_opt,
+        std::optional<int64_t> output_size) {
+    Tensor input = dim_opt.has_value() ? self : self.flatten();
+    const int64_t raw_dim = dim_opt.value_or(0);
+    int64_t dim = 0;
+    if (self.dim() == 0) {
+        if (raw_dim != 0 && raw_dim != -1) {
+            TP_THROW(IndexError,
+                     "Dimension out of range (expected to be in range of [-1, 0], but got ",
+                     raw_dim, ")");
+        }
+        dim = 0;
+    } else {
+        dim = wrap_dim(raw_dim, self.dim());
+    }
+    if (repeats < 0) {
+        TP_THROW(RuntimeError, "repeats can not be negative");
+    }
+    input = input.unsqueeze(dim + 1);
+    std::vector<int64_t> expand_shape =
+        static_cast<std::vector<int64_t>>(input.shape());
+    expand_shape[static_cast<size_t>(dim + 1)] = repeats;
+    input = input.expand(expand_shape);
+    const int64_t calculated_size = repeats * expand_shape[static_cast<size_t>(dim)];
+    if (output_size.has_value() && *output_size != calculated_size) {
+        TP_THROW(RuntimeError, "allocated size does not match required size");
+    }
+    return input.clone(0).flatten(dim, dim + 1);
+}
+
+} // anonymous namespace
+
+Tensor repeat_interleave_int_cpu(
+        const Tensor& self, int64_t repeats,
+        std::optional<int64_t> dim_opt,
+        std::optional<int64_t> output_size) {
+    if ((GradMode::is_enabled() && self.requires_grad()) ||
+        (self.unsafeGetTensorImpl() && self.unsafeGetTensorImpl()->is_batched()) ||
+        self.dim() == 0 ||
+        isQuantizedType(self.dtype()) ||
+        subByteElementPerByte(self.dtype()) > 1 ||
+        self.is_conj() || self.is_neg()) {
+        return repeat_interleave_int_composite_fallback(
+            self, repeats, dim_opt, output_size);
+    }
+
+    const int64_t nd = self.dim();
+    const int64_t dim = wrap_dim(dim_opt.value_or(0), nd);
+    if (repeats < 0) {
+        TP_THROW(RuntimeError, "repeats can not be negative");
+    }
+
+    int64_t outer = 1;
+    int64_t dim_size = 0;
+    int64_t inner = 1;
+    std::vector<int64_t> out_shape;
+    if (!dim_opt.has_value()) {
+        dim_size = self.numel();
+        const int64_t calculated_size = repeats * dim_size;
+        if (output_size.has_value() && *output_size != calculated_size) {
+            TP_THROW(RuntimeError, "allocated size does not match required size");
+        }
+        out_shape = {calculated_size};
+    } else {
+        const IntArrayRef sh = self.sizes();
+        dim_size = sh[static_cast<size_t>(dim)];
+        for (int64_t i = 0; i < dim; ++i) outer *= sh[static_cast<size_t>(i)];
+        for (int64_t i = dim + 1; i < nd; ++i) inner *= sh[static_cast<size_t>(i)];
+        const int64_t calculated_size = repeats * dim_size;
+        if (output_size.has_value() && *output_size != calculated_size) {
+            TP_THROW(RuntimeError, "allocated size does not match required size");
+        }
+        out_shape.assign(sh.begin(), sh.end());
+        out_shape[static_cast<size_t>(dim)] = calculated_size;
+    }
+
+    const size_t elem_bytes = elementSize(self.dtype());
+    const int64_t total_slices = outer * dim_size;
+    const size_t out_numel = static_cast<size_t>(total_slices) *
+        static_cast<size_t>(repeats) * static_cast<size_t>(inner);
+    const size_t out_bytes = out_numel * elem_bytes;
+    Storage storage(out_bytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+    Tensor out(make_intrusive<TensorImpl>(
+        std::move(storage), std::move(out_shape), self.dtype()));
+    if (out_numel == 0) return out;
+
+    Tensor src_owned;
+    const Tensor& src = self.is_contiguous() ? self : (src_owned = self.contiguous());
+    const char* sp = static_cast<const char*>(src.data_ptr());
+    char* dp = static_cast<char*>(out.data_ptr());
+    constexpr size_t kMinParallelBytes = 131072;  // 128 KiB
+    const bool use_par =
+        (out_bytes > kMinParallelBytes) && (total_slices > 1) &&
+        (get_num_threads() > 1) && !in_parallel_region();
+
+    if (inner == 1) {
+        const int64_t grain = std::max<int64_t>(
+            1, GRAIN_SIZE / std::max<int64_t>(repeats, 1));
+        if (elem_bytes == 4) {
+            const auto* s32 = reinterpret_cast<const uint32_t*>(sp);
+            auto* d32 = reinterpret_cast<uint32_t*>(dp);
+            if (use_par) {
+                parallel_for(0, total_slices, grain, [&](int64_t b, int64_t e) {
+                    repeat_u32_range(d32, s32, b, e, repeats);
+                });
+            } else {
+                repeat_u32_range(d32, s32, 0, total_slices, repeats);
+            }
+            return out;
+        }
+        if (elem_bytes == 8) {
+            const auto* s64 = reinterpret_cast<const uint64_t*>(sp);
+            auto* d64 = reinterpret_cast<uint64_t*>(dp);
+            if (use_par) {
+                parallel_for(0, total_slices, grain, [&](int64_t b, int64_t e) {
+                    repeat_cell_range(d64, s64, b, e, repeats);
+                });
+            } else {
+                repeat_cell_range(d64, s64, 0, total_slices, repeats);
+            }
+            return out;
+        }
+        if (elem_bytes == 2) {
+            const auto* s16 = reinterpret_cast<const uint16_t*>(sp);
+            auto* d16 = reinterpret_cast<uint16_t*>(dp);
+            if (use_par) {
+                parallel_for(0, total_slices, grain, [&](int64_t b, int64_t e) {
+                    repeat_cell_range(d16, s16, b, e, repeats);
+                });
+            } else {
+                repeat_cell_range(d16, s16, 0, total_slices, repeats);
+            }
+            return out;
+        }
+        if (elem_bytes == 1) {
+            const auto* s8 = reinterpret_cast<const uint8_t*>(sp);
+            auto* d8 = reinterpret_cast<uint8_t*>(dp);
+            if (use_par) {
+                parallel_for(0, total_slices, grain, [&](int64_t b, int64_t e) {
+                    repeat_cell_range(d8, s8, b, e, repeats);
+                });
+            } else {
+                repeat_cell_range(d8, s8, 0, total_slices, repeats);
+            }
+            return out;
+        }
+    }
+
+    const size_t block_bytes = static_cast<size_t>(inner) * elem_bytes;
+    const size_t out_stride = block_bytes * static_cast<size_t>(repeats);
+    auto copy_blocks = [&](int64_t b, int64_t e) {
+        for (int64_t s_idx = b; s_idx < e; ++s_idx) {
+            const char* s = sp + static_cast<size_t>(s_idx) * block_bytes;
+            char* d = dp + static_cast<size_t>(s_idx) * out_stride;
+            for (int64_t r = 0; r < repeats; ++r) {
+                std::memcpy(d + static_cast<size_t>(r) * block_bytes, s, block_bytes);
+            }
+        }
+    };
+    if (use_par) {
+        const int64_t grain = std::max<int64_t>(
+            1, GRAIN_SIZE / std::max<int64_t>(inner * repeats, 1));
+        parallel_for(0, total_slices, grain, copy_blocks);
+    } else {
+        copy_blocks(0, total_slices);
+    }
+    return out;
+}
+
 Tensor cumprod_cpu(const Tensor& self, int64_t dim, std::optional<DType> dtype) {
     int64_t nd = self.dim();
     dim = wrap_scan_dim(dim, nd);
@@ -1397,11 +1699,14 @@ Tensor cumprod_cpu(const Tensor& self, int64_t dim, std::optional<DType> dtype) 
         return complex_scan_cpu<tensorplay::complex<float>, true>(compute_src, dim)
             .to(out_dtype);
     }
-    Tensor result = Tensor::empty(static_cast<std::vector<int64_t>>(src.shape()), out_dtype, src.device());
+    Tensor result = alloc_scan_out_cpu(src, out_dtype);
     int64_t d_size = src.size(dim);
     if (d_size == 0 || src.numel() == 0) return result;
     int64_t outer = 1, inner = 1;
     outer_inner(static_cast<std::vector<int64_t>>(src.shape()), dim, outer, inner);
+    if (try_cumscan_f32_lastdim<true>(src, result, out_dtype, outer, inner, d_size)) {
+        return result;
+    }
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     if (scan_rows_take(inner, d_size) &&
         scan_half_rows<true>(src, result, out_dtype, outer, d_size)) {
@@ -2136,11 +2441,32 @@ static inline void copy_bytes_nt_aarch64_nofence_idx(char* __restrict dst,
     }
     const auto* s = reinterpret_cast<const uint8_t*>(src);
     const size_t pf_limit = (nbytes > 576u) ? (nbytes - 576u) : 0u;
+    for (; i < pf_limit && i + 128u <= nbytes; i += 128u) {
+        __builtin_prefetch(s + i + 512, 0, 3);
+        __builtin_prefetch(s + i + 576, 0, 3);
+        const uint8x16_t v0 = vld1q_u8(s + i);
+        const uint8x16_t v1 = vld1q_u8(s + i + 16);
+        const uint8x16_t v2 = vld1q_u8(s + i + 32);
+        const uint8x16_t v3 = vld1q_u8(s + i + 48);
+        const uint8x16_t v4 = vld1q_u8(s + i + 64);
+        const uint8x16_t v5 = vld1q_u8(s + i + 80);
+        const uint8x16_t v6 = vld1q_u8(s + i + 96);
+        const uint8x16_t v7 = vld1q_u8(s + i + 112);
+        char* p = dst + i;
+        asm volatile(
+            "stnp %q0, %q1, [%4]\n\t"
+            "stnp %q2, %q3, [%4, #32]\n\t"
+            :
+            : "w"(v0), "w"(v1), "w"(v2), "w"(v3), "r"(p)
+            : "memory");
+        asm volatile(
+            "stnp %q0, %q1, [%4, #64]\n\t"
+            "stnp %q2, %q3, [%4, #96]\n\t"
+            :
+            : "w"(v4), "w"(v5), "w"(v6), "w"(v7), "r"(p)
+            : "memory");
+    }
     for (; i + 128u <= nbytes; i += 128u) {
-        if (i < pf_limit) {
-            __builtin_prefetch(s + i + 512, 0, 3);
-            __builtin_prefetch(s + i + 576, 0, 3);
-        }
         const uint8x16_t v0 = vld1q_u8(s + i);
         const uint8x16_t v1 = vld1q_u8(s + i + 16);
         const uint8x16_t v2 = vld1q_u8(s + i + 32);
@@ -2243,17 +2569,27 @@ static Tensor index_select_rows(const Tensor& self, int64_t dim,
             constexpr int64_t kPrefetchAhead = 2;
 #if defined(__aarch64__)
             if (use_nt) {
+                auto pf_row_512 = [&](int64_t idx_pos) {
+                    int64_t nv = ip[idx_pos];
+                    if (nv < 0 && wrap_negative) nv += row;
+                    if (static_cast<uint64_t>(nv) < u_row) {
+                        const char* ps = s_bytes + static_cast<size_t>(nv) * row_bytes;
+                        prefetch_read(ps);
+                        prefetch_read(ps + 64);
+                        prefetch_read(ps + 128);
+                        prefetch_read(ps + 192);
+                        if (row_bytes > 256) prefetch_read(ps + 256);
+                        if (row_bytes > 320) prefetch_read(ps + 320);
+                        if (row_bytes > 384) prefetch_read(ps + 384);
+                        if (row_bytes > 448) prefetch_read(ps + 448);
+                    }
+                };
+                for (int64_t p_k = b; p_k < std::min(e, b + kPrefetchAhead); ++p_k) {
+                    pf_row_512(p_k);
+                }
                 for (int64_t k = b; k < e; ++k) {
                     if (k + kPrefetchAhead < e) {
-                        int64_t nv = ip[k + kPrefetchAhead];
-                        if (nv < 0 && wrap_negative) nv += row;
-                        if (static_cast<uint64_t>(nv) < u_row) {
-                            const char* ps = s_bytes + static_cast<size_t>(nv) * row_bytes;
-                            prefetch_read(ps);
-                            prefetch_read(ps + 64);
-                            prefetch_read(ps + 128);
-                            prefetch_read(ps + 192);
-                        }
+                        pf_row_512(k + kPrefetchAhead);
                     }
                     int64_t v = ip[k];
                     if (static_cast<uint64_t>(v) >= u_row) {
@@ -5083,6 +5419,7 @@ TENSORPLAY_LIBRARY_IMPL(CPU, IndexingKernels) {
     m.impl("cumprod", cumprod_cpu);
     m.impl("logcumsumexp", logcumsumexp_cpu);
     m.impl("repeat_interleave.Tensor", repeat_interleave_indices_cpu);
+    m.impl("repeat_interleave.self_int", repeat_interleave_int_cpu);
     m.impl("gather", gather_cpu);
     m.impl("scatter_add", scatter_add_cpu);
     m.impl("scatter_reduce", scatter_reduce_cpu);

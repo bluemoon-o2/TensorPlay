@@ -4043,6 +4043,10 @@ Tensor add_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) 
             const float* a = self.data_ptr<float>();
             const float* b = other.data_ptr<float>();
             float* y = result.data_ptr<float>();
+            if (n == 1) {
+                y[0] = (fast_alpha == 1.0f) ? (a[0] + b[0]) : (a[0] + fast_alpha * b[0]);
+                return result;
+            }
             if (cpu_has_avx512() && (fast_alpha == 1.0f || fast_alpha == -1.0f)) {
                 if (n <= kArithGrain) {
                     if (fast_alpha == 1.0f) add_f32_avx512(a, b, y, n);
@@ -4146,10 +4150,18 @@ Tensor add_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) 
         !alpha.isComplex()) {
         if (self.sizes() == other.sizes()) {
             Tensor result = alloc_contiguous_cpu_arith(self, DType::Float32);
+            const int64_t n = self.numel();
+            const float fast_alpha = alpha.to<float>();
+            if (n == 1) {
+                result.data_ptr<float>()[0] =
+                    (fast_alpha == 1.0f)
+                        ? (self.data_ptr<float>()[0] + other.data_ptr<float>()[0])
+                        : (self.data_ptr<float>()[0] + fast_alpha * other.data_ptr<float>()[0]);
+                return result;
+            }
             binary_f32_contiguous(BIN_ADD, self.data_ptr<float>(),
                                   other.data_ptr<float>(),
-                                  result.data_ptr<float>(), self.numel(),
-                                  alpha.to<float>());
+                                  result.data_ptr<float>(), n, fast_alpha);
             return result;
         }
         Tensor bcast_out;
@@ -6323,8 +6335,13 @@ Tensor add_scalar_kernel(const Tensor& self, const Scalar& other, const Scalar& 
         const float scalar = alpha.to<float>() * other.to<float>();
         if (self.is_contiguous()) {
             Tensor result = alloc_contiguous_cpu_arith(self, DType::Float32);
+            const int64_t n = self.numel();
+            if (n == 1) {
+                result.data_ptr<float>()[0] = self.data_ptr<float>()[0] + scalar;
+                return result;
+            }
             scalar_f32_contiguous(BIN_ADD, self.data_ptr<float>(),
-                                  result.data_ptr<float>(), self.numel(), scalar);
+                                  result.data_ptr<float>(), n, scalar);
             return result;
         }
         Tensor result = empty_scalar_result(self, DType::Float32);
@@ -6553,12 +6570,15 @@ Tensor mul_scalar_kernel(const Tensor& self, const Scalar& other) {
     if (self.dtype() == DType::Float32 && result_dtype == DType::Float32 &&
         !other.isComplex() && (cpu_has_avx512() || cpu_has_avx2f())) {
         if (self.is_contiguous()) {
-            Tensor result = Tensor::empty(
-                static_cast<std::vector<int64_t>>(self.shape()), DType::Float32,
-                self.device());
+            Tensor result = alloc_contiguous_cpu_arith(self, DType::Float32);
+            const int64_t n = self.numel();
+            const float s = other.to<float>();
+            if (n == 1) {
+                result.data_ptr<float>()[0] = self.data_ptr<float>()[0] * s;
+                return result;
+            }
             scalar_f32_contiguous(BIN_MUL, self.data_ptr<float>(),
-                                  result.data_ptr<float>(), self.numel(),
-                                  other.to<float>());
+                                  result.data_ptr<float>(), n, s);
             return result;
         }
         Tensor result = empty_scalar_result(self, DType::Float32);
@@ -6568,9 +6588,7 @@ Tensor mul_scalar_kernel(const Tensor& self, const Scalar& other) {
     if (self.dtype() == DType::Float64 && result_dtype == DType::Float64 &&
         !other.isComplex() && (cpu_has_avx512() || cpu_has_avx2f())) {
         if (self.is_contiguous()) {
-            Tensor result = Tensor::empty(
-                static_cast<std::vector<int64_t>>(self.shape()), DType::Float64,
-                self.device());
+            Tensor result = alloc_contiguous_cpu_arith(self, DType::Float64);
             scalar_f64_contiguous(BIN_MUL, self.data_ptr<double>(),
                                   result.data_ptr<double>(), self.numel(),
                                   other.to<double>());
@@ -6620,19 +6638,20 @@ Tensor mul_scalar_kernel(const Tensor& self, const Scalar& other) {
 #elif defined(__aarch64__)
     if (self.dtype() == DType::Float32 && result_dtype == DType::Float32 &&
         !other.isComplex() && self.is_contiguous()) {
-        Tensor result = Tensor::empty(
-            static_cast<std::vector<int64_t>>(self.shape()), DType::Float32,
-            self.device());
+        Tensor result = alloc_contiguous_cpu_arith(self, DType::Float32);
+        const int64_t n = self.numel();
+        const float s = other.to<float>();
+        if (n == 1) {
+            result.data_ptr<float>()[0] = self.data_ptr<float>()[0] * s;
+            return result;
+        }
         scalar_f32_contiguous(BIN_MUL, self.data_ptr<float>(),
-                              result.data_ptr<float>(), self.numel(),
-                              other.to<float>());
+                              result.data_ptr<float>(), n, s);
         return result;
     }
     if (self.dtype() == DType::Float64 && result_dtype == DType::Float64 &&
         !other.isComplex() && self.is_contiguous()) {
-        Tensor result = Tensor::empty(
-            static_cast<std::vector<int64_t>>(self.shape()), DType::Float64,
-            self.device());
+        Tensor result = alloc_contiguous_cpu_arith(self, DType::Float64);
         scalar_f64_contiguous(BIN_MUL, self.data_ptr<double>(),
                               result.data_ptr<double>(), self.numel(),
                               other.to<double>());

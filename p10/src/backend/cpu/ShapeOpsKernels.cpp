@@ -301,6 +301,118 @@ static inline void copy_bytes_nt_aarch64_nofence(char* __restrict dst,
     }
 }
 
+// Reversed row-block copy along dim 0 (outer == 1) with gap-free cross-row
+// prefetching: during the final 512 bytes of row `block`, prefetch bytes
+// 0..448 of the next row (`s - block_bytes`) so backward row transitions never
+// stall on Cobalt 100's reset hardware stride prefetcher.
+static inline void flip_blocks_outer1_nt_aarch64(char* __restrict dst,
+                                                 const char* __restrict src,
+                                                 int64_t dim_size,
+                                                 size_t block_bytes,
+                                                 int64_t begin,
+                                                 int64_t end) {
+    if (begin >= end) return;
+    const bool aligned_128 =
+        ((reinterpret_cast<uintptr_t>(dst) & 63u) == 0u) &&
+        ((block_bytes & 127u) == 0u) &&
+        (block_bytes >= 512u);
+    if (aligned_128) {
+        const char* first_s =
+            src + static_cast<size_t>(dim_size - 1 - begin) * block_bytes;
+        __builtin_prefetch(first_s, 0, 3);
+        __builtin_prefetch(first_s + 64, 0, 3);
+        __builtin_prefetch(first_s + 128, 0, 3);
+        __builtin_prefetch(first_s + 192, 0, 3);
+        __builtin_prefetch(first_s + 256, 0, 3);
+        __builtin_prefetch(first_s + 320, 0, 3);
+        __builtin_prefetch(first_s + 384, 0, 3);
+        __builtin_prefetch(first_s + 448, 0, 3);
+        const size_t main_end = block_bytes - 512u;
+        for (int64_t block = begin; block < end; ++block) {
+            const int64_t src_b = dim_size - 1 - block;
+            const auto* s = reinterpret_cast<const uint8_t*>(
+                src + static_cast<size_t>(src_b) * block_bytes);
+            char* d = dst + static_cast<size_t>(block) * block_bytes;
+            size_t i = 0;
+            for (; i < main_end; i += 128u) {
+                __builtin_prefetch(s + i + 512, 0, 3);
+                __builtin_prefetch(s + i + 576, 0, 3);
+                const uint8x16_t v0 = vld1q_u8(s + i);
+                const uint8x16_t v1 = vld1q_u8(s + i + 16);
+                const uint8x16_t v2 = vld1q_u8(s + i + 32);
+                const uint8x16_t v3 = vld1q_u8(s + i + 48);
+                const uint8x16_t v4 = vld1q_u8(s + i + 64);
+                const uint8x16_t v5 = vld1q_u8(s + i + 80);
+                const uint8x16_t v6 = vld1q_u8(s + i + 96);
+                const uint8x16_t v7 = vld1q_u8(s + i + 112);
+                char* p = d + i;
+                asm volatile(
+                    "stnp %q0, %q1, [%4]\n\t"
+                    "stnp %q2, %q3, [%4, #32]\n\t"
+                    :
+                    : "w"(v0), "w"(v1), "w"(v2), "w"(v3), "r"(p)
+                    : "memory");
+                asm volatile(
+                    "stnp %q0, %q1, [%4, #64]\n\t"
+                    "stnp %q2, %q3, [%4, #96]\n\t"
+                    :
+                    : "w"(v4), "w"(v5), "w"(v6), "w"(v7), "r"(p)
+                    : "memory");
+            }
+            const uint8_t* next_s = (block + 1 < end) ? (s - block_bytes) : nullptr;
+            for (; i < block_bytes; i += 128u) {
+                if (next_s != nullptr) {
+                    const size_t next_off = i - main_end;
+                    __builtin_prefetch(next_s + next_off, 0, 3);
+                    __builtin_prefetch(next_s + next_off + 64, 0, 3);
+                }
+                const uint8x16_t v0 = vld1q_u8(s + i);
+                const uint8x16_t v1 = vld1q_u8(s + i + 16);
+                const uint8x16_t v2 = vld1q_u8(s + i + 32);
+                const uint8x16_t v3 = vld1q_u8(s + i + 48);
+                const uint8x16_t v4 = vld1q_u8(s + i + 64);
+                const uint8x16_t v5 = vld1q_u8(s + i + 80);
+                const uint8x16_t v6 = vld1q_u8(s + i + 96);
+                const uint8x16_t v7 = vld1q_u8(s + i + 112);
+                char* p = d + i;
+                asm volatile(
+                    "stnp %q0, %q1, [%4]\n\t"
+                    "stnp %q2, %q3, [%4, #32]\n\t"
+                    :
+                    : "w"(v0), "w"(v1), "w"(v2), "w"(v3), "r"(p)
+                    : "memory");
+                asm volatile(
+                    "stnp %q0, %q1, [%4, #64]\n\t"
+                    "stnp %q2, %q3, [%4, #96]\n\t"
+                    :
+                    : "w"(v4), "w"(v5), "w"(v6), "w"(v7), "r"(p)
+                    : "memory");
+            }
+        }
+        asm volatile("dmb ishst" ::: "memory");
+        return;
+    }
+    for (int64_t block = begin; block < end; ++block) {
+        const int64_t src_b = dim_size - 1 - block;
+        if (block + 1 < end) {
+            const char* next_s = src + static_cast<size_t>(src_b - 1) * block_bytes;
+            __builtin_prefetch(next_s, 0, 3);
+            if (block_bytes > 64) __builtin_prefetch(next_s + 64, 0, 3);
+            if (block_bytes > 128) __builtin_prefetch(next_s + 128, 0, 3);
+            if (block_bytes > 192) __builtin_prefetch(next_s + 192, 0, 3);
+            if (block_bytes > 256) __builtin_prefetch(next_s + 256, 0, 3);
+            if (block_bytes > 320) __builtin_prefetch(next_s + 320, 0, 3);
+            if (block_bytes > 384) __builtin_prefetch(next_s + 384, 0, 3);
+            if (block_bytes > 448) __builtin_prefetch(next_s + 448, 0, 3);
+        }
+        copy_bytes_nt_aarch64_nofence(
+            dst + static_cast<size_t>(block) * block_bytes,
+            src + static_cast<size_t>(src_b) * block_bytes,
+            block_bytes);
+    }
+    asm volatile("dmb ishst" ::: "memory");
+}
+
 static inline void reverse_row_u32_neon(const uint32_t* __restrict srow,
                                         uint32_t* __restrict drow, int64_t cols) {
     int64_t j = 0;
@@ -818,6 +930,12 @@ Tensor flip_cpu(const Tensor& self, const std::vector<int64_t>& dims) {
                             dst, src, dim_size, block_bytes, begin, end);
                         return;
                     }
+                }
+#elif defined(__aarch64__)
+                if (use_nt_arm) {
+                    flip_blocks_outer1_nt_aarch64(
+                        dst, src, dim_size, block_bytes, begin, end);
+                    return;
                 }
 #endif
                 for (int64_t block = begin; block < end; ++block) {

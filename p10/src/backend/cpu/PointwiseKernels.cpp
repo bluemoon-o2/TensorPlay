@@ -387,7 +387,38 @@ Tensor& trunc_out_cpu(const Tensor& self, Tensor& out) {
                             !isIntegralType(self.dtype()));
 }
 
+static inline bool inplace_unary_vec_fast_pw(Tensor& self, vecunary::VOp op) {
+    if (!self.is_contiguous() || !self.device().is_cpu() || !vecunary::vec_ready()) {
+        return false;
+    }
+    const DType dt = self.dtype();
+    if (dt != DType::Float32 && dt != DType::Float64) return false;
+    const int64_t n = self.numel();
+    if (n == 0) return true;
+    if (dt == DType::Float32) {
+        float* p = self.data_ptr<float>();
+        if (n <= GRAIN_SIZE) {
+            vecunary::run_f32(op, vecunary::VParams{}, p, p, 0, n);
+        } else {
+            parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) {
+                vecunary::run_f32(op, vecunary::VParams{}, p, p, b, e);
+            });
+        }
+        return true;
+    }
+    double* p = self.data_ptr<double>();
+    if (n <= GRAIN_SIZE) {
+        vecunary::run_f64(op, vecunary::VParams{}, p, p, 0, n);
+    } else {
+        parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) {
+            vecunary::run_f64(op, vecunary::VParams{}, p, p, b, e);
+        });
+    }
+    return true;
+}
+
 Tensor& abs_inplace_kernel(Tensor& self) {
+    if (inplace_unary_vec_fast_pw(self, vecunary::VOp::Abs)) return self;
     // The destination variant writes into the tensor itself, so the values
     // are computed where they belong instead of in a copy that is moved
     // over afterwards.
@@ -396,16 +427,19 @@ Tensor& abs_inplace_kernel(Tensor& self) {
 }
 
 Tensor& neg_inplace_kernel(Tensor& self) {
+    if (inplace_unary_vec_fast_pw(self, vecunary::VOp::Neg)) return self;
     tensorplay::detail::redispatch_neg_out_function(self, self);
     return self;
 }
 
 Tensor& sqrt_inplace_kernel(Tensor& self) {
+    if (inplace_unary_vec_fast_pw(self, vecunary::VOp::Sqrt)) return self;
     tensorplay::detail::redispatch_sqrt_out_function(self, self);
     return self;
 }
 
 Tensor& rsqrt_inplace_kernel(Tensor& self) {
+    if (inplace_unary_vec_fast_pw(self, vecunary::VOp::Rsqrt)) return self;
     tensorplay::detail::redispatch_rsqrt_out_function(self, self);
     return self;
 }

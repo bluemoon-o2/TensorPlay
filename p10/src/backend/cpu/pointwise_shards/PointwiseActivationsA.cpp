@@ -41,8 +41,9 @@ static Tensor relu_impl(const Tensor& self, const Tensor* destination) {
         // A judged destination is written in place of a fresh tensor.
         Tensor result = destination != nullptr
             ? *destination
-            : Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()), self.dtype(), self.device());
+            : empty_like_in_input_order(self, self.dtype());
         const int64_t n = self.numel();
+        if (n == 0) return result;
         const float* src = self.data_ptr<float>();
         float* dst = result.data_ptr<float>();
         if (n <= 32768) {

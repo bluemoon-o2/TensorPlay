@@ -1,4 +1,5 @@
 #include "QuantNative.h"
+#include "Allocator.h"
 #include "QuantKernels.h"
 #include "QuantElementwise.h"
 #include "cpu/QuantizedElementwiseKernels.h"
@@ -42,6 +43,17 @@ Tensor max_pool2d_cpu(const Tensor& input,
                       const std::vector<int64_t>& dilation, bool ceil_mode);
 
 namespace {
+
+inline Tensor alloc_contiguous_cpu_quant(const Tensor& like, DType dt) {
+    const IntArrayRef sz = like.sizes();
+    const size_t nbytes = static_cast<size_t>(like.numel()) * elementSize(dt);
+    Storage storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+    auto impl = make_intrusive<TensorImpl>(
+        std::move(storage),
+        std::vector<int64_t>(sz.begin(), sz.end()),
+        dt);
+    return Tensor(std::move(impl));
+}
 
 // Quantization is defined over real (floating) values only.  Narrow the
 // dtype space up front: everything lands on Float32/Float64 compute and an
@@ -293,25 +305,79 @@ void quantize_f32_avx2_chunk(
 template <bool UnsignedIn>
 __attribute__((target("avx2"), noinline))
 void dequantize_to_f32_avx2_chunk(
-    const std::conditional_t<UnsignedIn, uint8_t, int8_t>* in,
-    float* out, int64_t n, float scale, int32_t zp) {
+    const std::conditional_t<UnsignedIn, uint8_t, int8_t>* __restrict in,
+    float* __restrict out, int64_t n, float scale, int32_t zp) {
     const __m256 vscale = _mm256_set1_ps(scale);
-    const __m256i vzp = _mm256_set1_epi32(zp);
     int64_t i = 0;
-    for (; i + 16 <= n; i += 16) {
-        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i));
-        __m256i q0, q1;
-        if constexpr (UnsignedIn) {
-            q0 = _mm256_cvtepu8_epi32(raw);
-            q1 = _mm256_cvtepu8_epi32(_mm_srli_si128(raw, 8));
-        } else {
-            q0 = _mm256_cvtepi8_epi32(raw);
-            q1 = _mm256_cvtepi8_epi32(_mm_srli_si128(raw, 8));
+    if (zp == 0) {
+        for (; i + 32 <= n; i += 32) {
+            const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i));
+            const __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i + 16));
+            __m256i q0, q1, q2, q3;
+            if constexpr (UnsignedIn) {
+                q0 = _mm256_cvtepu8_epi32(r0);
+                q1 = _mm256_cvtepu8_epi32(_mm_srli_si128(r0, 8));
+                q2 = _mm256_cvtepu8_epi32(r1);
+                q3 = _mm256_cvtepu8_epi32(_mm_srli_si128(r1, 8));
+            } else {
+                q0 = _mm256_cvtepi8_epi32(r0);
+                q1 = _mm256_cvtepi8_epi32(_mm_srli_si128(r0, 8));
+                q2 = _mm256_cvtepi8_epi32(r1);
+                q3 = _mm256_cvtepi8_epi32(_mm_srli_si128(r1, 8));
+            }
+            _mm256_storeu_ps(out + i,      _mm256_mul_ps(_mm256_cvtepi32_ps(q0), vscale));
+            _mm256_storeu_ps(out + i + 8,  _mm256_mul_ps(_mm256_cvtepi32_ps(q1), vscale));
+            _mm256_storeu_ps(out + i + 16, _mm256_mul_ps(_mm256_cvtepi32_ps(q2), vscale));
+            _mm256_storeu_ps(out + i + 24, _mm256_mul_ps(_mm256_cvtepi32_ps(q3), vscale));
         }
-        __m256 f0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(q0, vzp)), vscale);
-        __m256 f1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(q1, vzp)), vscale);
-        _mm256_storeu_ps(out + i, f0);
-        _mm256_storeu_ps(out + i + 8, f1);
+        for (; i + 16 <= n; i += 16) {
+            const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i));
+            __m256i q0, q1;
+            if constexpr (UnsignedIn) {
+                q0 = _mm256_cvtepu8_epi32(r0);
+                q1 = _mm256_cvtepu8_epi32(_mm_srli_si128(r0, 8));
+            } else {
+                q0 = _mm256_cvtepi8_epi32(r0);
+                q1 = _mm256_cvtepi8_epi32(_mm_srli_si128(r0, 8));
+            }
+            _mm256_storeu_ps(out + i,     _mm256_mul_ps(_mm256_cvtepi32_ps(q0), vscale));
+            _mm256_storeu_ps(out + i + 8, _mm256_mul_ps(_mm256_cvtepi32_ps(q1), vscale));
+        }
+    } else {
+        const __m256i vzp = _mm256_set1_epi32(zp);
+        for (; i + 32 <= n; i += 32) {
+            const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i));
+            const __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i + 16));
+            __m256i q0, q1, q2, q3;
+            if constexpr (UnsignedIn) {
+                q0 = _mm256_cvtepu8_epi32(r0);
+                q1 = _mm256_cvtepu8_epi32(_mm_srli_si128(r0, 8));
+                q2 = _mm256_cvtepu8_epi32(r1);
+                q3 = _mm256_cvtepu8_epi32(_mm_srli_si128(r1, 8));
+            } else {
+                q0 = _mm256_cvtepi8_epi32(r0);
+                q1 = _mm256_cvtepi8_epi32(_mm_srli_si128(r0, 8));
+                q2 = _mm256_cvtepi8_epi32(r1);
+                q3 = _mm256_cvtepi8_epi32(_mm_srli_si128(r1, 8));
+            }
+            _mm256_storeu_ps(out + i,      _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(q0, vzp)), vscale));
+            _mm256_storeu_ps(out + i + 8,  _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(q1, vzp)), vscale));
+            _mm256_storeu_ps(out + i + 16, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(q2, vzp)), vscale));
+            _mm256_storeu_ps(out + i + 24, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(q3, vzp)), vscale));
+        }
+        for (; i + 16 <= n; i += 16) {
+            const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i));
+            __m256i q0, q1;
+            if constexpr (UnsignedIn) {
+                q0 = _mm256_cvtepu8_epi32(r0);
+                q1 = _mm256_cvtepu8_epi32(_mm_srli_si128(r0, 8));
+            } else {
+                q0 = _mm256_cvtepi8_epi32(r0);
+                q1 = _mm256_cvtepi8_epi32(_mm_srli_si128(r0, 8));
+            }
+            _mm256_storeu_ps(out + i,     _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(q0, vzp)), vscale));
+            _mm256_storeu_ps(out + i + 8, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(q1, vzp)), vscale));
+        }
     }
     for (; i < n; ++i) {
         out[i] = static_cast<float>(static_cast<int32_t>(in[i]) - zp) * scale;
@@ -2195,8 +2261,10 @@ Tensor quantize_per_tensor_quint8_cpu(const Tensor& self, double scale,
                                        int64_t quant_max) {
     check_qparams(scale, zero_point, quant_min, quant_max);
     check_storage_range(quant_min, quant_max, 0, 255);
-    Tensor input = promote_to_compute_dtype(self);
-    Tensor out = Tensor::empty(self.shape(), DType::QUInt8, self.device());
+    Tensor input_buf;
+    const Tensor& input = (self.dtype() == DType::Float32 && self.is_contiguous())
+        ? self : (input_buf = promote_to_compute_dtype(self));
+    Tensor out = alloc_contiguous_cpu_quant(self, DType::QUInt8);
     if (input.dtype() == DType::Float64) {
         quantize_byte_kernel<double, uint8_t>(
             input.data_ptr<double>(), out.data_ptr<uint8_t>(),
@@ -2216,9 +2284,15 @@ Tensor dequantize_per_tensor_quint8_cpu(const Tensor& self, double scale,
     if (self.dtype() != DType::QUInt8) {
         TP_THROW(TypeError, "dequantize(): expected a QUInt8 tensor");
     }
-    make_per_tensor_affine_quantizer(scale, zero_point, DType::QUInt8);
-    const Tensor input = self.is_contiguous() ? self : self.contiguous();
-    Tensor out = Tensor::empty(self.shape(), DType::Float32, self.device());
+    if (!(scale > 0.0) || !std::isfinite(scale)) {
+        TP_THROW(ValueError, "make_per_tensor_affine_quantizer(): scale must be positive");
+    }
+    if (zero_point < 0 || zero_point > 255) {
+        TP_THROW(ValueError, "make_per_tensor_affine_quantizer(): zero_point is outside the quantized range");
+    }
+    Tensor input_buf;
+    const Tensor& input = self.is_contiguous() ? self : (input_buf = self.contiguous());
+    Tensor out = alloc_contiguous_cpu_quant(self, DType::Float32);
     dequantize_byte_kernel<uint8_t, float>(
         input.data_ptr<uint8_t>(), out.data_ptr<float>(), input.numel(),
         scale, zero_point);
@@ -2278,8 +2352,10 @@ Tensor quantize_per_tensor_qint8_cpu(const Tensor& self, double scale,
                                      int64_t quant_max) {
     check_qparams(scale, zero_point, quant_min, quant_max);
     check_storage_range(quant_min, quant_max, -128, 127);
-    Tensor input = promote_to_compute_dtype(self);
-    Tensor out = Tensor::empty(self.shape(), DType::QInt8, self.device());
+    Tensor input_buf;
+    const Tensor& input = (self.dtype() == DType::Float32 && self.is_contiguous())
+        ? self : (input_buf = promote_to_compute_dtype(self));
+    Tensor out = alloc_contiguous_cpu_quant(self, DType::QInt8);
     const int64_t numel = input.numel();
     if (input.dtype() == DType::Float64) {
         quantize_kernel<double>(input.data_ptr<double>(), out.data_ptr<int8_t>(),
@@ -2298,9 +2374,15 @@ Tensor dequantize_per_tensor_qint8_cpu(const Tensor& self, double scale,
     if (self.dtype() != DType::QInt8) {
         TP_THROW(TypeError, "dequantize(): expected a QInt8 tensor");
     }
-    make_per_tensor_affine_quantizer(scale, zero_point, DType::QInt8);
-    Tensor input = self.is_contiguous() ? self : self.contiguous();
-    Tensor out = Tensor::empty(self.shape(), DType::Float32, self.device());
+    if (!(scale > 0.0) || !std::isfinite(scale)) {
+        TP_THROW(ValueError, "make_per_tensor_affine_quantizer(): scale must be positive");
+    }
+    if (zero_point < -128 || zero_point > 127) {
+        TP_THROW(ValueError, "make_per_tensor_affine_quantizer(): zero_point is outside the quantized range");
+    }
+    Tensor input_buf;
+    const Tensor& input = self.is_contiguous() ? self : (input_buf = self.contiguous());
+    Tensor out = alloc_contiguous_cpu_quant(self, DType::Float32);
     dequantize_kernel<float>(input.data_ptr<int8_t>(), out.data_ptr<float>(),
                              input.numel(), scale, zero_point);
     return out;
@@ -5330,7 +5412,23 @@ Tensor dequantize_self_cpu(const Tensor& self) {
     if (!quantized::is_quantized(self)) {
         return self.to(DType::Float32);
     }
-    return quantized::quantizer_of(self)->dequantize(self);
+    const auto& q = quantized::quantizer_of(self);
+    if (q && q->qscheme() == kPerTensorAffine &&
+        self.device().type() == DeviceType::CPU && self.is_contiguous() &&
+        (self.dtype() == DType::QInt8 || self.dtype() == DType::QUInt8)) {
+        Tensor out = alloc_contiguous_cpu_quant(self, DType::Float32);
+        if (self.dtype() == DType::QInt8) {
+            dequantize_byte_kernel<int8_t, float>(
+                self.data_ptr<int8_t>(), out.data_ptr<float>(),
+                self.numel(), q->scale(), q->zero_point());
+        } else {
+            dequantize_byte_kernel<uint8_t, float>(
+                self.data_ptr<uint8_t>(), out.data_ptr<float>(),
+                self.numel(), q->scale(), q->zero_point());
+        }
+        return out;
+    }
+    return q->dequantize(self);
 }
 
 namespace {

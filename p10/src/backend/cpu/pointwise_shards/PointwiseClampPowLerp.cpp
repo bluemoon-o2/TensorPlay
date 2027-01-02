@@ -913,22 +913,26 @@ __attribute__((noinline))
 void clamp_f32_neon(const float* s, float* d, int64_t n, float lo_f, float hi_f) {
     const float32x4_t vlo = vdupq_n_f32(lo_f);
     const float32x4_t vhi = vdupq_n_f32(hi_f);
-    int64_t i = 0;
-    for (; i + 16 <= n; i += 16) {
-        __builtin_prefetch(s + i + 64, 0, 1);
-        const float32x4_t x0 = vld1q_f32(s + i);
-        const float32x4_t x1 = vld1q_f32(s + i + 4);
-        const float32x4_t x2 = vld1q_f32(s + i + 8);
-        const float32x4_t x3 = vld1q_f32(s + i + 12);
+    const float* sp = s;
+    float* dp = d;
+    const float* const end = s + (n & ~int64_t(15));
+    const bool do_pf = (n > 131072) && ((d + n <= s) || (s + n <= d));
+    for (; sp < end; sp += 16, dp += 16) {
+        if (do_pf) __builtin_prefetch(sp + 128, 0, 1);
+        const float32x4_t x0 = vld1q_f32(sp);
+        const float32x4_t x1 = vld1q_f32(sp + 4);
+        const float32x4_t x2 = vld1q_f32(sp + 8);
+        const float32x4_t x3 = vld1q_f32(sp + 12);
         const float32x4_t y0 = vminq_f32(vmaxq_f32(x0, vlo), vhi);
         const float32x4_t y1 = vminq_f32(vmaxq_f32(x1, vlo), vhi);
         const float32x4_t y2 = vminq_f32(vmaxq_f32(x2, vlo), vhi);
         const float32x4_t y3 = vminq_f32(vmaxq_f32(x3, vlo), vhi);
-        vst1q_f32(d + i, y0);
-        vst1q_f32(d + i + 4, y1);
-        vst1q_f32(d + i + 8, y2);
-        vst1q_f32(d + i + 12, y3);
+        vst1q_f32(dp,      y0);
+        vst1q_f32(dp + 4,  y1);
+        vst1q_f32(dp + 8,  y2);
+        vst1q_f32(dp + 12, y3);
     }
+    int64_t i = static_cast<int64_t>(end - s);
     for (; i + 4 <= n; i += 4) {
         vst1q_f32(d + i, vminq_f32(vmaxq_f32(vld1q_f32(s + i), vlo), vhi));
     }

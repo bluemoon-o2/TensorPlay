@@ -217,9 +217,14 @@ SharedDescriptor plan_mkl_fft(const Tensor& in, const Tensor& out,
     return desc;
 }
 
-void exec_mkl_fft(Tensor& out, const Tensor& self, const std::vector<int64_t>& out_sizes,
-                  const std::vector<int64_t>& dims, int64_t normalization, bool forward) {
-    if (out.numel() == 0) return;
+Tensor exec_mkl_fft(const Tensor& self, const std::vector<int64_t>& out_sizes,
+                    DType out_dtype, const std::vector<int64_t>& dims,
+                    int64_t normalization, bool forward) {
+    int64_t out_numel = 1;
+    for (int64_t sz : out_sizes) out_numel *= sz;
+    if (out_numel == 0) {
+        return Tensor::empty(out_sizes, out_dtype, self.device());
+    }
     const int64_t ndim = self.dim();
     const int64_t signal_ndim = static_cast<int64_t>(dims.size());
     const int64_t batch_dims = ndim - signal_ndim;
@@ -257,7 +262,7 @@ void exec_mkl_fft(Tensor& out, const Tensor& self, const std::vector<int64_t>& o
     for (int64_t i = 0; i < signal_ndim; ++i) {
         batched_out_sizes[static_cast<size_t>(i + 1)] = out_sizes[static_cast<size_t>(dims[static_cast<size_t>(i)])];
     }
-    Tensor batched_out = Tensor::empty(batched_out_sizes, out.dtype(), out.device());
+    Tensor batched_out = Tensor::empty(batched_out_sizes, out_dtype, self.device());
 
     // A zero stride is not a valid DFTI signal layout; materialize a copy.
     for (int64_t stride : input.strides()) {
@@ -289,7 +294,7 @@ void exec_mkl_fft(Tensor& out, const Tensor& self, const std::vector<int64_t>& o
         result_strides[static_cast<size_t>(dim_permute[static_cast<size_t>(i)])] =
             batched_out.strides()[static_cast<size_t>(i - batch_dims + 1)];
     }
-    out = batched_out.as_strided(out_sizes, result_strides, batched_out.storage_offset());
+    return batched_out.as_strided(out_sizes, result_strides, batched_out.storage_offset());
 }
 
 std::vector<int64_t> sort_dims(const Tensor& self, const std::vector<int64_t>& dims,
@@ -359,9 +364,7 @@ Tensor mkl_c2c(const Tensor& self, const std::vector<int64_t>& dim,
     if (dim.empty()) return tpx::ops::clone(self);
     const auto dims = wrap_mkl_dims(self, dim);
     const auto sorted = sort_dims(self, dims);
-    Tensor out(self.sizes().vec(), self.dtype(), self.device());
-    exec_mkl_fft(out, self, self.sizes().vec(), sorted, normalization, forward);
-    return out;
+    return exec_mkl_fft(self, self.sizes().vec(), self.dtype(), sorted, normalization, forward);
 }
 
 Tensor mkl_r2c(const Tensor& self, const std::vector<int64_t>& dim,
@@ -379,8 +382,7 @@ Tensor mkl_r2c(const Tensor& self, const std::vector<int64_t>& dim,
     const DType out_dtype = self.dtype() == DType::Float64
         ? DType::ComplexDouble : DType::ComplexFloat;
     const auto sorted = sort_dims(self, dims, /*exclude_last=*/true);
-    Tensor out(out_sizes, out_dtype, self.device());
-    exec_mkl_fft(out, self, out_sizes, sorted, normalization, /*forward=*/true);
+    Tensor out = exec_mkl_fft(self, out_sizes, out_dtype, sorted, normalization, /*forward=*/true);
     if (!onesided) {
         if (out.dtype() == DType::ComplexDouble) fill_conjugate_half<double>(out, dims);
         else fill_conjugate_half<float>(out, dims);
@@ -411,9 +413,7 @@ Tensor mkl_c2r(const Tensor& self, const std::vector<int64_t>& dim,
     out_sizes[static_cast<size_t>(last)] = last_dim_size;
     const DType out_dtype = input.dtype() == DType::ComplexDouble
         ? DType::Float64 : DType::Float32;
-    Tensor out(out_sizes, out_dtype, input.device());
-    exec_mkl_fft(out, input, out_sizes, transform_dims, normalization, /*forward=*/false);
-    return out;
+    return exec_mkl_fft(input, out_sizes, out_dtype, transform_dims, normalization, /*forward=*/false);
 }
 
 #endif  // USE_MKL

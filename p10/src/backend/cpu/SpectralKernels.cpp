@@ -16,11 +16,14 @@
 #include <complex>
 #include <cmath>
 #include <algorithm>
+#include <climits>
+#include <cstdint>
 #include <cstring>
 #include <string>
 #if defined(USE_MKL)
 #include <mkl_dfti.h>
 #include <mkl_service.h>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #endif
@@ -144,13 +147,12 @@ struct DirectDftiKey {
     int32_t nthreads = 1;
     DirectDftiKind kind = DirectDftiKind::C2C_Fwd;
     bool is_double = false;
-    bool explicit_tlim = false;
 
     bool operator==(const DirectDftiKey& o) const {
         return n == o.n && batch == o.batch && in_dist == o.in_dist &&
                out_dist == o.out_dist && norm == o.norm &&
                nthreads == o.nthreads && kind == o.kind &&
-               is_double == o.is_double && explicit_tlim == o.explicit_tlim;
+               is_double == o.is_double;
     }
 };
 
@@ -190,6 +192,49 @@ DirectDftiCache& direct_dfti_cache() {
     return *cache;
 }
 
+std::shared_ptr<DFTI_DESCRIPTOR> create_direct_1d_dfti(const DirectDftiKey& key) {
+    const DFTI_CONFIG_VALUE prec = key.is_double ? DFTI_DOUBLE : DFTI_SINGLE;
+    const DFTI_CONFIG_VALUE domain =
+        (key.kind == DirectDftiKind::R2C || key.kind == DirectDftiKind::C2R)
+            ? DFTI_REAL : DFTI_COMPLEX;
+    DFTI_DESCRIPTOR* raw = nullptr;
+    if (DftiCreateDescriptor(&raw, prec, domain, 1, static_cast<MKL_LONG>(key.n)) != DFTI_NO_ERROR) {
+        return nullptr;
+    }
+    std::shared_ptr<DFTI_DESCRIPTOR> created(raw, DirectDftiDeleter{});
+    const bool forward = (key.kind == DirectDftiKind::C2C_Fwd || key.kind == DirectDftiKind::R2C);
+    MKL_LONG unit_strides[2] = {0, 1};
+    if (DftiSetValue(created.get(), DFTI_PLACEMENT, DFTI_NOT_INPLACE) != DFTI_NO_ERROR ||
+        DftiSetValue(created.get(), DFTI_NUMBER_OF_TRANSFORMS, static_cast<MKL_LONG>(key.batch)) != DFTI_NO_ERROR ||
+        DftiSetValue(created.get(), DFTI_INPUT_DISTANCE, static_cast<MKL_LONG>(key.in_dist)) != DFTI_NO_ERROR ||
+        DftiSetValue(created.get(), DFTI_OUTPUT_DISTANCE, static_cast<MKL_LONG>(key.out_dist)) != DFTI_NO_ERROR ||
+        DftiSetValue(created.get(), DFTI_INPUT_STRIDES, unit_strides) != DFTI_NO_ERROR ||
+        DftiSetValue(created.get(), DFTI_OUTPUT_STRIDES, unit_strides) != DFTI_NO_ERROR ||
+        DftiSetValue(created.get(), DFTI_THREAD_LIMIT, static_cast<MKL_LONG>(key.nthreads)) != DFTI_NO_ERROR) {
+        return nullptr;
+    }
+    if (domain == DFTI_REAL) {
+        if (DftiSetValue(created.get(), DFTI_CONJUGATE_EVEN_STORAGE, DFTI_COMPLEX_COMPLEX) != DFTI_NO_ERROR) {
+            return nullptr;
+        }
+    }
+    const auto mode = static_cast<fft_norm_mode>(key.norm);
+    if (mode != fft_norm_mode::none) {
+        const double sc = (mode == fft_norm_mode::by_root_n)
+            ? (1.0 / std::sqrt(static_cast<double>(key.n)))
+            : (1.0 / static_cast<double>(key.n));
+        if (DftiSetValue(created.get(),
+                         forward ? DFTI_FORWARD_SCALE : DFTI_BACKWARD_SCALE,
+                         sc) != DFTI_NO_ERROR) {
+            return nullptr;
+        }
+    }
+    if (DftiCommitDescriptor(created.get()) != DFTI_NO_ERROR) {
+        return nullptr;
+    }
+    return created;
+}
+
 bool run_mkl_1d_lastdim(const Tensor& x, Tensor& out, int64_t n_eff,
                         fft_norm_mode mode, DirectDftiKind kind) {
     if (n_eff < 2 || x.numel() == 0) return false;
@@ -199,8 +244,79 @@ bool run_mkl_1d_lastdim(const Tensor& x, Tensor& out, int64_t n_eff,
     const int64_t batch = x.numel() / in_dim_len;
     if (batch <= 0) return false;
     const bool is_double = (x.dtype() == DType::Float64 || x.dtype() == DType::ComplexDouble);
+    const bool forward = (kind == DirectDftiKind::C2C_Fwd || kind == DirectDftiKind::R2C);
     const int32_t nthreads = std::max(1, tensorplay::parallel::get_num_threads());
-    const bool explicit_tlim = (nthreads != mkl_get_max_threads());
+    const bool in_par = tensorplay::parallel::in_parallel_region();
+
+    // Parallel-over-batch execution with per-worker single-threaded DFTI
+    // descriptors (bounded 4-entry TLS LRU): guarantees full thread scaling
+    // on both Intel Xeon and AMD EPYC without shared-descriptor contention or
+    // global mutex locks.
+    if (batch >= nthreads && nthreads >= 2 && !in_par &&
+        batch <= INT64_MAX / n_eff && batch * n_eff >= 16384) {
+        const size_t real_sz = is_double ? sizeof(double) : sizeof(float);
+        const size_t in_elem = (kind == DirectDftiKind::R2C) ? real_sz : (2 * real_sz);
+        const size_t out_elem = (kind == DirectDftiKind::C2R) ? real_sz : (2 * real_sz);
+        const char* in_base = static_cast<const char*>(x.data_ptr());
+        char* out_base = static_cast<char*>(out.data_ptr());
+        std::atomic<bool> failed{false};
+
+        tensorplay::parallel::parallel_for(0, nthreads, 1, [&](int64_t t0, int64_t t1) {
+            thread_local std::vector<std::pair<DirectDftiKey, std::shared_ptr<DFTI_DESCRIPTOR>>> tl_lru;
+            for (int64_t t = t0; t < t1; ++t) {
+                const int64_t b0 = (batch * t) / nthreads;
+                const int64_t b1 = (batch * (t + 1)) / nthreads;
+                const int64_t chunk = b1 - b0;
+                if (chunk <= 0) continue;
+
+                DirectDftiKey key;
+                key.n = n_eff;
+                key.batch = chunk;
+                key.in_dist = in_dim_len;
+                key.out_dist = out_dim_len;
+                key.norm = static_cast<int32_t>(mode);
+                key.nthreads = 1;
+                key.kind = kind;
+                key.is_double = is_double;
+
+                DFTI_DESCRIPTOR* desc_raw = nullptr;
+                for (size_t i = 0; i < tl_lru.size(); ++i) {
+                    if (tl_lru[i].first == key) {
+                        desc_raw = tl_lru[i].second.get();
+                        if (i != 0) {
+                            auto hit = std::move(tl_lru[i]);
+                            tl_lru.erase(tl_lru.begin() + static_cast<std::ptrdiff_t>(i));
+                            tl_lru.insert(tl_lru.begin(), std::move(hit));
+                        }
+                        break;
+                    }
+                }
+                if (!desc_raw) {
+                    auto created = create_direct_1d_dfti(key);
+                    if (!created) {
+                        failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    desc_raw = created.get();
+                    tl_lru.insert(tl_lru.begin(), {key, std::move(created)});
+                    if (tl_lru.size() > 4) tl_lru.pop_back();
+                }
+
+                void* in_ptr = const_cast<void*>(static_cast<const void*>(
+                    in_base + static_cast<size_t>(b0 * in_dim_len) * in_elem));
+                void* out_ptr = static_cast<void*>(
+                    out_base + static_cast<size_t>(b0 * out_dim_len) * out_elem);
+                const MKL_LONG st = forward
+                    ? DftiComputeForward(desc_raw, in_ptr, out_ptr)
+                    : DftiComputeBackward(desc_raw, in_ptr, out_ptr);
+                if (st != DFTI_NO_ERROR) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        });
+        return !failed.load(std::memory_order_relaxed);
+    }
 
     DirectDftiKey key;
     key.n = n_eff;
@@ -208,10 +324,9 @@ bool run_mkl_1d_lastdim(const Tensor& x, Tensor& out, int64_t n_eff,
     key.in_dist = in_dim_len;
     key.out_dist = out_dim_len;
     key.norm = static_cast<int32_t>(mode);
-    key.nthreads = explicit_tlim ? nthreads : 0;
+    key.nthreads = in_par ? 1 : nthreads;
     key.kind = kind;
     key.is_double = is_double;
-    key.explicit_tlim = explicit_tlim;
 
     // Thread-local 1-entry fast path: avoids global mutex + shared_ptr atomic
     // refcount traffic on repeated transforms of the same shape.
@@ -226,56 +341,15 @@ bool run_mkl_1d_lastdim(const Tensor& x, Tensor& out, int64_t n_eff,
     } else {
         auto desc = direct_dfti_cache().get(key);
         if (!desc) {
-            const DFTI_CONFIG_VALUE prec = is_double ? DFTI_DOUBLE : DFTI_SINGLE;
-            const DFTI_CONFIG_VALUE domain =
-                (kind == DirectDftiKind::R2C || kind == DirectDftiKind::C2R)
-                    ? DFTI_REAL : DFTI_COMPLEX;
-            DFTI_DESCRIPTOR* raw = nullptr;
-            if (DftiCreateDescriptor(&raw, prec, domain, 1, static_cast<MKL_LONG>(n_eff)) != DFTI_NO_ERROR) {
-                return false;
-            }
-            std::shared_ptr<DFTI_DESCRIPTOR> created(raw, DirectDftiDeleter{});
-            const bool forward = (kind == DirectDftiKind::C2C_Fwd || kind == DirectDftiKind::R2C);
-            MKL_LONG unit_strides[2] = {0, 1};
-            if (DftiSetValue(created.get(), DFTI_PLACEMENT, DFTI_NOT_INPLACE) != DFTI_NO_ERROR ||
-                DftiSetValue(created.get(), DFTI_NUMBER_OF_TRANSFORMS, static_cast<MKL_LONG>(batch)) != DFTI_NO_ERROR ||
-                DftiSetValue(created.get(), DFTI_INPUT_DISTANCE, static_cast<MKL_LONG>(in_dim_len)) != DFTI_NO_ERROR ||
-                DftiSetValue(created.get(), DFTI_OUTPUT_DISTANCE, static_cast<MKL_LONG>(out_dim_len)) != DFTI_NO_ERROR ||
-                DftiSetValue(created.get(), DFTI_INPUT_STRIDES, unit_strides) != DFTI_NO_ERROR ||
-                DftiSetValue(created.get(), DFTI_OUTPUT_STRIDES, unit_strides) != DFTI_NO_ERROR) {
-                return false;
-            }
-            if (explicit_tlim &&
-                DftiSetValue(created.get(), DFTI_THREAD_LIMIT, static_cast<MKL_LONG>(nthreads)) != DFTI_NO_ERROR) {
-                return false;
-            }
-            if (domain == DFTI_REAL) {
-                if (DftiSetValue(created.get(), DFTI_CONJUGATE_EVEN_STORAGE, DFTI_COMPLEX_COMPLEX) != DFTI_NO_ERROR) {
-                    return false;
-                }
-            }
-            if (mode != fft_norm_mode::none) {
-                const double sc = (mode == fft_norm_mode::by_root_n)
-                    ? (1.0 / std::sqrt(static_cast<double>(n_eff)))
-                    : (1.0 / static_cast<double>(n_eff));
-                if (DftiSetValue(created.get(),
-                                 forward ? DFTI_FORWARD_SCALE : DFTI_BACKWARD_SCALE,
-                                 sc) != DFTI_NO_ERROR) {
-                    return false;
-                }
-            }
-            if (DftiCommitDescriptor(created.get()) != DFTI_NO_ERROR) {
-                return false;
-            }
-            direct_dfti_cache().put(key, created);
-            desc = std::move(created);
+            desc = create_direct_1d_dfti(key);
+            if (!desc) return false;
+            direct_dfti_cache().put(key, desc);
         }
         tl_slot.key = key;
         tl_slot.desc = std::move(desc);
         desc_raw = tl_slot.desc.get();
     }
 
-    const bool forward = (kind == DirectDftiKind::C2C_Fwd || kind == DirectDftiKind::R2C);
     const MKL_LONG st = forward
         ? DftiComputeForward(desc_raw, const_cast<void*>(x.data_ptr()), out.data_ptr())
         : DftiComputeBackward(desc_raw, const_cast<void*>(x.data_ptr()), out.data_ptr());

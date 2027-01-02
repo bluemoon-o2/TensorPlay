@@ -1,4 +1,5 @@
 #include "QuantPacked.h"
+#include "Allocator.h"
 #include "QuantNative.h"
 #include "Dispatcher.h"
 #include "Parallel.h"
@@ -296,6 +297,22 @@ struct PackedConvOneDNN {
     std::vector<uint8_t> src_buf;
     std::vector<uint8_t> dst_buf;
     std::vector<uint8_t> scratch;
+    float sc_src_val = 1.0f;
+    float sc_dst_val = 1.0f;
+    int32_t zp_src_val = 0;
+    int32_t zp_dst_val = 0;
+    dnnl::memory user_src_mem;
+    dnnl::memory src_mem;
+    dnnl::memory user_dst_mem;
+    dnnl::memory dst_mem;
+    dnnl::memory sc_src_mem;
+    dnnl::memory sc_wei_mem;
+    dnnl::memory sc_dst_mem;
+    dnnl::memory zp_src_mem;
+    dnnl::memory zp_dst_mem;
+    dnnl::memory bias_mem;
+    dnnl::memory scratch_mem;
+    std::unordered_map<int, dnnl::memory> conv_args;
 
     PackedConvOneDNN(const std::array<int64_t, 22>& key) {
         using DT = dnnl::memory::data_type;
@@ -387,6 +404,41 @@ struct PackedConvOneDNN {
         }
         scratch_desc = pd.scratchpad_desc();
         scratch.resize(scratch_desc.get_size());
+
+        user_src_mem = dnnl::memory(user_src_md, eng, nullptr);
+        src_mem = need_src_reorder
+            ? dnnl::memory(expected_src_md, eng, src_buf.data())
+            : user_src_mem;
+        user_dst_mem = dnnl::memory(user_dst_md, eng, nullptr);
+        dst_mem = need_dst_reorder
+            ? dnnl::memory(expected_dst_md, eng, dst_buf.data())
+            : user_dst_mem;
+        sc_src_mem = dnnl::memory({{1}, DT::f32, {1}}, eng, &sc_src_val);
+        sc_wei_mem = dnnl::memory({{per_channel ? OC : 1}, DT::f32, {1}}, eng, nullptr);
+        sc_dst_mem = dnnl::memory({{1}, DT::f32, {1}}, eng, &sc_dst_val);
+        conv_args.reserve(10);
+        conv_args.emplace(DNNL_ARG_SRC, src_mem);
+        conv_args.emplace(DNNL_ARG_WEIGHTS, weight_memory);
+        conv_args.emplace(DNNL_ARG_DST, dst_mem);
+        conv_args.emplace(DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC, sc_src_mem);
+        conv_args.emplace(DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, sc_wei_mem);
+        conv_args.emplace(DNNL_ARG_ATTR_SCALES | DNNL_ARG_DST, sc_dst_mem);
+        if (has_src_zp) {
+            zp_src_mem = dnnl::memory({{1}, DT::s32, {1}}, eng, &zp_src_val);
+            conv_args.emplace(DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_SRC, zp_src_mem);
+        }
+        if (has_dst_zp) {
+            zp_dst_mem = dnnl::memory({{1}, DT::s32, {1}}, eng, &zp_dst_val);
+            conv_args.emplace(DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_DST, zp_dst_mem);
+        }
+        if (has_bias) {
+            bias_mem = dnnl::memory(bias_md, eng, nullptr);
+            conv_args.emplace(DNNL_ARG_BIAS, bias_mem);
+        }
+        if (!scratch.empty()) {
+            scratch_mem = dnnl::memory(scratch_desc, eng, scratch.data());
+            conv_args.emplace(DNNL_ARG_SCRATCHPAD, scratch_mem);
+        }
     }
 };
 
@@ -429,26 +481,39 @@ bool conv2d_onednn_packed(const X* x, const Tensor& packed,
         xz != 0 ? 1 : 0, yz != 0 ? 1 : 0
     };
     thread_local std::map<std::array<int64_t, 22>, std::unique_ptr<PackedConvOneDNN>> cache;
-    auto it = cache.find(key);
-    if (it == cache.end()) {
-        if (cache.size() >= 32) cache.clear();
-        try {
-            it = cache.emplace(key, std::make_unique<PackedConvOneDNN>(key)).first;
-        } catch (const dnnl::error&) {
-            return false;
+    thread_local std::array<int64_t, 22> last_key{};
+    thread_local PackedConvOneDNN* last_kernel = nullptr;
+    PackedConvOneDNN* kptr = nullptr;
+    if (last_kernel != nullptr && last_key == key) {
+        kptr = last_kernel;
+    } else {
+        auto it = cache.find(key);
+        if (it == cache.end()) {
+            if (cache.size() >= 32) {
+                cache.clear();
+                last_kernel = nullptr;
+            }
+            try {
+                it = cache.emplace(key, std::make_unique<PackedConvOneDNN>(key)).first;
+            } catch (const dnnl::error&) {
+                return false;
+            }
         }
+        kptr = it->second.get();
+        last_key = key;
+        last_kernel = kptr;
     }
-    auto& kernel = *it->second;
+    auto& kernel = *kptr;
     auto& eng = OneDNNContext::get_engine();
     auto& stream = OneDNNContext::get_stream();
 
     const bool cacheable = packed.impl()->version_counter().is_enabled();
     const uint32_t version = cacheable ? packed._version() : 0;
-    dnnl::memory weight_arg = kernel.weight_memory;
     if (!kernel.need_weight_reorder) {
-        weight_arg = dnnl::memory(
+        auto w_mem = dnnl::memory(
             kernel.logical_weight_md, eng,
             const_cast<int8_t*>(packed.data_ptr<int8_t>()));
+        kernel.conv_args[DNNL_ARG_WEIGHTS] = w_mem;
     } else if (!cacheable || !kernel.weight_source.defined() ||
         kernel.weight_source.impl() != packed.impl() ||
         kernel.weight_version != version) {
@@ -460,55 +525,22 @@ bool conv2d_onednn_packed(const X* x, const Tensor& packed,
         kernel.weight_version = version;
     }
 
-    dnnl::memory user_src(kernel.user_src_md, eng, const_cast<X*>(x));
-    dnnl::memory src_mem = user_src;
+    kernel.user_src_mem.set_data_handle(const_cast<X*>(x));
     if (kernel.need_src_reorder) {
-        src_mem = dnnl::memory(kernel.expected_src_md, eng, kernel.src_buf.data());
-        kernel.src_reorder.execute(stream, user_src, src_mem);
+        kernel.src_reorder.execute(stream, kernel.user_src_mem, kernel.src_mem);
     }
+    kernel.user_dst_mem.set_data_handle(out.data_ptr<X>());
 
-    dnnl::memory user_dst(kernel.user_dst_md, eng, out.data_ptr<X>());
-    dnnl::memory dst_mem = kernel.need_dst_reorder
-        ? dnnl::memory(kernel.expected_dst_md, eng, kernel.dst_buf.data())
-        : user_dst;
+    kernel.sc_src_val = static_cast<float>(xs);
+    kernel.sc_dst_val = static_cast<float>(ys);
+    kernel.sc_wei_mem.set_data_handle(const_cast<float*>(scales));
+    if (kernel.has_src_zp) kernel.zp_src_val = static_cast<int32_t>(xz);
+    if (kernel.has_dst_zp) kernel.zp_dst_val = static_cast<int32_t>(yz);
+    if (kernel.has_bias) kernel.bias_mem.set_data_handle(const_cast<float*>(bias));
 
-    float sc_src = static_cast<float>(xs);
-    float sc_dst = static_cast<float>(ys);
-    int32_t zp_src = static_cast<int32_t>(xz);
-    int32_t zp_dst = static_cast<int32_t>(yz);
-    dnnl::memory sc_src_mem({{1}, dnnl::memory::data_type::f32, {1}}, eng, &sc_src);
-    dnnl::memory sc_wei_mem(
-        {{per_channel ? g.outputs : 1}, dnnl::memory::data_type::f32, {1}},
-        eng, const_cast<float*>(scales));
-    dnnl::memory sc_dst_mem({{1}, dnnl::memory::data_type::f32, {1}}, eng, &sc_dst);
-    dnnl::memory zp_src_mem({{1}, dnnl::memory::data_type::s32, {1}}, eng, &zp_src);
-    dnnl::memory zp_dst_mem({{1}, dnnl::memory::data_type::s32, {1}}, eng, &zp_dst);
-
-    std::unordered_map<int, dnnl::memory> args{
-        {DNNL_ARG_SRC, src_mem},
-        {DNNL_ARG_WEIGHTS, weight_arg},
-        {DNNL_ARG_DST, dst_mem},
-        {DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC, sc_src_mem},
-        {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, sc_wei_mem},
-        {DNNL_ARG_ATTR_SCALES | DNNL_ARG_DST, sc_dst_mem},
-    };
-    if (kernel.has_src_zp) {
-        args.emplace(DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_SRC, zp_src_mem);
-    }
-    if (kernel.has_dst_zp) {
-        args.emplace(DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_DST, zp_dst_mem);
-    }
-    if (kernel.has_bias) {
-        args.emplace(DNNL_ARG_BIAS,
-                     dnnl::memory(kernel.bias_md, eng, const_cast<float*>(bias)));
-    }
-    if (!kernel.scratch.empty()) {
-        args.emplace(DNNL_ARG_SCRATCHPAD,
-                     dnnl::memory(kernel.scratch_desc, eng, kernel.scratch.data()));
-    }
-    kernel.conv.execute(stream, args);
+    kernel.conv.execute(stream, kernel.conv_args);
     if (kernel.need_dst_reorder) {
-        kernel.dst_reorder.execute(stream, dst_mem, user_dst);
+        kernel.dst_reorder.execute(stream, kernel.dst_mem, kernel.user_dst_mem);
     }
     stream.wait();
     return true;
@@ -1996,14 +2028,24 @@ inline int64_t prepack_sum_i8_neon(const int8_t* src, int64_t K) {
 }
 #endif
 
+inline Tensor alloc_contiguous_cpu_qpacked(const std::vector<int64_t>& shape, DType dt) {
+    int64_t numel = 1;
+    for (int64_t d : shape) numel *= d;
+    const size_t nbytes = static_cast<size_t>(numel) * elementSize(dt);
+    Storage storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+    auto impl = make_intrusive<TensorImpl>(std::move(storage), shape, dt);
+    return Tensor(std::move(impl));
+}
+
 } // namespace
 
 std::tuple<Tensor, Tensor> _quantized_weight_prepack_cpu(const Tensor& weight) {
     const auto [K, padded_K] = quant::packed_weight_shape(weight);
-    const Tensor w = weight.is_contiguous() ? weight : weight.contiguous();
+    Tensor w_buf;
+    const Tensor& w = weight.is_contiguous() ? weight : (w_buf = weight.contiguous());
     const int64_t N = weight.size(0);
-    Tensor packed = Tensor::empty({N, padded_K}, DType::Int8, weight.device());
-    Tensor offsets = Tensor::empty({N}, DType::Int64, weight.device());
+    Tensor packed = alloc_contiguous_cpu_qpacked({N, padded_K}, DType::Int8);
+    Tensor offsets = alloc_contiguous_cpu_qpacked({N}, DType::Int64);
     const int8_t* w_ptr = w.data_ptr<int8_t>();
     int8_t* p_ptr = packed.data_ptr<int8_t>();
     int64_t* off_ptr = offsets.data_ptr<int64_t>();
@@ -2067,9 +2109,10 @@ Tensor _quantized_packed_run_cpu(
         g.residual_zero_point = quantized::q_zero_point(*residual);
         g.residual_unsigned = residual->dtype() == DType::QUInt8;
     }
-    const Tensor x = input.contiguous();
+    Tensor x_buf;
+    const Tensor& x = input.is_contiguous() ? input : (x_buf = input.contiguous());
     const DType storage = output_float ? DType::Float32 : (input.dtype() == DType::QUInt8 ? DType::UInt8 : DType::Int8);
-    Tensor out = Tensor::empty(g.shape, storage, input.device());
+    Tensor out = alloc_contiguous_cpu_qpacked(g.shape, storage);
     if (input.dtype() == DType::QUInt8) run<uint8_t>(x, packed, offsets, scales, zero_points, bias, g, out, output_scale, output_zero_point, relu, output_float);
     else run<int8_t>(x, packed, offsets, scales, zero_points, bias, g, out, output_scale, output_zero_point, relu, output_float);
     if (output_float) return out;

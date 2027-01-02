@@ -6,6 +6,7 @@
 #include "Complex.h"
 #include "Dispatcher.h"
 #include "Exception.h"
+#include "GradMode.h"
 #include "Parallel.h"
 #include "Utils.h"
 #include "DTypeNames.h"
@@ -1385,6 +1386,117 @@ std::tuple<Tensor, Tensor> linalg_solve_ex_kernel(
     return {std::get<0>(values), std::get<3>(values)};
 }
 
+// Fast CPU linalg_solve: bypasses the 3-hop composite chain
+// (linalg_solve -> linalg_solve_ex -> _linalg_solve_ex -> _linalg_check_errors),
+// avoids allocating unused LU/pivots/info tensors, and exploits row-major A ==
+// col-major A^T via memcpy + getrf + getrs('T') with zero A transpose.
+Tensor linalg_solve_kernel(const Tensor& A, const Tensor& B, bool left) {
+    if (GradMode::is_enabled() && (A.requires_grad() || B.requires_grad())) {
+        auto [result, info] = ops::linalg_solve_ex(A, B, left, false);
+        ops::_linalg_check_errors(info, "linalg.solve", A.dim() == 2);
+        return result;
+    }
+    const char* api = "linalg.solve";
+    require_lapack(api);
+    const bool vector_case = (B.dim() == 1);
+    if (left && A.dim() == 2 && (B.dim() == 2 || vector_case) &&
+        (A.dtype() == DType::Float32 || A.dtype() == DType::Float64) &&
+        B.dtype() == A.dtype() &&
+        !A.unsafeGetTensorImpl()->storage().is_negated() &&
+        !B.unsafeGetTensorImpl()->storage().is_negated()) {
+        const int64_t n = A.size(0);
+        const bool a_rm = A.is_contiguous();
+        const bool a_cm = (A.stride(0) == 1 && A.stride(1) == n);
+        const bool b_rm = B.is_contiguous();
+        const bool b_cm = (!vector_case && B.stride(0) == 1 && B.stride(1) == B.size(0));
+        if ((a_rm || a_cm) && (b_rm || b_cm)) {
+            Tensor B_2d = vector_case ? B.unsqueeze(-1) : B;
+            check_inputs_solver(A, B_2d, left, api);
+            const int64_t nrhs = B_2d.size(1);
+            if (n == 0 || nrhs == 0) {
+                return vector_case
+                    ? Tensor::empty({n}, A.dtype(), A.device())
+                    : empty_column_major({n, nrhs}, A.dtype(), A.device());
+            }
+            Tensor result;
+            if (vector_case) {
+                Storage storage(static_cast<size_t>(n) * elementSize(A.dtype()),
+                                getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+                result = Tensor(make_intrusive<TensorImpl>(
+                    std::move(storage), std::vector<int64_t>{n}, A.dtype()));
+            } else {
+                result = empty_column_major({n, nrhs}, A.dtype(), A.device());
+            }
+            const char trans = a_cm ? 'N' : 'T';
+            int64_t err = 0;
+            auto run_fast_solve = [&](auto tag) {
+                using T = std::remove_pointer_t<decltype(tag)>;
+                thread_local std::vector<char> tl_lu;
+                std::vector<char> lu_fallback;
+                const size_t lu_bytes = static_cast<size_t>(n) * static_cast<size_t>(n) * sizeof(T);
+                T* lu_ptr = acquire_linalg_tls_bytes<T>(tl_lu, lu_fallback, lu_bytes);
+                std::memcpy(lu_ptr, A.data_ptr<T>(), lu_bytes);
+
+                T* res_ptr = result.data_ptr<T>();
+                const T* b_src = B.data_ptr<T>();
+                if (vector_case || b_cm) {
+                    std::memcpy(res_ptr, b_src,
+                                static_cast<size_t>(n) * static_cast<size_t>(nrhs) * sizeof(T));
+                } else {
+                    transpose_rm_to_cm(b_src, res_ptr, n, nrhs);
+                }
+#ifdef USE_MKL
+                if constexpr (sizeof(MKL_INT) == sizeof(int32_t)) {
+                    if (n <= INT32_MAX && nrhs <= INT32_MAX) {
+                        thread_local std::vector<MKL_INT> tl_ipiv_m;
+                        std::vector<MKL_INT> ipiv_m_fallback;
+                        MKL_INT* ipiv = acquire_linalg_tls(tl_ipiv_m, ipiv_m_fallback,
+                                                           static_cast<size_t>(n));
+                        MKL_INT nn = static_cast<MKL_INT>(n);
+                        MKL_INT nr = static_cast<MKL_INT>(nrhs);
+                        MKL_INT info_m = 0;
+                        if constexpr (std::is_same_v<T, float>) {
+                            sgetrf_(&nn, &nn, lu_ptr, &nn, ipiv, &info_m);
+                            if (info_m == 0) {
+                                char tr = trans;
+                                sgetrs_(&tr, &nn, &nr, lu_ptr, &nn, ipiv, res_ptr, &nn, &info_m);
+                            }
+                        } else {
+                            dgetrf_(&nn, &nn, lu_ptr, &nn, ipiv, &info_m);
+                            if (info_m == 0) {
+                                char tr = trans;
+                                dgetrs_(&tr, &nn, &nr, lu_ptr, &nn, ipiv, res_ptr, &nn, &info_m);
+                            }
+                        }
+                        err = static_cast<int64_t>(info_m);
+                        return;
+                    }
+                }
+#endif
+                thread_local std::vector<int64_t> tl_ipiv;
+                std::vector<int64_t> ipiv_fallback;
+                int64_t* ipiv = acquire_linalg_tls(tl_ipiv, ipiv_fallback,
+                                                   static_cast<size_t>(n));
+                err = lapack_getrf<T>(n, n, lu_ptr, n, ipiv);
+                if (err == 0) {
+                    (void)lapack_getrs<T>(trans, n, nrhs, lu_ptr, n, ipiv, res_ptr, n);
+                }
+            };
+            if (A.dtype() == DType::Float32) run_fast_solve(static_cast<float*>(nullptr));
+            else run_fast_solve(static_cast<double*>(nullptr));
+            if (err != 0) {
+                Tensor info = Tensor::empty({}, DType::Int32, A.device());
+                info.data_ptr<int32_t>()[0] = static_cast<int32_t>(err);
+                linalg_check_errors(info, api, true);
+            }
+            return result;
+        }
+    }
+    auto values = linalg_solve_ex_internal_kernel(A, B, left, false);
+    linalg_check_errors(std::get<3>(values), api, A.dim() == 2);
+    return std::get<0>(values);
+}
+
 std::tuple<Tensor, Tensor, Tensor, Tensor> linalg_solve_ex_internal_out_kernel(
         const Tensor& A, const Tensor& B, bool left, bool check_errors,
         Tensor& result, Tensor& LU, Tensor& pivots, Tensor& info) {
@@ -1962,24 +2074,35 @@ Tensor& linalg_eigvals_out_kernel(const Tensor& A, Tensor& values) {
 // then applies Q_B to column slices of U and P_B^T to row slices of Vh
 // concurrently in ONE parallel_for (64B-aligned boundaries avoid false sharing).
 // Accepts a contiguous row-major or column-major input tensor directly and
-// transposes into a bounded TLS workspace to avoid heap-allocating a_copy.
+// Fast square SVD via ?gebrd + ?bdsdc + parallel ?ormbr (U and Vh concurrent).
+// When transposed_rm is true (A_in is row-major contiguous, U and Vh are
+// row-major contiguous), A_in's bytes are already column-major A^T, so we copy
+// A_in with zero transpose, factor A^T = U_t * S * Vh_t writing U_t into Vh
+// and Vh_t into U, and return contiguous row-major U = Vh_t^T, Vh = U_t^T.
 template <typename T>
 bool apply_svd_fast_square_mkl(const Tensor& A_in, const Tensor& U,
-                               const Tensor& S, const Tensor& Vh) {
+                               const Tensor& S, const Tensor& Vh,
+                               bool transposed_rm = false) {
     static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>);
     const int64_t n = A_in.size(-1);
-    const int64_t ldu = U.stride(-1);
-    const int64_t ldvt = Vh.stride(-1);
     const bool in_rm = A_in.is_contiguous();
     const bool in_cm = (A_in.stride(-2) == 1 && A_in.stride(-1) == n);
-    if (A_in.size(-2) != n || (!in_rm && !in_cm) ||
-        A_in.unsafeGetTensorImpl()->storage().is_negated() ||
-        U.stride(-2) != 1 || Vh.stride(-2) != 1 ||
-        ldu != n || ldvt != n) return false;
+    if (A_in.size(-2) != n ||
+        A_in.unsafeGetTensorImpl()->storage().is_negated()) return false;
+    if (transposed_rm) {
+        if (!in_rm || !U.is_contiguous() || !Vh.is_contiguous()) return false;
+    } else {
+        if ((!in_rm && !in_cm) ||
+            U.stride(-2) != 1 || Vh.stride(-2) != 1 ||
+            U.stride(-1) != n || Vh.stride(-1) != n) return false;
+    }
     const T* src_data = A_in.data_ptr<T>();
-    T* u_data = U.data_ptr<T>();
+    // In transposed_rm mode we factor A^T = U_t * S * Vh_t:
+    //   u_lapack  (= U_t,  col-major) lives in Vh's buffer -> row-major U_t^T = Vh
+    //   vh_lapack (= Vh_t, col-major) lives in U's  buffer -> row-major Vh_t^T = U
+    T* u_data = transposed_rm ? Vh.data_ptr<T>() : U.data_ptr<T>();
     T* s_data = S.data_ptr<T>();
-    T* vh_data = Vh.data_ptr<T>();
+    T* vh_data = transposed_rm ? U.data_ptr<T>() : Vh.data_ptr<T>();
 
     // Range/finiteness pre-check before touching scratch buffers: delegate
     // NaN, Inf, or extreme-exponent matrices to sgesdd/dgesdd so LAPACK
@@ -2066,24 +2189,28 @@ bool apply_svd_fast_square_mkl(const Tensor& A_in, const Tensor& U,
     T* tauq = e + n;
     T* taup = tauq + n;
 
-    if (in_cm) {
+    if (transposed_rm || in_cm) {
         std::memcpy(a_data, src_data, static_cast<size_t>(n2) * sizeof(T));
     } else {
         transpose_rm_to_cm(src_data, a_data, n, n);
     }
 
+    const int64_t nthreads = get_num_threads();
     {
-        // Pin n <= 192 (e.g. 128x128) to 1 MKL thread for ?gebrd + ?bdsdc
-        // where OpenMP barriers dominate small panels/D&C (~14% faster on
-        // Gaussian 128x128), then run U and Vh ?ormbr concurrently below.
-        const bool pin_seq = (n <= 192);
-        const int prev_mkl = pin_seq ? MKL_Set_Num_Threads_Local(1) : 0;
+        // Let ?gebrd use multi-threaded MKL on 2-4 threads for n >= 96 (beats
+        // 1-thread ?gebrd by ~4.5% at 128x128 on 2 cores), while pinning
+        // ?bdsdc to 1 thread for n <= 192 where small D&C barriers dominate.
+        const bool pin_brd = (n < 96 || nthreads > 4);
+        const bool pin_dc = (n <= 192);
+        const int prev_brd = pin_brd ? MKL_Set_Num_Threads_Local(1) : 0;
         if constexpr (std::is_same_v<T, float>) {
             sgebrd_(&nn, &nn, a_data, &nn, s_data, e, tauq, taup, work, &lw_brd, &info);
         } else {
             dgebrd_(&nn, &nn, a_data, &nn, s_data, e, tauq, taup, work, &lw_brd, &info);
         }
+        if (pin_brd && !pin_dc) MKL_Set_Num_Threads_Local(prev_brd);
         if (info == 0) {
+            const int prev_dc = (!pin_brd && pin_dc) ? MKL_Set_Num_Threads_Local(1) : prev_brd;
             char uplo = 'U', compq = 'I';
             T q_dummy = T(0);
             MKL_INT iq_dummy = 0;
@@ -2094,12 +2221,13 @@ bool apply_svd_fast_square_mkl(const Tensor& A_in, const Tensor& U,
                 dbdsdc_(&uplo, &compq, &nn, s_data, e, u_data, &nn, vh_data, &nn,
                         &q_dummy, &iq_dummy, work, iwork, &info);
             }
+            if (pin_dc) MKL_Set_Num_Threads_Local(prev_dc);
+        } else if (pin_brd && pin_dc) {
+            MKL_Set_Num_Threads_Local(prev_brd);
         }
-        if (pin_seq) MKL_Set_Num_Threads_Local(prev_mkl);
         if (info != 0) return false;
     }
 
-    const int64_t nthreads = get_num_threads();
     const int64_t max_tasks = std::min<int64_t>(nthreads, 8);
     const int64_t align_blk = std::is_same_v<T, float> ? 16 : 8; // 64B cache line
     const int64_t max_slices = std::max<int64_t>(1, n / (2 * align_blk));
@@ -2299,6 +2427,31 @@ std::tuple<Tensor, Tensor, Tensor> svd_impl(const Tensor& A, bool full_matrices,
     const int64_t n = A.size(-1);
     const int64_t k = std::min(m, n);
     const auto batch = batch_shape_of(A);
+    const int64_t bs = linear_batch_size(batch);
+#ifdef USE_MKL
+    // Zero-transpose row-major fast path for single square real matrices:
+    // allocates U, S, Vh directly without as_strided/transpose views and
+    // factors A^T via memcpy + ?gebrd + ?bdsdc + parallel ?ormbr.
+    if (bs == 1 && A.dim() == 2 && compute_uv && m == n && m >= 64 && m <= 224 &&
+        (A.dtype() == DType::Float32 || A.dtype() == DType::Float64) &&
+        A.is_contiguous() && !A.unsafeGetTensorImpl()->storage().is_negated() &&
+        get_num_threads() >= 2 && !in_parallel_region()) {
+        const size_t esz = elementSize(A.dtype());
+        const size_t mat_bytes = static_cast<size_t>(n) * static_cast<size_t>(n) * esz;
+        Storage u_st(mat_bytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+        Storage vh_st(mat_bytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+        Storage s_st(static_cast<size_t>(n) * esz, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+        Tensor U_rm(make_intrusive<TensorImpl>(std::move(u_st), std::vector<int64_t>{n, n}, A.dtype()));
+        Tensor Vh_rm(make_intrusive<TensorImpl>(std::move(vh_st), std::vector<int64_t>{n, n}, A.dtype()));
+        Tensor S_rm(make_intrusive<TensorImpl>(std::move(s_st), std::vector<int64_t>{n}, A.dtype()));
+        const bool ok = (A.dtype() == DType::Float32)
+            ? apply_svd_fast_square_mkl<float>(A, U_rm, S_rm, Vh_rm, /*transposed_rm=*/true)
+            : apply_svd_fast_square_mkl<double>(A, U_rm, S_rm, Vh_rm, /*transposed_rm=*/true);
+        if (ok) {
+            return {std::move(U_rm), std::move(S_rm), std::move(Vh_rm)};
+        }
+    }
+#endif
     Tensor U, S, Vh;
     if (compute_uv) {
         U = empty_column_major(cat_batch(batch, std::vector<int64_t>{m, full_matrices ? m : k}),
@@ -2312,7 +2465,6 @@ std::tuple<Tensor, Tensor, Tensor> svd_impl(const Tensor& A, bool full_matrices,
     S = Tensor::empty(cat_batch(batch, std::vector<int64_t>{k}),
                       toRealValueType(A.dtype()), A.device());
 
-    const int64_t bs = linear_batch_size(batch);
     int32_t single_info = 0;
     thread_local std::vector<int32_t> tl_infos;
     std::vector<int32_t> local_infos;
@@ -3433,6 +3585,7 @@ TENSORPLAY_LIBRARY_IMPL(CPU, LinalgKernels) {
     m.impl("_linalg_slogdet.sign", linalg_slogdet_internal_out_kernel);
     m.impl("_linalg_solve_ex", linalg_solve_ex_internal_kernel);
     m.impl("_linalg_solve_ex.result", linalg_solve_ex_internal_out_kernel);
+    m.impl("linalg_solve", linalg_solve_kernel);
     m.impl("linalg_lu_factor_ex", linalg_lu_factor_ex_kernel);
     m.impl("linalg_lu", linalg_lu_kernel);
     m.impl("linalg_lu_solve", linalg_lu_solve_kernel);
