@@ -538,9 +538,14 @@ Tensor adaptive_avg_pool2d_cuda(const Tensor& input,
         }
         return output;
     }
-    if (isizeH == 1 && H_out == 1 &&
-        planes * W_out <= INT32_MAX && isizeW <= INT32_MAX) {
-        const int64_t total_row = planes * W_out;
+    const bool row1d_w = (isizeH == 1 && H_out == 1);
+    const bool row1d_h = (isizeW == 1 && W_out == 1);
+    if ((row1d_w || row1d_h) &&
+        planes * (row1d_w ? W_out : H_out) <= INT32_MAX &&
+        (row1d_w ? isizeW : isizeH) <= INT32_MAX) {
+        const int64_t in_len = row1d_w ? isizeW : isizeH;
+        const int64_t out_len = row1d_w ? W_out : H_out;
+        const int64_t total_row = planes * out_len;
         const int threads_row = 256;
         const unsigned blocks_row = static_cast<unsigned>(
             (total_row + threads_row - 1) / threads_row);
@@ -549,31 +554,31 @@ Tensor adaptive_avg_pool2d_cuda(const Tensor& input,
                 adaptive_avg_pool_row_fwd_kernel<float, float>
                     <<<blocks_row, threads_row, 0, stream>>>(
                         input_contig.data_ptr<float>(), output.data_ptr<float>(),
-                        static_cast<int32_t>(planes), static_cast<int32_t>(isizeW),
-                        static_cast<int32_t>(W_out));
+                        static_cast<int32_t>(planes), static_cast<int32_t>(in_len),
+                        static_cast<int32_t>(out_len));
                 break;
             case DType::Float64:
                 adaptive_avg_pool_row_fwd_kernel<double, double>
                     <<<blocks_row, threads_row, 0, stream>>>(
                         input_contig.data_ptr<double>(), output.data_ptr<double>(),
-                        static_cast<int32_t>(planes), static_cast<int32_t>(isizeW),
-                        static_cast<int32_t>(W_out));
+                        static_cast<int32_t>(planes), static_cast<int32_t>(in_len),
+                        static_cast<int32_t>(out_len));
                 break;
             case DType::Float16:
                 adaptive_avg_pool_row_fwd_kernel<tensorplay::Half, float>
                     <<<blocks_row, threads_row, 0, stream>>>(
                         input_contig.data_ptr<tensorplay::Half>(),
                         output.data_ptr<tensorplay::Half>(),
-                        static_cast<int32_t>(planes), static_cast<int32_t>(isizeW),
-                        static_cast<int32_t>(W_out));
+                        static_cast<int32_t>(planes), static_cast<int32_t>(in_len),
+                        static_cast<int32_t>(out_len));
                 break;
             case DType::BFloat16:
                 adaptive_avg_pool_row_fwd_kernel<tensorplay::BFloat16, float>
                     <<<blocks_row, threads_row, 0, stream>>>(
                         input_contig.data_ptr<tensorplay::BFloat16>(),
                         output.data_ptr<tensorplay::BFloat16>(),
-                        static_cast<int32_t>(planes), static_cast<int32_t>(isizeW),
-                        static_cast<int32_t>(W_out));
+                        static_cast<int32_t>(planes), static_cast<int32_t>(in_len),
+                        static_cast<int32_t>(out_len));
                 break;
             default:
                 TP_THROW(NotImplementedError,

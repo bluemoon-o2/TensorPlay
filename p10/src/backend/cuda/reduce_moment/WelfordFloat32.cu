@@ -632,6 +632,7 @@ welford_full_float_vec4_stage1_kernel(
         const bool ok =
             isfinite(ref) && isfinite(sum_d) && isfinite(sum_d2) &&
             isfinite(m2) && m2 >= 0.0 &&
+            (sum_d2 > 0.0f || ref == 0.0f || fabsf(ref) >= 1e-15f) &&
             fabs(shift_sq) <= 100.0 * fmax(m2, 1e-30);
         if (ok) {
             value = {static_cast<double>(ref) + mean_shift, m2, t_n, nf};

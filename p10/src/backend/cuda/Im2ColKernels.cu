@@ -19,6 +19,73 @@ namespace cuda {
 
 namespace {
 
+// Vectorized sW == 1, dW == 1 im2col for 2-byte (kVec=8) and 4-byte (kVec=4)
+// elements: writes one 16-byte uint4 per thread with pure register packing
+// (zero local-memory spills) and hoisted block-uniform (n, ci, kh, kw).
+template <int Bytes>
+__global__ void im2col_vec16_s1_kernel(
+        const void* __restrict__ in_raw, uint4* __restrict__ col_vec,
+        int32_t C, int32_t H, int32_t W,
+        int32_t kH, int32_t kW,
+        int32_t pH, int32_t pW,
+        int32_t sH, int32_t dH,
+        int32_t OH, int32_t OW_vec) {
+    constexpr int32_t kVec = 16 / Bytes;
+    const int32_t l_vec = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t L_vec = OH * OW_vec;
+    if (l_vec >= L_vec) return;
+    const int32_t plane = static_cast<int32_t>(blockIdx.y);
+    const int32_t n = static_cast<int32_t>(blockIdx.z);
+    const int32_t kw_kh = kH * kW;
+    const int32_t ci = plane / kw_kh;
+    const int32_t rem = plane - ci * kw_kh;
+    const int32_t kh = rem / kW;
+    const int32_t kw = rem - kh * kW;
+    const int32_t oh = l_vec / OW_vec;
+    const int32_t owv = l_vec - oh * OW_vec;
+    const int32_t ih = oh * sH - pH + kh * dH;
+    const int32_t iw0 = owv * kVec - pW + kw;
+    uint4 out_v = make_uint4(0u, 0u, 0u, 0u);
+    if (ih >= 0 && ih < H) {
+        const int64_t row_off =
+            (static_cast<int64_t>(n) * C + ci) * (static_cast<int64_t>(H) * W) +
+            static_cast<int64_t>(ih) * W;
+        if constexpr (Bytes == 2) {
+            const uint16_t* row = static_cast<const uint16_t*>(in_raw) + row_off;
+            if (iw0 >= 0 && iw0 + 8 <= W && ((iw0 & 7) == 0) &&
+                ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u)) {
+                out_v = __ldg(reinterpret_cast<const uint4*>(row + iw0));
+            } else {
+                const uint32_t e0 = (iw0 + 0 >= 0 && iw0 + 0 < W) ? __ldg(row + iw0 + 0) : 0u;
+                const uint32_t e1 = (iw0 + 1 >= 0 && iw0 + 1 < W) ? __ldg(row + iw0 + 1) : 0u;
+                const uint32_t e2 = (iw0 + 2 >= 0 && iw0 + 2 < W) ? __ldg(row + iw0 + 2) : 0u;
+                const uint32_t e3 = (iw0 + 3 >= 0 && iw0 + 3 < W) ? __ldg(row + iw0 + 3) : 0u;
+                const uint32_t e4 = (iw0 + 4 >= 0 && iw0 + 4 < W) ? __ldg(row + iw0 + 4) : 0u;
+                const uint32_t e5 = (iw0 + 5 >= 0 && iw0 + 5 < W) ? __ldg(row + iw0 + 5) : 0u;
+                const uint32_t e6 = (iw0 + 6 >= 0 && iw0 + 6 < W) ? __ldg(row + iw0 + 6) : 0u;
+                const uint32_t e7 = (iw0 + 7 >= 0 && iw0 + 7 < W) ? __ldg(row + iw0 + 7) : 0u;
+                out_v.x = e0 | (e1 << 16);
+                out_v.y = e2 | (e3 << 16);
+                out_v.z = e4 | (e5 << 16);
+                out_v.w = e6 | (e7 << 16);
+            }
+        } else {
+            const uint32_t* row = static_cast<const uint32_t*>(in_raw) + row_off;
+            if (iw0 >= 0 && iw0 + 4 <= W && ((iw0 & 3) == 0) &&
+                ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u)) {
+                out_v = __ldg(reinterpret_cast<const uint4*>(row + iw0));
+            } else {
+                out_v.x = (iw0 + 0 >= 0 && iw0 + 0 < W) ? __ldg(row + iw0 + 0) : 0u;
+                out_v.y = (iw0 + 1 >= 0 && iw0 + 1 < W) ? __ldg(row + iw0 + 1) : 0u;
+                out_v.z = (iw0 + 2 >= 0 && iw0 + 2 < W) ? __ldg(row + iw0 + 2) : 0u;
+                out_v.w = (iw0 + 3 >= 0 && iw0 + 3 < W) ? __ldg(row + iw0 + 3) : 0u;
+            }
+        }
+    }
+    const int64_t CP = static_cast<int64_t>(C) * kw_kh;
+    col_vec[(static_cast<int64_t>(n) * CP + plane) * L_vec + l_vec] = out_v;
+}
+
 template <typename T>
 __global__ void im2col_fast_kernel(const T* __restrict__ in, T* __restrict__ col,
                                    int32_t C, int32_t H, int32_t W,
@@ -119,10 +186,45 @@ Tensor im2col_cuda(const Tensor& self, const std::vector<int64_t>& kernel_size,
         (L + 255) / 256 <= 2147483647LL;
     if (fast_ok) {
         Tensor out = Tensor::empty({N, CP, L}, input.dtype(), input.device());
+        const auto stream = getCurrentCUDAStream().stream();
+        const int64_t esz = static_cast<int64_t>(input.itemsize());
+        const int64_t kVec = (esz == 2 || esz == 4) ? (16 / esz) : 0;
+        const bool vec_ok =
+            (esz == 2 || esz == 4) && stride[1] == 1 && dilation[1] == 1 &&
+            OW >= kVec && (OW % kVec == 0) &&
+            (reinterpret_cast<uintptr_t>(out.data_ptr()) & 15u) == 0u;
+        if (vec_ok) {
+            const int64_t OW_vec = OW / kVec;
+            const int64_t L_vec = OH * OW_vec;
+            const int thr = L_vec <= 128 ? 128 : 256;
+            const dim3 grid(static_cast<unsigned>((L_vec + thr - 1) / thr),
+                            static_cast<unsigned>(CP), static_cast<unsigned>(N));
+            if (esz == 2) {
+                im2col_vec16_s1_kernel<2><<<grid, thr, 0, stream>>>(
+                    input.data_ptr(), static_cast<uint4*>(out.data_ptr()),
+                    static_cast<int32_t>(C), static_cast<int32_t>(H), static_cast<int32_t>(W),
+                    static_cast<int32_t>(kernel_size[0]), static_cast<int32_t>(kernel_size[1]),
+                    static_cast<int32_t>(padding[0]), static_cast<int32_t>(padding[1]),
+                    static_cast<int32_t>(stride[0]), static_cast<int32_t>(dilation[0]),
+                    static_cast<int32_t>(OH), static_cast<int32_t>(OW_vec));
+            } else {
+                im2col_vec16_s1_kernel<4><<<grid, thr, 0, stream>>>(
+                    input.data_ptr(), static_cast<uint4*>(out.data_ptr()),
+                    static_cast<int32_t>(C), static_cast<int32_t>(H), static_cast<int32_t>(W),
+                    static_cast<int32_t>(kernel_size[0]), static_cast<int32_t>(kernel_size[1]),
+                    static_cast<int32_t>(padding[0]), static_cast<int32_t>(padding[1]),
+                    static_cast<int32_t>(stride[0]), static_cast<int32_t>(dilation[0]),
+                    static_cast<int32_t>(OH), static_cast<int32_t>(OW_vec));
+            }
+            cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess)
+                TP_THROW(RuntimeError, std::string("im2col CUDA: ") + cudaGetErrorString(err));
+            if (!batched) out = out.squeeze(0);
+            return out;
+        }
         const dim3 threads(256, 1, 1);
         const dim3 grid(static_cast<unsigned>((L + 255) / 256),
                         static_cast<unsigned>(CP), static_cast<unsigned>(N));
-        const auto stream = getCurrentCUDAStream().stream();
 #define TP_I2C_FAST(ctype, name_) \
         case DType::name_: \
             im2col_fast_kernel<ctype><<<grid, threads, 0, stream>>>( \

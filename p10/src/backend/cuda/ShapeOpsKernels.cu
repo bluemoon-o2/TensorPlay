@@ -1020,8 +1020,46 @@ __global__ void channel_shuffle_plane_vec16_kernel(
     dst[(base + out_c) * cells + c_idx] = src[(base + in_c) * cells + c_idx];
 }
 
-// Pair-packed r == 2 pixel_unshuffle for 2-byte/4-byte elements that writes 8
-// (u16) or 4 (u32) contiguous output columns per thread via one 16-byte store.
+// Register-only uint16_t r == 2 pixel_unshuffle kernel (STACK:0): packs 8
+// output columns per thread into one 16-byte store via pure 32-bit bit-ops.
+__global__ void pixel_unshuffle_r2_vec16_u16_kernel(
+        const uint4* __restrict__ src, uint4* __restrict__ dst,
+        int32_t C_in, int32_t H, int32_t W_vec) {
+    const int32_t hw_vec = H * W_vec;
+    const int32_t idx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= hw_vec) return;
+    const int32_t out_c = static_cast<int32_t>(blockIdx.y);
+    const int32_t batch = static_cast<int32_t>(blockIdx.z);
+    const int32_t in_c = out_c >> 2;
+    const int32_t sub = out_c & 3;
+    const int32_t sub_h = sub >> 1;
+    const int32_t sub_w = sub & 1;
+    const int32_t oh = idx / W_vec;
+    const int32_t owv = idx - oh * W_vec;
+    const int64_t row_vec =
+        ((static_cast<int64_t>(batch) * C_in + in_c) * (static_cast<int64_t>(H) * 2) +
+         (oh * 2 + sub_h)) * (static_cast<int64_t>(W_vec) * 2) + owv * 2;
+    const uint4 lo = __ldg(src + row_vec);
+    const uint4 hi = __ldg(src + row_vec + 1);
+    uint4 out_v;
+    if (sub_w == 0) {
+        out_v.x = (lo.x & 0xffffu) | ((lo.y & 0xffffu) << 16);
+        out_v.y = (lo.z & 0xffffu) | ((lo.w & 0xffffu) << 16);
+        out_v.z = (hi.x & 0xffffu) | ((hi.y & 0xffffu) << 16);
+        out_v.w = (hi.z & 0xffffu) | ((hi.w & 0xffffu) << 16);
+    } else {
+        out_v.x = (lo.x >> 16) | (lo.y & 0xffff0000u);
+        out_v.y = (lo.z >> 16) | (lo.w & 0xffff0000u);
+        out_v.z = (hi.x >> 16) | (hi.y & 0xffff0000u);
+        out_v.w = (hi.z >> 16) | (hi.w & 0xffff0000u);
+    }
+    const int64_t out_idx =
+        (static_cast<int64_t>(batch) * (static_cast<int64_t>(C_in) * 4) + out_c) * hw_vec + idx;
+    dst[out_idx] = out_v;
+}
+
+// Pair-packed r == 2 pixel_unshuffle for 4-byte elements that writes 4
+// contiguous output columns per thread via one 16-byte store.
 template <typename ElemT, typename VecT, int kOutVec>
 __global__ void pixel_unshuffle_r2_vec16_kernel(
         const ElemT* __restrict__ src, uint4* __restrict__ dst,
@@ -1097,19 +1135,20 @@ Tensor pixel_unshuffle_cuda(const Tensor& self, int64_t downscale_factor) {
             const int64_t W_vec = W / kOutVec;
             const int64_t hw_vec = H * W_vec;
             if (hw_vec <= INT32_MAX) {
-                const dim3 grid(static_cast<unsigned>((hw_vec + 255) / 256),
+                const int thr = hw_vec <= 128 ? 128 : 256;
+                const dim3 grid(static_cast<unsigned>((hw_vec + thr - 1) / thr),
                                 static_cast<unsigned>(out_C),
                                 static_cast<unsigned>(batch_total));
                 if (esz == 2) {
-                    pixel_unshuffle_r2_vec16_kernel<uint16_t, uint4, 8>
-                        <<<grid, 256, 0, stream>>>(
-                            static_cast<const uint16_t*>(sc.data_ptr()),
+                    pixel_unshuffle_r2_vec16_u16_kernel
+                        <<<grid, thr, 0, stream>>>(
+                            static_cast<const uint4*>(sc.data_ptr()),
                             static_cast<uint4*>(out.data_ptr()),
                             static_cast<int32_t>(C), static_cast<int32_t>(H),
                             static_cast<int32_t>(W_vec));
                 } else {
                     pixel_unshuffle_r2_vec16_kernel<uint32_t, uint4, 4>
-                        <<<grid, 256, 0, stream>>>(
+                        <<<grid, thr, 0, stream>>>(
                             static_cast<const uint32_t*>(sc.data_ptr()),
                             static_cast<uint4*>(out.data_ptr()),
                             static_cast<int32_t>(C), static_cast<int32_t>(H),
