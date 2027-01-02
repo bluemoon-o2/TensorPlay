@@ -22,6 +22,7 @@
 #include <string>
 #include "Atomic.cuh"
 #include "CudaDispatchHelpers.cuh"
+#include "StreamingAccess.cuh"
 
 namespace tensorplay {
 namespace cuda {
@@ -256,10 +257,74 @@ __global__ void copy_c2c_kernel(int64_t total, const C* __restrict__ src, C* __r
     if (i < total) dst[i] = src[i];
 }
 
+template <bool Streaming>
+__global__ void scale_f4_kernel(float4* data, int64_t vec_n, float scale) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t idx = i; idx < vec_n; idx += stride) {
+        float4 v = Streaming ? tp_ldcs(data + idx) : data[idx];
+        v.x *= scale;
+        v.y *= scale;
+        v.z *= scale;
+        v.w *= scale;
+        tp_stcs(data + idx, v);
+    }
+}
+
+__global__ void copy_vec16_kernel(int64_t vec_n, const uint4* __restrict__ src,
+                                  uint4* __restrict__ dst) {
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < vec_n; idx += stride) {
+        tp_stcs(dst + idx, tp_ldcs(src + idx));
+    }
+}
+
+inline int64_t spectral_l2_bytes() {
+    static thread_local int cached_dev = -1;
+    static thread_local int64_t cached_l2 = 0;
+    const int dev = currentDevice();
+    if (cached_dev != dev) {
+        int l2 = 0;
+        if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess) {
+            cudaGetLastError();
+            l2 = 0;
+        }
+        cached_dev = dev;
+        cached_l2 = l2 > 0 ? static_cast<int64_t>(l2) : 0;
+    }
+    return cached_l2;
+}
+
 template <typename T>
 __global__ void scale_r_kernel(T* data, int64_t total, T scale) {
     const int64_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < total) data[i] *= scale;
+}
+
+inline void launch_scale_f32_buffer(float* ptr, int64_t float_count, float scale,
+                                    cudaStream_t stream) {
+    if (float_count <= 0) return;
+    if ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0 && float_count >= 4) {
+        const int64_t vec_n = float_count / 4;
+        const int64_t blocks = std::min<int64_t>((vec_n + kThreads - 1) / kThreads, 4096);
+        const int64_t l2 = spectral_l2_bytes();
+        const bool streaming = l2 > 0 && float_count * 8 >= 4 * l2;
+        if (streaming) {
+            scale_f4_kernel<true><<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(
+                reinterpret_cast<float4*>(ptr), vec_n, scale);
+        } else {
+            scale_f4_kernel<false><<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(
+                reinterpret_cast<float4*>(ptr), vec_n, scale);
+        }
+        const int64_t tail = float_count - vec_n * 4;
+        if (tail > 0) {
+            scale_r_kernel<float><<<1, 32, 0, stream>>>(ptr + vec_n * 4, tail, scale);
+        }
+        return;
+    }
+    scale_r_kernel<float><<<static_cast<unsigned>((float_count + kThreads - 1) / kThreads),
+                            kThreads, 0, stream>>>(ptr, float_count, scale);
 }
 
 template <typename C, typename S>
@@ -404,8 +469,8 @@ Tensor core_c2c_impl(const Tensor& x, int64_t n_eff, fft_norm_mode mode, bool fo
             scale_c_kernel<cufftDoubleComplex, double><<<(total + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
                 reinterpret_cast<cufftDoubleComplex*>(packed.data_ptr()), total, fct);
         } else {
-            scale_c_kernel<cufftComplex, float><<<(total + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-                reinterpret_cast<cufftComplex*>(packed.data_ptr()), total, fct);
+            launch_scale_f32_buffer(
+                reinterpret_cast<float*>(packed.data_ptr()), total * 2, fct, stream);
         }
         CUDA_CHECK(cudaGetLastError());
     }
@@ -469,8 +534,8 @@ Tensor core_r2c_impl(const Tensor& x, int64_t n_eff, fft_norm_mode mode) {
             scale_c_kernel<cufftDoubleComplex, double><<<(total + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
                 reinterpret_cast<cufftDoubleComplex*>(spec.data_ptr()), total, fct);
         } else {
-            scale_c_kernel<cufftComplex, float><<<(total + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-                reinterpret_cast<cufftComplex*>(spec.data_ptr()), total, fct);
+            launch_scale_f32_buffer(
+                reinterpret_cast<float*>(spec.data_ptr()), total * 2, fct, stream);
         }
         CUDA_CHECK(cudaGetLastError());
     }
@@ -518,10 +583,31 @@ Tensor core_c2r_impl(const Tensor& x, int64_t n_eff, fft_norm_mode mode) {
                 reinterpret_cast<const cufftDoubleComplex*>(x.data_ptr()),
                 reinterpret_cast<cufftDoubleComplex*>(cols.data_ptr()));
         } else {
-            copy_strided_c2c_kernel<cufftComplex><<<line_grid(li.lines, bins_needed), kThreads, 0, stream>>>(
-                li.lines, bins_needed, bins_in,
-                reinterpret_cast<const cufftComplex*>(x.data_ptr()),
-                reinterpret_cast<cufftComplex*>(cols.data_ptr()));
+            const int64_t total_elems = li.lines * bins_needed;
+            const uintptr_t align_mask =
+                reinterpret_cast<uintptr_t>(x.data_ptr()) |
+                reinterpret_cast<uintptr_t>(cols.data_ptr());
+            if (bins_in == bins_needed && x.is_contiguous() &&
+                (align_mask & 15u) == 0 && total_elems >= 2) {
+                const int64_t vec_n = total_elems / 2;
+                const int64_t blocks =
+                    std::min<int64_t>((vec_n + kThreads - 1) / kThreads, 4096);
+                copy_vec16_kernel<<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(
+                    vec_n,
+                    reinterpret_cast<const uint4*>(x.data_ptr()),
+                    reinterpret_cast<uint4*>(cols.data_ptr()));
+                if (total_elems & 1) {
+                    copy_c2c_kernel<cufftComplex><<<1, 1, 0, stream>>>(
+                        1,
+                        reinterpret_cast<const cufftComplex*>(x.data_ptr()) + vec_n * 2,
+                        reinterpret_cast<cufftComplex*>(cols.data_ptr()) + vec_n * 2);
+                }
+            } else {
+                copy_strided_c2c_kernel<cufftComplex><<<line_grid(li.lines, bins_needed), kThreads, 0, stream>>>(
+                    li.lines, bins_needed, bins_in,
+                    reinterpret_cast<const cufftComplex*>(x.data_ptr()),
+                    reinterpret_cast<cufftComplex*>(cols.data_ptr()));
+            }
         }
         CUDA_CHECK(cudaGetLastError());
     }
@@ -547,8 +633,8 @@ Tensor core_c2r_impl(const Tensor& x, int64_t n_eff, fft_norm_mode mode) {
             scale_r_kernel<double><<<(total + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
                 reinterpret_cast<double*>(out.data_ptr()), total, fct);
         } else {
-            scale_r_kernel<float><<<(total + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-                reinterpret_cast<float*>(out.data_ptr()), total, fct);
+            launch_scale_f32_buffer(
+                reinterpret_cast<float*>(out.data_ptr()), total, fct, stream);
         }
         CUDA_CHECK(cudaGetLastError());
     }
@@ -998,9 +1084,15 @@ Tensor stft_cuda_impl(const Tensor& work, int64_t n_fft, int64_t hop, int64_t wi
         if (normalized) {
             const int64_t total = n_frames * n_freq;
             const R factor = norm_factor<R>(fft_norm_mode::by_root_n, n_fft);
-            scale_c_kernel<C, R><<<static_cast<unsigned>((total + kThreads - 1) / kThreads),
-                                  kThreads, 0, getCurrentCUDAStream().stream()>>>(
-                reinterpret_cast<C*>(spec.data_ptr()), total, factor);
+            if constexpr (IsDouble) {
+                scale_c_kernel<C, R><<<static_cast<unsigned>((total + kThreads - 1) / kThreads),
+                                      kThreads, 0, getCurrentCUDAStream().stream()>>>(
+                    reinterpret_cast<C*>(spec.data_ptr()), total, factor);
+            } else {
+                launch_scale_f32_buffer(
+                    reinterpret_cast<float*>(spec.data_ptr()), total * 2, factor,
+                    getCurrentCUDAStream().stream());
+            }
             CUDA_CHECK(cudaGetLastError());
         }
         if (return_complex) {

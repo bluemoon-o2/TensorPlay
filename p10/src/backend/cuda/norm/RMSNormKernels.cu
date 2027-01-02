@@ -626,7 +626,99 @@ __global__ void rms_grad_input_kernel(
     }
 }
 
-template <typename T, typename WeightT, typename Acc>
+// Single-pass 128-bit vectorized RMSNorm backward grad_input kernel: loads
+// grad_output, input, and weight once into registers and streams grad_input.
+template <typename T, typename WeightT, typename Acc, int VecSize, int UNROLL>
+__global__ void rms_reg_grad_input_kernel(
+        int64_t normalized_size,
+        Acc f_h,
+        const T* __restrict__ grad_output,
+        const T* __restrict__ input,
+        const Acc* __restrict__ rstd,
+        const WeightT* __restrict__ weight,
+        T* __restrict__ grad_input) {
+    using Vec = RmsAlignedVec<T, VecSize>;
+    using WVec = RmsAlignedVec<WeightT, VecSize>;
+    __shared__ Acc shared[kRmsWarpSize];
+    const int64_t row = blockIdx.x;
+    const int64_t nvec = normalized_size / VecSize;
+    const Vec* grad_vec = reinterpret_cast<const Vec*>(
+        grad_output + row * normalized_size);
+    const Vec* input_vec = reinterpret_cast<const Vec*>(
+        input + row * normalized_size);
+    const WVec* weight_vec = weight == nullptr
+        ? nullptr
+        : reinterpret_cast<const WVec*>(weight);
+    Vec* grad_input_vec = reinterpret_cast<Vec*>(
+        grad_input + row * normalized_size);
+
+    const Acc inverse = rstd[row];
+    Vec g_reg[UNROLL];
+    Vec x_reg[UNROLL];
+    WVec w_reg[UNROLL];
+    Acc sum = Acc(0);
+#pragma unroll
+    for (int u = 0; u < UNROLL; ++u) {
+        const int64_t i = static_cast<int64_t>(threadIdx.x) +
+                          static_cast<int64_t>(u) * blockDim.x;
+        if (i < nvec) {
+            const Vec gv = grad_vec[i];
+            const Vec xv = input_vec[i];
+            g_reg[u] = gv;
+            x_reg[u] = xv;
+            if (weight_vec != nullptr) {
+                const WVec wv = weight_vec[i];
+                w_reg[u] = wv;
+#pragma unroll
+                for (int k = 0; k < VecSize; ++k) {
+                    sum += static_cast<Acc>(gv.val[k]) *
+                           static_cast<Acc>(wv.val[k]) *
+                           static_cast<Acc>(xv.val[k]);
+                }
+            } else {
+#pragma unroll
+                for (int k = 0; k < VecSize; ++k) {
+                    sum += static_cast<Acc>(gv.val[k]) *
+                           static_cast<Acc>(xv.val[k]);
+                }
+            }
+        }
+    }
+    sum = rms_sum_block_reduce_fast(sum, shared) * inverse;
+    const Acc scale = inverse / f_h;
+    const Acc inv_sum = inverse * sum;
+
+#pragma unroll
+    for (int u = 0; u < UNROLL; ++u) {
+        const int64_t i = static_cast<int64_t>(threadIdx.x) +
+                          static_cast<int64_t>(u) * blockDim.x;
+        if (i < nvec) {
+            Vec result;
+            if (weight_vec != nullptr) {
+#pragma unroll
+                for (int k = 0; k < VecSize; ++k) {
+                    const Acc g = static_cast<Acc>(g_reg[u].val[k]);
+                    const Acc w = static_cast<Acc>(w_reg[u].val[k]);
+                    const Acc x = static_cast<Acc>(x_reg[u].val[k]);
+                    result.val[k] = static_cast<T>(
+                        (f_h * g * w - x * inv_sum) * scale);
+                }
+            } else {
+#pragma unroll
+                for (int k = 0; k < VecSize; ++k) {
+                    const Acc g = static_cast<Acc>(g_reg[u].val[k]);
+                    const Acc x = static_cast<Acc>(x_reg[u].val[k]);
+                    result.val[k] = static_cast<T>(
+                        (f_h * g - x * inv_sum) * scale);
+                }
+            }
+            tp_stcs(reinterpret_cast<uint4*>(grad_input_vec + i),
+                    *reinterpret_cast<const uint4*>(&result));
+        }
+    }
+}
+
+template <typename T, typename WeightT, typename Acc, int VecSize = 4>
 __global__ void rms_grad_input_vectorized_kernel(
         int64_t normalized_size,
         const T* __restrict__ grad_output,
@@ -634,13 +726,13 @@ __global__ void rms_grad_input_vectorized_kernel(
         const Acc* __restrict__ rstd,
         const WeightT* __restrict__ weight,
         T* __restrict__ grad_input) {
-    using Vec = RmsAlignedVec<T, 4>;
-    using WVec = RmsAlignedVec<WeightT, 4>;
+    using Vec = RmsAlignedVec<T, VecSize>;
+    using WVec = RmsAlignedVec<WeightT, VecSize>;
     __shared__ Acc shared[kRmsThreadsY];
     const int linear = threadIdx.x + threadIdx.y * blockDim.x;
     const int threads = blockDim.x * blockDim.y;
     const int64_t row = blockIdx.x;
-    const int64_t vectors = normalized_size / 4;
+    const int64_t vectors = normalized_size / VecSize;
     const Vec* grad_vec = reinterpret_cast<const Vec*>(
         grad_output + row * normalized_size);
     const Vec* input_vec = reinterpret_cast<const Vec*>(
@@ -659,7 +751,7 @@ __global__ void rms_grad_input_vectorized_kernel(
         WVec wvalues;
         if (weight_vec != nullptr) wvalues = weight_vec[i];
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < VecSize; ++k) {
             const Acc grad = static_cast<Acc>(grad_values.val[k]);
             const Acc gamma = weight_vec == nullptr
                 ? Acc(1)
@@ -677,7 +769,7 @@ __global__ void rms_grad_input_vectorized_kernel(
         if (weight_vec != nullptr) wvalues = weight_vec[i];
         Vec result;
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < VecSize; ++k) {
             const Acc grad = static_cast<Acc>(grad_values.val[k]);
             const Acc gamma = weight_vec == nullptr
                 ? Acc(1)
@@ -700,6 +792,54 @@ void launch_rms_grad_input_with_weight(
         const WeightT* weight_ptr,
         T* grad_input_ptr,
         cudaStream_t stream) {
+    if constexpr (!std::is_same<T, double>::value &&
+                  !std::is_same<WeightT, double>::value) {
+        constexpr int kVec16 = static_cast<int>(16 / sizeof(T));
+        constexpr int kWAlign16 = static_cast<int>(sizeof(WeightT) * kVec16);
+        const bool vec16_ok =
+            (normalized_size % kVec16 == 0) &&
+            rms_can_vectorize(grad_output_ptr, 16) &&
+            rms_can_vectorize(input_ptr, 16) &&
+            rms_can_vectorize(grad_input_ptr, 16) &&
+            (weight_ptr == nullptr ||
+             rms_can_vectorize(weight_ptr, kWAlign16));
+        if (vec16_ok) {
+            const unsigned threads = rms_threads_for(normalized_size);
+            const int64_t nvec = normalized_size / kVec16;
+            const int64_t slots =
+                (nvec + static_cast<int64_t>(threads) - 1) /
+                static_cast<int64_t>(threads);
+            const Acc f_h = static_cast<Acc>(normalized_size);
+            const auto grid = static_cast<unsigned int>(rows);
+            if (slots <= 1) {
+                rms_reg_grad_input_kernel<T, WeightT, Acc, kVec16, 1>
+                    <<<grid, threads, 0, stream>>>(
+                        normalized_size, f_h, grad_output_ptr, input_ptr,
+                        rstd_ptr, weight_ptr, grad_input_ptr);
+                return;
+            }
+            if (slots <= 2) {
+                rms_reg_grad_input_kernel<T, WeightT, Acc, kVec16, 2>
+                    <<<grid, threads, 0, stream>>>(
+                        normalized_size, f_h, grad_output_ptr, input_ptr,
+                        rstd_ptr, weight_ptr, grad_input_ptr);
+                return;
+            }
+            if (slots <= 4) {
+                rms_reg_grad_input_kernel<T, WeightT, Acc, kVec16, 4>
+                    <<<grid, threads, 0, stream>>>(
+                        normalized_size, f_h, grad_output_ptr, input_ptr,
+                        rstd_ptr, weight_ptr, grad_input_ptr);
+                return;
+            }
+            const dim3 t2(kRmsThreadsX, kRmsThreadsY);
+            rms_grad_input_vectorized_kernel<T, WeightT, Acc, kVec16>
+                <<<grid, t2, 0, stream>>>(
+                    normalized_size, grad_output_ptr, input_ptr, rstd_ptr,
+                    weight_ptr, grad_input_ptr);
+            return;
+        }
+    }
     const dim3 threads(kRmsThreadsX, kRmsThreadsY);
     const int alignment = static_cast<int>(sizeof(T) * 4);
     const int weight_alignment = static_cast<int>(sizeof(WeightT) * 4);
@@ -713,7 +853,7 @@ void launch_rms_grad_input_with_weight(
         (weight_ptr == nullptr ||
          rms_can_vectorize(weight_ptr, weight_alignment));
     if (vectorized) {
-        rms_grad_input_vectorized_kernel<T, WeightT, Acc>
+        rms_grad_input_vectorized_kernel<T, WeightT, Acc, 4>
             <<<static_cast<unsigned int>(rows), threads, 0, stream>>>(
                 normalized_size, grad_output_ptr, input_ptr, rstd_ptr,
                 weight_ptr, grad_input_ptr);

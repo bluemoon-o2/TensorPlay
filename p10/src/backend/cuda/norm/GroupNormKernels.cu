@@ -3,12 +3,15 @@
 #include "CUDARuntime.h"
 #include "Exception.h"
 #include "Atomic.cuh"
+#include "IntegerDivider.cuh"
+#include "StreamingAccess.cuh"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -641,7 +644,8 @@ __global__ void group_norm_dx_fused_vec_impl(
     const T* __restrict__ dY, const T* __restrict__ X,
     const ACC* __restrict__ mean, const ACC* __restrict__ rstd,
     const T* __restrict__ gamma, const ACC* __restrict__ ds,
-    const ACC* __restrict__ db, T* __restrict__ dX) {
+    const ACC* __restrict__ db, T* __restrict__ dX,
+    detail::IntDividerU32 spatial_vec_div, bool use_fast_div) {
     __shared__ ACC smem0[layer_norm::kLNThreads / 32];
     __shared__ ACC smem1[layer_norm::kLNThreads / 32];
     const int64_t row = blockIdx.x;
@@ -669,7 +673,10 @@ __global__ void group_norm_dx_fused_vec_impl(
         const GNVec<T, V> x = xv[j];
         GNVec<T, V> o;
         if constexpr (ChannelPacked) {
-            const int64_t c_local = g * cpg + j / (spatial / V);
+            const int64_t c_off = use_fast_div
+                ? static_cast<int64_t>(spatial_vec_div.div(static_cast<uint32_t>(j)))
+                : (j / (spatial / V));
+            const int64_t c_local = g * cpg + c_off;
             const ACC c1 = r * (gamma ? static_cast<ACC>(gamma[c_local]) : ACC(1));
 #pragma unroll
             for (int k = 0; k < V; ++k) {
@@ -688,7 +695,12 @@ __global__ void group_norm_dx_fused_vec_impl(
                     a3);
             }
         }
-        dxv[j] = o;
+        if constexpr (sizeof(T) * V == 16) {
+            tp_stcs(reinterpret_cast<uint4*>(dxv + j),
+                    *reinterpret_cast<const uint4*>(&o));
+        } else {
+            dxv[j] = o;
+        }
     }
 }
 
@@ -1317,8 +1329,14 @@ static std::tuple<Tensor, Tensor, Tensor> group_norm_backward_cuda_impl(
             grad_output, input, num_groups, weight_opt, bias_opt, eps,
             mean_saved, rstd_saved, output_mask);
     }
-    if (input.dtype() == DType::Float16 &&
-        grad_output.dtype() == DType::Float16) {
+    const bool params_same_dtype =
+        (!weight_opt.has_value() || !weight_opt->defined() ||
+         weight_opt->dtype() == input.dtype()) &&
+        (!bias_opt.has_value() || !bias_opt->defined() ||
+         bias_opt->dtype() == input.dtype());
+    if ((input.dtype() == DType::Float16 ||
+         input.dtype() == DType::BFloat16) &&
+        grad_output.dtype() == input.dtype() && !params_same_dtype) {
         Tensor grad_output_f32 = grad_output.to(DType::Float32);
         std::optional<Tensor> weight_f32;
         if (weight_opt.has_value() && weight_opt->defined()) {
@@ -1328,33 +1346,17 @@ static std::tuple<Tensor, Tensor, Tensor> group_norm_backward_cuda_impl(
         if (bias_opt.has_value() && bias_opt->defined()) {
             bias_f32 = bias_opt->to(DType::Float32);
         }
-        auto mixed = group_norm_backward_mixed_cuda_impl<Half>(
-            grad_output_f32, input, num_groups, weight_f32, bias_f32, eps,
-            mean_saved, rstd_saved, output_mask);
+        auto mixed = input.dtype() == DType::Float16
+            ? group_norm_backward_mixed_cuda_impl<Half>(
+                  grad_output_f32, input, num_groups, weight_f32, bias_f32, eps,
+                  mean_saved, rstd_saved, output_mask)
+            : group_norm_backward_mixed_cuda_impl<BFloat16>(
+                  grad_output_f32, input, num_groups, weight_f32, bias_f32, eps,
+                  mean_saved, rstd_saved, output_mask);
         Tensor grad_weight = std::get<1>(mixed).defined()
-            ? std::get<1>(mixed).to(DType::Float16) : Tensor();
+            ? std::get<1>(mixed).to(input.dtype()) : Tensor();
         Tensor grad_bias = std::get<2>(mixed).defined()
-            ? std::get<2>(mixed).to(DType::Float16) : Tensor();
-        return {std::get<0>(mixed), grad_weight, grad_bias};
-    }
-    if (input.dtype() == DType::BFloat16 &&
-        grad_output.dtype() == DType::BFloat16) {
-        Tensor grad_output_f32 = grad_output.to(DType::Float32);
-        std::optional<Tensor> weight_f32;
-        if (weight_opt.has_value() && weight_opt->defined()) {
-            weight_f32 = weight_opt->to(DType::Float32);
-        }
-        std::optional<Tensor> bias_f32;
-        if (bias_opt.has_value() && bias_opt->defined()) {
-            bias_f32 = bias_opt->to(DType::Float32);
-        }
-        auto mixed = group_norm_backward_mixed_cuda_impl<BFloat16>(
-            grad_output_f32, input, num_groups, weight_f32, bias_f32, eps,
-            mean_saved, rstd_saved, output_mask);
-        Tensor grad_weight = std::get<1>(mixed).defined()
-            ? std::get<1>(mixed).to(DType::BFloat16) : Tensor();
-        Tensor grad_bias = std::get<2>(mixed).defined()
-            ? std::get<2>(mixed).to(DType::BFloat16) : Tensor();
+            ? std::get<2>(mixed).to(input.dtype()) : Tensor();
         return {std::get<0>(mixed), grad_weight, grad_bias};
     }
     if (input.dim() < 2 || input.size(1) <= 0 || num_groups <= 0 ||
@@ -1362,7 +1364,10 @@ static std::tuple<Tensor, Tensor, Tensor> group_norm_backward_cuda_impl(
         TP_THROW(RuntimeError, "group_norm_backward has invalid group dimensions");
     }
     if (input.dtype() != grad_output.dtype() ||
-        (input.dtype() != DType::Float32 && input.dtype() != DType::Float64)) {
+        (input.dtype() != DType::Float16 &&
+         input.dtype() != DType::BFloat16 &&
+         input.dtype() != DType::Float32 &&
+         input.dtype() != DType::Float64)) {
         TP_THROW(NotImplementedError,
                  "group_norm_backward supports matching Float16, BFloat16, Float32, and Float64 gradients");
     }
@@ -1415,7 +1420,7 @@ static std::tuple<Tensor, Tensor, Tensor> group_norm_backward_cuda_impl(
 
     const auto stream = getCurrentCUDAStream().stream();
     if (N == 0) {
-        const size_t element_bytes = input.dtype() == DType::Float64 ? 8 : 4;
+        const size_t element_bytes = input.itemsize();
         if (grad_weight.defined()) {
             check_normalization_cuda_status(
                 cudaMemsetAsync(grad_weight.data_ptr(), 0,
@@ -1447,7 +1452,7 @@ static std::tuple<Tensor, Tensor, Tensor> group_norm_backward_cuda_impl(
 
     #define GN_BACKWARD_CASE(ctype, acc_t, acc_name)                            \
     {                                                                           \
-        constexpr int kVec = sizeof(ctype) <= 4 ? 4 : 2;                        \
+        constexpr int kVec = 16 / static_cast<int>(sizeof(ctype));              \
         const ctype* dy_p = grad_output_contig.data_ptr<ctype>();               \
         const ctype* x_p = input_contig.data_ptr<ctype>();                     \
         ctype* dx_p = grad_input.defined()                                      \
@@ -1477,14 +1482,41 @@ static std::tuple<Tensor, Tensor, Tensor> group_norm_backward_cuda_impl(
                                     input.device());                            \
         acc_t* ds_p = sums.data_ptr<acc_t>();                                   \
         acc_t* db_p = ds_p + N * C;                                             \
+        Tensor gw_acc_buf, gb_acc_buf;                                          \
+        acc_t* gwv_p = nullptr;                                                 \
+        acc_t* gbv_p = nullptr;                                                 \
+        if (need_dw) {                                                          \
+            if constexpr (std::is_same_v<ctype, acc_t>) {                       \
+                gwv_p = grad_weight.data_ptr<acc_t>();                          \
+            } else {                                                            \
+                gw_acc_buf = Tensor::empty({C}, DType::acc_name, input.device()); \
+                gwv_p = gw_acc_buf.data_ptr<acc_t>();                           \
+            }                                                                   \
+        }                                                                       \
+        if (need_db) {                                                          \
+            if constexpr (std::is_same_v<ctype, acc_t>) {                       \
+                gbv_p = grad_bias.data_ptr<acc_t>();                            \
+            } else {                                                            \
+                gb_acc_buf = Tensor::empty({C}, DType::acc_name, input.device()); \
+                gbv_p = gb_acc_buf.data_ptr<acc_t>();                           \
+            }                                                                   \
+        }                                                                       \
         if (vec_ok) {                                                           \
+            const bool ch_packed = (spatial % kVec == 0);                       \
+            const int64_t spatial_vecs = ch_packed ? (spatial / kVec) : 1;      \
+            const bool fast_div =                                               \
+                ch_packed && spatial_vecs > 0 &&                                \
+                spatial_vecs <= std::numeric_limits<int32_t>::max() &&          \
+                (inner / kVec) <= std::numeric_limits<int32_t>::max();          \
+            const detail::IntDividerU32 sv_div(                                 \
+                fast_div ? static_cast<uint32_t>(spatial_vecs) : 1u);           \
             if (!mean_saved_contig.defined()) {                                 \
                 group_norm_moments_vec_impl<ctype, acc_t, kVec>                 \
                     <<<N * num_groups, moments_threads, 0, stream>>>(           \
                         inner, static_cast<acc_t>(eps), x_p, mean_p, rstd_p);   \
                 check_normalization_cuda_launch("group_norm backward moments"); \
             }                                                                   \
-            if (spatial % kVec == 0) {                                           \
+            if (ch_packed) {                                                    \
                 group_norm_internal_grads_vec_impl<ctype, acc_t, kVec>          \
                     <<<N * C, internal_threads, 0, stream>>>(                    \
                         spatial, dy_p, x_p, ds_p, db_p);                        \
@@ -1498,27 +1530,23 @@ static std::tuple<Tensor, Tensor, Tensor> group_norm_backward_cuda_impl(
                 const ctype* gw_p = weight_contig.has_value() &&               \
                     weight_contig->defined()                                   \
                     ? weight_contig->data_ptr<ctype>() : nullptr;              \
-                if (spatial % kVec == 0) {                                     \
+                if (ch_packed) {                                                \
                     group_norm_dx_fused_vec_impl<ctype, acc_t, kVec, true>       \
                         <<<N * num_groups, moments_threads, 0, stream>>>(       \
                             inner, spatial, cpg, num_groups, dy_p, x_p, mean_p,  \
-                            rstd_p, gw_p, ds_p, db_p, dx_p);                    \
+                            rstd_p, gw_p, ds_p, db_p, dx_p, sv_div, fast_div);  \
                 } else {                                                       \
                     group_norm_dx_fused_vec_impl<ctype, acc_t, kVec, false>      \
                         <<<N * num_groups, moments_threads, 0, stream>>>(       \
                             inner, spatial, cpg, num_groups, dy_p, x_p, mean_p,  \
-                            rstd_p, gw_p, ds_p, db_p, dx_p);                    \
+                            rstd_p, gw_p, ds_p, db_p, dx_p, sv_div, false);     \
                 }                                                              \
                 check_normalization_cuda_launch("group_norm backward input"); \
             }                                                                   \
             if (need_dw || need_db) {                                           \
-                acc_t* gwv_p = need_dw ? grad_weight.data_ptr<acc_t>()         \
-                                       : nullptr;                               \
-                acc_t* gbv_p = need_db ? grad_bias.data_ptr<acc_t>()           \
-                                       : nullptr;                               \
                 group_norm_gamma_beta_sums_impl<acc_t>                          \
-                    <<<(C + 31) / 32, dim3(32, 16), 0, stream>>>(                       \
-                        N, C, num_groups, cpg, mean_p, rstd_p,                 \
+                    <<<(C + 31) / 32, dim3(32, 16), 0, stream>>>(               \
+                        N, C, num_groups, cpg, mean_p, rstd_p,                  \
                         ds_p, db_p, gwv_p, gbv_p);                              \
                 check_normalization_cuda_launch("group_norm backward parameters"); \
             }                                                                   \
@@ -1556,17 +1584,24 @@ static std::tuple<Tensor, Tensor, Tensor> group_norm_backward_cuda_impl(
             }                                                                   \
             if (need_dw || need_db) {                                           \
                 group_norm_gamma_beta_sums_impl<acc_t>                           \
-                    <<<(C + 31) / 32, dim3(32, 16), 0, stream>>>(                       \
+                    <<<(C + 31) / 32, dim3(32, 16), 0, stream>>>(              \
                         N, C, num_groups, cpg, mean_p, rstd_p,                  \
-                        ds_p, db_p,                                             \
-                        need_dw ? grad_weight.data_ptr<acc_t>() : nullptr,      \
-                        need_db ? grad_bias.data_ptr<acc_t>() : nullptr);       \
+                        ds_p, db_p, gwv_p, gbv_p);                              \
                 check_normalization_cuda_launch("group_norm backward parameters"); \
             }                                                                   \
         }                                                                       \
+        if constexpr (!std::is_same_v<ctype, acc_t>) {                          \
+            if (need_dw) grad_weight = gw_acc_buf.to(input.dtype());            \
+            if (need_db) grad_bias = gb_acc_buf.to(input.dtype());              \
+        }                                                                       \
     }
 
-    if (input.dtype() == DType::Float32 && grad_output.dtype() == DType::Float32) {
+    if (input.dtype() == DType::Float16 && grad_output.dtype() == DType::Float16) {
+        GN_BACKWARD_CASE(Half, float, Float32)
+    } else if (input.dtype() == DType::BFloat16 &&
+               grad_output.dtype() == DType::BFloat16) {
+        GN_BACKWARD_CASE(BFloat16, float, Float32)
+    } else if (input.dtype() == DType::Float32 && grad_output.dtype() == DType::Float32) {
         GN_BACKWARD_CASE(float, float, Float32)
     } else if (input.dtype() == DType::Float64 &&
                grad_output.dtype() == DType::Float64) {

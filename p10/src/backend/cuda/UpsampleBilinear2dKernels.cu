@@ -16,7 +16,9 @@
 #include "tensorplay/ops/TPXOpsGenerated.h"
 #include "Atomic.cuh"
 #include "OutWrite.h"
+#include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace tensorplay {
 namespace cuda {
@@ -124,19 +126,255 @@ Tensor upsample_bilinear2d_cuda(const Tensor& self, const std::vector<int64_t>& 
     return result;
 }
 
+// Exact zero-atomic 2x bilinear backward gather for align_corners=false,
+// H2 = 2*H1, W2 = 2*W1, rheight = 0.5, rwidth = 0.5 (H1 >= 2, W1 >= 2).
+// Each block loads one (8x32 -> 18x66) tile into shared memory and performs
+// the separable 4-tap reduction in accscalar_t.
+template <typename accscalar_t, typename scalar_t>
+__global__ void upsample_bilinear2d_bwd_2x_gather_kernel(
+    const accscalar_t* __restrict__ /*unused*/,
+    const scalar_t* __restrict__ odata,
+    scalar_t* __restrict__ idata,
+    const int nc_total,
+    const int height1, const int width1,
+    const int height2, const int width2) {
+    constexpr int kTileW = 32;
+    constexpr int kTileH = 8;
+    constexpr int kInW = 2 * kTileW + 2;   // 66
+    constexpr int kInH = 2 * kTileH + 2;   // 18
+    __shared__ accscalar_t smem[kInH][kInW + 2];
+
+    const int w1_base = static_cast<int>(blockIdx.x) * kTileW;
+    const int h1_base = static_cast<int>(blockIdx.y) * kTileH;
+    const int h2_base = 2 * h1_base - 1;
+    const int w2_base = 2 * w1_base - 1;
+    const int tid = static_cast<int>(threadIdx.y) * kTileW + static_cast<int>(threadIdx.x);
+    constexpr int kThreads = kTileW * kTileH;
+    constexpr int kLoadCount = kInH * kInW;
+    const int64_t plane_in = static_cast<int64_t>(height1) * width1;
+    const int64_t plane_out = static_cast<int64_t>(height2) * width2;
+
+    const int h1 = h1_base + static_cast<int>(threadIdx.y);
+    const int w1 = w1_base + static_cast<int>(threadIdx.x);
+    const int sy = 2 * static_cast<int>(threadIdx.y);
+    const int sx = 2 * static_cast<int>(threadIdx.x);
+    const accscalar_t wh0 = accscalar_t(0.25);
+    const accscalar_t wh1 = (h1 == 0) ? accscalar_t(1.0) : accscalar_t(0.75);
+    const accscalar_t wh2 = (h1 == height1 - 1) ? accscalar_t(1.0) : accscalar_t(0.75);
+    const accscalar_t wh3 = accscalar_t(0.25);
+    const accscalar_t ww0 = accscalar_t(0.25);
+    const accscalar_t ww1 = (w1 == 0) ? accscalar_t(1.0) : accscalar_t(0.75);
+    const accscalar_t ww2 = (w1 == width1 - 1) ? accscalar_t(1.0) : accscalar_t(0.75);
+    const accscalar_t ww3 = accscalar_t(0.25);
+
+    for (int nc = static_cast<int>(blockIdx.z); nc < nc_total;
+         nc += static_cast<int>(gridDim.z)) {
+        const scalar_t* oplane = odata + static_cast<int64_t>(nc) * plane_out;
+        for (int idx = tid; idx < kLoadCount; idx += kThreads) {
+            const int lr = idx / kInW;
+            const int lc = idx - lr * kInW;
+            const int gh = h2_base + lr;
+            const int gw = w2_base + lc;
+            accscalar_t v = accscalar_t(0);
+            if (static_cast<unsigned>(gh) < static_cast<unsigned>(height2) &&
+                static_cast<unsigned>(gw) < static_cast<unsigned>(width2)) {
+                v = static_cast<accscalar_t>(
+                    oplane[static_cast<int64_t>(gh) * width2 + gw]);
+            }
+            smem[lr][lc] = v;
+        }
+        __syncthreads();
+        if (h1 < height1 && w1 < width1) {
+            const accscalar_t s0 =
+                ww0 * smem[sy + 0][sx + 0] + ww1 * smem[sy + 0][sx + 1] +
+                ww2 * smem[sy + 0][sx + 2] + ww3 * smem[sy + 0][sx + 3];
+            const accscalar_t s1 =
+                ww0 * smem[sy + 1][sx + 0] + ww1 * smem[sy + 1][sx + 1] +
+                ww2 * smem[sy + 1][sx + 2] + ww3 * smem[sy + 1][sx + 3];
+            const accscalar_t s2 =
+                ww0 * smem[sy + 2][sx + 0] + ww1 * smem[sy + 2][sx + 1] +
+                ww2 * smem[sy + 2][sx + 2] + ww3 * smem[sy + 2][sx + 3];
+            const accscalar_t s3 =
+                ww0 * smem[sy + 3][sx + 0] + ww1 * smem[sy + 3][sx + 1] +
+                ww2 * smem[sy + 3][sx + 2] + ww3 * smem[sy + 3][sx + 3];
+            idata[static_cast<int64_t>(nc) * plane_in +
+                  static_cast<int64_t>(h1) * width1 + w1] =
+                static_cast<scalar_t>(wh0 * s0 + wh1 * s1 + wh2 * s2 + wh3 * s3);
+        }
+        __syncthreads();
+    }
+}
+
+template <typename accscalar_t>
+__device__ __forceinline__ void bilinear_bwd_output_range(
+    int input_pos, accscalar_t scale, int output_size, bool align_corners,
+    int& min_out, int& max_out) {
+    if (scale == accscalar_t(0)) {
+        min_out = 0;
+        max_out = output_size - 1;
+        return;
+    }
+    accscalar_t lo, hi;
+    if (align_corners) {
+        lo = static_cast<accscalar_t>(input_pos - 1) / scale;
+        hi = static_cast<accscalar_t>(input_pos + 1) / scale;
+    } else {
+        lo = (static_cast<accscalar_t>(input_pos) - accscalar_t(0.5)) / scale -
+             accscalar_t(0.5);
+        hi = (static_cast<accscalar_t>(input_pos) + accscalar_t(1.5)) / scale -
+             accscalar_t(0.5);
+    }
+    min_out = max(0, static_cast<int>(floor(lo)) - 1);
+    max_out = min(output_size - 1, static_cast<int>(ceil(hi)) + 1);
+}
+
+// General deterministic gather backward: no atomics and no zero-init memset.
+template <typename accscalar_t, typename scalar_t>
+__global__ void upsample_bilinear2d_bwd_gather_kernel(
+    const accscalar_t rheight, const accscalar_t rwidth,
+    const bool align_corners,
+    scalar_t* __restrict__ idata, const scalar_t* __restrict__ odata,
+    const int64_t nc_total,
+    const int height1, const int width1,
+    const int height2, const int width2) {
+    const int w1 = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                   static_cast<int>(threadIdx.x);
+    const int h1 = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.y) +
+                   static_cast<int>(threadIdx.y);
+    if (h1 >= height1 || w1 >= width1) return;
+
+    int h2_min, h2_max, w2_min, w2_max;
+    bilinear_bwd_output_range<accscalar_t>(
+        h1, rheight, height2, align_corners, h2_min, h2_max);
+    bilinear_bwd_output_range<accscalar_t>(
+        w1, rwidth, width2, align_corners, w2_min, w2_max);
+    // Boundary pixels absorb all clamped source coordinates past the edge.
+    if (h1 == 0) h2_min = 0;
+    if (h1 == height1 - 1) h2_max = height2 - 1;
+    if (w1 == 0) w2_min = 0;
+    if (w1 == width1 - 1) w2_max = width2 - 1;
+
+    const int64_t plane_in = static_cast<int64_t>(height1) * width1;
+    const int64_t plane_out = static_cast<int64_t>(height2) * width2;
+    for (int64_t nc = static_cast<int64_t>(blockIdx.z); nc < nc_total;
+         nc += static_cast<int64_t>(gridDim.z)) {
+        const scalar_t* oplane = odata + nc * plane_out;
+        accscalar_t grad_sum = accscalar_t(0);
+        for (int h2 = h2_min; h2 <= h2_max; ++h2) {
+            const accscalar_t h1r = area_pixel_compute_source_index(
+                rheight, static_cast<int64_t>(h2), align_corners, /*cubic=*/false);
+            const int h1_base = static_cast<int>(h1r);
+            const int h1p = (h1_base < height1 - 1) ? 1 : 0;
+            const accscalar_t h1lambda = h1r - static_cast<accscalar_t>(h1_base);
+            const accscalar_t h0lambda = accscalar_t(1) - h1lambda;
+            accscalar_t wh = accscalar_t(0);
+            if (h1 == h1_base) wh += h0lambda;
+            if (h1 == h1_base + h1p) wh += h1lambda;
+            if (wh == accscalar_t(0)) continue;
+            const scalar_t* orow = oplane + static_cast<int64_t>(h2) * width2;
+            accscalar_t row_sum = accscalar_t(0);
+            for (int w2 = w2_min; w2 <= w2_max; ++w2) {
+                const accscalar_t w1r = area_pixel_compute_source_index(
+                    rwidth, static_cast<int64_t>(w2), align_corners, /*cubic=*/false);
+                const int w1_base = static_cast<int>(w1r);
+                const int w1p = (w1_base < width1 - 1) ? 1 : 0;
+                const accscalar_t w1lambda = w1r - static_cast<accscalar_t>(w1_base);
+                const accscalar_t w0lambda = accscalar_t(1) - w1lambda;
+                accscalar_t ww = accscalar_t(0);
+                if (w1 == w1_base) ww += w0lambda;
+                if (w1 == w1_base + w1p) ww += w1lambda;
+                if (ww != accscalar_t(0)) {
+                    row_sum += ww * static_cast<accscalar_t>(orow[w2]);
+                }
+            }
+            grad_sum += wh * row_sum;
+        }
+        idata[nc * plane_in + static_cast<int64_t>(h1) * width1 + w1] =
+            static_cast<scalar_t>(grad_sum);
+    }
+}
+
 Tensor upsample_bilinear2d_backward_cuda(const Tensor& grad_output, const std::vector<int64_t>& output_size, const std::vector<int64_t>& input_size, bool align_corners, std::optional<double> scales_h, std::optional<double> scales_w) {
-    // Accumulates with atomicAdd (no deterministic variant implemented).
-    globalContext().alertNotDeterministic("upsample_bilinear2d_backward_cuda");
     Tensor go = grad_output.is_contiguous() ? grad_output : grad_output.contiguous();
-    Tensor grad_input = Tensor::zeros(grad_input_shape(go, input_size), go.dtype(), go.device());
     const int64_t batchsize = go.size(0), channels = go.size(1);
     const int64_t height1 = input_size[2], width1 = input_size[3];
     const int64_t height2 = output_size[0], width2 = output_size[1];
-    if (go.numel() == 0 || height2 * width2 == 0 || height1 * width1 == 0) return grad_input;
+    const int64_t nc_total = batchsize * channels;
+    const auto stream = getCurrentCUDAStream().stream();
+    if (go.numel() == 0 || height2 * width2 == 0 || height1 * width1 == 0) {
+        return Tensor::zeros(grad_input_shape(go, input_size), go.dtype(), go.device());
+    }
+    const bool fit_i32 =
+        nc_total <= std::numeric_limits<int>::max() &&
+        height1 <= std::numeric_limits<int>::max() &&
+        width1 <= std::numeric_limits<int>::max() &&
+        height2 <= std::numeric_limits<int>::max() &&
+        width2 <= std::numeric_limits<int>::max();
+    if (fit_i32) {
+        bool launched = false;
+        Tensor grad_input = Tensor::empty(grad_input_shape(go, input_size), go.dtype(), go.device());
+        UP_DISPATCH(go, {
+            const accscalar_t rheight = area_pixel_compute_scale_h<accscalar_t>(
+                height1, height2, align_corners, scales_h);
+            const accscalar_t rwidth = area_pixel_compute_scale_h<accscalar_t>(
+                width1, width2, align_corners, scales_w);
+            const bool exact_2x =
+                !align_corners && height1 >= 2 && width1 >= 2 &&
+                height2 == 2 * height1 && width2 == 2 * width1 &&
+                rheight == static_cast<accscalar_t>(0.5) &&
+                rwidth == static_cast<accscalar_t>(0.5);
+            const bool gather_ok =
+                exact_2x ||
+                (height1 >= 2 && width1 >= 2 &&
+                 rheight >= static_cast<accscalar_t>(0.05) &&
+                 rwidth >= static_cast<accscalar_t>(0.05) &&
+                 rheight <= static_cast<accscalar_t>(20.0) &&
+                 rwidth <= static_cast<accscalar_t>(20.0));
+            if (exact_2x) {
+                const dim3 block(32, 8);
+                const unsigned gz = static_cast<unsigned>(
+                    std::min<int64_t>(nc_total, 65535));
+                const dim3 grid(
+                    static_cast<unsigned>((width1 + 31) / 32),
+                    static_cast<unsigned>((height1 + 7) / 8),
+                    gz);
+                upsample_bilinear2d_bwd_2x_gather_kernel<accscalar_t, scalar_t>
+                    <<<grid, block, 0, stream>>>(
+                        nullptr, go.data_ptr<scalar_t>(), grad_input.data_ptr<scalar_t>(),
+                        static_cast<int>(nc_total),
+                        static_cast<int>(height1), static_cast<int>(width1),
+                        static_cast<int>(height2), static_cast<int>(width2));
+                launched = true;
+            } else if (gather_ok) {
+                const dim3 block(32, 8);
+                const unsigned gz = static_cast<unsigned>(
+                    std::min<int64_t>(nc_total, 65535));
+                const dim3 grid(
+                    static_cast<unsigned>((width1 + 31) / 32),
+                    static_cast<unsigned>((height1 + 7) / 8),
+                    gz);
+                upsample_bilinear2d_bwd_gather_kernel<accscalar_t, scalar_t>
+                    <<<grid, block, 0, stream>>>(
+                        rheight, rwidth, align_corners,
+                        grad_input.data_ptr<scalar_t>(), go.data_ptr<scalar_t>(),
+                        nc_total,
+                        static_cast<int>(height1), static_cast<int>(width1),
+                        static_cast<int>(height2), static_cast<int>(width2));
+                launched = true;
+            }
+        });
+        if (launched) {
+            CUDA_CHECK(cudaGetLastError());
+            return grad_input;
+        }
+    }
+    // Extreme scale ratios fall back to scatter accumulation.
+    globalContext().alertNotDeterministic("upsample_bilinear2d_backward_cuda");
+    Tensor grad_input = Tensor::zeros(grad_input_shape(go, input_size), go.dtype(), go.device());
     UP_DISPATCH(go, {
         dim3 block, grid;
         launch_dims(batchsize * channels * height2 * width2, block, grid);
-        upsample_bilinear2d_backward_out_frame<accscalar_t, scalar_t><<<grid, block, 0, getCurrentCUDAStream().stream()>>>(
+        upsample_bilinear2d_backward_out_frame<accscalar_t, scalar_t><<<grid, block, 0, stream>>>(
             batchsize * channels * height2 * width2,
             area_pixel_compute_scale_h<accscalar_t>(height1, height2, align_corners, scales_h),
             area_pixel_compute_scale_h<accscalar_t>(width1, width2, align_corners, scales_w),

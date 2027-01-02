@@ -1849,6 +1849,444 @@ void launch_bn_eval_vec16(
     check_cuda_launch("batch_norm_eval_vec16");
 }
 
+// Vectorized 128-bit training backward reduce + elementwise kernels for
+// contiguous NCHW inputs.  Accumulates in float32 directly (avoiding the
+// Half/BFloat16 truncation inside the scalar Float2 helper) and uses
+// split-grid partial atomics when C alone under-fills the SMs.
+__device__ __forceinline__ void bn_bwd_block_reduce2(float& s0, float& s1,
+                                                     float* sm0, float* sm1) {
+#if defined(USE_ROCM)
+    constexpr unsigned long long kMask = 0xffffffffffffffffull;
+#else
+    constexpr unsigned kMask = 0xffffffffu;
+#endif
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int wid = static_cast<int>(threadIdx.x) >> 5;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        s0 += __shfl_down_sync(kMask, s0, offset);
+        s1 += __shfl_down_sync(kMask, s1, offset);
+    }
+    if (lane == 0) {
+        sm0[wid] = s0;
+        sm1[wid] = s1;
+    }
+    __syncthreads();
+    const int nw = static_cast<int>(blockDim.x >> 5);
+    s0 = lane < nw ? sm0[lane] : 0.0f;
+    s1 = lane < nw ? sm1[lane] : 0.0f;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        s0 += __shfl_down_sync(kMask, s0, offset);
+        s1 += __shfl_down_sync(kMask, s1, offset);
+    }
+}
+
+template <typename T, typename StatT, int kVec, bool SplitAtomic, bool Streaming>
+__global__ void bn_bwd_reduce_vec16_kernel(
+    const T* __restrict__ input,
+    const T* __restrict__ grad_output,
+    const float* __restrict__ mean,
+    const float* __restrict__ invstd,
+    float* __restrict__ sum_dy_out,
+    float* __restrict__ sum_dy_xmu_out,
+    StatT* __restrict__ grad_weight,
+    StatT* __restrict__ grad_bias,
+    int32_t N, int32_t C, int32_t spatial_vecs) {
+    __shared__ float sm0[16];
+    __shared__ float sm1[16];
+    const int32_t c = static_cast<int32_t>(blockIdx.x);
+    const float m = mean[c];
+    const uint4* x_v = reinterpret_cast<const uint4*>(input);
+    const uint4* dy_v = reinterpret_cast<const uint4*>(grad_output);
+
+    float s_dy = 0.0f;
+    float s_dx = 0.0f;
+    const int64_t plane_stride = static_cast<int64_t>(C) * spatial_vecs;
+    for (int32_t n = static_cast<int32_t>(blockIdx.y); n < N;
+         n += static_cast<int32_t>(gridDim.y)) {
+        const int64_t base = static_cast<int64_t>(n) * plane_stride +
+                             static_cast<int64_t>(c) * spatial_vecs;
+        for (int32_t sv = static_cast<int32_t>(threadIdx.x); sv < spatial_vecs;
+             sv += static_cast<int32_t>(blockDim.x)) {
+            union { uint4 u; T v[kVec]; } xv, gv;
+            xv.u = Streaming ? tp_ldcs(x_v + base + sv) : x_v[base + sv];
+            gv.u = Streaming ? tp_ldcs(dy_v + base + sv) : dy_v[base + sv];
+#pragma unroll
+            for (int k = 0; k < kVec; ++k) {
+                const float g = static_cast<float>(gv.v[k]);
+                const float x = static_cast<float>(xv.v[k]);
+                s_dy += g;
+                s_dx += g * (x - m);
+            }
+        }
+    }
+    bn_bwd_block_reduce2(s_dy, s_dx, sm0, sm1);
+    if (threadIdx.x == 0) {
+        if constexpr (SplitAtomic) {
+            atomicAdd(sum_dy_out + c, s_dy);
+            atomicAdd(sum_dy_xmu_out + c, s_dx);
+        } else {
+            if (sum_dy_out) sum_dy_out[c] = s_dy;
+            if (sum_dy_xmu_out) sum_dy_xmu_out[c] = s_dx;
+            if (grad_bias) grad_bias[c] = static_cast<StatT>(s_dy);
+            if (grad_weight) {
+                grad_weight[c] = static_cast<StatT>(s_dx * invstd[c]);
+            }
+        }
+    }
+}
+
+template <typename StatT>
+__global__ void bn_bwd_reduce_finalize_kernel(
+    int32_t C,
+    const float* __restrict__ invstd,
+    const float* __restrict__ sum_dy,
+    const float* __restrict__ sum_dy_xmu,
+    StatT* __restrict__ grad_weight,
+    StatT* __restrict__ grad_bias) {
+    const int32_t c = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) +
+                      static_cast<int32_t>(threadIdx.x);
+    if (c >= C) return;
+    if (grad_bias) grad_bias[c] = static_cast<StatT>(sum_dy[c]);
+    if (grad_weight) grad_weight[c] = static_cast<StatT>(sum_dy_xmu[c] * invstd[c]);
+}
+
+template <typename T, typename StatT, int kVec, bool Streaming>
+__global__ void bn_bwd_elemt_vec16_kernel(
+    const T* __restrict__ input,
+    const T* __restrict__ grad_output,
+    const float* __restrict__ mean,
+    const float* __restrict__ invstd,
+    const StatT* __restrict__ weight,
+    const float* __restrict__ sum_dy,
+    const float* __restrict__ sum_dy_xmu,
+    T* __restrict__ grad_input,
+    uint32_t total_c_vecs,
+    uint32_t c_count,
+    uint32_t spatial_vecs,
+    detail::IntDividerU32 spatial_div,
+    float norm_fct) {
+    const uint32_t c = blockIdx.y;
+    const float m_c = mean[c];
+    const float m_dy_c = sum_dy[c] * norm_fct;
+    const float inv_c = invstd[c];
+    const float w_c = weight ? static_cast<float>(weight[c]) : 1.0f;
+    const float factor_2_c = w_c * inv_c;
+    const float factor_1_c = inv_c * inv_c * sum_dy_xmu[c] * norm_fct;
+    const float bias_c = m_c * factor_1_c - m_dy_c;
+
+    const uint4* in_v = reinterpret_cast<const uint4*>(input);
+    const uint4* go_v = reinterpret_cast<const uint4*>(grad_output);
+    uint4* gi_v = reinterpret_cast<uint4*>(grad_input);
+    const uint32_t stride = blockDim.x * gridDim.x;
+    for (uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total_c_vecs; idx += stride) {
+        const detail::DivModU32 dm = spatial_div.divmod(idx);
+        const uint64_t off =
+            (static_cast<uint64_t>(dm.div) * c_count + c) * spatial_vecs + dm.mod;
+        union { uint4 u; T v[kVec]; } xv, gv, ov;
+        xv.u = Streaming ? tp_ldcs(in_v + off) : in_v[off];
+        gv.u = Streaming ? tp_ldcs(go_v + off) : go_v[off];
+#pragma unroll
+        for (int k = 0; k < kVec; ++k) {
+            const float dy = static_cast<float>(gv.v[k]);
+            const float x = static_cast<float>(xv.v[k]);
+            ov.v[k] = static_cast<T>(fmaf(-x, factor_1_c, dy + bias_c) * factor_2_c);
+        }
+        tp_stcs(gi_v + off, ov.u);
+    }
+}
+
+inline int64_t bn_l2_cache_bytes() {
+    static thread_local int cached_dev = -1;
+    static thread_local int64_t cached_l2 = 0;
+    const int dev = currentDevice();
+    if (cached_dev != dev) {
+        int l2 = 0;
+        if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess) {
+            cudaGetLastError();
+            l2 = 0;
+        }
+        cached_dev = dev;
+        cached_l2 = l2 > 0 ? static_cast<int64_t>(l2) : 0;
+    }
+    return cached_l2;
+}
+
+inline int bn_sm_count() {
+    static thread_local int cached_dev = -1;
+    static thread_local int cached_sms = 1;
+    const int dev = currentDevice();
+    if (cached_dev != dev) {
+        int sms = 1;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+            cudaGetLastError();
+            sms = 1;
+        }
+        cached_dev = dev;
+        cached_sms = sms > 0 ? sms : 1;
+    }
+    return cached_sms;
+}
+
+template <typename T, typename StatT>
+void launch_bn_bwd_reduce_vec16(
+    const Tensor& input, const Tensor& grad_output,
+    const Tensor& mean, const Tensor& invstd,
+    const std::optional<Tensor>& weight,
+    bool input_g, bool weight_g, bool bias_g,
+    Tensor& sum_dy, Tensor& sum_dy_xmu,
+    Tensor& grad_weight, Tensor& grad_bias,
+    int32_t N, int32_t C, int32_t spatial_vecs,
+    cudaStream_t stream) {
+    constexpr int kVec = 16 / static_cast<int>(sizeof(T));
+    const Device dev = input.device();
+    const DType stat_dt = std::is_same_v<StatT, float> ? DType::Float32 : input.dtype();
+    if (weight_g) grad_weight = Tensor::empty({C}, stat_dt, dev);
+    if (bias_g) grad_bias = Tensor::empty({C}, stat_dt, dev);
+    const int sms = bn_sm_count();
+    int32_t splits = 1;
+    if (N >= 4 && C < 2 * sms && static_cast<int64_t>(N) * spatial_vecs >= 2048) {
+        splits = std::min<int32_t>(
+            std::min<int32_t>(N, 8),
+            std::max<int32_t>(2, (4 * sms + C - 1) / C));
+    }
+    const bool use_atomic = (splits > 1);
+    if (input_g || use_atomic) {
+        sum_dy = Tensor::empty({C}, DType::Float32, dev);
+        sum_dy_xmu = Tensor::empty({C}, DType::Float32, dev);
+    }
+    const int64_t l2 = bn_l2_cache_bytes();
+    const bool streaming =
+        l2 > 0 &&
+        input.numel() * (2 * static_cast<int64_t>(sizeof(T))) >= 4 * l2;
+    const dim3 grid(static_cast<unsigned>(C), static_cast<unsigned>(splits));
+    constexpr int kThreads = 256;
+    StatT* gw_p = weight_g ? grad_weight.data_ptr<StatT>() : nullptr;
+    StatT* gb_p = bias_g ? grad_bias.data_ptr<StatT>() : nullptr;
+    float* sdy_p = sum_dy.defined() ? sum_dy.data_ptr<float>() : nullptr;
+    float* sdx_p = sum_dy_xmu.defined() ? sum_dy_xmu.data_ptr<float>() : nullptr;
+    if (use_atomic) {
+        const cudaError_t err0 = cudaMemsetAsync(
+            sdy_p, 0, static_cast<size_t>(C) * sizeof(float), stream);
+        if (err0 != cudaSuccess) {
+            TP_THROW(RuntimeError, std::string("batch_norm_bwd_reduce_vec16 memset: ") +
+                                   cudaGetErrorString(err0));
+        }
+        const cudaError_t err1 = cudaMemsetAsync(
+            sdx_p, 0, static_cast<size_t>(C) * sizeof(float), stream);
+        if (err1 != cudaSuccess) {
+            TP_THROW(RuntimeError, std::string("batch_norm_bwd_reduce_vec16 memset: ") +
+                                   cudaGetErrorString(err1));
+        }
+        if (streaming) {
+            bn_bwd_reduce_vec16_kernel<T, StatT, kVec, true, true><<<grid, kThreads, 0, stream>>>(
+                input.data_ptr<T>(), grad_output.data_ptr<T>(),
+                mean.data_ptr<float>(), invstd.data_ptr<float>(),
+                sdy_p, sdx_p, nullptr, nullptr, N, C, spatial_vecs);
+        } else {
+            bn_bwd_reduce_vec16_kernel<T, StatT, kVec, true, false><<<grid, kThreads, 0, stream>>>(
+                input.data_ptr<T>(), grad_output.data_ptr<T>(),
+                mean.data_ptr<float>(), invstd.data_ptr<float>(),
+                sdy_p, sdx_p, nullptr, nullptr, N, C, spatial_vecs);
+        }
+        check_cuda_launch("batch_norm_bwd_reduce_vec16");
+        if (weight_g || bias_g) {
+            const unsigned fg = static_cast<unsigned>((C + 255) / 256);
+            bn_bwd_reduce_finalize_kernel<StatT><<<fg, 256, 0, stream>>>(
+                C, invstd.data_ptr<float>(), sdy_p, sdx_p, gw_p, gb_p);
+            check_cuda_launch("batch_norm_bwd_reduce_finalize");
+        }
+    } else {
+        if (streaming) {
+            bn_bwd_reduce_vec16_kernel<T, StatT, kVec, false, true><<<grid, kThreads, 0, stream>>>(
+                input.data_ptr<T>(), grad_output.data_ptr<T>(),
+                mean.data_ptr<float>(), invstd.data_ptr<float>(),
+                sdy_p, sdx_p, gw_p, gb_p, N, C, spatial_vecs);
+        } else {
+            bn_bwd_reduce_vec16_kernel<T, StatT, kVec, false, false><<<grid, kThreads, 0, stream>>>(
+                input.data_ptr<T>(), grad_output.data_ptr<T>(),
+                mean.data_ptr<float>(), invstd.data_ptr<float>(),
+                sdy_p, sdx_p, gw_p, gb_p, N, C, spatial_vecs);
+        }
+        check_cuda_launch("batch_norm_bwd_reduce_vec16");
+    }
+    if (!input_g) {
+        sum_dy = Tensor();
+        sum_dy_xmu = Tensor();
+    }
+}
+
+bool try_batch_norm_bwd_reduce_vec16(
+    const Tensor& grad_output, const Tensor& input,
+    const Tensor& mean, const Tensor& invstd,
+    const std::optional<Tensor>& weight,
+    bool input_g, bool weight_g, bool bias_g,
+    Tensor& sum_dy, Tensor& sum_dy_xmu,
+    Tensor& grad_weight, Tensor& grad_bias) {
+    if (!input.is_contiguous() || !grad_output.is_contiguous()) return false;
+    if (input.dim() < 3 || input.dtype() != grad_output.dtype()) return false;
+    const DType dt = input.dtype();
+    if (dt != DType::Float16 && dt != DType::BFloat16 && dt != DType::Float32) {
+        return false;
+    }
+    if (mean.dtype() != DType::Float32 || invstd.dtype() != DType::Float32) return false;
+    if (!mean.is_contiguous() || !invstd.is_contiguous()) return false;
+    const int64_t N = input.size(0);
+    const int64_t C = input.size(1);
+    if (N <= 0 || C <= 0 || C > 65535 || N > std::numeric_limits<int32_t>::max()) return false;
+    if (mean.numel() != C || invstd.numel() != C) return false;
+    const bool has_w = weight.has_value() && weight->defined();
+    DType stat_dt = dt;
+    if (has_w) {
+        stat_dt = weight->dtype();
+        if (stat_dt != dt && stat_dt != DType::Float32) return false;
+        if (!weight->is_contiguous() || weight->numel() != C) return false;
+    } else if (weight_g || bias_g) {
+        return false;
+    }
+    const int64_t kVec = 16 / static_cast<int64_t>(input.itemsize());
+    const int64_t spatial = input.numel() / (N * C);
+    if (spatial <= 0 || (spatial % kVec) != 0) return false;
+    const int64_t spatial_vecs = spatial / kVec;
+    if (spatial_vecs > std::numeric_limits<int32_t>::max()) return false;
+    const uintptr_t align_mask =
+        reinterpret_cast<uintptr_t>(input.data_ptr()) |
+        reinterpret_cast<uintptr_t>(grad_output.data_ptr());
+    if ((align_mask & 15u) != 0) return false;
+    const cudaStream_t stream = getCurrentCUDAStream().stream();
+#define TP_BN_BWD_RED_DISPATCH(T, ST) \
+    launch_bn_bwd_reduce_vec16<T, ST>( \
+        input, grad_output, mean, invstd, weight, input_g, weight_g, bias_g, \
+        sum_dy, sum_dy_xmu, grad_weight, grad_bias, \
+        static_cast<int32_t>(N), static_cast<int32_t>(C), \
+        static_cast<int32_t>(spatial_vecs), stream); \
+    return true
+    if (dt == DType::Float16) {
+        if (stat_dt == DType::Float16) { TP_BN_BWD_RED_DISPATCH(Half, Half); }
+        TP_BN_BWD_RED_DISPATCH(Half, float);
+    } else if (dt == DType::BFloat16) {
+        if (stat_dt == DType::BFloat16) { TP_BN_BWD_RED_DISPATCH(BFloat16, BFloat16); }
+        TP_BN_BWD_RED_DISPATCH(BFloat16, float);
+    } else {
+        TP_BN_BWD_RED_DISPATCH(float, float);
+    }
+#undef TP_BN_BWD_RED_DISPATCH
+}
+
+template <typename T, typename StatT>
+void launch_bn_bwd_elemt_vec16(
+    const Tensor& input, const Tensor& grad_output,
+    const Tensor& mean, const Tensor& invstd,
+    const std::optional<Tensor>& weight,
+    const Tensor& sum_dy, const Tensor& sum_dy_xmu,
+    int64_t per_channel, Tensor& grad_input,
+    uint32_t spatial_vecs, uint32_t total_c_vecs,
+    cudaStream_t stream) {
+    constexpr int kVec = 16 / static_cast<int>(sizeof(T));
+    const StatT* wp = (weight.has_value() && weight->defined())
+        ? weight->data_ptr<StatT>() : nullptr;
+    const uint32_t c_count = static_cast<uint32_t>(input.size(1));
+    const detail::IntDividerU32 spatial_div(spatial_vecs);
+    constexpr int kThreads = 256;
+    const uint32_t raw_blocks = (total_c_vecs + kThreads - 1) / kThreads;
+    const uint32_t blocks_x = raw_blocks < 1 ? 1u : (raw_blocks > 16u ? 16u : raw_blocks);
+    const dim3 grid(blocks_x, c_count);
+    const float norm_fct = 1.0f / static_cast<float>(per_channel);
+    const int64_t l2 = bn_l2_cache_bytes();
+    const bool streaming =
+        l2 > 0 &&
+        input.numel() * (3 * static_cast<int64_t>(sizeof(T))) >= 4 * l2;
+    if (streaming) {
+        bn_bwd_elemt_vec16_kernel<T, StatT, kVec, true><<<grid, kThreads, 0, stream>>>(
+            input.data_ptr<T>(), grad_output.data_ptr<T>(),
+            mean.data_ptr<float>(), invstd.data_ptr<float>(), wp,
+            sum_dy.data_ptr<float>(), sum_dy_xmu.data_ptr<float>(),
+            grad_input.data_ptr<T>(), total_c_vecs, c_count, spatial_vecs,
+            spatial_div, norm_fct);
+    } else {
+        bn_bwd_elemt_vec16_kernel<T, StatT, kVec, false><<<grid, kThreads, 0, stream>>>(
+            input.data_ptr<T>(), grad_output.data_ptr<T>(),
+            mean.data_ptr<float>(), invstd.data_ptr<float>(), wp,
+            sum_dy.data_ptr<float>(), sum_dy_xmu.data_ptr<float>(),
+            grad_input.data_ptr<T>(), total_c_vecs, c_count, spatial_vecs,
+            spatial_div, norm_fct);
+    }
+    check_cuda_launch("batch_norm_bwd_elemt_vec16");
+}
+
+bool try_batch_norm_bwd_elemt_vec16(
+    const Tensor& grad_output, const Tensor& input,
+    const Tensor& mean, const Tensor& invstd,
+    const std::optional<Tensor>& weight,
+    const Tensor& sum_dy, const Tensor& sum_dy_xmu,
+    int64_t per_channel, Tensor& grad_input) {
+    if (!input.is_contiguous() || !grad_output.is_contiguous()) return false;
+    if (input.dim() < 3 || input.dtype() != grad_output.dtype()) return false;
+    const DType dt = input.dtype();
+    if (dt != DType::Float16 && dt != DType::BFloat16 && dt != DType::Float32) {
+        return false;
+    }
+    if (mean.dtype() != DType::Float32 || invstd.dtype() != DType::Float32 ||
+        sum_dy.dtype() != DType::Float32 || sum_dy_xmu.dtype() != DType::Float32) {
+        return false;
+    }
+    if (!mean.is_contiguous() || !invstd.is_contiguous() ||
+        !sum_dy.is_contiguous() || !sum_dy_xmu.is_contiguous()) {
+        return false;
+    }
+    const int64_t N = input.size(0);
+    const int64_t C = input.size(1);
+    if (N <= 0 || C <= 0 || C > 65535 || per_channel <= 0) return false;
+    if (mean.numel() != C || invstd.numel() != C ||
+        sum_dy.numel() != C || sum_dy_xmu.numel() != C) {
+        return false;
+    }
+    const bool has_w = weight.has_value() && weight->defined();
+    DType stat_dt = dt;
+    if (has_w) {
+        stat_dt = weight->dtype();
+        if (stat_dt != dt && stat_dt != DType::Float32) return false;
+        if (!weight->is_contiguous() || weight->numel() != C) return false;
+    }
+    const int64_t kVec = 16 / static_cast<int64_t>(input.itemsize());
+    const int64_t spatial = input.numel() / (N * C);
+    if (spatial <= 0 || (spatial % kVec) != 0) return false;
+    const int64_t spatial_vecs = spatial / kVec;
+    const int64_t total_c_vecs = N * spatial_vecs;
+    if (spatial_vecs > std::numeric_limits<int32_t>::max() ||
+        total_c_vecs > std::numeric_limits<int32_t>::max()) {
+        return false;
+    }
+    const uintptr_t in_mask =
+        reinterpret_cast<uintptr_t>(input.data_ptr()) |
+        reinterpret_cast<uintptr_t>(grad_output.data_ptr());
+    if ((in_mask & 15u) != 0) return false;
+    grad_input = Tensor::empty_like(input);
+    if ((reinterpret_cast<uintptr_t>(grad_input.data_ptr()) & 15u) != 0) {
+        return false;
+    }
+    const cudaStream_t stream = getCurrentCUDAStream().stream();
+#define TP_BN_BWD_EL_DISPATCH(T, ST) \
+    launch_bn_bwd_elemt_vec16<T, ST>( \
+        input, grad_output, mean, invstd, weight, sum_dy, sum_dy_xmu, \
+        per_channel, grad_input, \
+        static_cast<uint32_t>(spatial_vecs), \
+        static_cast<uint32_t>(total_c_vecs), stream); \
+    return true
+    if (dt == DType::Float16) {
+        if (stat_dt == DType::Float16) { TP_BN_BWD_EL_DISPATCH(Half, Half); }
+        TP_BN_BWD_EL_DISPATCH(Half, float);
+    } else if (dt == DType::BFloat16) {
+        if (stat_dt == DType::BFloat16) { TP_BN_BWD_EL_DISPATCH(BFloat16, BFloat16); }
+        TP_BN_BWD_EL_DISPATCH(BFloat16, float);
+    } else {
+        TP_BN_BWD_EL_DISPATCH(float, float);
+    }
+#undef TP_BN_BWD_EL_DISPATCH
+}
+
 bool try_batch_norm_eval_vec16(
     const Tensor& input,
     const std::optional<Tensor>& weight,
@@ -1891,11 +2329,13 @@ bool try_batch_norm_eval_vec16(
         total_c_vecs > std::numeric_limits<int32_t>::max()) {
         return false;
     }
+    if ((reinterpret_cast<uintptr_t>(input.data_ptr()) & 15u) != 0) {
+        return false;
+    }
     output = Tensor::empty_like(input);
-    const uintptr_t addr_mask =
-        reinterpret_cast<uintptr_t>(input.data_ptr()) |
-        reinterpret_cast<uintptr_t>(output.data_ptr());
-    if ((addr_mask & 15u) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(output.data_ptr()) & 15u) != 0) {
+        return false;
+    }
     const cudaStream_t stream = getCurrentCUDAStream().stream();
 #define TP_BN_EVAL_DISPATCH(T, STAT_T) \
     launch_bn_eval_vec16<T, STAT_T>( \
@@ -1997,15 +2437,25 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_cuda(
     Tensor sum_dy_xmu;
     Tensor grad_weight;
     Tensor grad_bias;
-    std::tie(sum_dy, sum_dy_xmu, grad_weight, grad_bias) =
-        batch_norm::batch_norm_backward_reduce_cuda(
-            dy, x, mean, invstd, weight, /*input_g=*/training,
-            /*weight_g=*/has_weight, /*bias_g=*/has_weight);
+    const bool used_vec_reduce = try_batch_norm_bwd_reduce_vec16(
+        dy, x, mean, invstd, weight, /*input_g=*/training,
+        /*weight_g=*/has_weight, /*bias_g=*/has_weight,
+        sum_dy, sum_dy_xmu, grad_weight, grad_bias);
+    if (!used_vec_reduce) {
+        std::tie(sum_dy, sum_dy_xmu, grad_weight, grad_bias) =
+            batch_norm::batch_norm_backward_reduce_cuda(
+                dy, x, mean, invstd, weight, /*input_g=*/training,
+                /*weight_g=*/has_weight, /*bias_g=*/has_weight);
+    }
     Tensor grad_input;
     if (training) {
         const int64_t per_channel = x.numel() / x.size(1);
-        grad_input = batch_norm::batch_norm_backward_elemt_scalar_cuda(
-            dy, x, mean, invstd, weight, sum_dy, sum_dy_xmu, per_channel);
+        if (!try_batch_norm_bwd_elemt_vec16(
+                dy, x, mean, invstd, weight, sum_dy, sum_dy_xmu,
+                per_channel, grad_input)) {
+            grad_input = batch_norm::batch_norm_backward_elemt_scalar_cuda(
+                dy, x, mean, invstd, weight, sum_dy, sum_dy_xmu, per_channel);
+        }
     } else {
         // With frozen statistics the normalization is an affine map per
         // channel and its input gradient is dy * weight * invstd.

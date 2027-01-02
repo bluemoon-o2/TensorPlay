@@ -4,10 +4,12 @@
 #include "CuFFTPlanCache.h"
 #include "Dispatcher.h"
 #include "Exception.h"
+#include "StreamingAccess.cuh"
 
 #include <cuda_runtime.h>
 #include <cufft.h>
 
+#include <algorithm>
 #include <cmath>
 #include <climits>
 #include <cstdint>
@@ -295,6 +297,19 @@ __global__ void scale_complex_kernel(int64_t count, C* data, S scale) {
     }
 }
 
+__global__ void scale_f4_2d_kernel(int64_t vec_n, float4* data, float scale) {
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < vec_n; idx += stride) {
+        float4 v = tp_ldcs(data + idx);
+        v.x *= scale;
+        v.y *= scale;
+        v.z *= scale;
+        v.w *= scale;
+        tp_stcs(data + idx, v);
+    }
+}
+
 template <typename C, typename S>
 __global__ void scale_interior_bins_kernel(int64_t count, int64_t width,
                                            int64_t interior_end, C* data, S scale) {
@@ -312,6 +327,25 @@ template <typename T>
 __global__ void scale_real_kernel(int64_t count, T* data, T scale) {
     const int64_t index = blockIdx.x * int64_t(blockDim.x) + threadIdx.x;
     if (index < count) data[index] *= scale;
+}
+
+inline void launch_scale_f32_2d(float* ptr, int64_t float_count, float scale,
+                                cudaStream_t stream) {
+    if (float_count <= 0) return;
+    if ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0 && float_count >= 4) {
+        const int64_t vec_n = float_count / 4;
+        const int64_t blocks =
+            std::min<int64_t>((vec_n + kThreads - 1) / kThreads, 4096);
+        scale_f4_2d_kernel<<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(
+            vec_n, reinterpret_cast<float4*>(ptr), scale);
+        const int64_t tail = float_count - vec_n * 4;
+        if (tail > 0) {
+            scale_real_kernel<float><<<1, 32, 0, stream>>>(tail, ptr + vec_n * 4, scale);
+        }
+        return;
+    }
+    scale_real_kernel<float><<<(float_count + kThreads - 1) / kThreads,
+                               kThreads, 0, stream>>>(float_count, ptr, scale);
 }
 
 template <typename C, typename T>
@@ -376,9 +410,8 @@ Tensor c2c_plane(const Tensor& input, bool forward, FFTNorm norm,
                 <<<(output.numel() + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
                     output.numel(), static_cast<cufftDoubleComplex*>(output.data_ptr()), scale);
         } else {
-            scale_complex_kernel<cufftComplex, float>
-                <<<(output.numel() + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-                    output.numel(), static_cast<cufftComplex*>(output.data_ptr()), scale);
+            launch_scale_f32_2d(
+                static_cast<float*>(output.data_ptr()), output.numel() * 2, scale, stream);
         }
         TP_SPECTRAL2D_CUDA_CHECK(cudaGetLastError());
     }
@@ -417,9 +450,8 @@ Tensor r2c_plane(const Tensor& input, FFTNorm norm, int64_t transform_size) {
                 <<<(output.numel() + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
                     output.numel(), static_cast<cufftDoubleComplex*>(output.data_ptr()), scale);
         } else {
-            scale_complex_kernel<cufftComplex, float>
-                <<<(output.numel() + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-                    output.numel(), static_cast<cufftComplex*>(output.data_ptr()), scale);
+            launch_scale_f32_2d(
+                static_cast<float*>(output.data_ptr()), output.numel() * 2, scale, stream);
         }
         TP_SPECTRAL2D_CUDA_CHECK(cudaGetLastError());
     }
@@ -455,9 +487,14 @@ Tensor c2r_plane(const Tensor& input, int64_t output_width, FFTNorm norm,
     const T scale = norm_factor<T>(norm, transform_size);
     if (scale != T(1) && output.numel() > 0) {
         auto stream = getCurrentCUDAStream().stream();
-        scale_real_kernel<T><<<(output.numel() + kThreads - 1) / kThreads,
-                                kThreads, 0, stream>>>(
-            output.numel(), static_cast<T*>(output.data_ptr()), scale);
+        if constexpr (std::is_same_v<T, double>) {
+            scale_real_kernel<double><<<(output.numel() + kThreads - 1) / kThreads,
+                                        kThreads, 0, stream>>>(
+                output.numel(), static_cast<double*>(output.data_ptr()), scale);
+        } else {
+            launch_scale_f32_2d(
+                static_cast<float*>(output.data_ptr()), output.numel(), scale, stream);
+        }
         TP_SPECTRAL2D_CUDA_CHECK(cudaGetLastError());
     }
     return output;
