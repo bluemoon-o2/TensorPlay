@@ -1479,31 +1479,55 @@ reduce_output_kernel(Reduction op) {
 // selected for a contiguous single-dimension row walk that needs none of the
 // staging machinery.
 template <typename InputT, typename AccT, typename OutputT, typename Ops,
-          int VecSize, int RowsPerBlock>
+          int VecSize, int RowsPerBlock, typename SecondOutputT = OutputT,
+          bool HasSecond = false>
 __global__ void __launch_bounds__(kWarpSize * RowsPerBlock)
 simple_row_reduce_kernel(
         int64_t num_rows, int64_t row_len, int64_t row_stride,
         const InputT* __restrict__ input, int64_t out_stride,
-        OutputT* __restrict__ output, AccT identity, Ops ops) {
+        OutputT* __restrict__ output, SecondOutputT* __restrict__ output2,
+        AccT identity, Ops ops) {
     const int64_t row =
         static_cast<int64_t>(blockIdx.x) * RowsPerBlock + threadIdx.y;
     if (row >= num_rows) return;
     const InputT* r = input + row * row_stride;
     const int64_t units = row_len / VecSize;
-    AccT acc = identity;
-    for (int64_t u = threadIdx.x; u < units; u += kWarpSize) {
+    AccT acc0 = identity;
+    AccT acc1 = identity;
+    int64_t u = threadIdx.x;
+    const int64_t step2 = 2 * kWarpSize;
+    for (; u + kWarpSize < units; u += step2) {
+        using Vec = aligned_vector<InputT, VecSize>;
+        const Vec v0 = *reinterpret_cast<const Vec*>(r + u * VecSize);
+        const Vec v1 = *reinterpret_cast<const Vec*>(r + (u + kWarpSize) * VecSize);
+        #pragma unroll
+        for (int j = 0; j < VecSize; ++j) {
+            acc0 = ops.reduce(acc0, v0.val[j], u * VecSize + j);
+        }
+        #pragma unroll
+        for (int j = 0; j < VecSize; ++j) {
+            acc1 = ops.reduce(acc1, v1.val[j], (u + kWarpSize) * VecSize + j);
+        }
+    }
+    for (; u < units; u += kWarpSize) {
         using Vec = aligned_vector<InputT, VecSize>;
         const Vec v = *reinterpret_cast<const Vec*>(r + u * VecSize);
         #pragma unroll
         for (int j = 0; j < VecSize; ++j) {
-            acc = ops.reduce(acc, v.val[j], u * VecSize + j);
+            acc0 = ops.reduce(acc0, v.val[j], u * VecSize + j);
         }
     }
+    AccT acc = ops.combine(acc0, acc1);
     for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
         acc = ops.combine(acc, reduce_warp_shuffle_down(acc, TP_WARP_MASK, offset));
     }
     if (threadIdx.x == 0) {
         output[row * out_stride] = ops.project(acc);
+        if constexpr (HasSecond) {
+            if constexpr (has_second_project<Ops>::value) {
+                output2[row * out_stride] = ops.project_second(acc);
+            }
+        }
     }
 }
 
@@ -1835,7 +1859,7 @@ inline void launch_reduce(
         output_row_contiguous = config.output_strides[dim] == expected_step;
         expected_step *= config.shape[dim];
     }
-    const bool simple_row_reduce =
+    const bool simple_row_reduce_base =
         config.index32 &&
         config.num_reduce_dims == 1 &&
         config.vectorize_input &&
@@ -1850,18 +1874,22 @@ inline void launch_reduce(
         config.ctas_per_output == 1 &&
         config.num_outputs >= 32 &&
         input_contiguous &&
-        output2 == nullptr &&
         acc_buf == nullptr &&
         base_idx == 0 &&
         !iter.should_accumulate() &&
-        iter.is_final_output() &&
-        std::is_arithmetic_v<AccT>;
+        iter.is_final_output();
+    const bool simple_row_reduce =
+        simple_row_reduce_base && output2 == nullptr && std::is_arithmetic_v<AccT>;
+    const bool simple_row_reduce2 =
+        simple_row_reduce_base && output2 != nullptr &&
+        has_second_project<Ops>::value;
     // The same single-warp walk serves a row below the vector width with a
     // scalar load per lane: the general body would otherwise spread those
     // rows over a block whose staging branches and offset walk cost more than
     // the two rounds the row actually needs.
     const bool simple_short_row_reduce =
         !simple_row_reduce &&
+        !simple_row_reduce2 &&
         config.index32 &&
         config.num_reduce_dims == 1 &&
         !config.vectorize_input &&
@@ -1887,13 +1915,32 @@ inline void launch_reduce(
         const dim3 grid(static_cast<unsigned>(
             (num_rows + kRowsPerBlock - 1) / kRowsPerBlock));
         simple_row_reduce_kernel<InputT, AccT, OutputT, Ops, InputVecSize,
-                                 kRowsPerBlock>
+                                 kRowsPerBlock, SecondOutputT, false>
             <<<grid, block, 0, stream>>>(
                 num_rows, config.num_inputs, config.input_strides[1],
                 static_cast<const InputT*>(iter.data_ptr(1)), 1,
-                static_cast<OutputT*>(iter.data_ptr(0)), identity, ops);
+                static_cast<OutputT*>(iter.data_ptr(0)), nullptr,
+                identity, ops);
         checkCuda(cudaGetLastError(), "CUDA simple row reduction kernel launch");
         return;
+    }
+    if (simple_row_reduce2) {
+        if constexpr (has_second_project<Ops>::value) {
+            constexpr int kRowsPerBlock = 4;
+            const int64_t num_rows = config.num_outputs;
+            const dim3 block(kWarpSize, kRowsPerBlock);
+            const dim3 grid(static_cast<unsigned>(
+                (num_rows + kRowsPerBlock - 1) / kRowsPerBlock));
+            simple_row_reduce_kernel<InputT, AccT, OutputT, Ops, InputVecSize,
+                                     kRowsPerBlock, SecondOutputT, true>
+                <<<grid, block, 0, stream>>>(
+                    num_rows, config.num_inputs, config.input_strides[1],
+                    static_cast<const InputT*>(iter.data_ptr(1)), 1,
+                    static_cast<OutputT*>(iter.data_ptr(0)), output2,
+                    identity, ops);
+            checkCuda(cudaGetLastError(), "CUDA simple row pair reduction kernel launch");
+            return;
+        }
     }
     if (simple_short_row_reduce) {
         constexpr int kRowsPerBlock = 4;
@@ -1901,11 +1948,13 @@ inline void launch_reduce(
         const dim3 block(kWarpSize, kRowsPerBlock);
         const dim3 grid(static_cast<unsigned>(
             (num_rows + kRowsPerBlock - 1) / kRowsPerBlock));
-        simple_row_reduce_kernel<InputT, AccT, OutputT, Ops, 1, kRowsPerBlock>
+        simple_row_reduce_kernel<InputT, AccT, OutputT, Ops, 1, kRowsPerBlock,
+                                 SecondOutputT, false>
             <<<grid, block, 0, stream>>>(
                 num_rows, config.num_inputs, config.input_strides[1],
                 static_cast<const InputT*>(iter.data_ptr(1)), 1,
-                static_cast<OutputT*>(iter.data_ptr(0)), identity, ops);
+                static_cast<OutputT*>(iter.data_ptr(0)), nullptr,
+                identity, ops);
         checkCuda(cudaGetLastError(), "CUDA short row reduction kernel launch");
         return;
     }

@@ -47,10 +47,63 @@ __global__ void repeat_interleave_fill_kernel(const index_t* repeat_ptr,
     }
 }
 
+// One thread per entry when average repeat count is small, avoiding 30+ idle
+// lanes per warp on short runs like {1, 2}.
+template <typename index_t>
+__global__ void repeat_interleave_fill_thread_kernel(const index_t* __restrict__ repeat_ptr,
+                                                     const int64_t* __restrict__ cumsum_ptr,
+                                                     index_t* __restrict__ result,
+                                                     int64_t size) {
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < size; i += stride) {
+        const int64_t end = cumsum_ptr[i];
+        const int64_t repeat = repeat_ptr[i];
+        const int64_t start = end - repeat;
+        const index_t val = static_cast<index_t>(i);
+        for (int64_t j = start; j < end; ++j) {
+            result[j] = val;
+        }
+    }
+}
+
+// Collects the total output length and checks for negative repeats in one
+// block so host validation needs a single device-to-host transfer.
+template <typename index_t>
+__global__ void repeat_interleave_validate_kernel(
+        const index_t* __restrict__ repeat_ptr,
+        const int64_t* __restrict__ cumsum_ptr,
+        int64_t size,
+        int64_t* __restrict__ meta) {
+    bool has_neg = false;
+    for (int64_t i = threadIdx.x; i < size; i += blockDim.x) {
+        if (repeat_ptr[i] < 0) {
+            has_neg = true;
+            break;
+        }
+    }
+    const int any_neg = __syncthreads_or(has_neg ? 1 : 0);
+    if (threadIdx.x == 0) {
+        meta[0] = cumsum_ptr[size - 1];
+        meta[1] = any_neg ? 1 : 0;
+    }
+}
+
 template <typename index_t>
 void launch_repeat_interleave_fill(const Tensor& rep, const Tensor& ends,
                                    Tensor& result, int64_t size,
                                    int64_t result_size) {
+    if (result_size < size * 16) {
+        constexpr int64_t kThreads = 64;
+        const int64_t grid = std::min<int64_t>((size + kThreads - 1) / kThreads, 4096);
+        repeat_interleave_fill_thread_kernel<index_t>
+            <<<static_cast<unsigned>(grid), static_cast<unsigned>(kThreads), 0,
+               getCurrentCUDAStream().stream()>>>(
+                rep.data_ptr<index_t>(), ends.data_ptr<int64_t>(),
+                result.data_ptr<index_t>(), size);
+        checkCuda(cudaGetLastError(), "repeat_interleave fill thread kernel");
+        return;
+    }
     constexpr int64_t kBlock = 512;
     const int64_t warps_per_block = kBlock / 32;
     const int64_t grid = std::min<int64_t>((size + warps_per_block - 1) /
@@ -95,6 +148,27 @@ Tensor repeat_interleave_tensor_cuda(const Tensor& repeats,
         // The caller states the size, so the boundaries are never read back;
         // the fill kernel is what notices a mismatch.
         total = output_size.value();
+    } else if (size <= 16384) {
+        Tensor meta = Tensor::empty({2}, DType::Int64, rep.device());
+        auto stream = getCurrentCUDAStream().stream();
+        if (rep.dtype() == DType::Int32) {
+            repeat_interleave_validate_kernel<int32_t><<<1, 256, 0, stream>>>(
+                rep.data_ptr<int32_t>(), ends.data_ptr<int64_t>(), size,
+                meta.data_ptr<int64_t>());
+        } else {
+            repeat_interleave_validate_kernel<int64_t><<<1, 256, 0, stream>>>(
+                rep.data_ptr<int64_t>(), ends.data_ptr<int64_t>(), size,
+                meta.data_ptr<int64_t>());
+        }
+        checkCuda(cudaGetLastError(), "repeat_interleave validate kernel");
+        int64_t host_meta[2] = {0, 0};
+        checkCuda(cudaMemcpyAsync(host_meta, meta.data_ptr<int64_t>(),
+                                  sizeof(host_meta), cudaMemcpyDeviceToHost,
+                                  stream),
+                  "repeat_interleave meta copy");
+        checkCuda(cudaStreamSynchronize(stream), "repeat_interleave meta sync");
+        TP_CHECK(host_meta[1] == 0, "repeats can not be negative");
+        total = host_meta[0];
     } else {
         total = ends.select(0, size - 1).item<int64_t>();
         TP_CHECK(rep.ge(Scalar(0)).all().item<bool>(),

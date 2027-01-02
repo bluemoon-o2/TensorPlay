@@ -143,6 +143,98 @@ __global__ void index_put_rows_kernel_i32(int64_t row_cells, int64_t indexed_siz
     }
 }
 
+template <typename storage_t, typename index_t>
+__global__ void index_put_flat2_kernel(
+        int64_t n,
+        char* dst,
+        const char* value,
+        int64_t value_stride_bytes,
+        const index_t* __restrict__ idx0,
+        const index_t* __restrict__ idx1,
+        int64_t size0,
+        int64_t size1,
+        int64_t stride0_bytes,
+        int64_t stride1_bytes) {
+    int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (; i < n; i += step) {
+        int64_t i0 = static_cast<int64_t>(idx0[i]);
+        int64_t i1 = static_cast<int64_t>(idx1[i]);
+        index_put_check_bounds(i0, size0);
+        index_put_check_bounds(i1, size1);
+        if (i0 < 0) i0 += size0;
+        if (i1 < 0) i1 += size1;
+        *reinterpret_cast<storage_t*>(dst + i0 * stride0_bytes + i1 * stride1_bytes) =
+            *reinterpret_cast<const storage_t*>(value + i * value_stride_bytes);
+    }
+}
+
+bool try_index_put_flat2(Tensor& self,
+                         const std::vector<std::optional<Tensor>>& indices,
+                         const Tensor& value) {
+    if (self.dim() != 2 || indices.size() != 2) return false;
+    if (!indices[0].has_value() || !indices[1].has_value()) return false;
+    const Tensor& idx0 = *indices[0];
+    const Tensor& idx1 = *indices[1];
+    if (!idx0.defined() || !idx1.defined()) return false;
+    if (idx0.dim() != 1 || idx1.dim() != 1) return false;
+    if (idx0.device() != self.device() || idx1.device() != self.device()) return false;
+    if (!idx0.is_contiguous() || !idx1.is_contiguous()) return false;
+    if (idx0.dtype() != idx1.dtype()) return false;
+    if (idx0.dtype() != DType::Int64 && idx0.dtype() != DType::Int32) return false;
+    const int64_t n = idx0.numel();
+    if (idx1.numel() != n) return false;
+    if (n == 0) return true;
+    if (self.size(0) == 0 || self.size(1) == 0) return false;
+    int64_t value_elem_stride = 0;
+    if (value.numel() == 1 && (value.dim() == 0 || value.dim() == 1)) {
+        value_elem_stride = 0;
+    } else if (value.dim() == 1 && value.numel() == n && value.is_contiguous()) {
+        value_elem_stride = 1;
+    } else {
+        return false;
+    }
+    const int64_t elem_size = static_cast<int64_t>(elementSize(self.dtype()));
+    if (elem_size != 1 && elem_size != 2 && elem_size != 4 &&
+        elem_size != 8 && elem_size != 16) {
+        return false;
+    }
+    const int64_t stride0_bytes = self.stride(0) * elem_size;
+    const int64_t stride1_bytes = self.stride(1) * elem_size;
+    const int64_t value_stride_bytes = value_elem_stride * elem_size;
+    const int64_t blocks = std::min<int64_t>((n + kThreads - 1) / kThreads, 65535);
+    auto stream = getCurrentCUDAStream().stream();
+    char* dst_ptr = static_cast<char*>(self.data_ptr());
+    const char* val_ptr = static_cast<const char*>(value.data_ptr());
+    auto launch = [&]<typename idx_t>() {
+        const idx_t* p0 = idx0.data_ptr<idx_t>();
+        const idx_t* p1 = idx1.data_ptr<idx_t>();
+        switch (elem_size) {
+#define TP_PUT_FLAT2(BYTES) \
+            case BYTES: \
+                index_put_flat2_kernel<typename PutStorage<BYTES>::type, idx_t> \
+                    <<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>( \
+                        n, dst_ptr, val_ptr, value_stride_bytes, p0, p1, \
+                        self.size(0), self.size(1), stride0_bytes, stride1_bytes); \
+                break;
+            TP_PUT_FLAT2(1)
+            TP_PUT_FLAT2(2)
+            TP_PUT_FLAT2(4)
+            TP_PUT_FLAT2(8)
+            TP_PUT_FLAT2(16)
+#undef TP_PUT_FLAT2
+            default: break;
+        }
+    };
+    if (idx0.dtype() == DType::Int64) {
+        launch.template operator()<int64_t>();
+    } else {
+        launch.template operator()<int32_t>();
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 bool try_index_put_rows(Tensor& self, const std::vector<std::optional<Tensor>>& indices,
                         const Tensor& value) {
     if (indices.size() != 1 || !indices[0].has_value()) return false;
@@ -618,6 +710,7 @@ Tensor& index_put_impl_cuda(Tensor& self,
         return self;
     }
     if (try_index_put_rows(self, indices, value)) return self;
+    if (try_index_put_flat2(self, indices, value)) return self;
     indexing::native::AdvancedIndex info(self, indices);
     const auto shape = static_cast<std::vector<int64_t>>(info.source.shape());
     TP_CHECK(value.dim() <= static_cast<int64_t>(shape.size()),

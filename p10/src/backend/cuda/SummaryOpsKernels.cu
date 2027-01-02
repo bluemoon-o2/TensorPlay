@@ -1077,6 +1077,266 @@ void median_dim_sorted_path_launch(const Tensor& input, int64_t d_size,
         indices.data_ptr<int64_t>());
 }
 
+// Encoded float32 equality matching value equality: all NaNs collapse to
+// 0xffffffffu, while -0.0f (0x7fffffffu) and +0.0f (0x80000000u) compare equal.
+__device__ __forceinline__ bool same_ordered_key_f32(uint32_t key,
+                                                     uint32_t selected) {
+    if (selected == 0xffffffffu) return key == 0xffffffffu;
+    if (selected == 0x7fffffffu || selected == 0x80000000u) {
+        return key == 0x7fffffffu || key == 0x80000000u;
+    }
+    return key == selected;
+}
+
+// Single-pass register-resident 8-bit radix select for contiguous float32 rows
+// (up to 8192 elements). Each row is loaded once via coalesced float4 loads,
+// encoded in registers, narrowed with 4 shared-memory 256-bin histogram passes
+// using an active-key bitmask, and matched against all thread keys to return
+// the smallest original index without re-reading global memory.
+template <int Threads, int MaxVecs, bool IsMedian, bool FullTile>
+__global__ void __launch_bounds__(Threads)
+order_stat_row_f32_kernel(int64_t n_slices, int d_size, int k_arg,
+                          bool ignore_nan,
+                          const float* __restrict__ input,
+                          float* __restrict__ values,
+                          int64_t* __restrict__ indices) {
+    constexpr int kElems = MaxVecs * 4;
+    constexpr int warp_size = TP_WARP_SIZE;
+    constexpr int num_warps = Threads / warp_size;
+    static_assert(Threads == 256, "histogram assumes 256 threads");
+    static_assert(kElems <= 32, "alive mask fits in uint32_t");
+
+    const int64_t si = static_cast<int64_t>(blockIdx.x);
+    if (si >= n_slices) return;
+
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t warp_totals[num_warps];
+    __shared__ uint32_t warp_offsets[num_warps];
+    __shared__ uint32_t s_desired;
+    __shared__ uint32_t s_desired_mask;
+    __shared__ int32_t s_k_to_find;
+    __shared__ int32_t s_nan_count;
+    __shared__ int32_t s_unique;
+    __shared__ uint32_t s_selected_key;
+    __shared__ int32_t s_match_slot;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid % warp_size;
+    const int warp = tid / warp_size;
+    const int nvec = d_size >> 2;
+    const auto* vecs =
+        reinterpret_cast<const float4*>(input + si * static_cast<int64_t>(d_size));
+
+    uint32_t keys[kElems];
+    uint32_t alive = 0u;
+    int32_t local_nan = 0;
+
+    #pragma unroll
+    for (int v = 0; v < MaxVecs; ++v) {
+        const int vec_idx = tid + v * Threads;
+        if (FullTile || vec_idx < nvec) {
+            const float4 pack = vecs[vec_idx];
+            const uint32_t k0 = topk_detail::TopKRadixTraits<float>::encode(pack.x);
+            const uint32_t k1 = topk_detail::TopKRadixTraits<float>::encode(pack.y);
+            const uint32_t k2 = topk_detail::TopKRadixTraits<float>::encode(pack.z);
+            const uint32_t k3 = topk_detail::TopKRadixTraits<float>::encode(pack.w);
+            keys[v * 4 + 0] = k0;
+            keys[v * 4 + 1] = k1;
+            keys[v * 4 + 2] = k2;
+            keys[v * 4 + 3] = k3;
+            if constexpr (!FullTile) {
+                alive |= (0xfu << (v * 4));
+            }
+            if constexpr (IsMedian) {
+                local_nan += (k0 == 0xffffffffu) ? 1 : 0;
+                local_nan += (k1 == 0xffffffffu) ? 1 : 0;
+                local_nan += (k2 == 0xffffffffu) ? 1 : 0;
+                local_nan += (k3 == 0xffffffffu) ? 1 : 0;
+            }
+        }
+    }
+    if constexpr (FullTile) {
+        alive = (kElems == 32) ? 0xffffffffu : ((1u << kElems) - 1u);
+    }
+
+    if constexpr (IsMedian) {
+        if (tid == 0) s_nan_count = 0;
+        __syncthreads();
+        #pragma unroll
+        for (int off = warp_size / 2; off > 0; off >>= 1) {
+            local_nan += __shfl_down_sync(TP_WARP_MASK, local_nan, off);
+        }
+        if (lane == 0 && local_nan != 0) {
+            atomicAdd(&s_nan_count, local_nan);
+        }
+        __syncthreads();
+        const int32_t valid = d_size - s_nan_count;
+        if (ignore_nan && valid == 0) {
+            if (tid == 0) {
+                values[si] = reduce_empty_value<float>();
+                indices[si] = 0;
+            }
+            return;
+        }
+        if (tid == 0) {
+            s_desired = 0u;
+            s_desired_mask = 0u;
+            s_unique = 0;
+            s_match_slot = d_size;
+            s_k_to_find = (!ignore_nan && s_nan_count != 0)
+                ? d_size
+                : ((valid - 1) / 2 + 1);
+        }
+    } else {
+        if (tid == 0) {
+            s_desired = 0u;
+            s_desired_mask = 0u;
+            s_unique = 0;
+            s_match_slot = d_size;
+            s_k_to_find = k_arg;
+        }
+    }
+    __syncthreads();
+
+    uint32_t selected_key = 0u;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - pass * 8;
+        hist[tid] = 0u;
+        __syncthreads();
+
+        if (FullTile && pass == 0) {
+            #pragma unroll
+            for (int j = 0; j < kElems; ++j) {
+                atomicAdd(&hist[keys[j] >> 24], 1u);
+            }
+        } else {
+            uint32_t rem = alive;
+            while (rem != 0u) {
+                const int j = __ffs(static_cast<int>(rem)) - 1;
+                rem &= (rem - 1u);
+                atomicAdd(&hist[(keys[j] >> shift) & 0xffu], 1u);
+            }
+        }
+        __syncthreads();
+
+        const uint32_t count = hist[tid];
+        uint32_t incl = count;
+        #pragma unroll
+        for (int off = 1; off < warp_size; off <<= 1) {
+            const uint32_t n_val = __shfl_up_sync(TP_WARP_MASK, incl, off);
+            if (lane >= off) incl += n_val;
+        }
+        if (lane == warp_size - 1) warp_totals[warp] = incl;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t run = 0u;
+            #pragma unroll
+            for (int w = 0; w < num_warps; ++w) {
+                const uint32_t t = warp_totals[w];
+                warp_offsets[w] = run;
+                run += t;
+            }
+        }
+        __syncthreads();
+
+        const uint32_t global_incl = incl + warp_offsets[warp];
+        const uint32_t global_excl = global_incl - count;
+        const uint32_t k_cur = static_cast<uint32_t>(s_k_to_find);
+        if (global_excl < k_cur && global_incl >= k_cur) {
+            s_desired |= (static_cast<uint32_t>(tid) << shift);
+            s_desired_mask |= (0xffu << shift);
+            const uint32_t new_k = k_cur - global_excl;
+            s_k_to_find = static_cast<int32_t>(new_k);
+            s_unique = (count == 1u && new_k == 1u) ? 1 : 0;
+        }
+        __syncthreads();
+
+        const uint32_t desired = s_desired;
+        const uint32_t mask = s_desired_mask;
+        uint32_t rem = alive;
+        uint32_t next_alive = 0u;
+        while (rem != 0u) {
+            const int j = __ffs(static_cast<int>(rem)) - 1;
+            rem &= (rem - 1u);
+            if ((keys[j] & mask) == desired) {
+                next_alive |= (1u << j);
+            }
+        }
+        alive = next_alive;
+
+        if (s_unique) {
+            if (alive != 0u) {
+                const int j = __ffs(static_cast<int>(alive)) - 1;
+                s_selected_key = keys[j];
+            }
+            __syncthreads();
+            selected_key = s_selected_key;
+            break;
+        }
+        if (pass == 3) {
+            selected_key = desired;
+        }
+    }
+
+    int32_t my_min_idx = d_size;
+    #pragma unroll
+    for (int v = 0; v < MaxVecs; ++v) {
+        const int base = (tid + v * Threads) * 4;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int idx = base + c;
+            if (FullTile || idx < d_size) {
+                if (same_ordered_key_f32(keys[v * 4 + c], selected_key) &&
+                    idx < my_min_idx) {
+                    my_min_idx = idx;
+                }
+            }
+        }
+    }
+    if (my_min_idx < d_size) {
+        atomicMin(&s_match_slot, my_min_idx);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        values[si] = topk_detail::TopKRadixTraits<float>::deconvert(selected_key);
+        indices[si] = static_cast<int64_t>(s_match_slot);
+    }
+}
+
+template <bool IsMedian>
+bool try_order_stat_row_f32(const Tensor& input, int64_t slices, int64_t d_size,
+                            int64_t inner, int64_t k_arg, bool ignore_nan,
+                            Tensor& values, Tensor& indices,
+                            cudaStream_t stream) {
+    if (input.dtype() != DType::Float32 || inner != 1 || slices <= 0 ||
+        slices > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+        d_size < 512 || d_size > 8192 || (d_size % 4) != 0) {
+        return false;
+    }
+    const float* in_ptr = input.data_ptr<float>();
+    if ((reinterpret_cast<uintptr_t>(in_ptr) & 15u) != 0u) return false;
+    const unsigned grid = static_cast<unsigned>(slices);
+    const int d_i = static_cast<int>(d_size);
+    const int k_i = static_cast<int>(k_arg);
+    float* val_ptr = values.data_ptr<float>();
+    int64_t* idx_ptr = indices.data_ptr<int64_t>();
+    if (d_size == 4096) {
+        order_stat_row_f32_kernel<256, 4, IsMedian, true><<<grid, 256, 0, stream>>>(
+            slices, d_i, k_i, ignore_nan, in_ptr, val_ptr, idx_ptr);
+    } else if (d_size == 8192) {
+        order_stat_row_f32_kernel<256, 8, IsMedian, true><<<grid, 256, 0, stream>>>(
+            slices, d_i, k_i, ignore_nan, in_ptr, val_ptr, idx_ptr);
+    } else if (d_size < 4096) {
+        order_stat_row_f32_kernel<256, 4, IsMedian, false><<<grid, 256, 0, stream>>>(
+            slices, d_i, k_i, ignore_nan, in_ptr, val_ptr, idx_ptr);
+    } else {
+        order_stat_row_f32_kernel<256, 8, IsMedian, false><<<grid, 256, 0, stream>>>(
+            slices, d_i, k_i, ignore_nan, in_ptr, val_ptr, idx_ptr);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 // Runs the sorted path when the shape calls for it; reports whether it did.
 bool median_dim_sorted_path(const Tensor& input, int64_t dim, int64_t d_size,
                             int64_t inner, int64_t slices, bool ignore_nan,
@@ -1146,6 +1406,10 @@ std::tuple<Tensor, Tensor> nanmedian_dim_cuda(const Tensor& self, int64_t dim,
     const int64_t slices = outer * inner;
     if (slices == 0) return {values, indices};
     auto stream = getCurrentCUDAStream().stream();
+    if (try_order_stat_row_f32<true>(input, slices, d_size, inner, 0, true,
+                                     values, indices, stream)) {
+        return {values, indices};
+    }
     if (median_dim_sorted_path(input, dim, d_size, inner, slices, true, values,
                                indices)) {
         return {values, indices};
@@ -1338,6 +1602,10 @@ std::tuple<Tensor, Tensor> kthvalue_cuda(const Tensor& self, int64_t k, int64_t 
     outer_inner(shape_of(input), dim, outer, inner);
     const int64_t slices = outer * inner;
     auto stream = getCurrentCUDAStream().stream();
+    if (try_order_stat_row_f32<false>(input, slices, d_size, inner, k, false,
+                                      values_out, indices_out, stream)) {
+        return {values_out, indices_out};
+    }
     // The per-slice selector reads its slice once per radix digit from a single
     // block; the sort route is picked only where that latency outweighs it.
     if (kthvalue_prefer_sort(slices, d_size, input.itemsize())) {
@@ -1440,6 +1708,10 @@ std::tuple<Tensor, Tensor> median_dim_cuda(const Tensor& self, int64_t dim,
     outer_inner(shape_of(input), dim, outer, inner);
     const int64_t slices = outer * inner;
     auto stream = getCurrentCUDAStream().stream();
+    if (try_order_stat_row_f32<true>(input, slices, d_size, inner, 0, false,
+                                     values, indices, stream)) {
+        return {values, indices};
+    }
     if (median_dim_sorted_path(input, dim, d_size, inner, slices, false, values,
                                indices)) {
         return {values, indices};

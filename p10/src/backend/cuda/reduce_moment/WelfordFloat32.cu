@@ -143,6 +143,163 @@ bool plan_row_moments(const Tensor& input, const ReductionSpec& spec,
     return true;
 }
 
+__device__ __forceinline__ FloatMoment combine_equal_count(
+        FloatMoment a, FloatMoment b) {
+    const float delta = b.mean - a.mean;
+    const float new_count = a.nf + b.nf;
+    return {
+        fmaf(0.5f, delta, a.mean),
+        fmaf(delta * delta, 0.5f * a.nf, a.m2 + b.m2),
+        -1,
+        new_count};
+}
+
+// Vectorized single-pass row reduction: keeps each thread's float4 loads in
+// registers and computes a shifted local (mean, m2) before merging across the
+// block with parallel variance combination, avoiding one division per element.
+// Any non-finite local result falls back to serial Welford over the registers.
+template <int Threads, int MaxVecs, bool FullTile>
+__global__ void __launch_bounds__(Threads)
+welford_rows_float_vec4_kernel(
+        const float* __restrict__ input, int slice, FloatMomentOps ops,
+        float* __restrict__ moment, float* __restrict__ mean) {
+    constexpr int warp_size = reduction::kWarpSize;
+    constexpr int num_warps = Threads / warp_size;
+    __shared__ FloatMoment warp_moments[num_warps];
+    const int nvec = slice >> 2;
+    const auto* vecs = reinterpret_cast<const float4*>(
+        input + static_cast<int64_t>(blockIdx.x) * slice);
+
+    float4 loaded[MaxVecs];
+    int count = 0;
+    if constexpr (FullTile) {
+        #pragma unroll
+        for (int k = 0; k < MaxVecs; ++k) {
+            loaded[k] = vecs[threadIdx.x + k * Threads];
+        }
+        count = MaxVecs * 4;
+    } else {
+        #pragma unroll
+        for (int k = 0; k < MaxVecs; ++k) {
+            const int idx = threadIdx.x + k * Threads;
+            if (idx < nvec) {
+                loaded[k] = vecs[idx];
+                count += 4;
+            }
+        }
+    }
+
+    FloatMoment value{};
+    if constexpr (FullTile) {
+        constexpr int kElems = MaxVecs * 4;
+        constexpr float kInvElems = 1.0f / static_cast<float>(kElems);
+        const float ref = loaded[0].x;
+        float sum_d =
+            (loaded[0].y - ref) + (loaded[0].z - ref) + (loaded[0].w - ref);
+        #pragma unroll
+        for (int k = 1; k < MaxVecs; ++k) {
+            sum_d += (loaded[k].x - ref) + (loaded[k].y - ref) +
+                     (loaded[k].z - ref) + (loaded[k].w - ref);
+        }
+        const float local_mean = fmaf(sum_d, kInvElems, ref);
+        float local_m2 = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < MaxVecs; ++k) {
+            const float d0 = loaded[k].x - local_mean;
+            const float d1 = loaded[k].y - local_mean;
+            const float d2 = loaded[k].z - local_mean;
+            const float d3 = loaded[k].w - local_mean;
+            local_m2 = fmaf(d0, d0, local_m2);
+            local_m2 = fmaf(d1, d1, local_m2);
+            local_m2 = fmaf(d2, d2, local_m2);
+            local_m2 = fmaf(d3, d3, local_m2);
+        }
+        if (isfinite(ref) && isfinite(local_mean) && isfinite(local_m2)) {
+            value = {local_mean, local_m2, kElems, static_cast<float>(kElems)};
+        } else {
+            #pragma unroll
+            for (int k = 0; k < MaxVecs; ++k) {
+                value = ops.reduce(value, loaded[k].x, 0);
+                value = ops.reduce(value, loaded[k].y, 0);
+                value = ops.reduce(value, loaded[k].z, 0);
+                value = ops.reduce(value, loaded[k].w, 0);
+            }
+        }
+    } else if (count > 0) {
+        const float ref = loaded[0].x;
+        float sum_d = (loaded[0].y - ref) + (loaded[0].z - ref) + (loaded[0].w - ref);
+        #pragma unroll
+        for (int k = 1; k < MaxVecs; ++k) {
+            if (threadIdx.x + k * Threads < nvec) {
+                sum_d += (loaded[k].x - ref) + (loaded[k].y - ref) +
+                         (loaded[k].z - ref) + (loaded[k].w - ref);
+            }
+        }
+        const float local_mean = fmaf(sum_d, 1.0f / static_cast<float>(count), ref);
+        float local_m2 = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < MaxVecs; ++k) {
+            if (threadIdx.x + k * Threads < nvec) {
+                const float d0 = loaded[k].x - local_mean;
+                const float d1 = loaded[k].y - local_mean;
+                const float d2 = loaded[k].z - local_mean;
+                const float d3 = loaded[k].w - local_mean;
+                local_m2 = fmaf(d0, d0, local_m2);
+                local_m2 = fmaf(d1, d1, local_m2);
+                local_m2 = fmaf(d2, d2, local_m2);
+                local_m2 = fmaf(d3, d3, local_m2);
+            }
+        }
+        if (isfinite(ref) && isfinite(local_mean) && isfinite(local_m2)) {
+            value = {local_mean, local_m2, count, static_cast<float>(count)};
+        } else {
+            #pragma unroll
+            for (int k = 0; k < MaxVecs; ++k) {
+                if (threadIdx.x + k * Threads < nvec) {
+                    value = ops.reduce(value, loaded[k].x, 0);
+                    value = ops.reduce(value, loaded[k].y, 0);
+                    value = ops.reduce(value, loaded[k].z, 0);
+                    value = ops.reduce(value, loaded[k].w, 0);
+                }
+            }
+        }
+    }
+
+    const int lane = threadIdx.x % warp_size;
+    const int warp = threadIdx.x / warp_size;
+    #pragma unroll
+    for (int offset = warp_size / 2; offset > 0; offset >>= 1) {
+        const FloatMoment other =
+            reduction::reduce_warp_shuffle_down(value, TP_WARP_MASK, offset);
+        if constexpr (FullTile) {
+            value = combine_equal_count(value, other);
+        } else {
+            value = ops.combine(value, other);
+        }
+    }
+    if constexpr (num_warps > 1) {
+        if (lane == 0) warp_moments[warp] = value;
+        __syncthreads();
+        if (warp != 0) return;
+        value = lane < num_warps ? warp_moments[lane] : FloatMoment{};
+        #pragma unroll
+        for (int offset = num_warps / 2; offset > 0; offset >>= 1) {
+            const FloatMoment other =
+                reduction::reduce_warp_shuffle_down(value, TP_WARP_MASK, offset);
+            if constexpr (FullTile) {
+                value = combine_equal_count(value, other);
+            } else {
+                value = ops.combine(value, other);
+            }
+        }
+    }
+    if (threadIdx.x == 0) {
+        const int64_t row = blockIdx.x;
+        moment[row] = ops.project(value);
+        if (mean != nullptr) mean[row] = ops.project_second(value);
+    }
+}
+
 Tensor welford_rows_float(
         const Tensor& input, const ReductionSpec& spec, const RowMomentPlan& plan,
         bool keepdim, int64_t correction, bool take_sqrt, Tensor* mean = nullptr) {
@@ -153,14 +310,46 @@ Tensor welford_rows_float(
                               DType::Float32, input.device());
     }
     const int slice = static_cast<int>(plan.slice);
+    const float* in_ptr = input.data_ptr<float>();
+    float* moment_ptr = moment.data_ptr<float>();
+    float* mean_ptr = mean == nullptr ? nullptr : mean->data_ptr<float>();
+    const FloatMomentOps ops{static_cast<float>(correction), take_sqrt};
+    const auto stream = getCurrentCUDAStream().stream();
+    const unsigned grid = static_cast<unsigned>(plan.rows);
+    const bool vec4_ok =
+        slice >= 512 && slice <= 8192 && (slice % 4 == 0) &&
+        (reinterpret_cast<uintptr_t>(in_ptr) % alignof(float4) == 0);
+    if (vec4_ok) {
+        if (slice == 4096) {
+            welford_rows_float_vec4_kernel<256, 4, true><<<grid, 256, 0, stream>>>(
+                in_ptr, slice, ops, moment_ptr, mean_ptr);
+        } else if (slice == 2048) {
+            welford_rows_float_vec4_kernel<128, 4, true><<<grid, 128, 0, stream>>>(
+                in_ptr, slice, ops, moment_ptr, mean_ptr);
+        } else if (slice == 1024) {
+            welford_rows_float_vec4_kernel<128, 2, true><<<grid, 128, 0, stream>>>(
+                in_ptr, slice, ops, moment_ptr, mean_ptr);
+        } else if (slice == 8192) {
+            welford_rows_float_vec4_kernel<256, 8, true><<<grid, 256, 0, stream>>>(
+                in_ptr, slice, ops, moment_ptr, mean_ptr);
+        } else if (slice <= 1024) {
+            welford_rows_float_vec4_kernel<128, 2, false><<<grid, 128, 0, stream>>>(
+                in_ptr, slice, ops, moment_ptr, mean_ptr);
+        } else if (slice <= 4096) {
+            welford_rows_float_vec4_kernel<256, 4, false><<<grid, 256, 0, stream>>>(
+                in_ptr, slice, ops, moment_ptr, mean_ptr);
+        } else {
+            welford_rows_float_vec4_kernel<256, 8, false><<<grid, 256, 0, stream>>>(
+                in_ptr, slice, ops, moment_ptr, mean_ptr);
+        }
+        checkCuda(cudaGetLastError(), "CUDA moment row reduction launch");
+        return moment;
+    }
     const int threads = std::clamp(
         reduction::reduction_last_pow2(slice / 2),
         reduction::kWarpSize, reduction::kMaxReduceThreads);
-    welford_rows_float_kernel<<<static_cast<unsigned>(plan.rows), threads, 0,
-                                getCurrentCUDAStream().stream()>>>(
-        input.data_ptr<float>(), slice,
-        FloatMomentOps{static_cast<float>(correction), take_sqrt},
-        moment.data_ptr<float>(), mean == nullptr ? nullptr : mean->data_ptr<float>());
+    welford_rows_float_kernel<<<grid, threads, 0, stream>>>(
+        in_ptr, slice, ops, moment_ptr, mean_ptr);
     checkCuda(cudaGetLastError(), "CUDA moment row reduction launch");
     return moment;
 }

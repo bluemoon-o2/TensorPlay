@@ -26,6 +26,12 @@
 #include "OutWrite.h"
 
 namespace tensorplay {
+#ifdef USE_CUDA
+namespace cuda {
+Tensor quantile_flat_cuda(const Tensor& self, const Tensor& q, int mode,
+                          const std::vector<int64_t>& out_shape);
+} // namespace cuda
+#endif
 namespace cpu {
 
 // Declared in ComparisonKernels.cpp; reused for masked_fill's broadcast
@@ -1275,6 +1281,18 @@ Tensor quantile_compute(const Tensor& self, const Tensor& q,
             TP_THROW(ValueError, "quantile() q values must be in the range [0, 1]");
         }
     }
+
+#ifdef USE_CUDA
+    if (!ignore_nan && !original_dim.has_value() && self.device().is_cuda() &&
+        !self.requires_grad() && !q.requires_grad() &&
+        (self.dtype() == DType::Float32 || self.dtype() == DType::Float64) &&
+        self.numel() > (int64_t{1} << 14) &&
+        self.numel() <= std::numeric_limits<int>::max() &&
+        q.numel() > 0) {
+        return ::tensorplay::cuda::quantile_flat_cuda(
+            self, q, static_cast<int>(interpolation), out_shape);
+    }
+#endif
 
     // Flatten input if no dim provided, else move dim to reduce as the last dim.
     Tensor reduced;

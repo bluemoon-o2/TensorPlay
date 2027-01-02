@@ -223,6 +223,97 @@ void launch_advanced_index(const indexing::native::AdvancedIndex& info, Tensor& 
     }
 }
 
+template <typename storage_t, typename index_t>
+__global__ void index_flat2_kernel(
+        int64_t n,
+        const char* __restrict__ src,
+        storage_t* __restrict__ out,
+        const index_t* __restrict__ idx0,
+        const index_t* __restrict__ idx1,
+        int64_t size0,
+        int64_t size1,
+        int64_t stride0_bytes,
+        int64_t stride1_bytes) {
+    int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (; i < n; i += step) {
+        int64_t i0 = static_cast<int64_t>(idx0[i]);
+        int64_t i1 = static_cast<int64_t>(idx1[i]);
+#if defined(__ILUVATAR__)
+        if (i0 < -size0 || i0 >= size0 || i1 < -size1 || i1 >= size1) __trap();
+#else
+        assert(i0 >= -size0 && i0 < size0 && i1 >= -size1 && i1 < size1);
+#endif
+        if (i0 < 0) i0 += size0;
+        if (i1 < 0) i1 += size1;
+        out[i] = *reinterpret_cast<const storage_t*>(
+            src + i0 * stride0_bytes + i1 * stride1_bytes);
+    }
+}
+
+bool try_index_flat2(const Tensor& self,
+                     const std::vector<std::optional<Tensor>>& indices,
+                     Tensor& output) {
+    if (self.dim() != 2 || indices.size() != 2) return false;
+    if (!indices[0].has_value() || !indices[1].has_value()) return false;
+    const Tensor& idx0 = *indices[0];
+    const Tensor& idx1 = *indices[1];
+    if (!idx0.defined() || !idx1.defined()) return false;
+    if (idx0.dim() != 1 || idx1.dim() != 1) return false;
+    if (idx0.device() != self.device() || idx1.device() != self.device()) return false;
+    if (!idx0.is_contiguous() || !idx1.is_contiguous()) return false;
+    if (idx0.dtype() != idx1.dtype()) return false;
+    if (idx0.dtype() != DType::Int64 && idx0.dtype() != DType::Int32) return false;
+    const int64_t n = idx0.numel();
+    if (idx1.numel() != n) return false;
+    if (n == 0) {
+        output = Tensor::empty({0}, self.dtype(), self.device());
+        return true;
+    }
+    if (self.size(0) == 0 || self.size(1) == 0) return false;
+    const int64_t elem_size = static_cast<int64_t>(elementSize(self.dtype()));
+    if (elem_size != 1 && elem_size != 2 && elem_size != 4 &&
+        elem_size != 8 && elem_size != 16) {
+        return false;
+    }
+    output = Tensor::empty({n}, self.dtype(), self.device());
+    const int64_t stride0_bytes = self.stride(0) * elem_size;
+    const int64_t stride1_bytes = self.stride(1) * elem_size;
+    const int64_t blocks = std::min<int64_t>((n + kIndexThreads - 1) / kIndexThreads, 65535);
+    auto stream = getCurrentCUDAStream().stream();
+    const char* src_ptr = static_cast<const char*>(self.data_ptr());
+    void* out_raw = output.data_ptr();
+    auto launch = [&]<typename idx_t>() {
+        const idx_t* p0 = idx0.data_ptr<idx_t>();
+        const idx_t* p1 = idx1.data_ptr<idx_t>();
+        switch (elem_size) {
+#define TP_INDEX_FLAT2(BYTES) \
+            case BYTES: { \
+                using st_t = typename IndexStorage<BYTES>::type; \
+                index_flat2_kernel<st_t, idx_t> \
+                    <<<static_cast<unsigned>(blocks), kIndexThreads, 0, stream>>>( \
+                        n, src_ptr, static_cast<st_t*>(out_raw), p0, p1, \
+                        self.size(0), self.size(1), stride0_bytes, stride1_bytes); \
+                break; \
+            }
+            TP_INDEX_FLAT2(1)
+            TP_INDEX_FLAT2(2)
+            TP_INDEX_FLAT2(4)
+            TP_INDEX_FLAT2(8)
+            TP_INDEX_FLAT2(16)
+#undef TP_INDEX_FLAT2
+            default: break;
+        }
+    };
+    if (idx0.dtype() == DType::Int64) {
+        launch.template operator()<int64_t>();
+    } else {
+        launch.template operator()<int32_t>();
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 Tensor index_cuda(const Tensor& self,
                   const std::vector<std::optional<Tensor>>& indices) {
     if (isQuantizedType(self.dtype())) {
@@ -233,6 +324,8 @@ Tensor index_cuda(const Tensor& self,
     if (indices.empty()) {
         TP_THROW(IndexError, "index: at least one index must be provided");
     }
+    Tensor fast_out;
+    if (try_index_flat2(self, indices, fast_out)) return fast_out;
     indexing::native::AdvancedIndex info(self, indices);
     if (info.indices.empty()) return self;
     Tensor output = Tensor::empty(

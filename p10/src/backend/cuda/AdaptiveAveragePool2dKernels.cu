@@ -206,6 +206,94 @@ __global__ void adaptive_avg_pool2d_fold_kernel(const M* __restrict__ partials,
     }
 }
 
+// Cooperative exact-divisible pooling kernel: `Group` consecutive lanes
+// read consecutive 16-byte vectors of each output window with unit stride and
+// fold horizontally inside the warp before lane 0 writes the average.
+template <typename T, typename M, int Group>
+__global__ void adaptive_avg_pool2d_div_vec_kernel(
+        const uint4* __restrict__ input_vec,
+        T* __restrict__ output,
+        int64_t total_out,
+        int64_t osizeH,
+        int64_t osizeW,
+        int64_t isizeH,
+        int64_t w_in_vec,
+        int64_t kH,
+        M area_denom) {
+    const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t out_idx = tid / Group;
+    const int sub = static_cast<int>(tid & (Group - 1));
+    M sum = M(0);
+    if (out_idx < total_out) {
+        const int64_t ow = out_idx % osizeW;
+        const int64_t tmp = out_idx / osizeW;
+        const int64_t oh = tmp % osizeH;
+        const int64_t plane = tmp / osizeH;
+        const uint4* ptr = input_vec +
+            (plane * isizeH + oh * kH) * w_in_vec + ow * Group + sub;
+        for (int64_t r = 0; r < kH; ++r) {
+            sum += span_sum<T, M>(ptr[r * w_in_vec]);
+        }
+    }
+    #pragma unroll
+    for (int offset = Group / 2; offset > 0; offset >>= 1) {
+        sum += __shfl_down_sync(0xffffffffffffffffull, sum, offset);
+    }
+    if (sub == 0 && out_idx < total_out) {
+        output[out_idx] = static_cast<T>(sum / area_denom);
+    }
+}
+
+template <typename T, typename M>
+bool try_launch_div_vec_pool(const Tensor& input, Tensor& output,
+                             int64_t planes, int64_t isizeH, int64_t isizeW,
+                             int64_t osizeH, int64_t osizeW,
+                             cudaStream_t stream) {
+    constexpr int64_t kSpan = static_cast<int64_t>(16 / sizeof(T));
+    if (isizeH % osizeH != 0 || isizeW % osizeW != 0) return false;
+    const int64_t kH = isizeH / osizeH;
+    const int64_t kW = isizeW / osizeW;
+    if (kW % kSpan != 0 || isizeW % kSpan != 0) return false;
+    const int64_t group = kW / kSpan;
+    if (group != 1 && group != 2 && group != 4 && group != 8) return false;
+    const T* in_ptr = input.data_ptr<T>();
+    if ((reinterpret_cast<uintptr_t>(in_ptr) & 15u) != 0u) return false;
+    const int64_t total_out = planes * osizeH * osizeW;
+    const int64_t total_threads = total_out * group;
+    constexpr int64_t kThreads = 256;
+    const int64_t blocks = (total_threads + kThreads - 1) / kThreads;
+    if (blocks <= 0 || blocks > 2147483647LL) return false;
+    const uint4* in_vec = reinterpret_cast<const uint4*>(in_ptr);
+    T* out_ptr = output.data_ptr<T>();
+    const int64_t w_in_vec = isizeW / kSpan;
+    const M area_denom = static_cast<M>(kH * kW);
+    switch (group) {
+        case 1:
+            adaptive_avg_pool2d_div_vec_kernel<T, M, 1>
+                <<<static_cast<unsigned>(blocks), static_cast<unsigned>(kThreads), 0, stream>>>(
+                    in_vec, out_ptr, total_out, osizeH, osizeW, isizeH, w_in_vec, kH, area_denom);
+            break;
+        case 2:
+            adaptive_avg_pool2d_div_vec_kernel<T, M, 2>
+                <<<static_cast<unsigned>(blocks), static_cast<unsigned>(kThreads), 0, stream>>>(
+                    in_vec, out_ptr, total_out, osizeH, osizeW, isizeH, w_in_vec, kH, area_denom);
+            break;
+        case 4:
+            adaptive_avg_pool2d_div_vec_kernel<T, M, 4>
+                <<<static_cast<unsigned>(blocks), static_cast<unsigned>(kThreads), 0, stream>>>(
+                    in_vec, out_ptr, total_out, osizeH, osizeW, isizeH, w_in_vec, kH, area_denom);
+            break;
+        case 8:
+            adaptive_avg_pool2d_div_vec_kernel<T, M, 8>
+                <<<static_cast<unsigned>(blocks), static_cast<unsigned>(kThreads), 0, stream>>>(
+                    in_vec, out_ptr, total_out, osizeH, osizeW, isizeH, w_in_vec, kH, area_denom);
+            break;
+        default:
+            return false;
+    }
+    return true;
+}
+
 template <typename T, typename M>
 __global__ void adaptive_avg_pool2d_backward_kernel(
     const T* grad_output,
@@ -350,8 +438,39 @@ Tensor adaptive_avg_pool2d_cuda(const Tensor& input,
         }
         return output;
     }
+    const int64_t planes = input.size(0) * input.size(1);
+    const int64_t isizeH = input.size(2);
+    const int64_t isizeW = input.size(3);
+    bool launched = false;
+    switch (input.dtype()) {
+        case DType::Float32:
+            launched = try_launch_div_vec_pool<float, float>(
+                input_contig, output, planes, isizeH, isizeW, H_out, W_out, stream);
+            break;
+        case DType::Float64:
+            launched = try_launch_div_vec_pool<double, double>(
+                input_contig, output, planes, isizeH, isizeW, H_out, W_out, stream);
+            break;
+        case DType::Float16:
+            launched = try_launch_div_vec_pool<tensorplay::Half, float>(
+                input_contig, output, planes, isizeH, isizeW, H_out, W_out, stream);
+            break;
+        case DType::BFloat16:
+            launched = try_launch_div_vec_pool<tensorplay::BFloat16, float>(
+                input_contig, output, planes, isizeH, isizeW, H_out, W_out, stream);
+            break;
+        default:
+            break;
+    }
+    if (launched) {
+        cudaError_t div_err = cudaGetLastError();
+        if (div_err != cudaSuccess) {
+            TP_THROW(RuntimeError,
+                     std::string("adaptive_avg_pool2d CUDA: ") + cudaGetErrorString(div_err));
+        }
+        return output;
+    }
     dim3 threads(32, 8);
-    int64_t planes = input.size(0) * input.size(1);
     int64_t h_blocks = (H_out + static_cast<int64_t>(threads.y) - 1) / threads.y;
     dim3 blocks(static_cast<unsigned>(planes * h_blocks));
     switch (input.dtype()) {

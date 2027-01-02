@@ -7,11 +7,13 @@
 
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
 #include <tuple>
 #include <type_traits>
+#include <vector>
 
 namespace tensorplay {
 namespace cuda {
@@ -75,6 +77,82 @@ __global__ void median_pick_sorted_kernel(int64_t n, const T* sorted,
     output[0] = median_value_is_nan(first) ? first : sorted[(n - 1) / 2];
 }
 
+// Reads requested quantiles straight from a sign-magnitude radix-sorted buffer.
+// Negative NaNs land at index 0 and positive NaNs at index n-1, so checking
+// both ends avoids a separate full-input isnan scan.
+// Mode encoding: 0=linear, 1=lower, 2=higher, 3=midpoint, 4=nearest.
+template <typename T>
+__global__ void quantile_pick_sorted_kernel(int64_t n, int64_t q_numel,
+                                            const T* __restrict__ sorted,
+                                            const T* __restrict__ q_ptr,
+                                            int mode,
+                                            T* __restrict__ output) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= q_numel) return;
+
+    const T first = sorted[0];
+    if (median_value_is_nan(first)) {
+        output[idx] = first;
+        return;
+    }
+    const T last = sorted[n - 1];
+    if (median_value_is_nan(last)) {
+        output[idx] = last;
+        return;
+    }
+
+    const T qv = q_ptr[idx];
+    if (median_value_is_nan(qv)) {
+        output[idx] = qv;
+        return;
+    }
+    double qd = static_cast<double>(qv);
+    if (qd < 0.0) qd = 0.0;
+    if (qd > 1.0) qd = 1.0;
+
+    const double rank = qd * static_cast<double>(n - 1);
+    const int64_t max_idx = n - 1;
+    if (mode == 1) {
+        int64_t pos = static_cast<int64_t>(::floor(rank));
+        if (pos > max_idx) pos = max_idx;
+        output[idx] = sorted[pos];
+        return;
+    }
+    if (mode == 2) {
+        int64_t pos = static_cast<int64_t>(::ceil(rank));
+        if (pos > max_idx) pos = max_idx;
+        output[idx] = sorted[pos];
+        return;
+    }
+    if (mode == 4) {
+        int64_t pos = static_cast<int64_t>(::rint(rank));
+        if (pos > max_idx) pos = max_idx;
+        output[idx] = sorted[pos];
+        return;
+    }
+
+    int64_t lo = static_cast<int64_t>(::floor(rank));
+    int64_t hi = static_cast<int64_t>(::ceil(rank));
+    if (lo > max_idx) lo = max_idx;
+    if (hi > max_idx) hi = max_idx;
+    const T a = sorted[lo];
+    if (lo == hi) {
+        output[idx] = a;
+        return;
+    }
+    const T b = sorted[hi];
+    if (a == b) {
+        output[idx] = a;
+        return;
+    }
+    const T w = (mode == 3)
+        ? static_cast<T>(0.5)
+        : static_cast<T>(rank - static_cast<double>(lo));
+    output[idx] = (w < static_cast<T>(0.5))
+        ? (a + w * (b - a))
+        : (b - (b - a) * (static_cast<T>(1) - w));
+}
+
 }
 
 // Cross-file entries in this backend: the values-only radix sort (the
@@ -82,6 +160,43 @@ __global__ void median_pick_sorted_kernel(int64_t n, const T* sorted,
 Tensor sort_values_only_cuda(const Tensor& self, int64_t dim);
 std::tuple<Tensor, Tensor> sort_cuda(const Tensor& self, int64_t dim,
                                      bool descending);
+
+// Flat quantile fast path for non-differentiated float32/float64 CUDA inputs:
+// uses values-only sorting and fuses rank evaluation, interpolation, and NaN
+// propagation into one launch.
+// Mode encoding: 0=linear, 1=lower, 2=higher, 3=midpoint, 4=nearest.
+Tensor quantile_flat_cuda(const Tensor& self, const Tensor& q, int mode,
+                          const std::vector<int64_t>& out_shape) {
+    Tensor flat = self.contiguous().reshape({self.numel()});
+    Tensor q_c = q.is_contiguous() ? q : q.contiguous();
+    const int64_t n = flat.numel();
+    const int64_t q_numel = q_c.numel();
+    Tensor sorted = sort_values_only_cuda(flat, 0);
+    Tensor result = Tensor::empty(out_shape, flat.dtype(), flat.device());
+    if (q_numel == 0) return result;
+    const auto stream = getCurrentCUDAStream().stream();
+    const unsigned threads = q_numel == 1 ? 1u : 256u;
+    const unsigned blocks = static_cast<unsigned>(
+        (q_numel + static_cast<int64_t>(threads) - 1) / static_cast<int64_t>(threads));
+    if (flat.dtype() == DType::Float32) {
+        quantile_pick_sorted_kernel<float><<<blocks, threads, 0, stream>>>(
+            n, q_numel, static_cast<const float*>(sorted.data_ptr()),
+            static_cast<const float*>(q_c.data_ptr()), mode,
+            static_cast<float*>(result.data_ptr()));
+    } else if (flat.dtype() == DType::Float64) {
+        quantile_pick_sorted_kernel<double><<<blocks, threads, 0, stream>>>(
+            n, q_numel, static_cast<const double*>(sorted.data_ptr()),
+            static_cast<const double*>(q_c.data_ptr()), mode,
+            static_cast<double*>(result.data_ptr()));
+    } else {
+        TP_THROW(TypeError, "quantile_flat_cuda: unsupported dtype");
+    }
+    cudaError_t error = cudaGetLastError();
+    if (error != cudaSuccess) {
+        TP_THROW(RuntimeError, std::string("CUDA Error: ") + cudaGetErrorString(error));
+    }
+    return result;
+}
 
 Tensor median_kernel(const Tensor& self) {
     Tensor flat = self.contiguous().reshape({-1});

@@ -134,10 +134,131 @@ Tensor count_nonzero_full_cuda(const Tensor& self) {
     return result;
 }
 
+// One warp per contiguous row: counts non-zero values directly from the input
+// without allocating a temporary boolean tensor or launching a second pass.
+template <typename scalar_t, int vec_size, int RowsPerBlock>
+__global__ void __launch_bounds__(TP_WARP_SIZE * RowsPerBlock)
+count_nonzero_rows_vec_kernel(const scalar_t* __restrict__ input,
+                              int64_t rows, int64_t slice,
+                              int64_t* __restrict__ out) {
+    const int64_t row =
+        static_cast<int64_t>(blockIdx.x) * RowsPerBlock + threadIdx.y;
+    if (row >= rows) return;
+    const scalar_t* row_ptr = input + row * slice;
+    int64_t count = 0;
+    if constexpr (vec_size > 1) {
+        using vec_t = memory::aligned_vector<scalar_t, vec_size>;
+        const vec_t* vecs = reinterpret_cast<const vec_t*>(row_ptr);
+        const int64_t nvec = slice / vec_size;
+        for (int64_t i = threadIdx.x; i < nvec; i += TP_WARP_SIZE) {
+            const vec_t value = vecs[i];
+            #pragma unroll
+            for (int k = 0; k < vec_size; ++k) {
+                count += nonzero_of(value.val[k]);
+            }
+        }
+    } else {
+        for (int64_t i = threadIdx.x; i < slice; i += TP_WARP_SIZE) {
+            count += nonzero_of(row_ptr[i]);
+        }
+    }
+    #pragma unroll
+    for (int offset = TP_WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        count += __shfl_down_sync(TP_WARP_MASK, count, offset);
+    }
+    if (threadIdx.x == 0) out[row] = count;
+}
+
+template <typename scalar_t, int kVec>
+void launch_count_nonzero_rows(const scalar_t* input, int64_t rows,
+                               int64_t slice, int64_t* out,
+                               cudaStream_t stream) {
+    constexpr int kRowsPerBlock = 4;
+    const dim3 block(TP_WARP_SIZE, kRowsPerBlock);
+    const dim3 grid(static_cast<unsigned>(
+        (rows + kRowsPerBlock - 1) / kRowsPerBlock));
+    count_nonzero_rows_vec_kernel<scalar_t, kVec, kRowsPerBlock>
+        <<<grid, block, 0, stream>>>(input, rows, slice, out);
+}
+
+bool try_count_nonzero_trailing_cuda(const Tensor& self,
+                                     const std::vector<int64_t>& dim,
+                                     Tensor& out) {
+    const int64_t nd = self.dim();
+    if (nd <= 0 || nd > 64 || dim.empty() || self.numel() <= 0 ||
+        !self.is_contiguous() || isComplexType(self.dtype())) {
+        return false;
+    }
+    bool mask[64] = {};
+    for (int64_t d : dim) {
+        int64_t w = d < 0 ? d + nd : d;
+        if (w < 0 || w >= nd || mask[w]) return false;
+        mask[w] = true;
+    }
+    int64_t first_reduced = nd;
+    for (int64_t d = 0; d < nd; ++d) {
+        if (mask[d]) {
+            if (first_reduced == nd) first_reduced = d;
+        } else if (first_reduced != nd) {
+            return false;
+        }
+    }
+    if (first_reduced == nd) return false;
+    if (first_reduced == 0) {
+        out = count_nonzero_full_cuda(self);
+        return true;
+    }
+    std::vector<int64_t> out_shape;
+    int64_t rows = 1;
+    int64_t slice = 1;
+    for (int64_t d = 0; d < first_reduced; ++d) {
+        out_shape.push_back(self.size(d));
+        rows *= self.size(d);
+    }
+    for (int64_t d = first_reduced; d < nd; ++d) {
+        slice *= self.size(d);
+    }
+    if (rows <= 0 || slice < 32 ||
+        (rows + 3) / 4 > static_cast<int64_t>(2147483647LL)) {
+        return false;
+    }
+    out = Tensor::empty(out_shape, DType::Int64, self.device());
+    const auto stream = getCurrentCUDAStream().stream();
+    const uintptr_t address = reinterpret_cast<uintptr_t>(self.data_ptr());
+    int64_t* out_ptr = static_cast<int64_t*>(out.data_ptr());
+    const bool aligned = (address & 15u) == 0u;
+#define COUNT_NONZERO_ROWS_CASE(ctype, name)                                   \
+    case DType::name: {                                                        \
+        constexpr int kVec = 16 / static_cast<int>(sizeof(ctype));             \
+        if (aligned && (slice % kVec) == 0) {                                  \
+            launch_count_nonzero_rows<ctype, kVec>(                            \
+                static_cast<const ctype*>(self.data_ptr()), rows, slice,       \
+                out_ptr, stream);                                              \
+        } else {                                                               \
+            launch_count_nonzero_rows<ctype, 1>(                               \
+                static_cast<const ctype*>(self.data_ptr()), rows, slice,       \
+                out_ptr, stream);                                              \
+        }                                                                      \
+        break;                                                                 \
+    }
+    switch (self.dtype()) {
+        TENSORPLAY_FORALL_SCALAR_TYPES(COUNT_NONZERO_ROWS_CASE)
+        default:
+            return false;
+    }
+#undef COUNT_NONZERO_ROWS_CASE
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 Tensor count_nonzero_cuda2(const Tensor& self, const std::vector<int64_t>& dim) {
     if (dim.empty() && self.dim() > 0 && self.numel() > 0 &&
         !isComplexType(self.dtype())) {
         return count_nonzero_full_cuda(self);
+    }
+    Tensor fast_out;
+    if (try_count_nonzero_trailing_cuda(self, dim, fast_out)) {
+        return fast_out;
     }
     Tensor reduce = self.dtype() == DType::Bool
         ? self
