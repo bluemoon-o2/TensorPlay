@@ -11,12 +11,14 @@ namespace fe = cudnn_frontend;
 #include "Context.h"
 #include "Exception.h"
 #include "CUDAContext.h"
+#include "CUDAGraph.h"
 #include "CUDARuntime.h"
 #include "CUDNNUtils.h"
 #include "CudaGemm.h"
 #include "Allocator.h"
 #include <vector>
 #include <array>
+#include <map>
 #include <unordered_map>
 #include <string>
 #include <cstdio>
@@ -275,6 +277,47 @@ static fe::EngineConfigList query_heuristics_configs(
         return {};
     }
 }
+
+// Persistent per-(device, stream) scratch buffer up to 64 MiB for cuDNN graph
+// execution, allocated outside CUDA graph-private pools to avoid per-call
+// allocator lock/reclaim overhead on every convolution invocation.  Keeping
+// the buffer fixed-size ensures its pointer is never invalidated once captured
+// by a CUDA graph; larger workspaces fall back to a temporary allocation.
+static constexpr size_t kConvSharedWorkspaceBytes = 64ULL * 1024 * 1024;
+
+static void* conv_shared_workspace(int device, size_t bytes, bool* borrowed) {
+    *borrowed = false;
+    if (bytes == 0 || bytes > kConvSharedWorkspaceBytes) return nullptr;
+    struct Entry {
+        Tensor buf;
+        void* ptr = nullptr;
+        size_t size = 0;
+    };
+    static std::mutex ws_mutex;
+    static auto* table = new std::map<std::pair<int, void*>, Entry>();
+    const bool capturing = tensorplay::cuda::isCapturing();
+    void* key_stream = capturing ? nullptr : getCurrentCUDAStream().stream();
+    std::lock_guard<std::mutex> lock(ws_mutex);
+    auto& entry = (*table)[{device, key_stream}];
+    if (entry.size == 0) {
+        if (capturing) {
+            for (const auto& kv : *table) {
+                if (kv.first.first == device && kv.second.size >= bytes &&
+                    kv.second.ptr != nullptr) {
+                    *borrowed = true;
+                    return kv.second.ptr;
+                }
+            }
+            return nullptr;
+        }
+        entry.buf = Tensor({static_cast<int64_t>(kConvSharedWorkspaceBytes)},
+                           DType::UInt8, Device(DeviceType::CUDA, device));
+        entry.ptr = entry.buf.data_ptr();
+        entry.size = kConvSharedWorkspaceBytes;
+    }
+    *borrowed = true;
+    return entry.ptr;
+}
 #endif
 
 static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const Tensor& bias, const std::vector<int64_t>& stride_arg, const std::vector<int64_t>& padding_arg, const std::vector<int64_t>& dilation_arg, int64_t groups, bool fused_relu, Tensor out_provided = {}) {
@@ -393,7 +436,10 @@ static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const 
                 h = h * 1000003 ^ std::hash<int64_t>{}(v);
             h = h * 1000003 ^ std::hash<int>{}((int)k.dtype);
             h = h * 1000003 ^ std::hash<int>{}(k.device);
+            h = h * 1000003 ^ std::hash<int>{}((int)k.has_bias);
             h = h * 1000003 ^ std::hash<int>{}((int)k.fused_relu);
+            h = h * 1000003 ^ std::hash<int>{}((int)k.allow_tf32);
+            h = h * 1000003 ^ std::hash<int>{}((int)k.deterministic);
             for (auto v : {k.x_align, k.w_align, k.y_align})
                 h = h * 1000003 ^ std::hash<int64_t>{}(v);
             for (auto v : k.x_stride) h = h * 1000003 ^ std::hash<int64_t>{}(v);
@@ -404,6 +450,7 @@ static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const 
     };
     static std::unordered_map<ConvKey, std::shared_ptr<fe::ExecutionPlan>, ConvKeyHash> g_conv_plan_cache;
     static std::mutex g_conv_cache_mutex;
+    static thread_local std::unordered_map<ConvKey, std::shared_ptr<fe::ExecutionPlan>, ConvKeyHash> t_conv_plan_cache;
 
     // Byte alignment of a tensor's storage, as the engine selection is
     // sensitive to it: an engine that requires a wider alignment than the
@@ -537,18 +584,29 @@ static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const 
     // instead and the fastest wins.
     // Cap on how many candidate plans the timer profiles.
     constexpr uint64_t kConvBenchmarkPlanLimit = 10000;
-    // How many of the ranked candidates a first-use tune times.  Tuning is
-    // there to escape a bad ranking, which the leading configs are the ones
-    // to escape it, so the tail of a long list is not worth the wall clock.
-    constexpr size_t kConvFirstUseCandidateLimit = 6;
+    // How many of the ranked candidates a first-use tune times.  Timing more
+    // than just the very top entries catches engines where the heuristic rank
+    // is slightly pessimistic without spending excessive first-call time.
+    constexpr size_t kConvFirstUseCandidateLimit = 16;
 
     auto pick_plan = [&](fe::OperationGraph& op_graph,
                          bool tune,
                          size_t candidate_limit) -> std::shared_ptr<fe::ExecutionPlan> {
         const bool deterministic = tensorplay::globalContext().deterministicAlgorithms();
         const bool allow_tf32 = tensorplay::globalContext().allowTF32CuDNN();
-        auto engine_configs =
-            query_heuristics_configs(op_graph, CUDNN_HEUR_MODE_INSTANT);
+        fe::EngineConfigList engine_configs;
+#if defined(CUDNN_HEUR_MODE_B) && !defined(USE_METAX)
+        if (tune && groups == 1 && dilation[0] == 1 && dilation[1] == 1) {
+            // The learned heuristic model often ranks stronger engines ahead
+            // of the instant tree for ungrouped non-dilated 2-D convolutions.
+            engine_configs =
+                query_heuristics_configs(op_graph, CUDNN_HEUR_MODE_B);
+        }
+#endif
+        if (engine_configs.empty()) {
+            engine_configs =
+                query_heuristics_configs(op_graph, CUDNN_HEUR_MODE_INSTANT);
+        }
 #if defined(CUDNN_HEUR_MODE_A)
         if (engine_configs.empty()) {
             engine_configs =
@@ -563,6 +621,19 @@ static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const 
         }
         auto filtered = usable_engine_configs(engine_configs, deterministic,
                                               allow_tf32, dtype);
+#if defined(CUDNN_HEUR_MODE_B) && !defined(USE_METAX)
+        if (tune && groups == 1 && dilation[0] == 1 && dilation[1] == 1 &&
+            filtered.size() < candidate_limit) {
+            auto instant_cfgs =
+                query_heuristics_configs(op_graph, CUDNN_HEUR_MODE_INSTANT);
+            auto instant_filtered = usable_engine_configs(
+                instant_cfgs, deterministic, allow_tf32, dtype);
+            for (auto& ec : instant_filtered) {
+                if (filtered.size() >= candidate_limit * 2) break;
+                filtered.push_back(std::move(ec));
+            }
+        }
+#endif
         if (filtered.empty()) {
             // The instant list can hold tensor-core engines only; the fallback
             // list carries the plain ones a float32 call without TF32 needs.
@@ -693,7 +764,7 @@ static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const 
                 break;
             }
         }
-        if (head_plan != nullptr && chosen->getExecutionTime() > 0.97f * head_time) {
+        if (head_plan != nullptr && chosen->getExecutionTime() > 0.995f * head_time) {
             chosen = head_plan;
         }
         if (const char* debug = std::getenv("TP_CONV_PLAN_DEBUG"); debug && debug[0] != '0') {
@@ -730,11 +801,15 @@ static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const 
     }
     try {
 #endif
-    {
+    auto t_it = t_conv_plan_cache.find(key);
+    if (t_it != t_conv_plan_cache.end()) {
+        plan = t_it->second;
+    } else {
         std::lock_guard<std::mutex> lock(g_conv_cache_mutex);
         auto it = g_conv_plan_cache.find(key);
         if (it != g_conv_plan_cache.end()) {
             plan = it->second;
+            t_conv_plan_cache.emplace(key, plan);
         } else {
             auto x_desc = fe::TensorBuilder()
                               .setDim(4, std::array<int64_t, 4>{N, C, H, W}.data())
@@ -898,13 +973,21 @@ static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const 
             }
             plan = new_plan;
             g_conv_plan_cache[key] = new_plan;
+            t_conv_plan_cache[key] = new_plan;
         }
     }
 
-    size_t workspace_size = plan->getWorkspaceSize();
-    auto workspace = getAllocator(DeviceType::CUDA)->allocate(workspace_size ? workspace_size : 1);
+    const size_t workspace_size = plan->getWorkspaceSize();
+    bool ws_borrowed = false;
+    void* ws_ptr = conv_shared_workspace(
+        static_cast<int>(input.device().index()), workspace_size, &ws_borrowed);
+    DataPtr temp_ws;
+    if (workspace_size > 0 && !ws_borrowed) {
+        temp_ws = getAllocator(DeviceType::CUDA)->allocate(workspace_size);
+        ws_ptr = temp_ws.get();
+    }
 
-    run_plan(*plan, workspace.get(), workspace_size);
+    run_plan(*plan, ws_ptr, workspace_size);
 #if defined(USE_METAX)
     } catch (const std::exception&) {
         g_metax_v8_conv_unavailable.store(true, std::memory_order_relaxed);
@@ -1029,13 +1112,16 @@ Tensor conv_transpose2d_cudnn_v8(const Tensor& input, const Tensor& weight,
         int64_t ph, pw, sh, sw, dh, dw;
         int device;
         bool allow_tf32;
+        bool deterministic;
         std::array<int64_t, 4> dy_stride, w_stride, dx_stride;
         bool operator==(const TKey& o) const {
             return dtype == o.dtype && N == o.N && C == o.C && H == o.H && W == o.W &&
                    K == o.K && R == o.R && S == o.S && groups == o.groups &&
                    ph == o.ph && pw == o.pw && sh == o.sh && sw == o.sw &&
                    dh == o.dh && dw == o.dw && device == o.device &&
-                   allow_tf32 == o.allow_tf32 && dy_stride == o.dy_stride &&
+                   allow_tf32 == o.allow_tf32 &&
+                   deterministic == o.deterministic &&
+                   dy_stride == o.dy_stride &&
                    w_stride == o.w_stride &&
                    dx_stride == o.dx_stride;
         }
@@ -1049,6 +1135,7 @@ Tensor conv_transpose2d_cudnn_v8(const Tensor& input, const Tensor& weight,
             h = h * 1000003 ^ std::hash<int>{}((int)k.dtype);
             h = h * 1000003 ^ std::hash<int>{}(k.device);
             h = h * 1000003 ^ std::hash<int>{}((int)k.allow_tf32);
+            h = h * 1000003 ^ std::hash<int>{}((int)k.deterministic);
             for (auto v : k.dy_stride) h = h * 1000003 ^ std::hash<int64_t>{}(v);
             for (auto v : k.w_stride) h = h * 1000003 ^ std::hash<int64_t>{}(v);
             for (auto v : k.dx_stride) h = h * 1000003 ^ std::hash<int64_t>{}(v);
@@ -1069,6 +1156,7 @@ Tensor conv_transpose2d_cudnn_v8(const Tensor& input, const Tensor& weight,
     TKey key{dtype, N, C, H, W, K, R, S, groups,
              padding[0], padding[1], stride[0], stride[1], dilation[0], dilation[1],
              static_cast<int>(input.device().index()), allow_tf32,
+             deterministic,
              dy_stride, w_stride, dx_stride};
     cudnnHandle_t handle = CUDAContext::getCudnnHandle();
 
@@ -1183,11 +1271,18 @@ Tensor conv_transpose2d_cudnn_v8(const Tensor& input, const Tensor& weight,
     }
 
     const size_t workspace_size = plan->getWorkspaceSize();
-    auto workspace = getAllocator(DeviceType::CUDA)->allocate(workspace_size ? workspace_size : 1);
+    bool ws_borrowed = false;
+    void* ws_ptr = conv_shared_workspace(
+        static_cast<int>(input.device().index()), workspace_size, &ws_borrowed);
+    DataPtr temp_ws;
+    if (workspace_size > 0 && !ws_borrowed) {
+        temp_ws = getAllocator(DeviceType::CUDA)->allocate(workspace_size);
+        ws_ptr = temp_ws.get();
+    }
     void* data_ptrs[3] = {input.data_ptr(), weight.data_ptr(), out.data_ptr()};
     int64_t uids[3] = {'x', 'w', 'y'};
     auto variant_pack = fe::VariantPackBuilder()
-                            .setWorkspacePointer(workspace_size ? workspace.get() : nullptr)
+                            .setWorkspacePointer(workspace_size ? ws_ptr : nullptr)
                             .setDataPointers(3, data_ptrs)
                             .setUids(3, uids)
                             .build();
@@ -1296,13 +1391,16 @@ Tensor conv2d_grad_input_cudnn_v8(const Tensor& grad_output, const Tensor& input
         int64_t ph, pw, sh, sw, dh, dw;
         int device;
         bool allow_tf32;
+        bool deterministic;
         std::array<int64_t, 4> dy_stride, w_stride, dx_stride;
         bool operator==(const BKey& o) const {
             return dtype == o.dtype && N == o.N && C == o.C && H == o.H && W == o.W &&
                    K == o.K && R == o.R && S == o.S &&
                    ph == o.ph && pw == o.pw && sh == o.sh && sw == o.sw &&
                    dh == o.dh && dw == o.dw && device == o.device &&
-                   allow_tf32 == o.allow_tf32 && dy_stride == o.dy_stride &&
+                   allow_tf32 == o.allow_tf32 &&
+                   deterministic == o.deterministic &&
+                   dy_stride == o.dy_stride &&
                    w_stride == o.w_stride && dx_stride == o.dx_stride;
         }
     };
@@ -1315,6 +1413,7 @@ Tensor conv2d_grad_input_cudnn_v8(const Tensor& grad_output, const Tensor& input
             h = h * 1000003 ^ std::hash<int>{}((int)k.dtype);
             h = h * 1000003 ^ std::hash<int>{}(k.device);
             h = h * 1000003 ^ std::hash<int>{}((int)k.allow_tf32);
+            h = h * 1000003 ^ std::hash<int>{}((int)k.deterministic);
             for (auto v : k.dy_stride) h = h * 1000003 ^ std::hash<int64_t>{}(v);
             for (auto v : k.w_stride) h = h * 1000003 ^ std::hash<int64_t>{}(v);
             for (auto v : k.dx_stride) h = h * 1000003 ^ std::hash<int64_t>{}(v);
@@ -1330,6 +1429,7 @@ Tensor conv2d_grad_input_cudnn_v8(const Tensor& grad_output, const Tensor& input
     BKey key{dtype, N, C, H, W, K, R, S,
              padding[0], padding[1], stride[0], stride[1], dilation[0], dilation[1],
              static_cast<int>(input.device().index()), allow_tf32,
+             deterministic,
              dy_stride, w_stride, dx_stride};
     cudnnHandle_t handle = CUDAContext::getCudnnHandle();
 
@@ -1441,11 +1541,18 @@ Tensor conv2d_grad_input_cudnn_v8(const Tensor& grad_output, const Tensor& input
     }
 
     const size_t workspace_size = plan->getWorkspaceSize();
-    auto workspace = getAllocator(DeviceType::CUDA)->allocate(workspace_size ? workspace_size : 1);
+    bool ws_borrowed = false;
+    void* ws_ptr = conv_shared_workspace(
+        static_cast<int>(input.device().index()), workspace_size, &ws_borrowed);
+    DataPtr temp_ws;
+    if (workspace_size > 0 && !ws_borrowed) {
+        temp_ws = getAllocator(DeviceType::CUDA)->allocate(workspace_size);
+        ws_ptr = temp_ws.get();
+    }
     void* data_ptrs[3] = {grad_output.data_ptr(), weight.data_ptr(), out.data_ptr()};
     int64_t uids[3] = {'x', 'w', 'y'};
     auto variant_pack = fe::VariantPackBuilder()
-                            .setWorkspacePointer(workspace_size ? workspace.get() : nullptr)
+                            .setWorkspacePointer(workspace_size ? ws_ptr : nullptr)
                             .setDataPointers(3, data_ptrs)
                             .setUids(3, uids)
                             .build();
@@ -1541,13 +1648,16 @@ Tensor conv2d_grad_weight_cudnn_v8(const Tensor& grad_output, const Tensor& inpu
         int64_t ph, pw, sh, sw, dh, dw;
         int device;
         bool allow_tf32;
+        bool deterministic;
         std::array<int64_t, 4> x_stride, dy_stride, dw_stride;
         bool operator==(const WKey& o) const {
             return dtype == o.dtype && N == o.N && C == o.C && H == o.H && W == o.W &&
                    K == o.K && R == o.R && S == o.S &&
                    ph == o.ph && pw == o.pw && sh == o.sh && sw == o.sw &&
                    dh == o.dh && dw == o.dw && device == o.device &&
-                   allow_tf32 == o.allow_tf32 && x_stride == o.x_stride &&
+                   allow_tf32 == o.allow_tf32 &&
+                   deterministic == o.deterministic &&
+                   x_stride == o.x_stride &&
                    dy_stride == o.dy_stride && dw_stride == o.dw_stride;
         }
     };
@@ -1560,6 +1670,7 @@ Tensor conv2d_grad_weight_cudnn_v8(const Tensor& grad_output, const Tensor& inpu
             h = h * 1000003 ^ std::hash<int>{}((int)k.dtype);
             h = h * 1000003 ^ std::hash<int>{}(k.device);
             h = h * 1000003 ^ std::hash<int>{}((int)k.allow_tf32);
+            h = h * 1000003 ^ std::hash<int>{}((int)k.deterministic);
             for (auto v : k.x_stride) h = h * 1000003 ^ std::hash<int64_t>{}(v);
             for (auto v : k.dy_stride) h = h * 1000003 ^ std::hash<int64_t>{}(v);
             for (auto v : k.dw_stride) h = h * 1000003 ^ std::hash<int64_t>{}(v);
@@ -1575,6 +1686,7 @@ Tensor conv2d_grad_weight_cudnn_v8(const Tensor& grad_output, const Tensor& inpu
     WKey key{dtype, N, C, H, W, K, R, S,
              padding[0], padding[1], stride[0], stride[1], dilation[0], dilation[1],
              static_cast<int>(input.device().index()), allow_tf32,
+             deterministic,
              x_stride, dy_stride, dw_stride};
     cudnnHandle_t handle = CUDAContext::getCudnnHandle();
 
@@ -1684,11 +1796,18 @@ Tensor conv2d_grad_weight_cudnn_v8(const Tensor& grad_output, const Tensor& inpu
     }
 
     const size_t workspace_size = plan->getWorkspaceSize();
-    auto workspace = getAllocator(DeviceType::CUDA)->allocate(workspace_size ? workspace_size : 1);
+    bool ws_borrowed = false;
+    void* ws_ptr = conv_shared_workspace(
+        static_cast<int>(input.device().index()), workspace_size, &ws_borrowed);
+    DataPtr temp_ws;
+    if (workspace_size > 0 && !ws_borrowed) {
+        temp_ws = getAllocator(DeviceType::CUDA)->allocate(workspace_size);
+        ws_ptr = temp_ws.get();
+    }
     void* data_ptrs[3] = {input.data_ptr(), grad_output.data_ptr(), out.data_ptr()};
     int64_t uids[3] = {'x', 'y', 'w'};
     auto variant_pack = fe::VariantPackBuilder()
-                            .setWorkspacePointer(workspace_size ? workspace.get() : nullptr)
+                            .setWorkspacePointer(workspace_size ? ws_ptr : nullptr)
                             .setDataPointers(3, data_ptrs)
                             .setUids(3, uids)
                             .build();

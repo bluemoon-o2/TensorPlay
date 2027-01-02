@@ -25,6 +25,11 @@
 namespace tensorplay {
 namespace cuda {
 
+bool try_batched_gemv(const Tensor& self, const Tensor& other, Tensor& result,
+                      int64_t batch_size, int64_t M, int64_t N, int64_t K,
+                      long long stride_a, long long stride_b,
+                      long long stride_c, double alpha, double beta);
+
 namespace {
 
 #define CUBLAS_CHECK(condition) \
@@ -443,6 +448,15 @@ Tensor matmul_batched_2d_cuda(
             const long long packed_stride_c = static_cast<long long>(M) * N;
             if (!self_stack.needs_split && !other_stack.needs_split &&
                 self_stack.total_batches == other_stack.total_batches) {
+                if (M == 1 && !self_stack.transposed && !other_stack.transposed &&
+                    self_stack.ld == K && other_stack.ld == N &&
+                    try_batched_gemv(self, other, result,
+                                     self_stack.total_batches, M, N, K,
+                                     self_stack.total_stride,
+                                     other_stack.total_stride,
+                                     packed_stride_c, 1.0, 0.0)) {
+                    return result;
+                }
                 gemm_strided_batched_3d_window(
                     self, other, result, self_stack.total_batches, M, N, K,
                     self_stack.total_stride, other_stack.total_stride,
@@ -507,6 +521,12 @@ Tensor matmul_batched_2d_cuda(
         self_batch_shape, batch_shape, M, K);
     const long long stride_b = batched_matrix_stride_cuda(
         other_batch_shape, batch_shape, K, N);
+    if (M == 1 &&
+        try_batched_gemv(self_3d, other_3d, result_3d, batch_size, M, N, K,
+                         stride_a, stride_b, static_cast<long long>(M) * N,
+                         1.0, 0.0)) {
+        return result;
+    }
     gemm_strided_batched_3d(self_3d, other_3d, result_3d, batch_size,
                             M, N, K, stride_a, stride_b, 1.0, 0.0);
     return result;

@@ -31,9 +31,14 @@
 #include "Exception.h"
 #include "Half.h"
 #include "BFloat16.h"
+#include "StreamingAccess.cuh"
 #include "Tensor.h"
 
 #include <cuda_runtime.h>
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(USE_ROCM) && !defined(USE_DCU) && !defined(USE_COREX)
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#endif
 
 #include <cstdint>
 
@@ -102,7 +107,6 @@ __device__ __forceinline__ void half_gemv_block_sum_batch(
     // Second pass: fold the per-wave partials.  Slot [0*MAXB + b] is
     // overwritten with the total for item b; all reads for item b happen
     // before the write through the first shuffle of the reduction chain.
-    __syncthreads();
     if (wid == 0) {
         for (int b = 0; b < batch; ++b) {
             float value = (lane < kNumWaves)
@@ -126,6 +130,47 @@ __device__ __forceinline__ void half_gemv_block_sum_batch(
     (wave_size == 64                                                     \
          ? half_gemv_block_sum_batch<64>(acc, batch, scratch)            \
          : half_gemv_block_sum_batch<32>(acc, batch, scratch))
+
+template <typename storage_t>
+__device__ __forceinline__ float dot_u4_f32(uint4 wp, uint4 xp, float acc) {
+    const storage_t* wv = reinterpret_cast<const storage_t*>(&wp);
+    const storage_t* xv = reinterpret_cast<const storage_t*>(&xp);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        acc = fmaf(static_cast<float>(wv[e]), static_cast<float>(xv[e]), acc);
+    }
+    return acc;
+}
+
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(USE_ROCM) && !defined(USE_DCU) && !defined(USE_COREX)
+template <>
+__device__ __forceinline__ float dot_u4_f32<Half>(uint4 wp, uint4 xp, float acc) {
+    const __half2* w2 = reinterpret_cast<const __half2*>(&wp);
+    const __half2* x2 = reinterpret_cast<const __half2*>(&xp);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 wf = __half22float2(w2[i]);
+        const float2 xf = __half22float2(x2[i]);
+        acc = fmaf(wf.x, xf.x, acc);
+        acc = fmaf(wf.y, xf.y, acc);
+    }
+    return acc;
+}
+
+template <>
+__device__ __forceinline__ float dot_u4_f32<BFloat16>(uint4 wp, uint4 xp, float acc) {
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wp);
+    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xp);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 wf = __bfloat1622float2(w2[i]);
+        const float2 xf = __bfloat1622float2(x2[i]);
+        acc = fmaf(wf.x, xf.x, acc);
+        acc = fmaf(wf.y, xf.y, acc);
+    }
+    return acc;
+}
+#endif
 
 // Rows kernel: one block per weight row; K must be a multiple of 8 so every
 // row base stays 16-byte aligned (gated by the host launcher).
@@ -154,32 +199,17 @@ half_gemv_rows_kernel(storage_t* __restrict__ out,
         // running while the loads for the next stride are outstanding.
         int64_t p = tid;
         for (; p + nthreads < npackets; p += 2 * nthreads) {
-            const uint4 wp0 = w_row[p];
+            const uint4 wp0 = tp_ldcs(w_row + p);
             const uint4 xp0 = x_row[p];
-            const uint4 wp1 = w_row[p + nthreads];
+            const uint4 wp1 = tp_ldcs(w_row + p + nthreads);
             const uint4 xp1 = x_row[p + nthreads];
-            const storage_t* wv0 = reinterpret_cast<const storage_t*>(&wp0);
-            const storage_t* xv0 = reinterpret_cast<const storage_t*>(&xp0);
-            const storage_t* wv1 = reinterpret_cast<const storage_t*>(&wp1);
-            const storage_t* xv1 = reinterpret_cast<const storage_t*>(&xp1);
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                acc[0] = fmaf(static_cast<float>(wv0[e]),
-                              static_cast<float>(xv0[e]), acc[0]);
-                acc[1] = fmaf(static_cast<float>(wv1[e]),
-                              static_cast<float>(xv1[e]), acc[1]);
-            }
+            acc[0] = dot_u4_f32<storage_t>(wp0, xp0, acc[0]);
+            acc[1] = dot_u4_f32<storage_t>(wp1, xp1, acc[1]);
         }
         for (; p < npackets; p += nthreads) {
-            const uint4 wp = w_row[p];
+            const uint4 wp = tp_ldcs(w_row + p);
             const uint4 xp = x_row[p];
-            const storage_t* wv = reinterpret_cast<const storage_t*>(&wp);
-            const storage_t* xv = reinterpret_cast<const storage_t*>(&xp);
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                acc[0] = fmaf(static_cast<float>(wv[e]),
-                              static_cast<float>(xv[e]), acc[0]);
-            }
+            acc[0] = dot_u4_f32<storage_t>(wp, xp, acc[0]);
         }
         acc[0] += acc[1];
         TP_HALF_GEMV_BLOCK_SUM(acc, 1, scratch, wave_size);
@@ -190,17 +220,11 @@ half_gemv_rows_kernel(storage_t* __restrict__ out,
     }
 
     for (int64_t p = tid; p < npackets; p += nthreads) {
-        const uint4 wp = w_row[p];
-        const storage_t* wv = reinterpret_cast<const storage_t*>(&wp);
+        const uint4 wp = tp_ldcs(w_row + p);
         for (int b = 0; b < batch; ++b) {
             const uint4 xp =
                 reinterpret_cast<const uint4*>(x + static_cast<int64_t>(b) * K)[p];
-            const storage_t* xv = reinterpret_cast<const storage_t*>(&xp);
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                acc[b] = fmaf(static_cast<float>(wv[e]),
-                              static_cast<float>(xv[e]), acc[b]);
-            }
+            acc[b] = dot_u4_f32<storage_t>(wp, xp, acc[b]);
         }
     }
     TP_HALF_GEMV_BLOCK_SUM(acc, batch, scratch, wave_size);
@@ -318,32 +342,213 @@ half_gemv_cols_kernel(storage_t* __restrict__ out,
     }
 }
 
+template <typename storage_t, typename VectorT>
+__device__ __forceinline__ void fma_vec_f32(float* acc, float x, VectorT m);
+
+template <>
+__device__ __forceinline__ void fma_vec_f32<float, float4>(
+    float* acc, float x, float4 m) {
+    acc[0] = fmaf(x, m.x, acc[0]);
+    acc[1] = fmaf(x, m.y, acc[1]);
+    acc[2] = fmaf(x, m.z, acc[2]);
+    acc[3] = fmaf(x, m.w, acc[3]);
+}
+
+template <>
+__device__ __forceinline__ void fma_vec_f32<Half, uint4>(
+    float* acc, float x, uint4 m) {
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(USE_ROCM) && !defined(USE_DCU) && !defined(USE_COREX)
+    const __half2* p = reinterpret_cast<const __half2*>(&m);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 f = __half22float2(p[i]);
+        acc[2 * i] = fmaf(x, f.x, acc[2 * i]);
+        acc[2 * i + 1] = fmaf(x, f.y, acc[2 * i + 1]);
+    }
+#else
+    const Half* p = reinterpret_cast<const Half*>(&m);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        acc[e] = fmaf(x, static_cast<float>(p[e]), acc[e]);
+    }
+#endif
+}
+
+template <>
+__device__ __forceinline__ void fma_vec_f32<BFloat16, uint4>(
+    float* acc, float x, uint4 m) {
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(USE_ROCM) && !defined(USE_DCU) && !defined(USE_COREX)
+    const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&m);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 f = __bfloat1622float2(p[i]);
+        acc[2 * i] = fmaf(x, f.x, acc[2 * i]);
+        acc[2 * i + 1] = fmaf(x, f.y, acc[2 * i + 1]);
+    }
+#else
+    const BFloat16* p = reinterpret_cast<const BFloat16*>(&m);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        acc[e] = fmaf(x, static_cast<float>(p[e]), acc[e]);
+    }
+#endif
+}
+
+template <typename storage_t, typename VectorT, int VecElems>
+__device__ __forceinline__ void store_vec_f32(
+    VectorT* dst, const float* total, float alpha, float beta) {
+    VectorT out_v;
+    storage_t* out_s = reinterpret_cast<storage_t*>(&out_v);
+    if (beta == 0.f) {
+#pragma unroll
+        for (int e = 0; e < VecElems; ++e) {
+            out_s[e] = storage_t(alpha * total[e]);
+        }
+    } else {
+        const VectorT old_v = *dst;
+        const storage_t* old_s = reinterpret_cast<const storage_t*>(&old_v);
+#pragma unroll
+        for (int e = 0; e < VecElems; ++e) {
+            out_s[e] = storage_t(alpha * total[e] +
+                                 beta * static_cast<float>(old_s[e]));
+        }
+    }
+    *dst = out_v;
+}
+
+template <typename storage_t>
+__device__ __forceinline__ float ldg_elem_f32(const storage_t* p) {
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(USE_ROCM) && !defined(USE_DCU)
+    return static_cast<float>(*p);
+#else
+    return static_cast<float>(*p);
+#endif
+}
+
+// Coalesced vectorized column-strided GEMV (and batched M=1 GEMV):
+// Each thread reads one 16-byte packet along contiguous N using streaming
+// loads, while TY threads split the K reduction inside one CTA and reduce
+// via warp shuffles plus 1 KiB of shared memory (single kernel, deterministic,
+// zero workspace, no atomicAdd).  TX * sizeof(VectorT) is 64 B or 128 B
+// (exact 32-byte sectors), so memory reads remain fully coalesced.
+template <typename storage_t, typename VectorT, int VecElems, int TX, int TY>
+__global__ void __launch_bounds__(TX * TY)
+gemv_cols_vec_m1_kernel(storage_t* __restrict__ out,
+                        const storage_t* __restrict__ mat,
+                        const storage_t* __restrict__ x,
+                        int64_t K, int64_t nvec,
+                        long long stride_a, long long stride_b,
+                        long long stride_c,
+                        float alpha, float beta) {
+    static_assert((TX * TY) % 32 == 0, "block size must be a warp multiple");
+    static_assert((TX & (TX - 1)) == 0 && TX <= 16, "TX must be power of two <= 16");
+    constexpr int kWarps = (TX * TY) / 32;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(USE_ROCM) && !defined(USE_DCU)
+    constexpr unsigned int kMask = 0xffffffffu;
+#endif
+    __shared__ float smem[kWarps][TX][VecElems];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int tx = tid & (TX - 1);
+    const int ty = tid / TX;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int64_t vec_col = static_cast<int64_t>(blockIdx.x) * TX + tx;
+    const bool col_ok = vec_col < nvec;
+
+    const int64_t batch_idx = static_cast<int64_t>(blockIdx.y);
+    const storage_t* x_b = x + batch_idx * stride_a;
+    const VectorT* mat_b = reinterpret_cast<const VectorT*>(mat + batch_idx * stride_b);
+    VectorT* out_b = reinterpret_cast<VectorT*>(out + batch_idx * stride_c);
+
+    float acc[VecElems];
+#pragma unroll
+    for (int e = 0; e < VecElems; ++e) acc[e] = 0.f;
+
+    if (col_ok) {
+        const VectorT* col_ptr = mat_b + vec_col;
+        int64_t k = ty;
+        for (; k + 3 * TY < K; k += 4 * TY) {
+            const VectorT m0 = tp_ldcs(col_ptr + k * nvec);
+            const VectorT m1 = tp_ldcs(col_ptr + (k + TY) * nvec);
+            const VectorT m2 = tp_ldcs(col_ptr + (k + 2 * TY) * nvec);
+            const VectorT m3 = tp_ldcs(col_ptr + (k + 3 * TY) * nvec);
+            const float x0 = ldg_elem_f32(x_b + k);
+            const float x1 = ldg_elem_f32(x_b + k + TY);
+            const float x2 = ldg_elem_f32(x_b + k + 2 * TY);
+            const float x3 = ldg_elem_f32(x_b + k + 3 * TY);
+            fma_vec_f32<storage_t, VectorT>(acc, x0, m0);
+            fma_vec_f32<storage_t, VectorT>(acc, x1, m1);
+            fma_vec_f32<storage_t, VectorT>(acc, x2, m2);
+            fma_vec_f32<storage_t, VectorT>(acc, x3, m3);
+        }
+        for (; k < K; k += TY) {
+            const VectorT m0 = tp_ldcs(col_ptr + k * nvec);
+            const float x0 = ldg_elem_f32(x_b + k);
+            fma_vec_f32<storage_t, VectorT>(acc, x0, m0);
+        }
+    }
+
+#pragma unroll
+    for (int offset = 16; offset >= TX; offset >>= 1) {
+#pragma unroll
+        for (int e = 0; e < VecElems; ++e) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(USE_ROCM) || defined(USE_DCU)
+            acc[e] += __shfl_down(acc[e], offset, 32);
+#else
+            acc[e] += __shfl_down_sync(kMask, acc[e], offset, 32);
+#endif
+        }
+    }
+    if (lane < TX) {
+#pragma unroll
+        for (int e = 0; e < VecElems; ++e) {
+            smem[wid][lane][e] = acc[e];
+        }
+    }
+    __syncthreads();
+    if (wid == 0 && lane < TX && col_ok) {
+        float total[VecElems];
+#pragma unroll
+        for (int e = 0; e < VecElems; ++e) {
+            float s = 0.f;
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w) {
+                s += smem[w][lane][e];
+            }
+            total[e] = s;
+        }
+        store_vec_f32<storage_t, VectorT, VecElems>(
+            out_b + vec_col, total, alpha, beta);
+    }
+}
+
 inline bool aligned16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
 }
 
 template <typename storage_t>
 void launch_half_gemv_rows(const Tensor& w, const Tensor& x, Tensor& out,
-                           int64_t rows, int batch, double alpha,
+                           int64_t K, int64_t rows, int batch, double alpha,
                            double beta, cudaStream_t stream) {
     const int wave = half_gemv_wave_size();
     half_gemv_rows_kernel<storage_t>
         <<<static_cast<unsigned>(rows), kHalfGemvThreads, 0, stream>>>(
             out.data_ptr<storage_t>(), w.data_ptr<storage_t>(),
-            x.data_ptr<storage_t>(), w.size(1), rows, batch,
+            x.data_ptr<storage_t>(), K, rows, batch,
             static_cast<float>(alpha), static_cast<float>(beta), wave);
 }
 
 template <typename storage_t>
 void launch_half_gemv_rows_generic(const Tensor& w, const Tensor& x,
-                                   Tensor& out, int64_t rows, int batch,
-                                   double alpha, double beta,
+                                   Tensor& out, int64_t K, int64_t rows,
+                                   int batch, double alpha, double beta,
                                    cudaStream_t stream) {
     const int wave = half_gemv_wave_size();
     half_gemv_rows_generic_kernel<storage_t>
         <<<static_cast<unsigned>(rows), kHalfGemvThreads, 0, stream>>>(
             out.data_ptr<storage_t>(), w.data_ptr<storage_t>(),
-            x.data_ptr<storage_t>(), w.size(1), rows, batch,
+            x.data_ptr<storage_t>(), K, rows, batch,
             static_cast<float>(alpha), static_cast<float>(beta), wave);
 }
 
@@ -379,6 +584,126 @@ void launch_half_gemv_cols(const Tensor& mat, const Tensor& x, Tensor& out,
 // packets with aligned bases, and the scalar schedule otherwise.  Anything
 // else (larger batches, exotic strides) stays on the caller's GEMM path;
 // returns false in that case.
+// Batched / single-row vectorized column-strided GEMV:
+// result[b, 0, n] = alpha * dot(self[b, 0, :], other[b, :, n]) + beta * result[b, 0, n]
+bool try_batched_gemv(const Tensor& self, const Tensor& other, Tensor& result,
+                      int64_t batch_size, int64_t M, int64_t N, int64_t K,
+                      long long stride_a, long long stride_b,
+                      long long stride_c, double alpha, double beta) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(USE_ROCM) || defined(USE_DCU)
+    (void)self; (void)other; (void)result; (void)batch_size;
+    (void)M; (void)N; (void)K; (void)stride_a; (void)stride_b;
+    (void)stride_c; (void)alpha; (void)beta;
+    return false;
+#else
+    if (M != 1 || batch_size <= 0 || batch_size > 65535) return false;
+    if (K < 64 || N < 256) return false;
+    if (stride_a < 0 || stride_b < 0 || stride_c < 0) return false;
+    if (self.dim() < 2 || other.dim() < 2 || result.dim() < 2) return false;
+    if (self.device() != other.device() || self.device() != result.device()) {
+        return false;
+    }
+    if (self.stride(self.dim() - 1) != 1 ||
+        other.stride(other.dim() - 1) != 1 ||
+        other.stride(other.dim() - 2) != N ||
+        result.stride(result.dim() - 1) != 1) {
+        return false;
+    }
+    // Reject storage aliasing because the kernel uses __restrict__ pointers.
+    const auto& res_impl = result.unsafeGetTensorImpl();
+    const auto& self_impl = self.unsafeGetTensorImpl();
+    const auto& other_impl = other.unsafeGetTensorImpl();
+    if (res_impl && res_impl->storage().defined()) {
+        const auto& res_stor = res_impl->storage();
+        if ((self_impl && self_impl->storage().defined() &&
+             res_stor.data() == self_impl->storage().data()) ||
+            (other_impl && other_impl->storage().defined() &&
+             res_stor.data() == other_impl->storage().data())) {
+            return false;
+        }
+    }
+    const DType dt = self.dtype();
+    if (other.dtype() != dt || result.dtype() != dt) return false;
+    if (dt != DType::Float16 && dt != DType::BFloat16 && dt != DType::Float32) {
+        return false;
+    }
+    if (!aligned16(other.data_ptr()) || !aligned16(result.data_ptr())) {
+        return false;
+    }
+    // Only engage when the problem is large enough to saturate bandwidth.
+    if (static_cast<double>(batch_size) * static_cast<double>(K) *
+            static_cast<double>(N) < 65536.0) {
+        return false;
+    }
+    // The fast path uses 32-lane warps.
+    if (half_gemv_wave_size() != 32) return false;
+
+    cudaStream_t stream = getCurrentCUDAStream().stream();
+    if (dt == DType::Float32) {
+        if ((N & 3) != 0 || (stride_b & 3) != 0 || (stride_c & 3) != 0) {
+            return false;
+        }
+        const int64_t nvec = N / 4;
+        constexpr int kTX = 8;
+        constexpr int kTY = 32;
+        const dim3 grid(static_cast<unsigned>((nvec + kTX - 1) / kTX),
+                        static_cast<unsigned>(batch_size));
+        gemv_cols_vec_m1_kernel<float, float4, 4, kTX, kTY>
+            <<<grid, kTX * kTY, 0, stream>>>(
+                result.data_ptr<float>(), other.data_ptr<float>(),
+                self.data_ptr<float>(), K, nvec,
+                stride_a, stride_b, stride_c,
+                static_cast<float>(alpha), static_cast<float>(beta));
+        return true;
+    }
+
+    if ((N & 7) != 0 || (stride_b & 7) != 0 || (stride_c & 7) != 0) {
+        return false;
+    }
+    const int64_t nvec = N / 8;
+    constexpr int kTX = 8;
+    if (batch_size == 1 && nvec < kTX * 256) {
+        constexpr int kTY = 64;
+        const dim3 grid(static_cast<unsigned>((nvec + kTX - 1) / kTX), 1u);
+        if (dt == DType::Float16) {
+            gemv_cols_vec_m1_kernel<Half, uint4, 8, kTX, kTY>
+                <<<grid, kTX * kTY, 0, stream>>>(
+                    result.data_ptr<Half>(), other.data_ptr<Half>(),
+                    self.data_ptr<Half>(), K, nvec,
+                    stride_a, stride_b, stride_c,
+                    static_cast<float>(alpha), static_cast<float>(beta));
+        } else {
+            gemv_cols_vec_m1_kernel<BFloat16, uint4, 8, kTX, kTY>
+                <<<grid, kTX * kTY, 0, stream>>>(
+                    result.data_ptr<BFloat16>(), other.data_ptr<BFloat16>(),
+                    self.data_ptr<BFloat16>(), K, nvec,
+                    stride_a, stride_b, stride_c,
+                    static_cast<float>(alpha), static_cast<float>(beta));
+        }
+        return true;
+    }
+    constexpr int kTY = 32;
+    const dim3 grid(static_cast<unsigned>((nvec + kTX - 1) / kTX),
+                    static_cast<unsigned>(batch_size));
+    if (dt == DType::Float16) {
+        gemv_cols_vec_m1_kernel<Half, uint4, 8, kTX, kTY>
+            <<<grid, kTX * kTY, 0, stream>>>(
+                result.data_ptr<Half>(), other.data_ptr<Half>(),
+                self.data_ptr<Half>(), K, nvec,
+                stride_a, stride_b, stride_c,
+                static_cast<float>(alpha), static_cast<float>(beta));
+    } else {
+        gemv_cols_vec_m1_kernel<BFloat16, uint4, 8, kTX, kTY>
+            <<<grid, kTX * kTY, 0, stream>>>(
+                result.data_ptr<BFloat16>(), other.data_ptr<BFloat16>(),
+                self.data_ptr<BFloat16>(), K, nvec,
+                stride_a, stride_b, stride_c,
+                static_cast<float>(alpha), static_cast<float>(beta));
+    }
+    return true;
+#endif
+}
+
 bool try_half_gemv(const Tensor& self, const Tensor& other, Tensor& result,
                    double alpha, double beta, bool other_transposed) {
     const DType dt = self.dtype();
@@ -407,18 +732,18 @@ bool try_half_gemv(const Tensor& self, const Tensor& other, Tensor& result,
             aligned16(self.data_ptr()) && aligned16(other.data_ptr());
         if (dt == DType::Float16) {
             if (packet_ok && aligned) {
-                launch_half_gemv_rows<Half>(self, other, result, M, 1, alpha,
+                launch_half_gemv_rows<Half>(self, other, result, K, M, 1, alpha,
                                             beta, stream);
             } else {
-                launch_half_gemv_rows_generic<Half>(self, other, result, M, 1,
-                                                    alpha, beta, stream);
+                launch_half_gemv_rows_generic<Half>(self, other, result, K, M,
+                                                    1, alpha, beta, stream);
             }
         } else {
             if (packet_ok && aligned) {
-                launch_half_gemv_rows<BFloat16>(self, other, result, M, 1,
+                launch_half_gemv_rows<BFloat16>(self, other, result, K, M, 1,
                                                 alpha, beta, stream);
             } else {
-                launch_half_gemv_rows_generic<BFloat16>(self, other, result,
+                launch_half_gemv_rows_generic<BFloat16>(self, other, result, K,
                                                         M, 1, alpha, beta,
                                                         stream);
             }
@@ -431,30 +756,29 @@ bool try_half_gemv(const Tensor& self, const Tensor& other, Tensor& result,
     if (other_transposed) {
         // `other` is a live (K, N) view of contiguous (N, K) row-major
         // storage: its rows are the weight rows the rows kernel walks.
-        if (other.stride(0) != 1 || other.stride(1) != K ||
-            other.size(0) != N) {
+        if (other.stride(0) != 1 || other.stride(1) != K) {
             return false;
         }
         const bool aligned =
             aligned16(other.data_ptr()) && aligned16(self.data_ptr());
         if (dt == DType::Float16) {
             if (packet_ok && aligned) {
-                launch_half_gemv_rows<Half>(other, self, result, N,
+                launch_half_gemv_rows<Half>(other, self, result, K, N,
                                             static_cast<int>(M), alpha, beta,
                                             stream);
             } else {
-                launch_half_gemv_rows_generic<Half>(other, self, result, N,
+                launch_half_gemv_rows_generic<Half>(other, self, result, K, N,
                                                     static_cast<int>(M), alpha,
                                                     beta, stream);
             }
         } else {
             if (packet_ok && aligned) {
-                launch_half_gemv_rows<BFloat16>(other, self, result, N,
+                launch_half_gemv_rows<BFloat16>(other, self, result, K, N,
                                                 static_cast<int>(M), alpha,
                                                 beta, stream);
             } else {
-                launch_half_gemv_rows_generic<BFloat16>(other, self, result, N,
-                                                        static_cast<int>(M),
+                launch_half_gemv_rows_generic<BFloat16>(other, self, result, K,
+                                                        N, static_cast<int>(M),
                                                         alpha, beta, stream);
             }
         }
@@ -462,6 +786,11 @@ bool try_half_gemv(const Tensor& self, const Tensor& other, Tensor& result,
     }
 
     if (other.is_contiguous()) {
+        if (M == 1 &&
+            try_batched_gemv(self, other, result, 1, M, N, K, K, K * N, N,
+                             alpha, beta)) {
+            return true;
+        }
         if (dt == DType::Float16) {
             launch_half_gemv_cols<Half>(other, self, result, N,
                                         static_cast<int>(M), alpha, beta,
