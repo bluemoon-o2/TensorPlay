@@ -1294,10 +1294,16 @@ std::tuple<Tensor, Tensor, Tensor> unique_cuda(const Tensor& self, bool sorted,
     // sum over the whole input out of the picture -- both are as large as the
     // input, while the run table is as small as the output.
     Tensor values_buffer = Tensor::empty({n}, self.dtype(), self.device());
-    // The run table serves both the counts and the inverse mapping.
-    Tensor run_starts = (return_counts || return_inverse)
+    // When only counts are requested alongside values, run-length encoding
+    // produces both arrays in a single pass and avoids a post-sync diff kernel.
+    // Otherwise the run table serves the inverse mapping (and optional counts).
+    const bool direct_counts = return_counts && !return_inverse;
+    Tensor run_starts = return_inverse
                             ? Tensor::empty({n}, DType::Int64, self.device())
                             : Tensor();
+    Tensor counts_buffer = direct_counts
+                               ? Tensor::empty({n}, DType::Int64, self.device())
+                               : Tensor();
     Tensor num_selected = Tensor::empty({}, DType::Int64, self.device());
     const auto stream = getCurrentCUDAStream().stream();
     thrust::counting_iterator<int64_t> positions(0);
@@ -1309,7 +1315,13 @@ std::tuple<Tensor, Tensor, Tensor> unique_cuda(const Tensor& self, bool sorted,
     case DType::name: {                                                       \
         ctype* sorted_ptr = sorted_vals.data_ptr<ctype>();                    \
         size_t bytes = 0;                                                     \
-        if (run_starts.defined()) {                                           \
+        if (direct_counts) {                                                  \
+            CUDA_CHECK(cub::DeviceRunLengthEncode::Encode(                    \
+                nullptr, bytes, sorted_ptr, values_buffer.data_ptr<ctype>(),  \
+                counts_buffer.data_ptr<int64_t>(),                            \
+                num_selected.data_ptr<int64_t>(), static_cast<int>(n),        \
+                stream));                                                     \
+        } else if (run_starts.defined()) {                                    \
             CUDA_CHECK(cub::DeviceSelect::UniqueByKey(                        \
                 nullptr, bytes, sorted_ptr, positions,                        \
                 values_buffer.data_ptr<ctype>(),                              \
@@ -1326,7 +1338,14 @@ std::tuple<Tensor, Tensor, Tensor> unique_cuda(const Tensor& self, bool sorted,
         Tensor temp = Tensor::empty(                                          \
             {static_cast<int64_t>(std::max<size_t>(bytes, 1))},               \
             DType::UInt8, self.device());                                     \
-        if (run_starts.defined()) {                                           \
+        if (direct_counts) {                                                  \
+            CUDA_CHECK(cub::DeviceRunLengthEncode::Encode(                    \
+                temp.data_ptr(), bytes, sorted_ptr,                           \
+                values_buffer.data_ptr<ctype>(),                              \
+                counts_buffer.data_ptr<int64_t>(),                            \
+                num_selected.data_ptr<int64_t>(), static_cast<int>(n),        \
+                stream));                                                     \
+        } else if (run_starts.defined()) {                                    \
             CUDA_CHECK(cub::DeviceSelect::UniqueByKey(                        \
                 temp.data_ptr(), bytes, sorted_ptr, positions,                \
                 values_buffer.data_ptr<ctype>(),                              \
@@ -1406,15 +1425,19 @@ std::tuple<Tensor, Tensor, Tensor> unique_cuda(const Tensor& self, bool sorted,
             inverse.data_ptr<int64_t>());
     }
     if (return_counts) {
-        // A run's length is the gap to the next start; the last run ends at the
-        // end of the input.
-        counts = Tensor::empty({num_groups}, DType::Int64, self.device());
-        const int64_t* starts = run_starts.data_ptr<int64_t>();
-        gpu_kernel_with_index(
-            counts, [=] GPU_LAMBDA(int64_t g) -> int64_t {
-                const int64_t end = (g + 1 < num_groups) ? starts[g + 1] : n;
-                return end - starts[g];
-            });
+        if (direct_counts) {
+            counts = counts_buffer.slice(0, 0, num_groups);
+        } else {
+            // A run's length is the gap to the next start; the last run ends at
+            // the end of the input.
+            counts = Tensor::empty({num_groups}, DType::Int64, self.device());
+            const int64_t* starts = run_starts.data_ptr<int64_t>();
+            gpu_kernel_with_index(
+                counts, [=] GPU_LAMBDA(int64_t g) -> int64_t {
+                    const int64_t end = (g + 1 < num_groups) ? starts[g + 1] : n;
+                    return end - starts[g];
+                });
+        }
     }
     CUDA_CHECK(cudaGetLastError());
     return std::make_tuple(values, inverse, counts);
