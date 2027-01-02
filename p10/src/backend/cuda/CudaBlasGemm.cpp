@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -139,7 +140,7 @@ struct GemmPlan {
     bool full_candidates_loaded = false;
     uint32_t hits = 0;
     bool autotuned = false;
-    const void* last_bias_ptr = nullptr;
+    std::atomic<const void*> last_bias_ptr{nullptr};
     // The one-time comparison also times the classic API on the same
     // operands.  Both libraries pick from the same kernel family but rank it
     // differently, and on skinny reduction axes the classic ranking wins by
@@ -185,6 +186,7 @@ void* shared_workspace(int device, size_t bytes) {
     static std::mutex ws_mutex;
     static std::atomic<uint64_t> ws_gen{0};
     static auto* table = new std::map<std::pair<int, void*>, Entry>();
+    static auto* retired_bufs = new std::vector<Tensor>();
     const bool capturing = tensorplay::cuda::isCapturing();
     void* key_stream = capturing ? nullptr : getCurrentCUDAStream().stream();
     static thread_local int t_last_dev = -1;
@@ -213,11 +215,16 @@ void* shared_workspace(int device, size_t bytes) {
             return nullptr;
         }
         const size_t alloc_bytes = std::max(bytes, kSharedWorkspaceBytes);
-        entry.buf = Tensor({static_cast<int64_t>(alloc_bytes)}, DType::UInt8,
-                           Device(DeviceType::CUDA, device));
+        Tensor next_buf({static_cast<int64_t>(alloc_bytes)}, DType::UInt8,
+                        Device(DeviceType::CUDA, device));
+        Tensor old_buf = std::move(entry.buf);
+        entry.buf = std::move(next_buf);
         entry.ptr = entry.buf.data_ptr();
         entry.size = alloc_bytes;
         ws_gen.fetch_add(1, std::memory_order_release);
+        if (old_buf.defined()) {
+            retired_bufs->push_back(std::move(old_buf));
+        }
         // cuBLASLt split-K kernels use atomic barrier/semaphore counters inside
         // the workspace and assume the buffer starts zeroed (fresh cudaMalloc
         // pages happen to be zero, but recycled caching-allocator blocks carry
@@ -458,6 +465,41 @@ bool is_capture_safe_lt_algo(const cublasLtMatmulAlgo_t& algo, size_t ws_bytes) 
     return true;
 }
 
+void append_zero_ws_candidates(GemmPlan& plan, size_t max_add) {
+    if (max_add == 0) return;
+    cublasLtMatmulPreference_t zero_pref = nullptr;
+    if (cublasLtMatmulPreferenceCreate(&zero_pref) != CUBLAS_STATUS_SUCCESS) {
+        return;
+    }
+    size_t zero_ws = 0;
+    if (cublasLtMatmulPreferenceSetAttribute(
+            zero_pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+            &zero_ws, sizeof(zero_ws)) == CUBLAS_STATUS_SUCCESS) {
+        std::vector<cublasLtMatmulHeuristicResult_t> zcands(max_add);
+        int zret = 0;
+        if (cublasLtMatmulAlgoGetHeuristic(
+                CUDAContext::getCublasLtHandle(), plan.matmul_desc,
+                plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+                zero_pref, static_cast<int>(max_add), zcands.data(),
+                &zret) == CUBLAS_STATUS_SUCCESS && zret > 0) {
+            for (int i = 0; i < zret; ++i) {
+                bool dup = false;
+                for (const auto& existing : plan.candidates) {
+                    if (std::memcmp(&existing.algo, &zcands[i].algo,
+                                    sizeof(cublasLtMatmulAlgo_t)) == 0) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    plan.candidates.push_back(zcands[i]);
+                }
+            }
+        }
+    }
+    cublasLtMatmulPreferenceDestroy(zero_pref);
+}
+
 std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64_t K,
                                         bool has_bias, bool other_transposed,
                                         bool self_transposed = false,
@@ -513,7 +555,7 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
             CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(
                 plan->matmul_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
                 &bias_ptr, sizeof(void*)));
-            plan->last_bias_ptr = bias_ptr;
+            plan->last_bias_ptr.store(bias_ptr, std::memory_order_relaxed);
         }
     }
 
@@ -594,12 +636,11 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
     // Ask for only 2 candidates on small cold shapes (top-1 plus a capture-safe
     // fallback if top-1 wants split-K workspace); hot shapes that reach
     // micro-autotuning lazily fetch the full candidate set.
-    constexpr int kMaxCandidates = 64;
     constexpr double kMinAutotuneMacs = 536870912.0;  // 512M MACs
     const double macs =
         static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
     const int req_candidates =
-        (!tunable_on && macs < kMinAutotuneMacs) ? 2 : kMaxCandidates;
+        (!tunable_on && macs < kMinAutotuneMacs) ? 2 : ((macs < 4e9) ? 128 : 64);
     plan->candidates.resize(req_candidates);
     int returned = 0;
     const cublasStatus_t heur_status = cublasLtMatmulAlgoGetHeuristic(
@@ -624,7 +665,13 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
         return plan;
     }
     plan->candidates.resize(returned);
-    plan->full_candidates_loaded = (req_candidates == kMaxCandidates);
+    plan->full_candidates_loaded = (req_candidates >= 64);
+    // Split-K configs can crowd out fast non-workspace tiles on tall-K,
+    // small-M shapes; reserve up to 16 unique zero-workspace candidates so
+    // both families compete fairly during tuning.
+    if (req_candidates >= 64 && macs < 20e9) {
+        append_zero_ws_candidates(*plan, 32);
+    }
     if (!plan->candidates.empty() &&
         !is_capture_safe_lt_algo(plan->candidates[0].algo,
                                  plan->candidates[0].workspaceSize)) {
@@ -1016,17 +1063,16 @@ Tensor& zero_matmul_output_cuda(Tensor& output) {
     return zero_matmul_output(output);
 }
 
-void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
-               double alpha, double beta, const Tensor* bias,
-               const Tensor* accum) {
+static void gemm_impl_ex(const Tensor& self, const Tensor& other, Tensor& result,
+                         double alpha, double beta, const Tensor* bias,
+                         const Tensor* accum, bool other_is_rowmajor_nk) {
     if (self.dim() != 2 || other.dim() != 2) {
         TP_THROW(RuntimeError, "mm: tensors must be 2D");
     }
-    if (self.shape()[1] != other.shape()[0]) {
+    if (self.shape()[1] != (other_is_rowmajor_nk ? other.shape()[1] : other.shape()[0])) {
         TP_THROW(RuntimeError, "mm: shape mismatch");
     }
 
-    const auto self_strides = self.strides();
     const bool has_bias = (bias != nullptr);
     // User-pinned backend selection.  "cublas" routes plain GEMMs through
     // the classic API even where the heuristic would pick Lt; "cublaslt"
@@ -1043,11 +1089,12 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
     // Newton-Schulz loop, once per linear layer in every weight gradient.
     // The Lt plans here describe a row-major left operand only, so a call
     // headed there (a bias epilogue, or Lt pinned) still gets a dense copy.
+    const bool self_contig_flag = self.is_contiguous();
     const bool self_kept_transposed =
-        !self.is_contiguous() && self.dim() == 2 &&
-        self_strides[0] == 1 && self_strides[1] == self.shape()[0] &&
+        !self_contig_flag && self.dim() == 2 &&
+        self.stride(0) == 1 && self.stride(1) == self.shape()[0] &&
         (isComplexType(self.dtype()) || !has_bias);
-    Tensor self_contig = (self.is_contiguous() || self_kept_transposed)
+    Tensor self_contig = (self_contig_flag || self_kept_transposed)
         ? self
         : self.contiguous();
 
@@ -1056,10 +1103,10 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
     // Also applies to the bias-epilogue path (F.linear): cuBLASLt supports
     // CUBLASLT_EPILOGUE_BIAS with TRANSA=T, and materializing the transposed
     // weight per forward doubled the fused-linear cost.
-    const auto other_strides = other.strides();
     const bool transposed_contiguous =
-        !other.is_contiguous() && other.dim() == 2 &&
-        other_strides[0] == 1 && other_strides[1] == self_contig.shape()[1];
+        other_is_rowmajor_nk ||
+        (!other.is_contiguous() && other.dim() == 2 &&
+         other.stride(0) == 1 && other.stride(1) == self_contig.shape()[1]);
 
     Tensor other_contig;
     const void* a_ptr = nullptr;   // "other" slot of the GEMM
@@ -1077,7 +1124,9 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
 
     int64_t M = self_contig.shape()[0];
     int64_t K = self_contig.shape()[1];
-    int64_t N = transposed_contiguous ? other.shape()[1] : other_contig.shape()[1];
+    int64_t N = other_is_rowmajor_nk
+                    ? other.shape()[0]
+                    : (transposed_contiguous ? other.shape()[1] : other_contig.shape()[1]);
 
     const DType dtype = self_contig.dtype();
     if (isComplexType(dtype)) {
@@ -1167,7 +1216,7 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
     // kernel an order of magnitude below the copy bandwidth, so those columns
     // are left to the library.  beta != 0 is fine: the kernel folds the
     // destination into the value it writes.
-    if (half_vector) {
+    if (!other_is_rowmajor_nk && half_vector) {
         // The kernel reads and rewrites the destination, so a seed held in
         // another buffer has to land there first.
         if (accum != nullptr) {
@@ -1191,8 +1240,8 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
         }
     }
     // Single-row GEMV with fused bias epilogue (M=1, beta=0, bias vector).
-    if (has_bias && accum == nullptr && beta == 0.0 && !self_kept_transposed &&
-        M == 1 && pinned_blas == BlasBackend::Default &&
+    if (!other_is_rowmajor_nk && has_bias && accum == nullptr && beta == 0.0 &&
+        !self_kept_transposed && M == 1 && pinned_blas == BlasBackend::Default &&
         result.is_contiguous() && bias != nullptr) {
         if (other_transposed && half_dtype &&
             try_half_gemv_rows_bias(self_contig, other, *bias, result, alpha)) {
@@ -1298,11 +1347,11 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
     // Bias pointer for the bias epilogue (CUDA 11-style API: desc attribute).
     if (has_bias) {
         void* bias_ptr = bias->data_ptr();
-        if (bias_ptr != plan->last_bias_ptr) {
+        if (bias_ptr != plan->last_bias_ptr.load(std::memory_order_relaxed)) {
             CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(
                 plan->matmul_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
                 &bias_ptr, sizeof(void*)));
-            plan->last_bias_ptr = bias_ptr;
+            plan->last_bias_ptr.store(bias_ptr, std::memory_order_relaxed);
         }
     }
 
@@ -1386,21 +1435,24 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
         // both the best eager candidate and the best capture-safe candidate.
         if (run_autotune) {
             if (!plan->full_candidates_loaded) {
-                constexpr int kMaxCandidates = 64;
-                std::vector<cublasLtMatmulHeuristicResult_t> full_cands(kMaxCandidates);
+                const int req_cands = (gemm_macs < 4e9) ? 128 : 64;
+                std::vector<cublasLtMatmulHeuristicResult_t> full_cands(req_cands);
                 int returned = 0;
                 if (cublasLtMatmulAlgoGetHeuristic(
                         CUDAContext::getCublasLtHandle(), plan->matmul_desc,
                         plan->a_desc, plan->b_desc, plan->c_desc, plan->c_desc,
-                        plan->pref, kMaxCandidates, full_cands.data(),
+                        plan->pref, req_cands, full_cands.data(),
                         &returned) == CUBLAS_STATUS_SUCCESS &&
                     returned > 0) {
                     full_cands.resize(static_cast<size_t>(returned));
-                    for (const auto& candidate : full_cands) {
+                    plan->candidates = std::move(full_cands);
+                    if (gemm_macs < 20e9) {
+                        append_zero_ws_candidates(*plan, 32);
+                    }
+                    for (const auto& candidate : plan->candidates) {
                         plan->workspace_size =
                             std::max(plan->workspace_size, candidate.workspaceSize);
                     }
-                    plan->candidates = std::move(full_cands);
                 }
                 plan->full_candidates_loaded = true;
             }
@@ -1457,7 +1509,8 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
             std::sort(cap_screen.begin(), cap_screen.end());
             const size_t eager_keep =
                 (gemm_macs >= 100e9) ? 2 : ((gemm_macs >= 50e9) ? 3 : 6);
-            const size_t cap_keep = (gemm_macs >= 50e9) ? 1 : 2;
+            const size_t cap_keep =
+                (gemm_macs >= 50e9) ? 1 : ((gemm_macs < 4e9) ? 4 : 2);
             std::vector<int> finalists;
             finalists.reserve(eager_keep + cap_keep + 1);
             if (heur0_screened) {
@@ -1691,6 +1744,17 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
         run_algo,
         ws_ptr, ws_bytes,
         getCurrentCUDAStream().stream()));
+}
+
+void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
+               double alpha, double beta, const Tensor* bias,
+               const Tensor* accum) {
+    gemm_impl_ex(self, other, result, alpha, beta, bias, accum, false);
+}
+
+void gemm_linear_cuda(const Tensor& input, const Tensor& weight,
+                      Tensor& result, const Tensor* bias) {
+    gemm_impl_ex(input, weight, result, 1.0, 0.0, bias, nullptr, true);
 }
 
 void gemm_strided_batched_3d(const Tensor& self_3d, const Tensor& other_3d,

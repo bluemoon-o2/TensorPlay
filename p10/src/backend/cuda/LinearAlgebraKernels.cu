@@ -29,6 +29,8 @@ bool try_batched_gemv(const Tensor& self, const Tensor& other, Tensor& result,
                       int64_t batch_size, int64_t M, int64_t N, int64_t K,
                       long long stride_a, long long stride_b,
                       long long stride_c, double alpha, double beta);
+void gemm_linear_cuda(const Tensor& input, const Tensor& weight,
+                      Tensor& result, const Tensor* bias);
 
 namespace {
 
@@ -1484,13 +1486,29 @@ Tensor linear_kernel_cuda(const Tensor& input, const Tensor& weight,
                  "mat1 and mat2 shapes cannot be multiplied (",
                  input.size(input.dim() - 1), " and ", k, ")");
     }
-    Tensor wt = transpose_last_two_view_cuda(weight);
     if (input.dim() == 2) {
-        if (bias_opt.has_value() && bias_opt->defined()) {
-            return addmm_kernel_cuda(*bias_opt, input, wt, Scalar(1), Scalar(1));
+        const int64_t m = input.size(0);
+        const DType dt = input.dtype();
+        const Tensor* bias_ptr =
+            (bias_opt.has_value() && bias_opt->defined()) ? &(*bias_opt) : nullptr;
+        const bool real_fp =
+            dt == DType::Float16 || dt == DType::BFloat16 ||
+            dt == DType::Float32 || dt == DType::Float64;
+        if (m > 1 && n > 1 && k > 0 && real_fp && weight.is_contiguous() &&
+            weight.dtype() == dt &&
+            (bias_ptr == nullptr ||
+             (bias_ptr->dtype() == dt && is_bias_vector(*bias_ptr, m, n)))) {
+            Tensor out = Tensor::empty({m, n}, dt, input.device());
+            gemm_linear_cuda(input, weight, out, bias_ptr);
+            return out;
+        }
+        Tensor wt = transpose_last_two_view_cuda(weight);
+        if (bias_ptr != nullptr) {
+            return addmm_kernel_cuda(*bias_ptr, input, wt, Scalar(1), Scalar(1));
         }
         return matmul_kernel_cuda(input, wt);
     }
+    Tensor wt = transpose_last_two_view_cuda(weight);
     Tensor in2 = input.dim() == 1 ? input.reshape({1, k}) : input.reshape({-1, k});
     Tensor out2;
     if (bias_opt.has_value() && bias_opt->defined()) {
