@@ -1484,8 +1484,14 @@ Tensor linear_kernel_cuda(const Tensor& input, const Tensor& weight,
                  "mat1 and mat2 shapes cannot be multiplied (",
                  input.size(input.dim() - 1), " and ", k, ")");
     }
-    Tensor in2 = input.dim() == 1 ? input.reshape({1, k}) : input.reshape({-1, k});
     Tensor wt = transpose_last_two_view_cuda(weight);
+    if (input.dim() == 2) {
+        if (bias_opt.has_value() && bias_opt->defined()) {
+            return addmm_kernel_cuda(*bias_opt, input, wt, Scalar(1), Scalar(1));
+        }
+        return matmul_kernel_cuda(input, wt);
+    }
+    Tensor in2 = input.dim() == 1 ? input.reshape({1, k}) : input.reshape({-1, k});
     Tensor out2;
     if (bias_opt.has_value() && bias_opt->defined()) {
         out2 = addmm_kernel_cuda(*bias_opt, in2, wt, Scalar(1), Scalar(1));

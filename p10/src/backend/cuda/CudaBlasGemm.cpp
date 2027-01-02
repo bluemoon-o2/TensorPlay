@@ -19,6 +19,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -138,6 +139,7 @@ struct GemmPlan {
     bool full_candidates_loaded = false;
     uint32_t hits = 0;
     bool autotuned = false;
+    const void* last_bias_ptr = nullptr;
     // The one-time comparison also times the classic API on the same
     // operands.  Both libraries pick from the same kernel family but rank it
     // differently, and on skinny reduction axes the classic ranking wins by
@@ -181,9 +183,20 @@ void* shared_workspace(int device, size_t bytes) {
         size_t size = 0;
     };
     static std::mutex ws_mutex;
+    static std::atomic<uint64_t> ws_gen{0};
     static auto* table = new std::map<std::pair<int, void*>, Entry>();
     const bool capturing = tensorplay::cuda::isCapturing();
     void* key_stream = capturing ? nullptr : getCurrentCUDAStream().stream();
+    static thread_local int t_last_dev = -1;
+    static thread_local void* t_last_stream = nullptr;
+    static thread_local void* t_last_ptr = nullptr;
+    static thread_local size_t t_last_size = 0;
+    static thread_local uint64_t t_last_gen = 0;
+    if (!capturing && device == t_last_dev && key_stream == t_last_stream &&
+        t_last_ptr != nullptr && bytes <= t_last_size &&
+        t_last_gen == ws_gen.load(std::memory_order_acquire)) {
+        return t_last_ptr;
+    }
     std::lock_guard<std::mutex> lock(ws_mutex);
     auto& entry = (*table)[{device, key_stream}];
     if (entry.size < bytes) {
@@ -204,11 +217,19 @@ void* shared_workspace(int device, size_t bytes) {
                            Device(DeviceType::CUDA, device));
         entry.ptr = entry.buf.data_ptr();
         entry.size = alloc_bytes;
+        ws_gen.fetch_add(1, std::memory_order_release);
         // cuBLASLt split-K kernels use atomic barrier/semaphore counters inside
         // the workspace and assume the buffer starts zeroed (fresh cudaMalloc
         // pages happen to be zero, but recycled caching-allocator blocks carry
         // non-zero activation bytes and deadlock split-K barriers!).
         cudaMemsetAsync(entry.ptr, 0, alloc_bytes, getCurrentCUDAStream().stream());
+    }
+    if (!capturing) {
+        t_last_dev = device;
+        t_last_stream = key_stream;
+        t_last_ptr = entry.ptr;
+        t_last_size = entry.size;
+        t_last_gen = ws_gen.load(std::memory_order_acquire);
     }
     return entry.ptr;
 }
@@ -445,10 +466,16 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
     const bool tf32 = dtype == DType::Float32 && globalContext().allowTF32CuBLAS();
     const bool fp16acc = dtype == DType::Float16 && fp16_accumulation_enabled();
     GemmKey key{dtype, M, N, K, device, has_bias, other_transposed, self_transposed, tf32, fp16acc};
+    static thread_local std::unordered_map<GemmKey, std::shared_ptr<GemmPlan>, GemmKeyHash> t_cache;
+    auto t_it = t_cache.find(key);
+    if (t_it != t_cache.end()) return t_it->second;
     std::lock_guard<std::mutex> lock(plan_mutex());
     auto& cache = plan_cache();
     auto it = cache.find(key);
-    if (it != cache.end()) return it->second;
+    if (it != cache.end()) {
+        t_cache.emplace(key, it->second);
+        return it->second;
+    }
 
     auto plan = std::make_shared<GemmPlan>();
     plan->device = device;
@@ -486,6 +513,7 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
             CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(
                 plan->matmul_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
                 &bias_ptr, sizeof(void*)));
+            plan->last_bias_ptr = bias_ptr;
         }
     }
 
@@ -537,6 +565,7 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
                 plan->autotuned = true;
                 plan->full_candidates_loaded = true;
                 cache.emplace(key, plan);
+                t_cache.emplace(key, plan);
                 return plan;
             }
             cublasLtMatmulHeuristicResult_t checked{};
@@ -555,6 +584,7 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
                     entry.heuristic_top_needs_workspace;
                 plan->full_candidates_loaded = false;
                 cache.emplace(key, plan);
+                t_cache.emplace(key, plan);
                 return plan;
             }
         }
@@ -590,6 +620,7 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
         }
 #endif
         cache.emplace(key, plan);
+        t_cache.emplace(key, plan);
         return plan;
     }
     plan->candidates.resize(returned);
@@ -621,6 +652,7 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
 #endif
 
     cache.emplace(key, plan);
+    t_cache.emplace(key, plan);
     return plan;
 }
 
@@ -1266,8 +1298,12 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
     // Bias pointer for the bias epilogue (CUDA 11-style API: desc attribute).
     if (has_bias) {
         void* bias_ptr = bias->data_ptr();
-        CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(plan->matmul_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
-                                                       &bias_ptr, sizeof(void*)));
+        if (bias_ptr != plan->last_bias_ptr) {
+            CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(
+                plan->matmul_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                &bias_ptr, sizeof(void*)));
+            plan->last_bias_ptr = bias_ptr;
+        }
     }
 
     const bool tunable_on = tunable::TuningContext::get().isEnabled();
@@ -1384,14 +1420,18 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
             cudaStream_t stream = getCurrentCUDAStream().stream();
             // Two-stage screening: cap the screen set proportionally to MACs
             // so huge GEMMs avoid sustained thermal throttling during tuning,
-            // then run interleaved round-robin Stage-2 timing (tracking min ms)
-            // with heuristic[0] and classic always included for fair comparison.
+            // batch fast sub-100us GEMMs inside each timing window to reject
+            // launch/wake jitter, and run interleaved round-robin Stage-2
+            // timing (tracking min ms) with heuristic[0] and classic included.
             const size_t screen_limit =
                 (gemm_macs >= 100e9)
-                    ? std::min<size_t>(16, plan->candidates.size())
+                    ? std::min<size_t>(8, plan->candidates.size())
                     : ((gemm_macs >= 50e9)
-                           ? std::min<size_t>(24, plan->candidates.size())
+                           ? std::min<size_t>(16, plan->candidates.size())
                            : plan->candidates.size());
+            const int stage1_samples = (gemm_macs < 4e9) ? 4 : 1;
+            const int stage2_inner = (gemm_macs < 4e9) ? 8 : 1;
+            const int kTrials = (gemm_macs >= 50e9) ? 2 : 3;
             std::vector<std::pair<double, int>> eager_screen;
             std::vector<std::pair<double, int>> cap_screen;
             eager_screen.reserve(screen_limit);
@@ -1405,7 +1445,7 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
                 }
                 const double ms = timeLtCandidate(exec_with_algo,
                                                   plan->candidates[c].algo,
-                                                  1, stream);
+                                                  stage1_samples, stream);
                 if (ms < 0.0) continue;
                 if (c == 0) heur0_screened = true;
                 eager_screen.emplace_back(ms, static_cast<int>(c));
@@ -1415,8 +1455,9 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
             }
             std::sort(eager_screen.begin(), eager_screen.end());
             std::sort(cap_screen.begin(), cap_screen.end());
-            const size_t eager_keep = (gemm_macs >= 100e9) ? 3 : 6;
-            const size_t cap_keep = (gemm_macs >= 100e9) ? 1 : 2;
+            const size_t eager_keep =
+                (gemm_macs >= 100e9) ? 2 : ((gemm_macs >= 50e9) ? 3 : 6);
+            const size_t cap_keep = (gemm_macs >= 50e9) ? 1 : 2;
             std::vector<int> finalists;
             finalists.reserve(eager_keep + cap_keep + 1);
             if (heur0_screened) {
@@ -1456,7 +1497,6 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
                     half_dtype ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT);
             };
             bool classic_ok = test_classic && (exec_classic() == CUBLAS_STATUS_SUCCESS);
-            const int kTrials = 3;
             std::vector<double> finalist_min_ms(
                 finalists.size(), std::numeric_limits<double>::infinity());
             double classic_min_ms = std::numeric_limits<double>::infinity();
@@ -1467,14 +1507,20 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
                 const bool rev = (round & 1) != 0;
                 auto run_classic_sample = [&]() {
                     if (!classic_ok) return;
+                    cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
                     cudaEventRecord(ev_start, stream);
-                    const cublasStatus_t st = exec_classic();
+                    for (int inner = 0; inner < stage2_inner; ++inner) {
+                        st = exec_classic();
+                        if (st != CUBLAS_STATUS_SUCCESS) break;
+                    }
                     cudaEventRecord(ev_end, stream);
                     cudaEventSynchronize(ev_end);
                     if (st == CUBLAS_STATUS_SUCCESS) {
                         float ms = 0.0f;
                         cudaEventElapsedTime(&ms, ev_start, ev_end);
-                        classic_min_ms = std::min(classic_min_ms, static_cast<double>(ms));
+                        classic_min_ms = std::min(
+                            classic_min_ms,
+                            static_cast<double>(ms) / stage2_inner);
                     } else {
                         classic_ok = false;
                     }
@@ -1484,15 +1530,20 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
                     const size_t fi = rev ? (finalists.size() - 1 - k) : k;
                     const auto& cand =
                         plan->candidates[static_cast<size_t>(finalists[fi])];
+                    cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
                     cudaEventRecord(ev_start, stream);
-                    const cublasStatus_t st = exec_with_algo(cand.algo);
+                    for (int inner = 0; inner < stage2_inner; ++inner) {
+                        st = exec_with_algo(cand.algo);
+                        if (st != CUBLAS_STATUS_SUCCESS) break;
+                    }
                     cudaEventRecord(ev_end, stream);
                     cudaEventSynchronize(ev_end);
                     if (st == CUBLAS_STATUS_SUCCESS) {
                         float ms = 0.0f;
                         cudaEventElapsedTime(&ms, ev_start, ev_end);
                         finalist_min_ms[fi] = std::min(
-                            finalist_min_ms[fi], static_cast<double>(ms));
+                            finalist_min_ms[fi],
+                            static_cast<double>(ms) / stage2_inner);
                     }
                 }
                 if (!rev) run_classic_sample();
