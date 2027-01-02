@@ -3578,47 +3578,55 @@ void dispatch_sdpa_fp32_tiled_bwd_nomaskcap(
 __global__ void sdpa_bwd_gqa_scores_from_lse_kernel(
     float* __restrict__ scores_to_probs, float* __restrict__ dprob_to_dscore,
     const float* __restrict__ lse, const float* __restrict__ delta,
-    int64_t total_rows, int64_t Tq, int64_t Tk, float scale, bool is_causal) {
+    int64_t total_rows, int64_t q_mod, int64_t q_row_offset, int64_t stat_stride,
+    int64_t Tk, float scale, bool is_causal) {
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t total = total_rows * Tk;
   if (idx >= total) return;
   const int64_t row = idx / Tk;
   const int64_t key = idx - row * Tk;
-  if (is_causal && key > (row % Tq)) {
+  const int64_t q_local = row % q_mod;
+  if (is_causal && key > (q_local + q_row_offset)) {
     scores_to_probs[idx] = 0.f;
     dprob_to_dscore[idx] = 0.f;
     return;
   }
-  const float lse_r = lse[row];
+  const int64_t stat_row =
+      (stat_stride == q_mod) ? row : ((row / q_mod) * stat_stride + q_local + q_row_offset);
+  const float lse_r = lse[stat_row];
   const float p = isfinite(lse_r) ? expf(scores_to_probs[idx] - lse_r) : 0.f;
   scores_to_probs[idx] = p;
-  dprob_to_dscore[idx] = (p == 0.f) ? 0.f : (p * (dprob_to_dscore[idx] - delta[row]) * scale);
+  dprob_to_dscore[idx] = (p == 0.f) ? 0.f : (p * (dprob_to_dscore[idx] - delta[stat_row]) * scale);
 }
 
 __global__ void sdpa_bwd_gqa_scores_from_lse_vec4_kernel(
     float4* __restrict__ scores_to_probs, float4* __restrict__ dprob_to_dscore,
     const float* __restrict__ lse, const float* __restrict__ delta,
-    int64_t total_rows, int64_t Tq, int64_t Tk4, float scale, bool is_causal) {
+    int64_t total_rows, int64_t q_mod, int64_t q_row_offset, int64_t stat_stride,
+    int64_t Tk4, float scale, bool is_causal) {
   constexpr float kLog2e = 1.4426950408889634f;
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t total4 = total_rows * Tk4;
   if (idx >= total4) return;
   const int64_t row = idx / Tk4;
   const int64_t key0 = (idx - row * Tk4) * 4;
-  const int64_t q_row = is_causal ? (row % Tq) : 0;
+  const int64_t q_local = is_causal || (stat_stride != q_mod) ? (row % q_mod) : 0;
+  const int64_t q_row = is_causal ? (q_local + q_row_offset) : 0;
   if (is_causal && key0 > q_row) {
     scores_to_probs[idx] = make_float4(0.f, 0.f, 0.f, 0.f);
     dprob_to_dscore[idx] = make_float4(0.f, 0.f, 0.f, 0.f);
     return;
   }
-  const float lse_r = lse[row];
+  const int64_t stat_row =
+      (stat_stride == q_mod) ? row : ((row / q_mod) * stat_stride + q_local + q_row_offset);
+  const float lse_r = lse[stat_row];
   if (!isfinite(lse_r)) {
     scores_to_probs[idx] = make_float4(0.f, 0.f, 0.f, 0.f);
     dprob_to_dscore[idx] = make_float4(0.f, 0.f, 0.f, 0.f);
     return;
   }
   const float lse_log2 = lse_r * kLog2e;
-  const float d_r = delta[row];
+  const float d_r = delta[stat_row];
   const float4 s = scores_to_probs[idx];
   const float4 dp = dprob_to_dscore[idx];
   float4 p, ds;
@@ -3645,33 +3653,85 @@ __global__ void sdpa_bwd_gqa_scores_from_lse_vec4_kernel(
   dprob_to_dscore[idx] = ds;
 }
 
+__global__ void gqa_pack_q_go_lse_delta_f32_vec4_kernel(
+    const float4* __restrict__ q_src, const float4* __restrict__ go_src,
+    const float* __restrict__ lse_src, const float* __restrict__ delta_src,
+    float4* __restrict__ q_dst, float4* __restrict__ go_dst,
+    float* __restrict__ lse_dst, float* __restrict__ delta_dst,
+    int64_t ch_g, int64_t Tq, int64_t q0, int64_t q_len, int64_t D4) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t row_elems = q_len * D4;
+  const int64_t total = ch_g * row_elems;
+  if (idx >= total) return;
+  const int64_t bg = idx / row_elems;
+  const int64_t rem = idx - bg * row_elems;
+  const int64_t q_local = rem / D4;
+  const int64_t d4 = rem - q_local * D4;
+  const int64_t src_row = bg * Tq + (q0 + q_local);
+  const int64_t src_idx = src_row * D4 + d4;
+  q_dst[idx] = q_src[src_idx];
+  go_dst[idx] = go_src[src_idx];
+  if (d4 == 0) {
+    const int64_t dst_row = bg * q_len + q_local;
+    lse_dst[dst_row] = lse_src[src_row];
+    delta_dst[dst_row] = delta_src[src_row];
+  }
+}
+
+__global__ void gqa_unpack_dq_f32_vec4_kernel(
+    const float4* __restrict__ dq_src, float4* __restrict__ dq_dst,
+    int64_t ch_g, int64_t Tq, int64_t q0, int64_t q_len, int64_t D4) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t row_elems = q_len * D4;
+  const int64_t total = ch_g * row_elems;
+  if (idx >= total) return;
+  const int64_t bg = idx / row_elems;
+  const int64_t rem = idx - bg * row_elems;
+  const int64_t q_local = rem / D4;
+  const int64_t d4 = rem - q_local * D4;
+  dq_dst[(bg * Tq + (q0 + q_local)) * D4 + d4] = dq_src[idx];
+}
+
 __global__ void gqa_fold_dk_dv_f32_vec4_kernel(
     const float4* __restrict__ dk_in, const float4* __restrict__ dv_in,
     float4* __restrict__ dk_out, float4* __restrict__ dv_out,
-    int64_t ch, int64_t group, int64_t Tk, int64_t D4) {
+    int64_t ch, int64_t group, int64_t in_k_len, int64_t out_k_len,
+    int64_t acc_k_end, int64_t D4) {
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int64_t stride_bh = Tk * D4;
-  const int64_t total = ch * stride_bh;
+  const int64_t in_stride_bh = in_k_len * D4;
+  const int64_t out_stride_bh = out_k_len * D4;
+  const int64_t total = ch * in_stride_bh;
   if (idx >= total) return;
-  const int64_t bh = idx / stride_bh;
-  const int64_t rem = idx - bh * stride_bh;
-  const int64_t base = bh * group * stride_bh + rem;
+  const int64_t bh = idx / in_stride_bh;
+  const int64_t rem = idx - bh * in_stride_bh;
+  const int64_t base = bh * group * in_stride_bh + rem;
+  const int64_t out_idx = bh * out_stride_bh + rem;
   float4 sk = make_float4(0.f, 0.f, 0.f, 0.f);
   float4 sv = make_float4(0.f, 0.f, 0.f, 0.f);
   for (int64_t g = 0; g < group; ++g) {
-    const float4 k = dk_in[base + g * stride_bh];
-    const float4 v = dv_in[base + g * stride_bh];
+    const float4 k = dk_in[base + g * in_stride_bh];
+    const float4 v = dv_in[base + g * in_stride_bh];
     sk.x += k.x; sk.y += k.y; sk.z += k.z; sk.w += k.w;
     sv.x += v.x; sv.y += v.y; sv.z += v.z; sv.w += v.w;
   }
-  dk_out[idx] = sk;
-  dv_out[idx] = sv;
+  if ((rem / D4) < acc_k_end) {
+    const float4 pk = dk_out[out_idx];
+    const float4 pv = dv_out[out_idx];
+    sk.x += pk.x; sk.y += pk.y; sk.z += pk.z; sk.w += pk.w;
+    sv.x += pv.x; sv.y += pv.y; sv.z += pv.z; sv.w += pv.w;
+  }
+  dk_out[out_idx] = sk;
+  dv_out[out_idx] = sv;
 }
 
 // Exact-FP32 cuBLAS strided-batched backward folding GQA group G into M=G*Tq
 // per KV head for S/dP/dQ, while keeping dV/dK batched across ch*G (K=Tq)
 // followed by a fast float4 fold so cuBLAS picks 128x128 kernels instead of
-// tall-skinny align1 split-K kernels.  Scratch stays <= 256 MiB via bhkv chunking.
+// tall-skinny align1 split-K kernels.  For long square causal attention, a
+// 2-half query-tile split skips the masked upper-right quarter of all GEMMs
+// and score traffic.  Score buffers stay <= 256 MiB via bhkv chunking, plus
+// temporary dk_tmp/dv_tmp when split_gqa_dkdv and compact half buffers when
+// splitting grouped causal queries.
 std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_fp32_gemm_backward_cuda(
     const Tensor& q_in, const Tensor& k_in, const Tensor& v_in,
     const Tensor& o_in, const Tensor& go_in, const Tensor& lse_in,
@@ -3720,14 +3780,29 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_fp32_gemm_backward_cu
   Tensor dk_cat = dK.reshape({bhkv, Tk, D});
   Tensor dv_cat = dV.reshape({bhkv, Tk, D});
 
-  Tensor probs_buf = Tensor::empty({chunk_bh, M, Tk}, DType::Float32, q_in.device());
-  Tensor dprob_buf = Tensor::empty({chunk_bh, M, Tk}, DType::Float32, q_in.device());
-  const bool split_gqa_dkdv = (group > 1 && Tq >= 64 && (D & 3) == 0);
+  const bool split_causal_2 =
+      is_causal && (Tq == Tk) && (Tq >= 512) && ((Tq % 8) == 0) && ((D & 3) == 0);
+  const int64_t q_len_half = split_causal_2 ? (Tq >> 1) : Tq;
+  const int64_t m_half = group * q_len_half;
+  const bool split_gqa_dkdv = (group > 1 && q_len_half >= 64 && (D & 3) == 0);
+  const bool pack_gqa_half = split_causal_2 && (group > 1);
+
+  Tensor probs_buf = Tensor::empty({chunk_bh * M * Tk}, DType::Float32, q_in.device());
+  Tensor dprob_buf = Tensor::empty({chunk_bh * M * Tk}, DType::Float32, q_in.device());
   Tensor dk_tmp_buf, dv_tmp_buf;
   if (split_gqa_dkdv) {
-    dk_tmp_buf = Tensor::empty({chunk_bh * group, Tk, D}, DType::Float32, q_in.device());
-    dv_tmp_buf = Tensor::empty({chunk_bh * group, Tk, D}, DType::Float32, q_in.device());
+    dk_tmp_buf = Tensor::empty({chunk_bh * group * Tk * D}, DType::Float32, q_in.device());
+    dv_tmp_buf = Tensor::empty({chunk_bh * group * Tk * D}, DType::Float32, q_in.device());
   }
+  Tensor q_half_buf, go_half_buf, dq_half_buf, lse_half_buf, delta_half_buf;
+  if (pack_gqa_half) {
+    q_half_buf = Tensor::empty({chunk_bh * m_half * D}, DType::Float32, q_in.device());
+    go_half_buf = Tensor::empty({chunk_bh * m_half * D}, DType::Float32, q_in.device());
+    dq_half_buf = Tensor::empty({chunk_bh * m_half * D}, DType::Float32, q_in.device());
+    lse_half_buf = Tensor::empty({chunk_bh * m_half}, DType::Float32, q_in.device());
+    delta_half_buf = Tensor::empty({chunk_bh * m_half}, DType::Float32, q_in.device());
+  }
+
   const long long md = static_cast<long long>(M) * D;
   const long long tqd = static_cast<long long>(Tq) * D;
   const long long tkd = static_cast<long long>(Tk) * D;
@@ -3735,6 +3810,7 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_fp32_gemm_backward_cu
   const long long tqtk = static_cast<long long>(Tq) * Tk;
   const float scale_f = static_cast<float>(scale);
   constexpr int kThreads = 256;
+  const int64_t d4 = D >> 2;
 
   for (int64_t bh0 = 0; bh0 < bhkv; bh0 += chunk_bh) {
     const int64_t ch = std::min<int64_t>(chunk_bh, bhkv - bh0);
@@ -3748,8 +3824,163 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_fp32_gemm_backward_cu
     Tensor dv_ch = full ? dv_cat : dv_cat.slice(0, bh0, bh0 + ch);
     Tensor lse_ch = full ? lse_cat : lse_cat.slice(0, bh0, bh0 + ch);
     Tensor delta_ch = full ? delta_cat : delta_cat.slice(0, bh0, bh0 + ch);
-    Tensor probs = (ch == chunk_bh) ? probs_buf : probs_buf.slice(0, 0, ch);
-    Tensor dprob = (ch == chunk_bh) ? dprob_buf : dprob_buf.slice(0, 0, ch);
+
+    if (split_causal_2) {
+      const int64_t ch_g = ch * group;
+      for (int half = 0; half < 2; ++half) {
+        const int64_t q0 = half * q_len_half;
+        const int64_t k_len = (half == 0) ? q_len_half : Tk;
+        const int64_t acc_k_end = (half == 0) ? 0 : q_len_half;
+        const long long mtk_h = static_cast<long long>(m_half) * k_len;
+
+        Tensor k_use = (k_len == Tk) ? k_ch : k_ch.slice(1, 0, k_len);
+        Tensor v_use = (k_len == Tk) ? v_ch : v_ch.slice(1, 0, k_len);
+        Tensor probs = probs_buf.slice(0, 0, ch * m_half * k_len)
+                           .reshape({ch, m_half, k_len});
+        Tensor dprob = dprob_buf.slice(0, 0, ch * m_half * k_len)
+                           .reshape({ch, m_half, k_len});
+
+        Tensor q_use, go_use, dq_use, lse_use, delta_use;
+        int64_t stat_stride = q_len_half;
+        long long q_stride_b = static_cast<long long>(m_half) * D;
+        if (pack_gqa_half) {
+          q_use = q_half_buf.slice(0, 0, ch * m_half * D)
+                      .reshape({ch, m_half, D});
+          go_use = go_half_buf.slice(0, 0, ch * m_half * D)
+                       .reshape({ch, m_half, D});
+          dq_use = dq_half_buf.slice(0, 0, ch * m_half * D)
+                       .reshape({ch, m_half, D});
+          lse_use = lse_half_buf.slice(0, 0, ch * m_half);
+          delta_use = delta_half_buf.slice(0, 0, ch * m_half);
+          const int64_t pack_total = ch_g * q_len_half * d4;
+          gqa_pack_q_go_lse_delta_f32_vec4_kernel<<<
+              static_cast<unsigned>((pack_total + kThreads - 1) / kThreads),
+              kThreads, 0, stream>>>(
+              reinterpret_cast<const float4*>(q_ch.data_ptr<float>()),
+              reinterpret_cast<const float4*>(go_ch.data_ptr<float>()),
+              lse_ch.data_ptr<float>(), delta_ch.data_ptr<float>(),
+              reinterpret_cast<float4*>(q_use.data_ptr<float>()),
+              reinterpret_cast<float4*>(go_use.data_ptr<float>()),
+              lse_use.data_ptr<float>(), delta_use.data_ptr<float>(),
+              ch_g, Tq, q0, q_len_half, d4);
+          TP_CUDA_CHECK(cudaGetLastError());
+        } else {
+          q_use = q_ch.slice(1, q0, q0 + q_len_half);
+          go_use = go_ch.slice(1, q0, q0 + q_len_half);
+          dq_use = dq_ch.slice(1, q0, q0 + q_len_half);
+          lse_use = lse_ch;
+          delta_use = delta_ch;
+          stat_stride = Tq;
+          q_stride_b = tqd;
+        }
+
+        gemm_strided_batched_3d_window(q_use, k_use, probs, ch, m_half, k_len,
+                                       D, q_stride_b, tkd, mtk_h, D, D,
+                                       /*transpose_a=*/false,
+                                       /*transpose_b=*/true, scale, 0.0);
+        gemm_strided_batched_3d_window(go_use, v_use, dprob, ch, m_half, k_len,
+                                       D, q_stride_b, tkd, mtk_h, D, D,
+                                       /*transpose_a=*/false,
+                                       /*transpose_b=*/true, 1.0, 0.0);
+
+        const int64_t total_rows = ch * m_half;
+        const int64_t k_len4 = k_len >> 2;
+        const int64_t total4 = total_rows * k_len4;
+        sdpa_bwd_gqa_scores_from_lse_vec4_kernel<<<
+            static_cast<unsigned>((total4 + kThreads - 1) / kThreads), kThreads,
+            0, stream>>>(
+            reinterpret_cast<float4*>(probs.data_ptr<float>()),
+            reinterpret_cast<float4*>(dprob.data_ptr<float>()),
+            lse_use.data_ptr<float>(), delta_use.data_ptr<float>(),
+            total_rows, q_len_half, q0, stat_stride, k_len4, scale_f, true);
+        TP_CUDA_CHECK(cudaGetLastError());
+
+        gemm_strided_batched_3d_window(dprob, k_use, dq_use, ch, m_half, D,
+                                       k_len, mtk_h, tkd, q_stride_b, k_len, D,
+                                       /*transpose_a=*/false,
+                                       /*transpose_b=*/false, 1.0, 0.0);
+        if (pack_gqa_half) {
+          const int64_t unpack_total = ch_g * q_len_half * d4;
+          gqa_unpack_dq_f32_vec4_kernel<<<
+              static_cast<unsigned>((unpack_total + kThreads - 1) / kThreads),
+              kThreads, 0, stream>>>(
+              reinterpret_cast<const float4*>(dq_use.data_ptr<float>()),
+              reinterpret_cast<float4*>(dq_ch.data_ptr<float>()),
+              ch_g, Tq, q0, q_len_half, d4);
+          TP_CUDA_CHECK(cudaGetLastError());
+          Tensor probs_g = probs.reshape({ch_g, q_len_half, k_len});
+          Tensor dprob_g = dprob.reshape({ch_g, q_len_half, k_len});
+          Tensor go_g = go_use.reshape({ch_g, q_len_half, D});
+          Tensor q_g = q_use.reshape({ch_g, q_len_half, D});
+          Tensor dk_tmp = dk_tmp_buf.slice(0, 0, ch_g * k_len * D)
+                              .reshape({ch_g, k_len, D});
+          Tensor dv_tmp = dv_tmp_buf.slice(0, 0, ch_g * k_len * D)
+                              .reshape({ch_g, k_len, D});
+          const long long q_klen = static_cast<long long>(q_len_half) * k_len;
+          const long long q_d = static_cast<long long>(q_len_half) * D;
+          gemm_strided_batched_3d_ops(probs_g, go_g, dv_tmp, ch_g, k_len, D,
+                                      q_len_half, q_klen, q_d,
+                                      /*transpose_a=*/true,
+                                      /*transpose_b=*/false, 1.0, 0.0);
+          gemm_strided_batched_3d_ops(dprob_g, q_g, dk_tmp, ch_g, k_len, D,
+                                      q_len_half, q_klen, q_d,
+                                      /*transpose_a=*/true,
+                                      /*transpose_b=*/false, 1.0, 0.0);
+          const int64_t fold_total = ch * k_len * d4;
+          gqa_fold_dk_dv_f32_vec4_kernel<<<
+              static_cast<unsigned>((fold_total + kThreads - 1) / kThreads),
+              kThreads, 0, stream>>>(
+              reinterpret_cast<const float4*>(dk_tmp.data_ptr<float>()),
+              reinterpret_cast<const float4*>(dv_tmp.data_ptr<float>()),
+              reinterpret_cast<float4*>(dk_ch.data_ptr<float>()),
+              reinterpret_cast<float4*>(dv_ch.data_ptr<float>()),
+              ch, group, k_len, Tk, acc_k_end, d4);
+          TP_CUDA_CHECK(cudaGetLastError());
+        } else {
+          if (half == 0) {
+            Tensor dv_lo = dv_ch.slice(1, 0, q_len_half);
+            Tensor dk_lo = dk_ch.slice(1, 0, q_len_half);
+            gemm_strided_batched_3d_window(probs, go_use, dv_lo, ch, q_len_half,
+                                           D, q_len_half, mtk_h, tqd, tkd,
+                                           q_len_half, D, /*transpose_a=*/true,
+                                           /*transpose_b=*/false, 1.0, 0.0);
+            gemm_strided_batched_3d_window(dprob, q_use, dk_lo, ch, q_len_half,
+                                           D, q_len_half, mtk_h, tqd, tkd,
+                                           q_len_half, D, /*transpose_a=*/true,
+                                           /*transpose_b=*/false, 1.0, 0.0);
+          } else {
+            Tensor dv_lo = dv_ch.slice(1, 0, q_len_half);
+            Tensor dv_hi = dv_ch.slice(1, q_len_half, Tk);
+            Tensor dk_lo = dk_ch.slice(1, 0, q_len_half);
+            Tensor dk_hi = dk_ch.slice(1, q_len_half, Tk);
+            Tensor probs_hi = probs.slice(2, q_len_half, Tk);
+            Tensor dprob_hi = dprob.slice(2, q_len_half, Tk);
+            gemm_strided_batched_3d_window(probs, go_use, dv_lo, ch, q_len_half,
+                                           D, q_len_half, mtk_h, tqd, tkd, Tk,
+                                           D, /*transpose_a=*/true,
+                                           /*transpose_b=*/false, 1.0, 1.0);
+            gemm_strided_batched_3d_window(probs_hi, go_use, dv_hi, ch,
+                                           Tk - q_len_half, D, q_len_half,
+                                           mtk_h, tqd, tkd, Tk, D,
+                                           /*transpose_a=*/true,
+                                           /*transpose_b=*/false, 1.0, 0.0);
+            gemm_strided_batched_3d_window(dprob, q_use, dk_lo, ch, q_len_half,
+                                           D, q_len_half, mtk_h, tqd, tkd, Tk,
+                                           D, /*transpose_a=*/true,
+                                           /*transpose_b=*/false, 1.0, 1.0);
+            gemm_strided_batched_3d_window(dprob_hi, q_use, dk_hi, ch,
+                                           Tk - q_len_half, D, q_len_half,
+                                           mtk_h, tqd, tkd, Tk, D,
+                                           /*transpose_a=*/true,
+                                           /*transpose_b=*/false, 1.0, 0.0);
+          }
+        }
+      }
+      continue;
+    }
+
+    Tensor probs = probs_buf.slice(0, 0, ch * M * Tk).reshape({ch, M, Tk});
+    Tensor dprob = dprob_buf.slice(0, 0, ch * M * Tk).reshape({ch, M, Tk});
 
     gemm_strided_batched_3d_op(q_ch, k_ch, probs, ch, M, Tk, D, md, tkd,
                                /*transpose_b=*/true, scale, 0.0);
@@ -3765,14 +3996,14 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_fp32_gemm_backward_cu
           stream>>>(reinterpret_cast<float4*>(probs.data_ptr<float>()),
                     reinterpret_cast<float4*>(dprob.data_ptr<float>()),
                     lse_ch.data_ptr<float>(), delta_ch.data_ptr<float>(),
-                    total_rows, Tq, tk4, scale_f, is_causal);
+                    total_rows, Tq, 0, Tq, tk4, scale_f, is_causal);
     } else {
       const int64_t total = total_rows * Tk;
       sdpa_bwd_gqa_scores_from_lse_kernel<<<
           static_cast<unsigned>((total + kThreads - 1) / kThreads), kThreads, 0,
           stream>>>(probs.data_ptr<float>(), dprob.data_ptr<float>(),
                     lse_ch.data_ptr<float>(), delta_ch.data_ptr<float>(),
-                    total_rows, Tq, Tk, scale_f, is_causal);
+                    total_rows, Tq, 0, Tq, Tk, scale_f, is_causal);
     }
     TP_CUDA_CHECK(cudaGetLastError());
 
@@ -3784,17 +4015,16 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_fp32_gemm_backward_cu
       Tensor dprob_g = dprob.reshape({ch_g, Tq, Tk});
       Tensor go_g = go_ch.reshape({ch_g, Tq, D});
       Tensor q_g = q_ch.reshape({ch_g, Tq, D});
-      Tensor dk_tmp =
-          (ch == chunk_bh) ? dk_tmp_buf : dk_tmp_buf.slice(0, 0, ch_g);
-      Tensor dv_tmp =
-          (ch == chunk_bh) ? dv_tmp_buf : dv_tmp_buf.slice(0, 0, ch_g);
+      Tensor dk_tmp = dk_tmp_buf.slice(0, 0, ch_g * Tk * D)
+                          .reshape({ch_g, Tk, D});
+      Tensor dv_tmp = dv_tmp_buf.slice(0, 0, ch_g * Tk * D)
+                          .reshape({ch_g, Tk, D});
       gemm_strided_batched_3d_ops(probs_g, go_g, dv_tmp, ch_g, Tk, D, Tq, tqtk,
                                   tqd, /*transpose_a=*/true,
                                   /*transpose_b=*/false, 1.0, 0.0);
       gemm_strided_batched_3d_ops(dprob_g, q_g, dk_tmp, ch_g, Tk, D, Tq, tqtk,
                                   tqd, /*transpose_a=*/true,
                                   /*transpose_b=*/false, 1.0, 0.0);
-      const int64_t d4 = D >> 2;
       const int64_t fold_total = ch * Tk * d4;
       gqa_fold_dk_dv_f32_vec4_kernel<<<
           static_cast<unsigned>((fold_total + kThreads - 1) / kThreads),
@@ -3803,7 +4033,7 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_fp32_gemm_backward_cu
           reinterpret_cast<const float4*>(dv_tmp.data_ptr<float>()),
           reinterpret_cast<float4*>(dk_ch.data_ptr<float>()),
           reinterpret_cast<float4*>(dv_ch.data_ptr<float>()),
-          ch, group, Tk, d4);
+          ch, group, Tk, Tk, 0, d4);
       TP_CUDA_CHECK(cudaGetLastError());
     } else {
       gemm_strided_batched_3d_ops(probs, go_ch, dv_ch, ch, Tk, D, M, mtk, md,
@@ -4571,6 +4801,20 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel_cuda_with_lse(
           query_c.shape() == grad_output_c.shape()) {
         const double s = composite::attention::resolve_scale(
             std::nullopt, query_c.size(3));
+        if (!is_causal && query_c.size(2) == 1 && key_c.size(2) >= 512 &&
+            query_c.size(0) * query_c.size(1) >= 256 &&
+            can_use_cudnn_sdpa(query_c, key_c, value_c, std::nullopt, 0.0,
+                               /*is_causal=*/false,
+                               /*enable_gqa=*/query_c.size(1) != key_c.size(1),
+                               /*debug=*/false)) {
+          Tensor dQ, dK, dV;
+          if (try_cudnn_sdpa_backward(grad_output_c, query_c, key_c, value_c,
+                                      output_c, logsumexp, Tensor(), Tensor(),
+                                      std::nullopt, 0.0, /*is_causal=*/false,
+                                      s, dQ, dK, dV)) {
+            return std::make_tuple(std::move(dQ), std::move(dK), std::move(dV));
+          }
+        }
         return sdpa_flash_backward_cute(
             grad_output_c, query_c, key_c, value_c, output_c, logsumexp,
             query_c.size(3), s, /*is_dropout=*/false, is_causal, 0.0, Tensor(),
@@ -5405,13 +5649,20 @@ std::tuple<Tensor, Tensor> sdpa_kernel_cuda_with_lse(
           &major, cudaDevAttrComputeCapabilityMajor,
           getCurrentCUDAStream().device_index()));
       if (major >= 8) {
+        const double s = 1.0 / std::sqrt(static_cast<double>(query.size(3)));
+        if (!is_causal && query.size(2) == 1 && key.size(2) >= 256 &&
+            query.size(0) > 0 && query.size(1) > 0 &&
+            query.size(3) > 0 && query.size(3) <= 256 &&
+            query.device() == key.device() && query.device() == value.device()) {
+          return sdpa_decode_gqa_with_lse_cuda(query, key, value, std::nullopt,
+                                               s);
+        }
         auto feature_contiguous = [](const Tensor& tensor) {
           return tensor.stride(3) == 1 ? tensor : tensor.contiguous();
         };
         Tensor q = feature_contiguous(query);
         Tensor k = feature_contiguous(key);
         Tensor v = feature_contiguous(value);
-        const double s = 1.0 / std::sqrt(static_cast<double>(q.size(3)));
         Tensor lse;
         SdpaFusedLaunch launch;
         launch.lse_out = &lse;

@@ -84,6 +84,13 @@ P10_API Tensor sdpa_decode_gqa_cuda(
     const std::optional<Tensor>& attn_mask,
     std::optional<double> scale_opt);
 
+P10_API std::tuple<Tensor, Tensor> sdpa_decode_gqa_with_lse_cuda(
+    const Tensor& query,
+    const Tensor& key,
+    const Tensor& value,
+    const std::optional<Tensor>& attn_mask,
+    std::optional<double> scale_opt);
+
 P10_API void kv_cache_update_cuda(
     Tensor& k_cache,
     Tensor& v_cache,

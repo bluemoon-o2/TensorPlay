@@ -1367,6 +1367,7 @@ sdpa_decode_gqa_kernel(const T* __restrict__ q_ptr,
                        int64_t mask_hs,
                        int64_t mask_ts,
                        T* __restrict__ out_ptr,
+                       float* __restrict__ lse_ptr,
                        float* __restrict__ partial_out,
                        float* __restrict__ partial_m,
                        float* __restrict__ partial_l,
@@ -1591,6 +1592,10 @@ sdpa_decode_gqa_kernel(const T* __restrict__ q_ptr,
       if (num_splits == 1) {
         const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
         out_ptr[bhq * D + tid] = T(o_val * inv_l);
+        if (tid == 0 && lse_ptr != nullptr) {
+          constexpr float kLn2 = 0.6931471805599453f;
+          lse_ptr[bhq] = (l_tot > 0.0f) ? (m_max * kLn2 + logf(l_tot)) : -INFINITY;
+        }
       } else {
         const int64_t slot = bhq * num_splits + split;
         partial_out[slot * D + tid] = o_val;
@@ -1610,6 +1615,7 @@ sdpa_decode_gqa_reduce_kernel(const float* __restrict__ partial_out,
                               const float* __restrict__ partial_m,
                               const float* __restrict__ partial_l,
                               T* __restrict__ out_ptr,
+                              float* __restrict__ lse_ptr,
                               int64_t num_bhq,
                               int64_t D,
                               int num_splits) {
@@ -1638,6 +1644,10 @@ sdpa_decode_gqa_reduce_kernel(const float* __restrict__ partial_out,
   }
   const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
   out_ptr[bhq * D + d] = T(o_val * inv_l);
+  if (d == 0 && lse_ptr != nullptr) {
+    constexpr float kLn2 = 0.6931471805599453f;
+    lse_ptr[bhq] = (l_tot > 0.0f) ? (m_max * kLn2 + logf(l_tot)) : -INFINITY;
+  }
 }
 
 template <typename ScalarT, int kElems, int kGChunk>
@@ -1651,6 +1661,7 @@ inline void sdpa_decode_gqa_launch_inner(
     int64_t mask_hs,
     int64_t mask_ts,
     Tensor& out,
+    float* lse_ptr,
     float* po_ptr,
     float* pm_ptr,
     float* pl_ptr,
@@ -1683,7 +1694,7 @@ inline void sdpa_decode_gqa_launch_inner(
     sdpa_decode_gqa_kernel<ScalarT, kElems, kGChunk, true>
         <<<grid, 256, 0, stream>>>(
             qp, kp, vp, mask_ptr, mask_kind, mask_bs, mask_hs, mask_ts,
-            out.data_ptr<ScalarT>(), po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G,
+            out.data_ptr<ScalarT>(), lse_ptr, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G,
             num_g_chunks, Tk, D, q_v.stride(0), q_v.stride(1), k_v.stride(0),
             k_v.stride(1), k_v.stride(2), v_v.stride(0), v_v.stride(1),
             v_v.stride(2), scale, num_splits);
@@ -1691,7 +1702,7 @@ inline void sdpa_decode_gqa_launch_inner(
     sdpa_decode_gqa_kernel<ScalarT, kElems, kGChunk, false>
         <<<grid, 256, 0, stream>>>(
             qp, kp, vp, mask_ptr, mask_kind, mask_bs, mask_hs, mask_ts,
-            out.data_ptr<ScalarT>(), po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G,
+            out.data_ptr<ScalarT>(), lse_ptr, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G,
             num_g_chunks, Tk, D, q_v.stride(0), q_v.stride(1), k_v.stride(0),
             k_v.stride(1), k_v.stride(2), v_v.stride(0), v_v.stride(1),
             v_v.stride(2), scale, num_splits);
@@ -1710,6 +1721,7 @@ inline void sdpa_decode_gqa_launch_g(
     int64_t mask_hs,
     int64_t mask_ts,
     Tensor& out,
+    float* lse_ptr,
     float* po_ptr,
     float* pm_ptr,
     float* pl_ptr,
@@ -1727,23 +1739,23 @@ inline void sdpa_decode_gqa_launch_g(
   if (g_chunk_sz == 2) {
     sdpa_decode_gqa_launch_inner<ScalarT, kElems, 2>(
         q_v, k_v, v_v, mask_ptr, mask_kind, mask_bs, mask_hs, mask_ts, out,
-        po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk, D, scale,
-        num_splits, grid, stream);
+        lse_ptr, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk, D,
+        scale, num_splits, grid, stream);
   } else if (g_chunk_sz == 4) {
     sdpa_decode_gqa_launch_inner<ScalarT, kElems, 4>(
         q_v, k_v, v_v, mask_ptr, mask_kind, mask_bs, mask_hs, mask_ts, out,
-        po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk, D, scale,
-        num_splits, grid, stream);
+        lse_ptr, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk, D,
+        scale, num_splits, grid, stream);
   } else if (g_chunk_sz == 6) {
     sdpa_decode_gqa_launch_inner<ScalarT, kElems, 6>(
         q_v, k_v, v_v, mask_ptr, mask_kind, mask_bs, mask_hs, mask_ts, out,
-        po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk, D, scale,
-        num_splits, grid, stream);
+        lse_ptr, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk, D,
+        scale, num_splits, grid, stream);
   } else {
     sdpa_decode_gqa_launch_inner<ScalarT, kElems, 8>(
         q_v, k_v, v_v, mask_ptr, mask_kind, mask_bs, mask_hs, mask_ts, out,
-        po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk, D, scale,
-        num_splits, grid, stream);
+        lse_ptr, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk, D,
+        scale, num_splits, grid, stream);
   }
 }
 
@@ -1759,6 +1771,7 @@ inline void sdpa_decode_gqa_launch_dtype(
     int64_t mask_hs,
     int64_t mask_ts,
     Tensor& out,
+    float* lse_ptr,
     float* po_ptr,
     float* pm_ptr,
     float* pl_ptr,
@@ -1776,23 +1789,23 @@ inline void sdpa_decode_gqa_launch_dtype(
   if (D <= 64) {
     sdpa_decode_gqa_launch_g<ScalarT, 2>(
         g_chunk_sz, q_v, k_v, v_v, mask_ptr, mask_kind, mask_bs, mask_hs,
-        mask_ts, out, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk,
-        D, scale, num_splits, grid, stream);
+        mask_ts, out, lse_ptr, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G,
+        num_g_chunks, Tk, D, scale, num_splits, grid, stream);
   } else if (D <= 128) {
     sdpa_decode_gqa_launch_g<ScalarT, 4>(
         g_chunk_sz, q_v, k_v, v_v, mask_ptr, mask_kind, mask_bs, mask_hs,
-        mask_ts, out, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk,
-        D, scale, num_splits, grid, stream);
+        mask_ts, out, lse_ptr, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G,
+        num_g_chunks, Tk, D, scale, num_splits, grid, stream);
   } else {
     sdpa_decode_gqa_launch_g<ScalarT, 8>(
         g_chunk_sz, q_v, k_v, v_v, mask_ptr, mask_kind, mask_bs, mask_hs,
-        mask_ts, out, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk,
-        D, scale, num_splits, grid, stream);
+        mask_ts, out, lse_ptr, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G,
+        num_g_chunks, Tk, D, scale, num_splits, grid, stream);
   }
   if (num_splits > 1) {
     sdpa_decode_gqa_reduce_kernel<ScalarT>
         <<<static_cast<unsigned>(B * Hq), 256, 0, stream>>>(
-            po_ptr, pm_ptr, pl_ptr, out.data_ptr<ScalarT>(), B * Hq, D,
+            po_ptr, pm_ptr, pl_ptr, out.data_ptr<ScalarT>(), lse_ptr, B * Hq, D,
             num_splits);
   }
 }
@@ -1837,7 +1850,8 @@ Tensor sdpa_decode_gqa_cuda_body(const Tensor& query,
                             const Tensor& key,
                             const Tensor& value,
                             const std::optional<Tensor>& attn_mask,
-                            std::optional<double> scale_opt) {
+                            std::optional<double> scale_opt,
+                            Tensor* lse_out = nullptr) {
   TP_CHECK(query.device().is_cuda() && key.device() == query.device() &&
                value.device() == query.device(),
            "_sdpa_decode_gqa: q, k, v must be on the same CUDA device");
@@ -1896,18 +1910,30 @@ Tensor sdpa_decode_gqa_cuda_body(const Tensor& query,
       can_use_cudnn_sdpa(query, key, value, std::nullopt, 0.0,
                          /*is_causal=*/false, /*enable_gqa=*/G > 1,
                          /*debug=*/false)) {
-    Tensor out_cudnn, lse_unused, seed_unused, offset_unused;
+    Tensor out_cudnn, lse_cudnn, seed_unused, offset_unused;
     if (try_cudnn_sdpa_forward(query, key, value, std::nullopt,
-                               /*compute_logsumexp=*/false, 0.0,
+                               /*compute_logsumexp=*/lse_out != nullptr, 0.0,
                                /*is_causal=*/false, scale_opt,
-                               out_cudnn, lse_unused, seed_unused,
+                               out_cudnn, lse_cudnn, seed_unused,
                                offset_unused)) {
+      if (lse_out != nullptr) {
+        *lse_out = lse_cudnn.dim() == 4 ? lse_cudnn.squeeze(-1) : lse_cudnn;
+      }
       return out_cudnn;
     }
   }
 
   Tensor out = Tensor::empty({B, Hq, 1, D}, dt, query.device());
-  if (B == 0 || Hq == 0) return out;
+  Tensor lse;
+  float* lse_ptr = nullptr;
+  if (lse_out != nullptr) {
+    lse = Tensor::empty({B, Hq, 1}, DType::Float32, query.device());
+    lse_ptr = lse.data_ptr<float>();
+  }
+  if (B == 0 || Hq == 0) {
+    if (lse_out != nullptr) *lse_out = std::move(lse);
+    return out;
+  }
 
   const float scale = scale_opt.has_value()
                           ? static_cast<float>(*scale_opt)
@@ -1945,21 +1971,22 @@ Tensor sdpa_decode_gqa_cuda_body(const Tensor& query,
   if (dt == DType::BFloat16) {
     sdpa_decode_gqa_launch_dtype<tensorplay::BFloat16>(
         g_chunk_sz, q_v, k_v, v_v, mask_ptr, mask_kind, mask_bs, mask_hs,
-        mask_ts, out, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk,
-        D, scale, num_splits, grid, stream);
+        mask_ts, out, lse_ptr, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G,
+        num_g_chunks, Tk, D, scale, num_splits, grid, stream);
   } else if (dt == DType::Float16) {
     sdpa_decode_gqa_launch_dtype<tensorplay::Half>(
         g_chunk_sz, q_v, k_v, v_v, mask_ptr, mask_kind, mask_bs, mask_hs,
-        mask_ts, out, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk,
-        D, scale, num_splits, grid, stream);
+        mask_ts, out, lse_ptr, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G,
+        num_g_chunks, Tk, D, scale, num_splits, grid, stream);
   } else {
     sdpa_decode_gqa_launch_dtype<float>(
         g_chunk_sz, q_v, k_v, v_v, mask_ptr, mask_kind, mask_bs, mask_hs,
-        mask_ts, out, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G, num_g_chunks, Tk,
-        D, scale, num_splits, grid, stream);
+        mask_ts, out, lse_ptr, po_ptr, pm_ptr, pl_ptr, B, Hq, Hkv, G,
+        num_g_chunks, Tk, D, scale, num_splits, grid, stream);
   }
 
   TP_GDN_CUDA_CHECK(cudaGetLastError());
+  if (lse_out != nullptr) *lse_out = std::move(lse);
   return out;
 }
 
@@ -2084,6 +2111,18 @@ Tensor sdpa_decode_gqa_cuda(const Tensor& query,
                             const std::optional<Tensor>& attn_mask,
                             std::optional<double> scale_opt) {
   return sdpa_decode_gqa_cuda_body(query, key, value, attn_mask, scale_opt);
+}
+
+std::tuple<Tensor, Tensor> sdpa_decode_gqa_with_lse_cuda(
+    const Tensor& query,
+    const Tensor& key,
+    const Tensor& value,
+    const std::optional<Tensor>& attn_mask,
+    std::optional<double> scale_opt) {
+  Tensor lse;
+  Tensor out = sdpa_decode_gqa_cuda_body(query, key, value, attn_mask, scale_opt,
+                                         &lse);
+  return std::make_tuple(std::move(out), std::move(lse));
 }
 
 void kv_cache_update_cuda(Tensor& k_cache,
