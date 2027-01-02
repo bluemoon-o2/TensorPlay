@@ -25,6 +25,7 @@
 #include <vector>
 #include "Atomic.cuh"
 #include "GPUPrimitives.cuh"
+#include "StreamingAccess.cuh"
 #include <thrust/iterator/counting_iterator.h>
 
 namespace tensorplay {
@@ -226,8 +227,20 @@ __global__ void embedding_forward_float4_row_kernel(
 
   const float4* src = weight + index * n_vectors;
   float4* dst = output + row * n_vectors;
-  for (int64_t col = threadIdx.x; col < n_vectors; col += blockDim.x) {
-    dst[col] = src[col];
+  int64_t col = static_cast<int64_t>(threadIdx.x);
+  const int64_t stride = static_cast<int64_t>(blockDim.x);
+  for (; col + 3 * stride < n_vectors; col += 4 * stride) {
+    const float4 v0 = src[col];
+    const float4 v1 = src[col + stride];
+    const float4 v2 = src[col + 2 * stride];
+    const float4 v3 = src[col + 3 * stride];
+    tp_stcs(dst + col, v0);
+    tp_stcs(dst + col + stride, v1);
+    tp_stcs(dst + col + 2 * stride, v2);
+    tp_stcs(dst + col + 3 * stride, v3);
+  }
+  for (; col < n_vectors; col += stride) {
+    tp_stcs(dst + col, src[col]);
   }
 }
 

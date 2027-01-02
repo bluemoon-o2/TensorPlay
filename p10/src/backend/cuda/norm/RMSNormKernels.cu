@@ -141,7 +141,7 @@ __device__ inline Acc rms_sum_block_reduce_fast(Acc value, Acc* shared) {
     const int nw = static_cast<int>(blockDim.x >> 5);
     value = (lane < nw) ? shared[lane] : Acc(0);
 #pragma unroll
-    for (int offset = 4; offset > 0; offset >>= 1) {
+    for (int offset = kRmsWarpSize / 2; offset > 0; offset >>= 1) {
         value += __shfl_down_sync(0xffffffffffffffffull, value, offset, kRmsWarpSize);
     }
     return __shfl_sync(0xffffffffffffffffull, value, 0, kRmsWarpSize);
@@ -181,7 +181,7 @@ __global__ void rms_reg_forward_kernel(
         Acc* __restrict__ rstd) {
     using Vec = RmsAlignedVec<T, VecSize>;
     using WVec = RmsAlignedVec<WeightT, VecSize>;
-    __shared__ Acc shared[8];
+    __shared__ Acc shared[kRmsWarpSize];
     const int64_t row = blockIdx.x;
     const int64_t nvec = normalized_size / VecSize;
     const Vec* input_vec = reinterpret_cast<const Vec*>(
@@ -210,7 +210,7 @@ __global__ void rms_reg_forward_kernel(
     }
     sum = rms_sum_block_reduce_fast(sum, shared);
     const Acc inverse = rms_rsqrt(sum * inv_n + eps);
-    if (threadIdx.x == 0) rstd[row] = inverse;
+    if (rstd != nullptr && threadIdx.x == 0) rstd[row] = inverse;
 
 #pragma unroll
     for (int u = 0; u < UNROLL; ++u) {
@@ -273,7 +273,7 @@ __global__ void rms_vectorized_forward_kernel(
     sum = rms_sum_block_reduce(sum, shared);
     const Acc inverse = rms_rsqrt(
         sum / static_cast<Acc>(normalized_size) + eps);
-    if (linear == 0) rstd[row] = inverse;
+    if (rstd != nullptr && linear == 0) rstd[row] = inverse;
     for (int64_t i = linear; i < vectors; i += threads) {
         const Vec values = input_vec[i];
         WVec wvalues;
@@ -428,12 +428,44 @@ void launch_rms_forward_with_weight(
     }
 }
 
+template <typename T, typename WeightT, typename Acc>
+bool rms_forward_single_pass_ok(
+        int64_t normalized_size,
+        const T* input_ptr,
+        const WeightT* weight_ptr,
+        T* output_ptr) {
+    if constexpr (std::is_same<T, double>::value ||
+                  std::is_same<WeightT, double>::value) {
+        return false;
+    } else {
+        constexpr int kVec16 = static_cast<int>(16 / sizeof(T));
+        constexpr int kWAlign16 = static_cast<int>(sizeof(WeightT) * kVec16);
+        const bool vec16_ok =
+            (normalized_size % kVec16 == 0) &&
+            rms_can_vectorize(input_ptr, 16) &&
+            rms_can_vectorize(output_ptr, 16) &&
+            (weight_ptr == nullptr ||
+             rms_can_vectorize(weight_ptr, std::min(kWAlign16, 16))) &&
+            (weight_ptr == nullptr ||
+             rms_can_vectorize(weight_ptr, kWAlign16));
+        if (vec16_ok) return true;
+        const int alignment = static_cast<int>(sizeof(T) * 4);
+        const int weight_alignment = static_cast<int>(sizeof(WeightT) * 4);
+        return normalized_size % 4 == 0 &&
+               rms_can_vectorize(input_ptr, alignment) &&
+               rms_can_vectorize(output_ptr, alignment) &&
+               (weight_ptr == nullptr ||
+                rms_can_vectorize(weight_ptr, weight_alignment));
+    }
+}
+
 template <typename T, typename Acc>
 std::tuple<Tensor, Tensor> rms_norm_forward_dtype(
         const Tensor& input,
         const std::vector<int64_t>& normalized_shape,
         const std::optional<Tensor>& weight_opt,
-        std::optional<double> eps_opt) {
+        std::optional<double> eps_opt,
+        bool need_rstd = true) {
     const int64_t input_ndim = input.dim();
     const int64_t norm_ndim = static_cast<int64_t>(normalized_shape.size());
     if (norm_ndim > input_ndim) {
@@ -468,8 +500,10 @@ std::tuple<Tensor, Tensor> rms_norm_forward_dtype(
     const DType acc_dtype = std::is_same<Acc, double>::value
         ? DType::Float64
         : DType::Float32;
-    Tensor rstd = Tensor::empty({rows}, acc_dtype, input_contig.device());
     if (rows == 0 || normalized_size == 0) {
+        Tensor rstd = need_rstd
+            ? Tensor::empty({rows}, acc_dtype, input_contig.device())
+            : Tensor();
         return {output, rstd};
     }
 
@@ -484,26 +518,51 @@ std::tuple<Tensor, Tensor> rms_norm_forward_dtype(
             ? std::numeric_limits<double>::epsilon()
             : std::numeric_limits<float>::epsilon()));
     const auto stream = getCurrentCUDAStream().stream();
+    bool alloc_rstd = need_rstd;
+    if (!alloc_rstd) {
+        if constexpr (!std::is_same<T, Acc>::value) {
+            alloc_rstd = mixed_weight
+                ? !rms_forward_single_pass_ok<T, Acc, Acc>(
+                    normalized_size, input_contig.data_ptr<T>(),
+                    weight.data_ptr<Acc>(), output.data_ptr<T>())
+                : !rms_forward_single_pass_ok<T, T, Acc>(
+                    normalized_size, input_contig.data_ptr<T>(),
+                    has_weight ? weight.data_ptr<T>() : nullptr,
+                    output.data_ptr<T>());
+        } else {
+            alloc_rstd = !rms_forward_single_pass_ok<T, T, Acc>(
+                normalized_size, input_contig.data_ptr<T>(),
+                has_weight ? weight.data_ptr<T>() : nullptr,
+                output.data_ptr<T>());
+        }
+    }
+    Tensor rstd = alloc_rstd
+        ? Tensor::empty({rows}, acc_dtype, input_contig.device())
+        : Tensor();
+    Acc* rstd_ptr = alloc_rstd ? rstd.data_ptr<Acc>() : nullptr;
     if constexpr (!std::is_same<T, Acc>::value) {
         if (mixed_weight) {
             launch_rms_forward_with_weight<T, Acc, Acc>(
                 rows, normalized_size, eps, input_contig.data_ptr<T>(),
                 weight.data_ptr<Acc>(), output.data_ptr<T>(),
-                rstd.data_ptr<Acc>(), stream);
+                rstd_ptr, stream);
         } else {
             launch_rms_forward_with_weight<T, T, Acc>(
                 rows, normalized_size, eps, input_contig.data_ptr<T>(),
                 has_weight ? weight.data_ptr<T>() : nullptr,
-                output.data_ptr<T>(), rstd.data_ptr<Acc>(), stream);
+                output.data_ptr<T>(), rstd_ptr, stream);
         }
     } else {
         launch_rms_forward_with_weight<T, T, Acc>(
             rows, normalized_size, eps, input_contig.data_ptr<T>(),
             has_weight ? weight.data_ptr<T>() : nullptr,
-            output.data_ptr<T>(), rstd.data_ptr<Acc>(), stream);
+            output.data_ptr<T>(), rstd_ptr, stream);
     }
     check_normalization_cuda_launch("rms_norm_cuda");
 
+    if (!need_rstd) {
+        return {output, Tensor()};
+    }
     const int64_t axis = input_ndim - norm_ndim;
     std::vector<int64_t> stat_shape;
     for (int64_t i = 0; i < axis; ++i) {
@@ -1062,8 +1121,23 @@ Tensor rms_norm_cuda(
         const std::vector<int64_t>& normalized_shape,
         const std::optional<Tensor>& weight_opt,
         std::optional<double> eps_opt) {
-    return std::get<0>(fused_rms_norm_cuda(
-        input, normalized_shape, weight_opt, eps_opt));
+    switch (input.dtype()) {
+        case DType::Float32:
+            return std::get<0>(rms_norm_forward_dtype<float, float>(
+                input, normalized_shape, weight_opt, eps_opt, false));
+        case DType::Float64:
+            return std::get<0>(rms_norm_forward_dtype<double, double>(
+                input, normalized_shape, weight_opt, eps_opt, false));
+        case DType::Float16:
+            return std::get<0>(rms_norm_forward_dtype<tensorplay::Half, float>(
+                input, normalized_shape, weight_opt, eps_opt, false));
+        case DType::BFloat16:
+            return std::get<0>(rms_norm_forward_dtype<tensorplay::BFloat16, float>(
+                input, normalized_shape, weight_opt, eps_opt, false));
+        default:
+            TP_THROW(NotImplementedError,
+                     "fused RMSNorm CUDA supports floating-point dtypes only");
+    }
 }
 
 TENSORPLAY_LIBRARY_IMPL(CUDA, RMSNormKernels) {

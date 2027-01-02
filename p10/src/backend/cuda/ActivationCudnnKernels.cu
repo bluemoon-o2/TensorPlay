@@ -62,6 +62,18 @@ Tensor cudnn_activation(const Tensor& self_in, cudnnActivationMode_t mode, doubl
     return result;
 }
 
+namespace {
+
+__host__ __device__ __forceinline__ float act_fast_sigmoid_f32(float x) {
+#if defined(__CUDA_ARCH__) && !defined(USE_ROCM)
+    return __fdividef(1.0f, 1.0f + __expf(-x));
+#else
+    return 1.0f / (1.0f + ::expf(-x));
+#endif
+}
+
+}  // namespace
+
 Tensor silu_kernel_cuda_native(const Tensor& self) {
     Tensor result = empty_like_in_input_order_cuda(self, self.dtype());
     if (self.numel() == 0) return result;
@@ -84,7 +96,7 @@ Tensor silu_kernel_cuda_native(const Tensor& self) {
                     [] __host__ __device__ (Half value) -> Half {
                         const float value_acc = static_cast<float>(value);
                         return static_cast<Half>(
-                            value_acc / (1.0f + ::expf(-value_acc)));
+                            value_acc * act_fast_sigmoid_f32(value_acc));
                     });
                 return result;
             case DType::BFloat16:
@@ -92,7 +104,7 @@ Tensor silu_kernel_cuda_native(const Tensor& self) {
                     [] __host__ __device__ (BFloat16 value) -> BFloat16 {
                         const float value_acc = static_cast<float>(value);
                         return static_cast<BFloat16>(
-                            value_acc / (1.0f + ::expf(-value_acc)));
+                            value_acc * act_fast_sigmoid_f32(value_acc));
                     });
                 return result;
             default:
@@ -280,7 +292,7 @@ Tensor native_activation_dispatch(const Tensor& self, bool is_sigmoid) {
                     launch_packed_unary(self, result,
                         [] __host__ __device__ (Half value) -> Half {
                             const float acc = static_cast<float>(value);
-                            return static_cast<Half>(1.0f / (1.0f + ::expf(-acc)));
+                            return static_cast<Half>(act_fast_sigmoid_f32(acc));
                         });
                 } else {
                     launch_packed_unary(self, result,
@@ -295,8 +307,7 @@ Tensor native_activation_dispatch(const Tensor& self, bool is_sigmoid) {
                     launch_packed_unary(self, result,
                         [] __host__ __device__ (BFloat16 value) -> BFloat16 {
                             const float acc = static_cast<float>(value);
-                            return static_cast<BFloat16>(
-                                1.0f / (1.0f + ::expf(-acc)));
+                            return static_cast<BFloat16>(act_fast_sigmoid_f32(acc));
                         });
                 } else {
                     launch_packed_unary(self, result,

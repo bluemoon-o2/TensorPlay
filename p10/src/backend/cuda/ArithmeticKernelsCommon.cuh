@@ -20,6 +20,7 @@
 #include "CUDALoops.cuh"
 #include "IntegerDivider.cuh"
 
+#include <atomic>
 #include <cuda_runtime.h>
 #include <limits>
 
@@ -575,31 +576,62 @@ __device__ inline void store_val_streaming(T* dst, const T& value) {
     }
 }
 
+inline int cached_sm_count(int device_index) {
+    static constexpr int kMaxDevices = 64;
+    static std::atomic<int> per_device[kMaxDevices]{};
+    if (device_index < 0 || device_index >= kMaxDevices) return 0;
+    std::atomic<int>& cached = per_device[device_index];
+    const int known = cached.load(std::memory_order_relaxed);
+    if (known != 0) return known > 0 ? known : 0;
+    int count = 0;
+    if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount,
+                               device_index) != cudaSuccess) {
+        count = -1;
+    }
+    cached.store(count, std::memory_order_relaxed);
+    return count > 0 ? count : 0;
+}
+
 template <typename T, int VecSize, typename Op, bool Streaming>
 __global__ void binary_same_shape_vectorized_kernel(
     int n, const T* __restrict__ a, const T* __restrict__ b,
     T* __restrict__ y, typename BinaryOpMath<T>::type alpha, Op op) {
     using M = typename BinaryOpMath<T>::type;
     using PackT = TPVecPack<T, VecSize>;
-    // 32-bit index arithmetic: the launcher only enters here for counts within
-    // INT_MAX, so the vector count fits in a signed 32-bit register.
-    const int tid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
-                    static_cast<int>(threadIdx.x);
-    const int stride = static_cast<int>(blockDim.x) * static_cast<int>(gridDim.x);
-    const int vec_n = n / VecSize;
+    const uint32_t tid = static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(blockDim.x) +
+                         static_cast<uint32_t>(threadIdx.x);
+    const uint32_t stride = static_cast<uint32_t>(blockDim.x) * static_cast<uint32_t>(gridDim.x);
+    const uint32_t vec_n = static_cast<uint32_t>(n / VecSize);
     const PackT* sa = reinterpret_cast<const PackT*>(a);
     const PackT* sb = reinterpret_cast<const PackT*>(b);
-    for (int i = tid; i < vec_n; i += stride) {
+    PackT* sy = reinterpret_cast<PackT*>(y);
+    uint32_t i = tid;
+    // Two packs in flight per thread hides DRAM latency on sustained streams.
+    for (; vec_n > stride && i < vec_n - stride; i += 2 * stride) {
+        const PackT pa0 = Streaming ? load_vec_streaming(sa + i) : sa[i];
+        const PackT pb0 = Streaming ? load_vec_streaming(sb + i) : sb[i];
+        const PackT pa1 = Streaming ? load_vec_streaming(sa + i + stride) : sa[i + stride];
+        const PackT pb1 = Streaming ? load_vec_streaming(sb + i + stride) : sb[i + stride];
+        PackT po0, po1;
+#pragma unroll
+        for (int v = 0; v < VecSize; ++v) {
+            po0.v[v] = static_cast<T>(op(static_cast<M>(pa0.v[v]), static_cast<M>(pb0.v[v]), static_cast<M>(alpha)));
+            po1.v[v] = static_cast<T>(op(static_cast<M>(pa1.v[v]), static_cast<M>(pb1.v[v]), static_cast<M>(alpha)));
+        }
+        store_pack_streaming(sy + i, po0);
+        store_pack_streaming(sy + i + stride, po1);
+    }
+    for (; i < vec_n; i += stride) {
         const PackT pa = Streaming ? load_vec_streaming(sa + i) : sa[i];
         const PackT pb = Streaming ? load_vec_streaming(sb + i) : sb[i];
         PackT po;
 #pragma unroll
         for (int v = 0; v < VecSize; ++v)
             po.v[v] = static_cast<T>(op(static_cast<M>(pa.v[v]), static_cast<M>(pb.v[v]), static_cast<M>(alpha)));
-        store_pack_streaming(reinterpret_cast<PackT*>(y + i * VecSize), po);
+        store_pack_streaming(sy + i, po);
     }
     // Tail elements past the last full vector, one per thread.
-    for (int j = vec_n * VecSize + tid; j < n; j += stride) {
+    for (uint32_t j = vec_n * static_cast<uint32_t>(VecSize) + tid; j < static_cast<uint32_t>(n); j += stride) {
         y[j] = static_cast<T>(op(static_cast<M>(a[j]), static_cast<M>(b[j]), static_cast<M>(alpha)));
     }
 }
@@ -624,6 +656,12 @@ inline bool launch_binary_vec(
          reinterpret_cast<uintptr_t>(py)) & align_mask) return false;
 
     dim3 block(256);
+    const int vec_n = n / kVec;
+    const int want = (vec_n + static_cast<int>(block.x) - 1) / static_cast<int>(block.x);
+    dim3 grid(static_cast<unsigned>(want < 1 ? 1 : want));
+    binary_same_shape_vectorized_kernel<T, kVec, Op, false>
+        <<<grid, block, 0, stream>>>(n, pa, pb, py, alpha, op);
+    return true;
 #else
     // One 16-byte pack per thread: the widest single load/store transaction, so
     // the address stream is one pack per operand regardless of element type.
@@ -636,26 +674,23 @@ inline bool launch_binary_vec(
          reinterpret_cast<uintptr_t>(py)) & align_mask) return false;
 
 #if defined(USE_METAX)
-    // 256 threads = 4 full 64-lane wavefronts per block (1024 fp32 elems/block),
-    // halving grid CTA count relative to 128 threads while keeping 1 pack/thread
-    // register pressure.
     dim3 block(256);
 #else
-    // 128 threads per block: at equal total threads the narrower block keeps
-    // more blocks resident, and the block count carries the grid width.
     dim3 block(128);
 #endif
-#endif
     const int vec_n = n / kVec;
-    const int want = (vec_n + static_cast<int>(block.x) - 1) / static_cast<int>(block.x);
-    dim3 grid(static_cast<unsigned>(want < 1 ? 1 : want));
-    // Both operands of a run several times the width of the level-two cache
-    // are gone before anything following this launch could read them again, so
-    // they are fetched evict-first and the room is left to the lines still in
-    // flight.  A shorter run is loaded normally on purpose.  Measured on the
-    // copy roof, the hint is worth a fifth of a percent and the wrong guess
-    // costs far more than that, so the margin matches the loop engine's.
+    const int raw_blocks = (vec_n + static_cast<int>(block.x) - 1) / static_cast<int>(block.x);
     const CUDAStream launch_stream = getCurrentCUDAStream();
+    int want = raw_blocks;
+#if !defined(USE_METAX)
+    // Halve large grids so every thread issues two packs in flight with no
+    // persistent-loop tail wave.
+    const int sm_count = cached_sm_count(launch_stream.device_index());
+    if (sm_count > 0 && raw_blocks >= sm_count * 16) {
+        want = (raw_blocks + 1) / 2;
+    }
+#endif
+    dim3 grid(static_cast<unsigned>(want < 1 ? 1 : want));
     const int64_t l2_bytes = loop_l2_cache_bytes(launch_stream.device_index());
     const bool streaming =
         l2_bytes > 0 &&
@@ -669,6 +704,7 @@ inline bool launch_binary_vec(
             <<<grid, block, 0, stream>>>(n, pa, pb, py, alpha, op);
     }
     return true;
+#endif
 }
 
 // Returns true when the vectorized kernel was launched.  Contiguous operands
@@ -911,8 +947,116 @@ __global__ void binary_row_broadcast_vec_kernel(
                                         static_cast<M>(bv.v[v]),
                                         static_cast<M>(alpha)));
         }
-        *reinterpret_cast<TPVecPack<T, VecSize>*>(y + row_lin + col) = po;
+        store_pack_streaming(reinterpret_cast<TPVecPack<T, VecSize>*>(y + row_lin + col), po);
     }
+}
+
+// Specialized 3D outer-broadcast kernel for (D0, 1, K) op (1, D1, K) ->
+// (D0, D1, K) (and swapped operand order).  Each thread caches the outer
+// operand vector in registers across its D1 loop, reads the tiny inner slice
+// through cache, and writes output lines with evict-first stores so writes do
+// not evict the reused inner operand from L2.
+template <typename T, int VecSize, bool Swap, typename Op>
+__global__ void binary_outer3d_broadcast_vec_kernel(
+    int64_t d0_count, int64_t d1_count, int64_t vec_k,
+    const T* __restrict__ outer_ptr,
+    const T* __restrict__ inner_ptr,
+    T* __restrict__ y_ptr,
+    typename BinaryOpMath<T>::type alpha, Op op) {
+    using M = typename BinaryOpMath<T>::type;
+    using PackT = TPVecPack<T, VecSize>;
+    const int64_t col_vec =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col_vec >= vec_k) return;
+    const PackT* outer_v = reinterpret_cast<const PackT*>(outer_ptr);
+    const PackT* inner_v = reinterpret_cast<const PackT*>(inner_ptr);
+    PackT* out_v = reinterpret_cast<PackT*>(y_ptr);
+    const int64_t d1_start = static_cast<int64_t>(blockIdx.z);
+    const int64_t d1_step = static_cast<int64_t>(gridDim.z);
+    for (int64_t d0 = static_cast<int64_t>(blockIdx.y);
+         d0 < d0_count; d0 += static_cast<int64_t>(gridDim.y)) {
+        const PackT a_pack = outer_v[d0 * vec_k + col_vec];
+        const int64_t y_base = d0 * d1_count * vec_k + col_vec;
+        for (int64_t d1 = d1_start; d1 < d1_count; d1 += d1_step) {
+            const PackT b_pack = inner_v[d1 * vec_k + col_vec];
+            PackT po;
+#pragma unroll
+            for (int v = 0; v < VecSize; ++v) {
+                const M av = static_cast<M>(a_pack.v[v]);
+                const M bv = static_cast<M>(b_pack.v[v]);
+                po.v[v] = static_cast<T>(
+                    Swap ? op(bv, av, alpha) : op(av, bv, alpha));
+            }
+            store_pack_streaming(out_v + y_base + d1 * vec_k, po);
+        }
+    }
+}
+
+template <typename T, typename Op>
+inline bool try_outer3d_broadcast(
+    const Tensor& a, const Tensor& b, Tensor& y,
+    typename BinaryOpMath<T>::type alpha, Op op, cudaStream_t stream) {
+    if (y.dim() != 3 || a.dim() != 3 || b.dim() != 3) return false;
+    if (!a.is_contiguous() || !b.is_contiguous() || !y.is_contiguous()) return false;
+    if (a.dtype() != y.dtype() || b.dtype() != y.dtype()) return false;
+    const int64_t d0 = y.size(0);
+    const int64_t d1 = y.size(1);
+    const int64_t k = y.size(2);
+    if (d0 <= 0 || d1 <= 0 || k <= 0) return false;
+    const bool ab_pattern =
+        a.size(0) == d0 && a.size(1) == 1 && a.size(2) == k &&
+        b.size(0) == 1 && b.size(1) == d1 && b.size(2) == k;
+    const bool ba_pattern =
+        !ab_pattern &&
+        a.size(0) == 1 && a.size(1) == d1 && a.size(2) == k &&
+        b.size(0) == d0 && b.size(1) == 1 && b.size(2) == k;
+    if (!ab_pattern && !ba_pattern) return false;
+    const char* yp = static_cast<const char*>(y.data_ptr());
+    const char* ap = static_cast<const char*>(a.data_ptr());
+    const char* bp = static_cast<const char*>(b.data_ptr());
+    const size_t ybytes = static_cast<size_t>(y.numel()) * sizeof(T);
+    const size_t abytes = static_cast<size_t>(a.numel()) * sizeof(T);
+    const size_t bbytes = static_cast<size_t>(b.numel()) * sizeof(T);
+    if ((yp < ap + abytes && ap < yp + ybytes) ||
+        (yp < bp + bbytes && bp < yp + ybytes)) {
+        return false;
+    }
+    constexpr int kVec = 16 / sizeof(T);
+    if (kVec < 1 || (k % kVec) != 0) return false;
+    constexpr uintptr_t align_mask = 15u;
+    if ((reinterpret_cast<uintptr_t>(ap) |
+         reinterpret_cast<uintptr_t>(bp) |
+         reinterpret_cast<uintptr_t>(yp)) & align_mask) {
+        return false;
+    }
+    const int64_t vec_k = k / kVec;
+    const unsigned threads = std::min<unsigned>(
+        256u, std::max<unsigned>(32u, static_cast<unsigned>(((vec_k + 31) / 32) * 32)));
+    const int64_t blocks_x = (vec_k + threads - 1) / threads;
+    const int64_t grid_y = std::min<int64_t>(d0, 65535);
+    const CUDAStream launch_stream = getCurrentCUDAStream();
+    const int sm_count = cached_sm_count(launch_stream.device_index());
+    const int64_t target_blocks = sm_count > 0 ? static_cast<int64_t>(sm_count) * 6 : 512;
+    const int64_t denom = std::max<int64_t>(1, blocks_x * grid_y);
+    int64_t grid_z = (target_blocks + denom - 1) / denom;
+    if (grid_z < 1) grid_z = 1;
+    if (grid_z > d1) grid_z = d1;
+    if (grid_z > 65535) grid_z = 65535;
+    const dim3 grid(static_cast<unsigned>(blocks_x),
+                    static_cast<unsigned>(grid_y),
+                    static_cast<unsigned>(grid_z));
+    if (ab_pattern) {
+        binary_outer3d_broadcast_vec_kernel<T, kVec, false, Op>
+            <<<grid, threads, 0, stream>>>(
+                d0, d1, vec_k, a.data_ptr<T>(), b.data_ptr<T>(),
+                y.data_ptr<T>(), alpha, op);
+    } else {
+        binary_outer3d_broadcast_vec_kernel<T, kVec, true, Op>
+            <<<grid, threads, 0, stream>>>(
+                d0, d1, vec_k, b.data_ptr<T>(), a.data_ptr<T>(),
+                y.data_ptr<T>(), alpha, op);
+    }
+    return true;
 }
 
 // Flat specialization of the row-segment kernel for a rank-2 output: when an
@@ -1446,6 +1590,9 @@ inline bool try_binary_row_broadcast(
         b.dim() > static_cast<int>(y.dim())) {
         return false;
     }
+    if (try_outer3d_broadcast<T>(a, b, y, alpha, op, stream)) {
+        return true;
+    }
     if (try_row_flat<T>(inner, rows, a, b, y, alpha, op, stream)) {
         return true;
     }
@@ -1453,11 +1600,9 @@ inline bool try_binary_row_broadcast(
     const TensorDesc a_desc = make_desc(a, static_cast<size_t>(y.dim()));
     const TensorDesc b_desc = make_desc(b, static_cast<size_t>(y.dim()));
 
-    // A thread block handles a contiguous vec4 group of columns of one row,
-    // so each lane touches a quarter of the addresses a scalar lane would.
-    // threads_x covers the row's vector groups; gridDim.y walks rows with a
-    // grid-stride loop when they exceed the y-limit.
-    constexpr int kVec = 4;
+    // A thread block handles a contiguous 16-byte group of columns of one row
+    // so each lane issues the widest memory transaction supported for T.
+    constexpr int kVec = 16 / sizeof(T);
     const int64_t b_col_stride = b_desc.strides[b_desc.ndim - 1];
     bool b_vec_ok = true;
     if (b_col_stride == 1) {

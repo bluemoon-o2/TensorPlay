@@ -5,6 +5,9 @@
 #include "TypePromotion.h"
 #include "ForeachMultiTensor.cuh"
 #include "CUDARuntime.h"
+#include "StreamingAccess.cuh"
+#include "IntegerDivider.cuh"
+#include <atomic>
 #include <cstdint>
 #include <vector>
 #include <algorithm>
@@ -463,6 +466,53 @@ struct alignas(sizeof(T) * V) CatVec {
     T v[V];
 };
 
+inline int64_t view_l2_cache_bytes(int device_index) {
+    static constexpr int kMaxDevices = 64;
+    static std::atomic<int64_t> per_device[kMaxDevices]{};
+    if (device_index < 0 || device_index >= kMaxDevices) return 0;
+    std::atomic<int64_t>& cached = per_device[device_index];
+    const int64_t known = cached.load(std::memory_order_relaxed);
+    if (known != 0) return known > 0 ? known : 0;
+    int bytes = 0;
+    if (cudaDeviceGetAttribute(&bytes, cudaDevAttrL2CacheSize, device_index) !=
+        cudaSuccess) {
+        bytes = -1;
+    }
+    cached.store(bytes, std::memory_order_relaxed);
+    return bytes > 0 ? bytes : 0;
+}
+
+template <bool Streaming>
+__global__ void cat2_nchw_vec16_div_kernel(
+    uint4* __restrict__ output,
+    const uint4* __restrict__ first,
+    const uint4* __restrict__ second,
+    uint32_t total_units,
+    uint32_t first_channels,
+    uint32_t second_channels,
+    uint32_t spatial_units,
+    detail::IntDividerU32 spatial_div,
+    detail::IntDividerU32 channel_div) {
+    const uint32_t stride = blockDim.x * gridDim.x;
+    for (uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total_units; idx += stride) {
+        const detail::DivModU32 dm_row = spatial_div.divmod(idx);
+        const detail::DivModU32 dm_nc = channel_div.divmod(dm_row.div);
+        const uint32_t n = dm_nc.div;
+        const uint32_t c = dm_nc.mod;
+        uint4 val;
+        if (c < first_channels) {
+            const uint32_t src_idx = (n * first_channels + c) * spatial_units + dm_row.mod;
+            val = Streaming ? tp_ldcs(first + src_idx) : first[src_idx];
+        } else {
+            const uint32_t src_idx =
+                (n * second_channels + (c - first_channels)) * spatial_units + dm_row.mod;
+            val = Streaming ? tp_ldcs(second + src_idx) : second[src_idx];
+        }
+        tp_stcs(output + idx, val);
+    }
+}
+
 template <typename T, int V>
 __global__ void cat2_nchw_vec_kernel(
     T* __restrict__ output, const T* __restrict__ first,
@@ -556,6 +606,55 @@ bool try_cat2_nchw(const std::vector<Tensor>& tensors, int64_t dim, Tensor& out)
         checkCuda(cudaGetLastError(), "CUDA vectorized cat copy");
     };
     const uintptr_t address_mask = output_address | first_address | second_address;
+    // Fast 16-byte path: 32-bit multiply-shift index math (no 64-bit div/mod)
+    // and evict-first stores (plus evict-first loads above 4x L2).
+    constexpr int64_t kElemsPerVec16 = 16 / sizeof(T);
+    const int64_t total_channels = first.size(1) + second.size(1);
+    const int64_t vec16_total = total / kElemsPerVec16;
+    if (kElemsPerVec16 > 0 &&
+        (spatial % kElemsPerVec16 == 0) &&
+        ((address_mask & 15u) == 0) &&
+        vec16_total > 0 &&
+        vec16_total <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) &&
+        total_channels <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) &&
+        (spatial / kElemsPerVec16) <= static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+        const uint32_t spatial_units = static_cast<uint32_t>(spatial / kElemsPerVec16);
+        const uint32_t units32 = static_cast<uint32_t>(vec16_total);
+        const detail::IntDividerU32 spatial_div(spatial_units);
+        const detail::IntDividerU32 channel_div(static_cast<uint32_t>(total_channels));
+        constexpr int threads = 256;
+        const int blocks = static_cast<int>(std::min<int64_t>(
+            65535, (vec16_total + threads - 1) / threads));
+        const CUDAStream launch_stream = getCurrentCUDAStream();
+        const int64_t l2_bytes = view_l2_cache_bytes(launch_stream.device_index());
+        const bool streaming =
+            l2_bytes > 0 && total * static_cast<int64_t>(sizeof(T)) * 2 >= 4 * l2_bytes;
+        if (streaming) {
+            cat2_nchw_vec16_div_kernel<true><<<blocks, threads, 0, stream>>>(
+                reinterpret_cast<uint4*>(out.data_ptr()),
+                reinterpret_cast<const uint4*>(first.data_ptr()),
+                reinterpret_cast<const uint4*>(second.data_ptr()),
+                units32,
+                static_cast<uint32_t>(first.size(1)),
+                static_cast<uint32_t>(second.size(1)),
+                spatial_units,
+                spatial_div,
+                channel_div);
+        } else {
+            cat2_nchw_vec16_div_kernel<false><<<blocks, threads, 0, stream>>>(
+                reinterpret_cast<uint4*>(out.data_ptr()),
+                reinterpret_cast<const uint4*>(first.data_ptr()),
+                reinterpret_cast<const uint4*>(second.data_ptr()),
+                units32,
+                static_cast<uint32_t>(first.size(1)),
+                static_cast<uint32_t>(second.size(1)),
+                spatial_units,
+                spatial_div,
+                channel_div);
+        }
+        checkCuda(cudaGetLastError(), "CUDA vectorized cat16 copy");
+        return true;
+    }
     if (spatial % 8 == 0 && (address_mask % (sizeof(T) * 8)) == 0) {
         launch.template operator()<8>();
         return true;

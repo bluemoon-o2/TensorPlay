@@ -168,18 +168,27 @@ Tensor fused_silu_mul_typed(const Tensor& gate, const Tensor& up) {
     const int64_t spans = total / kWidth;
     const dim3 block(256);
     const cudaStream_t stream = getCurrentCUDAStream().stream();
-    if (spans > 0) {
+    const uintptr_t align_mask = 15u;
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(gate_c.data_ptr()) |
+          reinterpret_cast<uintptr_t>(up_c.data_ptr()) |
+          reinterpret_cast<uintptr_t>(output.data_ptr())) & align_mask) == 0;
+    if (spans > 0 && aligned) {
         const int64_t wanted = (spans + 255) / 256;
         const dim3 grid(static_cast<unsigned>(wanted > 4096 ? 4096 : wanted));
         fused_silu_mul_span_kernel<T, Acc><<<grid, block, 0, stream>>>(
             gate_c.data_ptr<T>(), up_c.data_ptr<T>(), output.data_ptr<T>(), spans);
-    }
-    const int64_t tail = total - spans * kWidth;
-    if (tail > 0) {
-        const int64_t offset = spans * kWidth;
-        fused_silu_mul_kernel<T, Acc><<<1, static_cast<unsigned>(kWidth), 0, stream>>>(
-            gate_c.data_ptr<T>() + offset, up_c.data_ptr<T>() + offset,
-            output.data_ptr<T>() + offset, tail);
+        const int64_t tail = total - spans * kWidth;
+        if (tail > 0) {
+            const int64_t offset = spans * kWidth;
+            fused_silu_mul_kernel<T, Acc><<<1, static_cast<unsigned>(kWidth), 0, stream>>>(
+                gate_c.data_ptr<T>() + offset, up_c.data_ptr<T>() + offset,
+                output.data_ptr<T>() + offset, tail);
+        }
+    } else {
+        const dim3 grid(static_cast<unsigned>((total + 255) / 256));
+        fused_silu_mul_kernel<T, Acc><<<grid, block, 0, stream>>>(
+            gate_c.data_ptr<T>(), up_c.data_ptr<T>(), output.data_ptr<T>(), total);
     }
     checkCuda(cudaGetLastError(), "silu_mul CUDA kernel launch");
     return output;
@@ -199,7 +208,10 @@ Tensor fused_silu_and_mul_typed(const Tensor& input, int64_t half_width) {
     const dim3 block(256);
     const cudaStream_t stream = getCurrentCUDAStream().stream();
     const int64_t total = output.numel();
-    if (half_width % kWidth == 0) {
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(input_c.data_ptr()) |
+          reinterpret_cast<uintptr_t>(output.data_ptr())) & 15u) == 0;
+    if (half_width % kWidth == 0 && aligned) {
         // A span stays inside its row, so the packed layout can be walked without
         // a tail case.
         const int64_t spans = total / kWidth;
@@ -207,6 +219,7 @@ Tensor fused_silu_and_mul_typed(const Tensor& input, int64_t half_width) {
         const dim3 grid(static_cast<unsigned>(wanted > 4096 ? 4096 : wanted));
         fused_silu_and_mul_span_kernel<T, Acc><<<grid, block, 0, stream>>>(
             input_c.data_ptr<T>(), output.data_ptr<T>(), spans, half_width);
+        checkCuda(cudaGetLastError(), "silu_and_mul span CUDA kernel launch");
         return output;
     }
     const dim3 grid(static_cast<unsigned>((total + 255) / 256));
