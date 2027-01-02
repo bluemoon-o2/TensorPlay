@@ -8,6 +8,7 @@
 #include "Utils.h"
 #include "DistributionDispatch.h"
 #include "tensorplay/ops/TPXOpsGenerated.h"
+#include <cub/cub.cuh>
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
 #include <algorithm>
@@ -1063,12 +1064,228 @@ void check_randperm_size(int64_t n, DType dtype) {
     }
 }
 
+template <typename KeyT, typename ValT>
+__global__ void randperm_shuffle_duplicate_keys_kernel(
+        const KeyT* __restrict__ keys, ValT* __restrict__ data,
+        KeyT mask, int64_t n, PhiloxCudaState philox_args) {
+    const int64_t tid =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid >= n - 1) return;
+    const KeyT k = keys[tid] & mask;
+    if (k != (keys[tid + 1] & mask)) return;
+    if (tid != 0 && k == (keys[tid - 1] & mask)) return;
+    int64_t island_size = 1;
+    while ((tid + island_size < n) && ((keys[tid + island_size] & mask) == k)) {
+        ++island_size;
+    }
+    uint64_t seed;
+    uint64_t offset;
+    philox_unpack(philox_args, &seed, &offset);
+    curandStatePhilox4_32_10_t state;
+    curand_init(seed, tid, offset, &state);
+    ValT* island = data + tid;
+    for (int64_t i = island_size - 1; i > 0; --i) {
+        const unsigned int r = curand(&state) % static_cast<unsigned int>(i + 1);
+        if (static_cast<int64_t>(r) != i) {
+            const ValT tmp = island[i];
+            island[i] = island[r];
+            island[r] = tmp;
+        }
+    }
+}
+
+template <typename KeyT, typename ValT>
+__global__ void randperm_fill_keys_and_indices_kernel(
+        KeyT* __restrict__ keys_in, ValT* __restrict__ vals_in,
+        KeyT mask, int64_t n, PhiloxCudaState philox_args) {
+    uint64_t seed;
+    uint64_t offset;
+    philox_unpack(philox_args, &seed, &offset);
+    const int64_t tid =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    constexpr int64_t kPerThread = std::is_same_v<KeyT, uint32_t> ? 4 : 2;
+    const int64_t base = tid * kPerThread;
+    if (base >= n) return;
+    curandStatePhilox4_32_10_t state;
+    curand_init(seed, static_cast<uint64_t>(tid), offset, &state);
+    const uint4 words = curand4(&state);
+    if constexpr (std::is_same_v<KeyT, uint32_t>) {
+        if (base + 3 < n) {
+            const uint4 kp{words.x & mask, words.y & mask,
+                           words.z & mask, words.w & mask};
+            reinterpret_cast<uint4*>(keys_in)[tid] = kp;
+            if constexpr (sizeof(ValT) == 4) {
+                reinterpret_cast<int4*>(vals_in)[tid] = make_int4(
+                    static_cast<int32_t>(base),
+                    static_cast<int32_t>(base + 1),
+                    static_cast<int32_t>(base + 2),
+                    static_cast<int32_t>(base + 3));
+            } else {
+                longlong2* vp = reinterpret_cast<longlong2*>(vals_in) + tid * 2;
+                vp[0] = make_longlong2(base, base + 1);
+                vp[1] = make_longlong2(base + 2, base + 3);
+            }
+        } else {
+            const uint32_t ws[4] = {words.x, words.y, words.z, words.w};
+            for (int i = 0; i < 4 && base + i < n; ++i) {
+                keys_in[base + i] = ws[i] & mask;
+                vals_in[base + i] = static_cast<ValT>(base + i);
+            }
+        }
+    } else {
+        const uint64_t k0 =
+            ((static_cast<uint64_t>(words.x) << 32) | words.y) & mask;
+        const uint64_t k1 =
+            ((static_cast<uint64_t>(words.z) << 32) | words.w) & mask;
+        if (base + 1 < n) {
+            reinterpret_cast<ulonglong2*>(keys_in)[tid] = make_ulonglong2(k0, k1);
+            if constexpr (sizeof(ValT) == 4) {
+                reinterpret_cast<int2*>(vals_in)[tid] = make_int2(
+                    static_cast<int32_t>(base),
+                    static_cast<int32_t>(base + 1));
+            } else {
+                reinterpret_cast<longlong2*>(vals_in)[tid] =
+                    make_longlong2(base, base + 1);
+            }
+        } else {
+            keys_in[base] = k0;
+            vals_in[base] = static_cast<ValT>(base);
+        }
+    }
+}
+
+template <typename KeyT, typename ValT>
+void randperm_radix_sort_and_shuffle(
+        KeyT* keys_in, KeyT* keys_out, ValT* vals_in, ValT* vals_out,
+        int64_t n, int bits, KeyT mask, const Device& device) {
+    cudaStream_t stream = getCurrentCUDAStream().stream();
+    constexpr int64_t kPerThread = std::is_same_v<KeyT, uint32_t> ? 4 : 2;
+    const int64_t fill_threads = (n + kPerThread - 1) / kPerThread;
+    const unsigned fill_blocks = static_cast<unsigned>((fill_threads + 255) / 256);
+    const PhiloxCudaState fill_rng = philox_cuda_state(4);
+    randperm_fill_keys_and_indices_kernel<KeyT, ValT>
+        <<<fill_blocks, 256, 0, stream>>>(
+            keys_in, vals_in, mask, n, fill_rng);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        TP_THROW(RuntimeError, std::string("CUDA randperm fill failed: ") +
+                               cudaGetErrorString(err));
+    }
+    size_t temp_bytes = 0;
+    const int n_items = static_cast<int>(n);
+    err = cub::DeviceRadixSort::SortPairs(
+        nullptr, temp_bytes, keys_in, keys_out, vals_in, vals_out,
+        n_items, 0, bits, stream);
+    if (err != cudaSuccess) {
+        TP_THROW(RuntimeError, std::string("CUDA randperm sort query failed: ") +
+                               cudaGetErrorString(err));
+    }
+    Tensor temp = Tensor::empty(
+        {static_cast<int64_t>(std::max<size_t>(temp_bytes, 1))},
+        DType::UInt8, device);
+    err = cub::DeviceRadixSort::SortPairs(
+        temp.data_ptr(), temp_bytes, keys_in, keys_out, vals_in, vals_out,
+        n_items, 0, bits, stream);
+    if (err != cudaSuccess) {
+        TP_THROW(RuntimeError, std::string("CUDA randperm sort failed: ") +
+                               cudaGetErrorString(err));
+    }
+    if (n > 1) {
+        const PhiloxCudaState rng_state = philox_cuda_state(
+            static_cast<uint64_t>(n));
+        const unsigned blocks = static_cast<unsigned>((n + 255) / 256);
+        randperm_shuffle_duplicate_keys_kernel<KeyT, ValT>
+            <<<blocks, 256, 0, stream>>>(
+                keys_out, vals_out, mask, n, rng_state);
+        err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            TP_THROW(RuntimeError, std::string("CUDA randperm shuffle failed: ") +
+                                   cudaGetErrorString(err));
+        }
+    }
+}
+
 Tensor randperm_kernel_cuda(int64_t n, DType dtype, Device device) {
     check_randperm_size(n, dtype);
-    Tensor idx(std::vector<int64_t>{n}, DType::Int64, device);
     if (n == 0) {
-        if (dtype != DType::Int64) return Tensor::empty({n}, dtype, device);
-        return idx;
+        return Tensor::empty({0}, dtype, device);
+    }
+    if (n <= std::numeric_limits<int>::max()) {
+        // Choose random-key bit width so duplicate keys occur with probability
+        // <= 0.1, minimizing radix sort passes while island-shuffle preserves
+        // exact uniformity.
+        const double nd = static_cast<double>(n);
+        const double log_term = std::log(0.9) * 12.0;
+        const int bits = (n == 1)
+            ? 1
+            : std::min(64, std::max(1, static_cast<int>(std::ceil(
+                  std::log2(nd - (6.0 * nd * nd + 1.0) / log_term)))));
+        if (bits <= 32) {
+            const uint32_t mask = (bits == 32) ? ~uint32_t{0} : ((uint32_t{1} << bits) - 1);
+            Tensor keys_in = Tensor::empty({n}, DType::Int32, device);
+            Tensor keys_out = Tensor::empty({n}, DType::Int32, device);
+            if (dtype == DType::Int64) {
+                Tensor vals_in = Tensor::empty({n}, DType::Int64, device);
+                Tensor out = Tensor::empty({n}, DType::Int64, device);
+                randperm_radix_sort_and_shuffle<uint32_t, int64_t>(
+                    reinterpret_cast<uint32_t*>(keys_in.data_ptr<int32_t>()),
+                    reinterpret_cast<uint32_t*>(keys_out.data_ptr<int32_t>()),
+                    vals_in.data_ptr<int64_t>(), out.data_ptr<int64_t>(),
+                    n, bits, mask, device);
+                return out;
+            }
+            Tensor vals_in = Tensor::empty({n}, DType::Int32, device);
+            if (dtype == DType::Int32) {
+                Tensor out = Tensor::empty({n}, DType::Int32, device);
+                randperm_radix_sort_and_shuffle<uint32_t, int32_t>(
+                    reinterpret_cast<uint32_t*>(keys_in.data_ptr<int32_t>()),
+                    reinterpret_cast<uint32_t*>(keys_out.data_ptr<int32_t>()),
+                    vals_in.data_ptr<int32_t>(), out.data_ptr<int32_t>(),
+                    n, bits, mask, device);
+                return out;
+            }
+            Tensor idx = Tensor::empty({n}, DType::Int32, device);
+            randperm_radix_sort_and_shuffle<uint32_t, int32_t>(
+                reinterpret_cast<uint32_t*>(keys_in.data_ptr<int32_t>()),
+                reinterpret_cast<uint32_t*>(keys_out.data_ptr<int32_t>()),
+                vals_in.data_ptr<int32_t>(), idx.data_ptr<int32_t>(),
+                n, bits, mask, device);
+            Tensor out = Tensor::empty({n}, dtype, device);
+            out.copy_(idx);
+            return out;
+        }
+        const uint64_t mask = (bits == 64) ? ~uint64_t{0} : ((uint64_t{1} << bits) - 1);
+        Tensor keys_in = Tensor::empty({n}, DType::Int64, device);
+        Tensor keys_out = Tensor::empty({n}, DType::Int64, device);
+        if (dtype == DType::Int64) {
+            Tensor vals_in = Tensor::empty({n}, DType::Int64, device);
+            Tensor out = Tensor::empty({n}, DType::Int64, device);
+            randperm_radix_sort_and_shuffle<uint64_t, int64_t>(
+                reinterpret_cast<uint64_t*>(keys_in.data_ptr<int64_t>()),
+                reinterpret_cast<uint64_t*>(keys_out.data_ptr<int64_t>()),
+                vals_in.data_ptr<int64_t>(), out.data_ptr<int64_t>(),
+                n, bits, mask, device);
+            return out;
+        }
+        Tensor vals_in = Tensor::empty({n}, DType::Int32, device);
+        if (dtype == DType::Int32) {
+            Tensor out = Tensor::empty({n}, DType::Int32, device);
+            randperm_radix_sort_and_shuffle<uint64_t, int32_t>(
+                reinterpret_cast<uint64_t*>(keys_in.data_ptr<int64_t>()),
+                reinterpret_cast<uint64_t*>(keys_out.data_ptr<int64_t>()),
+                vals_in.data_ptr<int32_t>(), out.data_ptr<int32_t>(),
+                n, bits, mask, device);
+            return out;
+        }
+        Tensor idx = Tensor::empty({n}, DType::Int32, device);
+        randperm_radix_sort_and_shuffle<uint64_t, int32_t>(
+            reinterpret_cast<uint64_t*>(keys_in.data_ptr<int64_t>()),
+            reinterpret_cast<uint64_t*>(keys_out.data_ptr<int64_t>()),
+            vals_in.data_ptr<int32_t>(), idx.data_ptr<int32_t>(),
+            n, bits, mask, device);
+        Tensor out = Tensor::empty({n}, dtype, device);
+        out.copy_(idx);
+        return out;
     }
     Tensor keys = Tensor::empty({n}, DType::Int64, device);
     int64_t* data = keys.data_ptr<int64_t>();
@@ -1085,7 +1302,7 @@ Tensor randperm_kernel_cuda(int64_t n, DType dtype, Device device) {
             return static_cast<int64_t>(value);
         });
     extern Tensor argsort_cuda(const Tensor& self, int64_t dim, bool descending);
-    idx = argsort_cuda(keys, 0, false);
+    Tensor idx = argsort_cuda(keys, 0, false);
     if (dtype == DType::Int64) return idx;
     Tensor out = Tensor::empty({n}, dtype, device);
     out.copy_(idx);

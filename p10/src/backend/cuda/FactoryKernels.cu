@@ -9,6 +9,7 @@
 #include "Context.h"
 #include "Complex.h"
 #include "CUDALoops.cuh"
+#include "StreamingAccess.cuh"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
@@ -418,6 +419,104 @@ static Device resolve_factory_device(const std::optional<Device>& device) {
     return device.has_value() ? *device : Device(globalContext().defaultDevice());
 }
 
+static inline bool factory_aligned16(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
+}
+
+static inline unsigned factory_vec4_blocks(int64_t nvec) {
+    constexpr int64_t kMaxBlocks = 65535;
+    const int64_t needed = (nvec + 255) / 256;
+    return static_cast<unsigned>(std::max<int64_t>(1, std::min<int64_t>(needed, kMaxBlocks)));
+}
+
+__global__ void arange_f32_vec4_kernel(
+        int64_t len, float start, float step, float* __restrict__ out) {
+    const int64_t nvec = len >> 2;
+    float4* __restrict__ out4 = reinterpret_cast<float4*>(out);
+    const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t v = tid; v < nvec; v += stride) {
+        const float b = static_cast<float>(v << 2);
+        const float4 val = make_float4(
+            fmaf(b, step, start),
+            fmaf(b + 1.0f, step, start),
+            fmaf(b + 2.0f, step, start),
+            fmaf(b + 3.0f, step, start));
+        tp_stcs(out4 + v, val);
+    }
+    if (tid == 0) {
+        for (int64_t i = nvec << 2; i < len; ++i) {
+            out[i] = fmaf(static_cast<float>(i), step, start);
+        }
+    }
+}
+
+__global__ void linspace_f32_vec4_kernel(
+        int64_t steps, int64_t halfway, float cs, float ce, float cstep,
+        float* __restrict__ out) {
+    const int64_t nvec = steps >> 2;
+    float4* __restrict__ out4 = reinterpret_cast<float4*>(out);
+    const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    auto eval = [=] __device__ (int64_t idx) -> float {
+        return idx < halfway
+            ? fmaf(static_cast<float>(idx), cstep, cs)
+            : fmaf(-static_cast<float>(steps - idx - 1), cstep, ce);
+    };
+    for (int64_t v = tid; v < nvec; v += stride) {
+        const int64_t b = v << 2;
+        const float4 val = make_float4(
+            eval(b), eval(b + 1), eval(b + 2), eval(b + 3));
+        tp_stcs(out4 + v, val);
+    }
+    if (tid == 0) {
+        for (int64_t i = nvec << 2; i < steps; ++i) {
+            out[i] = eval(i);
+        }
+    }
+}
+
+__global__ void logspace_f32_vec4_kernel(
+        int64_t steps, int64_t halfway, float ls, float le, float lstep,
+        float* __restrict__ out) {
+    const int64_t nvec = steps >> 2;
+    float4* __restrict__ out4 = reinterpret_cast<float4*>(out);
+    const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    auto eval = [=] __device__ (int64_t idx) -> float {
+        const float e = idx < halfway
+            ? fmaf(static_cast<float>(idx), lstep, ls)
+            : fmaf(-static_cast<float>(steps - idx - 1), lstep, le);
+        return exp2f(e);
+    };
+    for (int64_t v = tid; v < nvec; v += stride) {
+        const int64_t b = v << 2;
+        const float4 val = make_float4(
+            eval(b), eval(b + 1), eval(b + 2), eval(b + 3));
+        tp_stcs(out4 + v, val);
+    }
+    if (tid == 0) {
+        for (int64_t i = nvec << 2; i < steps; ++i) {
+            out[i] = eval(i);
+        }
+    }
+}
+
+__global__ void logspace_f32_scalar_kernel(
+        int64_t steps, int64_t halfway, float ls, float le, float lstep,
+        float* __restrict__ out) {
+    const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid >= steps) return;
+    if (steps == 1) {
+        out[0] = exp2f(ls);
+        return;
+    }
+    const float e = tid < halfway
+        ? fmaf(static_cast<float>(tid), lstep, ls)
+        : fmaf(-static_cast<float>(steps - tid - 1), lstep, le);
+    out[tid] = exp2f(e);
+}
+
 // Signatures match the CPU backend's registration stubs:
 // std::optional<Device>, no requires_grad (dispatcher-owned).
 Tensor arange_start_step_cuda(Scalar start, Scalar end, Scalar step,
@@ -449,6 +548,20 @@ Tensor arange_start_step_cuda(Scalar start, Scalar end, Scalar step,
 
     const double s = start.toDouble();
     const double st = step.toDouble();
+    if (dtype == DType::Float32 && len >= 256 && len <= (1LL << 24) &&
+        factory_aligned16(t.data_ptr()) &&
+        std::isfinite(s) && std::isfinite(st)) {
+        arange_f32_vec4_kernel<<<factory_vec4_blocks(len >> 2), 256, 0,
+                                 getCurrentCUDAStream().stream()>>>(
+            len, static_cast<float>(s), static_cast<float>(st),
+            t.data_ptr<float>());
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            TP_THROW(RuntimeError, std::string("CUDA arange Error: ") +
+                                   cudaGetErrorString(err));
+        }
+        return t;
+    }
 
     #define ARANGE_CASE(ctype, name) \
     case DType::name: \
@@ -525,6 +638,25 @@ Tensor linspace_cuda(Scalar start, Scalar end, int64_t steps,
         }
     } else {
         const int64_t halfway = steps / 2;
+        if (dtype == DType::Float32 && steps >= 256 && steps <= (1LL << 24) &&
+            factory_aligned16(t.data_ptr())) {
+            const double cs = static_cast<double>(start.to<float>());
+            const double ce = static_cast<double>(end.to<float>());
+            const double cstep = (ce - cs) / static_cast<double>(steps - 1);
+            if (std::isfinite(cs) && std::isfinite(ce) && std::isfinite(cstep)) {
+                linspace_f32_vec4_kernel<<<factory_vec4_blocks(steps >> 2), 256, 0,
+                                           getCurrentCUDAStream().stream()>>>(
+                    steps, halfway, static_cast<float>(cs),
+                    static_cast<float>(ce), static_cast<float>(cstep),
+                    t.data_ptr<float>());
+                cudaError_t err = cudaGetLastError();
+                if (err != cudaSuccess) {
+                    TP_THROW(RuntimeError, std::string("CUDA linspace Error: ") +
+                                           cudaGetErrorString(err));
+                }
+                return t;
+            }
+        }
 
 // The endpoints narrow to the element type before the increment is formed, so
 // an integral sequence starts and ends where that type actually lands.
@@ -607,6 +739,35 @@ Tensor logspace_cuda(Scalar start, Scalar end, int64_t steps, double base,
         }
     } else {
         const int64_t halfway = steps / 2;
+        if (dtype == DType::Float32 && base > 0.0 && std::isfinite(base)) {
+            const double cs = static_cast<double>(start.to<float>());
+            const double ce = static_cast<double>(end.to<float>());
+            const double cstep =
+                (steps == 1) ? 0.0 : (ce - cs) / static_cast<double>(steps - 1);
+            const double log2_base = std::log2(base);
+            const float ls = static_cast<float>(cs * log2_base);
+            const float le = static_cast<float>(ce * log2_base);
+            const float lstep = static_cast<float>(cstep * log2_base);
+            if (std::isfinite(ls) && std::isfinite(le) && std::isfinite(lstep)) {
+                if (steps >= 256 && steps <= (1LL << 24) &&
+                    factory_aligned16(t.data_ptr())) {
+                    logspace_f32_vec4_kernel<<<factory_vec4_blocks(steps >> 2), 256, 0,
+                                               getCurrentCUDAStream().stream()>>>(
+                        steps, halfway, ls, le, lstep, t.data_ptr<float>());
+                } else {
+                    const unsigned blocks = static_cast<unsigned>((steps + 255) / 256);
+                    logspace_f32_scalar_kernel<<<blocks, 256, 0,
+                                                 getCurrentCUDAStream().stream()>>>(
+                        steps, halfway, ls, le, lstep, t.data_ptr<float>());
+                }
+                cudaError_t err = cudaGetLastError();
+                if (err != cudaSuccess) {
+                    TP_THROW(RuntimeError, std::string("CUDA logspace Error: ") +
+                                           cudaGetErrorString(err));
+                }
+                return t;
+            }
+        }
 
 // Same narrowing as linspace: the exponents walk between the endpoints the
 // element type actually represents.
