@@ -2119,9 +2119,112 @@ Tensor linalg_solve_triangular_kernel_cuda(const Tensor& A, const Tensor& B,
     check_is_matrix(A, api, "A");
     check_is_matrix(B, api, "B");
     const auto batch = broadcast_batch(A, B);
+    const int64_t bs = linear_batch_size(batch);
+    const int m_rows = static_cast<int>(B.size(-2));
+    const int n_cols = static_cast<int>(B.size(-1));
+    const int k_dim = static_cast<int>(A.size(-2));
+    // Row-major fast paths avoiding full column-major copies of A:
+    //   - left=false (X A = B <=> A^T X^T = B^T): both A and B stay row-major
+    //     using SIDE_LEFT, flipped uplo, and OP_N (no A copy, no B transpose).
+    //   - left=true  (A X = B): keep SIDE_LEFT (cuBLAS strsm runs faster on
+    //     SIDE_LEFT than SIDE_RIGHT) and pass row-major A directly as A^T with
+    //     flipped uplo and OP_T (skips allocating and transposing A).
+    // Both use non-conjugating flags, so they hold for real and complex dtypes.
+    const bool a_rm =
+        A.stride(-1) == 1 && A.stride(-2) >= k_dim &&
+        ((bs == 1) ||
+         (batch_shape_of(A) == batch && A.is_contiguous()) ||
+         (batch_count_of(A) == 1 && A.is_contiguous()));
+    const bool b_rm =
+        ((bs == 1) && B.stride(-1) == 1 && B.stride(-2) >= n_cols) ||
+        (B.stride(-1) == 1 && batch_shape_of(B) == batch && B.is_contiguous());
+    if (a_rm && !left && b_rm && m_rows > 0 && n_cols > 0 && k_dim > 0) {
+        Tensor B_rm = expand_to_batch(B, batch).clone(
+            static_cast<int64_t>(MemoryFormat::Contiguous));
+        Tensor A_use = A;
+        const bool a_bcast = (bs > 1 && batch_count_of(A_use) == 1);
+        run_real_or_complex(A.dtype(), [&](auto tag) {
+            using T = std::remove_pointer_t<decltype(tag)>;
+            using Tr = CusolverTraits<T>;
+            const auto* a = ptr_as<T>(A_use);
+            auto* b = ptr_as<T>(B_rm);
+            const cublasFillMode_t uplo =
+                upper ? CUBLAS_FILL_MODE_LOWER : CUBLAS_FILL_MODE_UPPER;
+            const cublasDiagType_t diag =
+                unitriangular ? CUBLAS_DIAG_UNIT : CUBLAS_DIAG_NON_UNIT;
+            const int lda = std::max<int>(1, static_cast<int>(A_use.stride(-2)));
+            const int ldb = std::max<int>(1, n_cols);
+            const T alpha = LinalgMath<T>::one();
+            const int64_t a_ms = a_bcast ? 0 : matrix_stride_of(A_use);
+            const int64_t b_ms = matrix_stride_of(B_rm);
+            const auto handle = CUDAContext::getCublasHandle();
+            if (bs > 1 && bs <= INT_MAX) {
+                Tensor ptrs = Tensor::empty({2 * bs}, DType::Int64, A.device());
+                auto** a_ptrs = reinterpret_cast<const T**>(ptrs.data_ptr());
+                auto** b_ptrs = reinterpret_cast<T**>(ptrs.data_ptr()) + bs;
+                fill_strided_ptrs_pair_kernel<T>
+                    <<<static_cast<unsigned>((bs + 255) / 256), 256, 0,
+                       getCurrentCUDAStream().stream()>>>(
+                        a_ptrs, a, a_ms, b_ptrs, b, b_ms, bs);
+                CUBLAS_CHECK(Tr::trsm_batched(handle, CUBLAS_SIDE_LEFT, uplo,
+                                              CUBLAS_OP_N, diag, n_cols, m_rows,
+                                              &alpha, a_ptrs, lda, b_ptrs, ldb,
+                                              static_cast<int>(bs)));
+            } else {
+                for (int64_t i = 0; i < bs; ++i) {
+                    CUBLAS_CHECK(Tr::trsm(handle, CUBLAS_SIDE_LEFT, uplo,
+                                          CUBLAS_OP_N, diag, n_cols, m_rows,
+                                          &alpha, &a[i * a_ms], lda,
+                                          &b[i * b_ms], ldb));
+                }
+            }
+        });
+        return B_rm;
+    }
+    if (a_rm && left && m_rows > 0 && n_cols > 0 && k_dim > 0) {
+        Tensor B_cm = clone_batched_column_major(expand_to_batch(B, batch));
+        Tensor A_use = A;
+        const bool a_bcast = (bs > 1 && batch_count_of(A_use) == 1);
+        run_real_or_complex(A.dtype(), [&](auto tag) {
+            using T = std::remove_pointer_t<decltype(tag)>;
+            using Tr = CusolverTraits<T>;
+            const auto* a = ptr_as<T>(A_use);
+            auto* b = ptr_as<T>(B_cm);
+            const cublasFillMode_t uplo =
+                upper ? CUBLAS_FILL_MODE_LOWER : CUBLAS_FILL_MODE_UPPER;
+            const cublasDiagType_t diag =
+                unitriangular ? CUBLAS_DIAG_UNIT : CUBLAS_DIAG_NON_UNIT;
+            const int lda = std::max<int>(1, static_cast<int>(A_use.stride(-2)));
+            const int ldb = std::max<int>(1, m_rows);
+            const T alpha = LinalgMath<T>::one();
+            const int64_t a_ms = a_bcast ? 0 : matrix_stride_of(A_use);
+            const int64_t b_ms = matrix_stride_of(B_cm);
+            const auto handle = CUDAContext::getCublasHandle();
+            if (bs > 1 && bs <= INT_MAX) {
+                Tensor ptrs = Tensor::empty({2 * bs}, DType::Int64, A.device());
+                auto** a_ptrs = reinterpret_cast<const T**>(ptrs.data_ptr());
+                auto** b_ptrs = reinterpret_cast<T**>(ptrs.data_ptr()) + bs;
+                fill_strided_ptrs_pair_kernel<T>
+                    <<<static_cast<unsigned>((bs + 255) / 256), 256, 0,
+                       getCurrentCUDAStream().stream()>>>(
+                        a_ptrs, a, a_ms, b_ptrs, b, b_ms, bs);
+                CUBLAS_CHECK(Tr::trsm_batched(handle, CUBLAS_SIDE_LEFT, uplo,
+                                              CUBLAS_OP_T, diag, m_rows, n_cols,
+                                              &alpha, a_ptrs, lda, b_ptrs, ldb,
+                                              static_cast<int>(bs)));
+            } else {
+                for (int64_t i = 0; i < bs; ++i) {
+                    CUBLAS_CHECK(Tr::trsm(handle, CUBLAS_SIDE_LEFT, uplo,
+                                          CUBLAS_OP_T, diag, m_rows, n_cols,
+                                          &alpha, &a[i * a_ms], lda,
+                                          &b[i * b_ms], ldb));
+                }
+            }
+        });
+        return B_cm.contiguous();
+    }
     Tensor B_cm = clone_batched_column_major(expand_to_batch(B, batch));
     Tensor A_cm = clone_batched_column_major(expand_to_batch(A, batch));
-    const int64_t bs = linear_batch_size(batch);
     run_real_or_complex(A.dtype(), [&](auto tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
         using Tr = CusolverTraits<T>;

@@ -729,8 +729,123 @@ Tensor extract_real_part_cuda(const Tensor& z) {
 
 }  // namespace
 
+template <typename C, typename R, bool SCALE>
+__global__ void hermitian_expand_inplace_kernel(
+    int64_t lines, int64_t n_eff, int64_t n_out, int64_t mirror_count,
+    C* data, R fct) {
+    const int64_t line = static_cast<int64_t>(blockIdx.y);
+    if (line >= lines) return;
+    C* row = data + line * n_eff;
+    const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t k = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         k < n_out; k += step) {
+        C v = row[k];
+        if constexpr (SCALE) {
+            v.x *= fct;
+            v.y *= fct;
+            row[k] = v;
+        }
+        if (k >= 1 && k <= mirror_count) {
+            C c;
+            c.x = v.x;
+            c.y = -v.y;
+            row[n_eff - k] = c;
+        }
+    }
+}
+
+template <bool IsDouble>
+Tensor core_r2c_to_c2c_impl(const Tensor& x, int64_t n_eff, fft_norm_mode mode) {
+    using R = typename CudaTypes<IsDouble>::R;
+    const LineInfo li = last_dim_lines(sizes_of(x));
+    const int64_t n_out = infer_onesided(n_eff);
+    const int64_t mirror_count = (n_eff - 1) / 2;
+    auto stream = getCurrentCUDAStream().stream();
+    const bool direct =
+        li.len == n_eff && x.is_contiguous() &&
+        reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0;
+    Tensor packed = direct ? Tensor()
+                           : Tensor({li.lines, n_eff}, real_dtype_of(x.dtype()), x.device());
+    Tensor out({li.lines, n_eff}, complex_dtype_of(x.dtype()), x.device());
+    void* input_ptr = direct ? x.data_ptr() : packed.data_ptr();
+    if (!direct) {
+        const R* src = static_cast<const R*>(x.data_ptr());
+        R* dst = static_cast<R*>(packed.data_ptr());
+        if constexpr (IsDouble) {
+            gather_pad_r2r_kernel<double><<<line_grid(li.lines, n_eff), kThreads, 0, stream>>>(
+                li.lines, li.len, n_eff, src, dst);
+        } else {
+            gather_pad_r2r_kernel<float><<<line_grid(li.lines, n_eff), kThreads, 0, stream>>>(
+                li.lines, li.len, n_eff, src, dst);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+    if (n_eff > 0 && li.lines > 0) {
+        cufft::PlanSpec spec;
+        spec.rank = 1;
+        spec.type = static_cast<int>(IsDouble ? CUFFT_D2Z : CUFFT_R2C);
+        spec.n[0] = n_eff;
+        spec.inembed[0] = n_eff;
+        spec.onembed[0] = n_eff;
+        spec.istride = 1;
+        spec.idist = n_eff;
+        spec.ostride = 1;
+        spec.odist = n_eff;
+        spec.batch = li.lines;
+        cufftHandle plan = cufft::acquire_plan(spec, currentDevice());
+        if constexpr (IsDouble) {
+            CUFFT_CHECK(cufftExecD2Z(plan,
+                reinterpret_cast<cufftDoubleReal*>(input_ptr),
+                reinterpret_cast<cufftDoubleComplex*>(out.data_ptr())));
+        } else {
+            CUFFT_CHECK(cufftExecR2C(plan,
+                reinterpret_cast<cufftReal*>(input_ptr),
+                reinterpret_cast<cufftComplex*>(out.data_ptr())));
+        }
+        const R fct = norm_factor<R>(mode, n_eff);
+        const bool need_scale = (fct != R(1));
+        if (mirror_count > 0 || need_scale) {
+            const int64_t work = need_scale ? n_out : (mirror_count + 1);
+            const unsigned gx = static_cast<unsigned>(
+                std::min<int64_t>(65535, std::max<int64_t>(1, (work + kThreads - 1) / kThreads)));
+            const unsigned gy = static_cast<unsigned>(std::min<int64_t>(65535, li.lines));
+            const dim3 grid(gx, gy);
+            using C = typename CudaTypes<IsDouble>::C;
+            C* ptr = reinterpret_cast<C*>(out.data_ptr());
+            for (int64_t line_base = 0; line_base < li.lines; line_base += gy) {
+                const int64_t lines_chunk = std::min<int64_t>(gy, li.lines - line_base);
+                const dim3 cgrid(gx, static_cast<unsigned>(lines_chunk));
+                if (need_scale) {
+                    hermitian_expand_inplace_kernel<C, R, true><<<cgrid, kThreads, 0, stream>>>(
+                        lines_chunk, n_eff, n_out, mirror_count, ptr + line_base * n_eff, fct);
+                } else {
+                    hermitian_expand_inplace_kernel<C, R, false><<<cgrid, kThreads, 0, stream>>>(
+                        lines_chunk, n_eff, n_out, mirror_count, ptr + line_base * n_eff, fct);
+                }
+            }
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
+    return with_batch_shape(out, x, n_eff);
+}
+
 Tensor fft_fft_cuda(const Tensor& self, int64_t n, int64_t dim, const std::string& norm) {
     const bool real_in = !is_cplx(self.dtype());
+    if (real_in && (self.dtype() == DType::Float32 || self.dtype() == DType::Float64)) {
+        TP_CHECK(self.dim() >= 1, "fft expects at least 1 dimension");
+        dim = wrap_dim(dim, self.dim());
+        auto [x, inv] = prepare_lastdim(self, dim);
+        const int64_t N = x.size(-1);
+        const int64_t n_eff = n > 0 ? n : N;
+        TP_CHECK(n == -1 || n >= 1, "Invalid number of data points (", n, ") specified");
+        TP_CHECK(n_eff >= 1, "Invalid number of data points (", n_eff, ") specified");
+        if (n > 0 && n != N) x = resize_last_dim<float>(x, n_eff);
+        const auto mode = norm_from_string(norm, true);
+        Tensor out = self.dtype() == DType::Float64
+            ? core_r2c_to_c2c_impl<true>(x, n_eff, mode)
+            : core_r2c_to_c2c_impl<false>(x, n_eff, mode);
+        return finish_layout(std::move(out), inv);
+    }
     Tensor inp = real_in
         ? (self.dtype() == DType::Float64 ? promote_real_for_c2c_cuda<true>(self)
                                           : promote_real_for_c2c_cuda<false>(self))
