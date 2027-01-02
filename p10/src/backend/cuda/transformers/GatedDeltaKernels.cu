@@ -7,6 +7,7 @@
 
 #include "GatedDeltaKernels.h"
 #include "BFloat16.h"
+#include "CUDAGraph.h"
 #include "CUDARuntime.h"
 #include "CUDNNAttention.h"
 #include "CudaGemm.h"
@@ -20,6 +21,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <map>
+#include <mutex>
 
 namespace tensorplay {
 namespace cuda {
@@ -1414,14 +1417,17 @@ sdpa_decode_gqa_kernel(const T* __restrict__ q_ptr,
   __shared__ float smem_m[kSubWarps];
   __shared__ float smem_l[kSubWarps];
 
-  // Parallel Q load: each sub-warp sub < g_cnt loads one query head into SoA LDS.
+  constexpr float kLog2e = 1.4426950408889634f;
+  // Parallel Q load: each sub-warp sub < g_cnt loads one query head into SoA
+  // LDS pre-scaled by scale * log2(e) so softmax runs in base-2 with exp2f.
   if (sub < g_cnt) {
     const T* qh = q_ptr + b * q_bs + (hq_base + sub) * q_hs;
+    const float scale_log2 = scale * kLog2e;
 #pragma unroll
     for (int r = 0; r < kElems; ++r) {
       const int d = lane * kElems + r;
       smem_buf.q[sub][r][lane] =
-          (d < D) ? (static_cast<float>(qh[d]) * scale) : 0.0f;
+          (d < D) ? (static_cast<float>(qh[d]) * scale_log2) : 0.0f;
     }
   }
   __syncthreads();
@@ -1498,11 +1504,12 @@ sdpa_decode_gqa_kernel(const T* __restrict__ q_ptr,
       for (int r = 0; r < kElems; ++r) {
         dot = fmaf(smem_buf.q[g][r][lane], kv_reg[r], dot);
       }
-      const float score = sdpa_dec_subwarp32_sum(dot) + bias;
+      const float score =
+          sdpa_dec_subwarp32_sum(dot) + (mask_kind != 0 ? bias * kLog2e : 0.0f);
       const float m_old = m_loc[g];
       const float m_new = (score > m_old) ? score : m_old;
-      const float alpha = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
-      const float p = expf(score - m_new);
+      const float alpha = (m_old == -INFINITY) ? 0.0f : exp2f(m_old - m_new);
+      const float p = exp2f(score - m_new);
       m_loc[g] = m_new;
       l_loc[g] = l_loc[g] * alpha + p;
       // Uniform across all 32 lanes of the sub-warp (zero divergence).
@@ -1573,7 +1580,7 @@ sdpa_decode_gqa_kernel(const T* __restrict__ q_ptr,
 #pragma unroll
         for (int s = 0; s < kSubWarps; ++s) {
           if (smem_l[s] > 0.0f) {
-            const float w = expf(smem_m[s] - m_max);
+            const float w = exp2f(smem_m[s] - m_max);
             l_tot += smem_l[s] * w;
             o_val = fmaf(smem_buf.acc[s][tid], w, o_val);
           }
@@ -1623,7 +1630,7 @@ sdpa_decode_gqa_reduce_kernel(const float* __restrict__ partial_out,
     for (int s = 0; s < num_splits; ++s) {
       const float ls = partial_l[base + s];
       if (ls > 0.0f) {
-        const float w = expf(partial_m[base + s] - m_max);
+        const float w = exp2f(partial_m[base + s] - m_max);
         l_tot += ls * w;
         o_val = fmaf(partial_out[(base + s) * D + d], w, o_val);
       }
@@ -1790,6 +1797,48 @@ inline void sdpa_decode_gqa_launch_dtype(
   }
 }
 
+constexpr size_t kDecodeGqaSharedWsBytes = 16 * 1024 * 1024;
+
+inline float* decode_gqa_shared_workspace(const Device& device,
+                                          int64_t need_floats,
+                                          Tensor& fallback_owner) {
+  const size_t need_bytes = static_cast<size_t>(need_floats) * sizeof(float);
+  if (need_bytes > kDecodeGqaSharedWsBytes) {
+    fallback_owner = Tensor::empty({need_floats}, DType::Float32, device);
+    return fallback_owner.data_ptr<float>();
+  }
+  struct Entry {
+    Tensor buf;
+    float* ptr = nullptr;
+    size_t bytes = 0;
+  };
+  static std::mutex ws_mu;
+  static auto* table = new std::map<std::pair<int, void*>, Entry>();
+  const bool capturing = tensorplay::cuda::isCapturing();
+  void* key_stream = capturing ? nullptr : getCurrentCUDAStream().stream();
+  const int dev_idx = device.index();
+  std::lock_guard<std::mutex> lock(ws_mu);
+  auto& entry = (*table)[{dev_idx, key_stream}];
+  if (entry.bytes < need_bytes) {
+    if (capturing) {
+      for (const auto& kv : *table) {
+        if (kv.first.first == dev_idx && kv.second.bytes >= need_bytes &&
+            kv.second.ptr != nullptr) {
+          return kv.second.ptr;
+        }
+      }
+      fallback_owner = Tensor::empty({need_floats}, DType::Float32, device);
+      return fallback_owner.data_ptr<float>();
+    }
+    entry.buf = Tensor::empty(
+        {static_cast<int64_t>(kDecodeGqaSharedWsBytes / sizeof(float))},
+        DType::Float32, device);
+    entry.ptr = entry.buf.data_ptr<float>();
+    entry.bytes = kDecodeGqaSharedWsBytes;
+  }
+  return entry.ptr;
+}
+
 Tensor sdpa_decode_gqa_cuda_body(const Tensor& query,
                             const Tensor& key,
                             const Tensor& value,
@@ -1874,13 +1923,13 @@ Tensor sdpa_decode_gqa_cuda_body(const Tensor& query,
   const int64_t base_blocks = B * Hkv * num_g_chunks;
 
   // FlashDecoding Split-KV: target >= 384 blocks to saturate 104-AP MetaX C550
-  // & 82-SM Ampere GPUs while avoiding unnecessary reduce-kernel overhead when
-  // base_blocks already saturates all CUs/SMs.
+  // & 82-SM Ampere GPUs while allowing up to 32 splits for small-batch long-KV
+  // decode (e.g. B=1, Hkv=8) so every SM stays busy without tail-wave gaps.
   int num_splits = 1;
   if (base_blocks < 384 && Tk >= 256) {
-    const int max_by_tk = static_cast<int>(Tk / 128);
+    const int max_by_tk = static_cast<int>(Tk / 64);
     const int target = static_cast<int>((384 + base_blocks - 1) / base_blocks);
-    num_splits = std::max(1, std::min(16, std::min(max_by_tk, target)));
+    num_splits = std::max(1, std::min(32, std::min(max_by_tk, target)));
   }
 
   Tensor split_scratch;
@@ -1890,9 +1939,8 @@ Tensor sdpa_decode_gqa_cuda_body(const Tensor& query,
   if (num_splits > 1) {
     const int64_t out_elems = B * Hq * num_splits * D;
     const int64_t stat_elems = B * Hq * num_splits;
-    split_scratch = Tensor::empty(
-        {out_elems + 2 * stat_elems}, DType::Float32, query.device());
-    po_ptr = split_scratch.data_ptr<float>();
+    po_ptr = decode_gqa_shared_workspace(
+        query.device(), out_elems + 2 * stat_elems, split_scratch);
     pm_ptr = po_ptr + out_elems;
     pl_ptr = pm_ptr + stat_elems;
   }

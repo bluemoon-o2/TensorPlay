@@ -2329,6 +2329,15 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_from_lse(
   const int64_t T = query.size(2), D = query.size(3);
   const int64_t batch = B * H;
   const int64_t query_rows = batch * T;
+  if (T == 1) {
+    // A single query attending to one key always has softmax probability 1,
+    // so dQ and dK are identically zero and dV equals grad_output.
+    Tensor zq = Tensor::zeros({B, H, 1, D}, dtype, query.device());
+    Tensor zk = Tensor::zeros({B, H, 1, D}, dtype, query.device());
+    Tensor dv = grad_output.dtype() == dtype ? grad_output.contiguous()
+                                             : grad_output.to(dtype).contiguous();
+    return {zq, zk, dv};
+  }
   auto packed = [&](const Tensor& t) {
     Tensor widened = t.dtype() == DType::Float32 ? t : t.to(DType::Float32);
     return widened.contiguous().reshape({batch, T, D});
@@ -3564,6 +3573,174 @@ void dispatch_sdpa_fp32_tiled_bwd_nomaskcap(
 }
 #endif
 
+// Fused score-to-probability and score-gradient pass for grouped FP32 GEMM
+// backward, where each batch entry folds G query heads into M = G * Tq rows.
+__global__ void sdpa_bwd_gqa_scores_from_lse_kernel(
+    float* __restrict__ scores_to_probs, float* __restrict__ dprob_to_dscore,
+    const float* __restrict__ lse, const float* __restrict__ delta,
+    int64_t total_rows, int64_t Tq, int64_t Tk, float scale, bool is_causal) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total = total_rows * Tk;
+  if (idx >= total) return;
+  const int64_t row = idx / Tk;
+  const int64_t key = idx - row * Tk;
+  if (is_causal && key > (row % Tq)) {
+    scores_to_probs[idx] = 0.f;
+    dprob_to_dscore[idx] = 0.f;
+    return;
+  }
+  const float lse_r = lse[row];
+  const float p = isfinite(lse_r) ? expf(scores_to_probs[idx] - lse_r) : 0.f;
+  scores_to_probs[idx] = p;
+  dprob_to_dscore[idx] = (p == 0.f) ? 0.f : (p * (dprob_to_dscore[idx] - delta[row]) * scale);
+}
+
+__global__ void sdpa_bwd_gqa_scores_from_lse_vec4_kernel(
+    float4* __restrict__ scores_to_probs, float4* __restrict__ dprob_to_dscore,
+    const float* __restrict__ lse, const float* __restrict__ delta,
+    int64_t total_rows, int64_t Tq, int64_t Tk4, float scale, bool is_causal) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total4 = total_rows * Tk4;
+  if (idx >= total4) return;
+  const int64_t row = idx / Tk4;
+  const int64_t key0 = (idx - row * Tk4) * 4;
+  const int64_t q_row = is_causal ? (row % Tq) : 0;
+  if (is_causal && key0 > q_row) {
+    scores_to_probs[idx] = make_float4(0.f, 0.f, 0.f, 0.f);
+    dprob_to_dscore[idx] = make_float4(0.f, 0.f, 0.f, 0.f);
+    return;
+  }
+  const float lse_r = lse[row];
+  if (!isfinite(lse_r)) {
+    scores_to_probs[idx] = make_float4(0.f, 0.f, 0.f, 0.f);
+    dprob_to_dscore[idx] = make_float4(0.f, 0.f, 0.f, 0.f);
+    return;
+  }
+  const float d_r = delta[row];
+  const float4 s = scores_to_probs[idx];
+  const float4 dp = dprob_to_dscore[idx];
+  float4 p, ds;
+  if (!is_causal || key0 + 3 <= q_row) {
+    p.x = expf(s.x - lse_r);
+    p.y = expf(s.y - lse_r);
+    p.z = expf(s.z - lse_r);
+    p.w = expf(s.w - lse_r);
+    ds.x = (p.x == 0.f) ? 0.f : p.x * (dp.x - d_r) * scale;
+    ds.y = (p.y == 0.f) ? 0.f : p.y * (dp.y - d_r) * scale;
+    ds.z = (p.z == 0.f) ? 0.f : p.z * (dp.z - d_r) * scale;
+    ds.w = (p.w == 0.f) ? 0.f : p.w * (dp.w - d_r) * scale;
+  } else {
+    p.x = (key0 + 0 <= q_row) ? expf(s.x - lse_r) : 0.f;
+    p.y = (key0 + 1 <= q_row) ? expf(s.y - lse_r) : 0.f;
+    p.z = (key0 + 2 <= q_row) ? expf(s.z - lse_r) : 0.f;
+    p.w = 0.f;
+    ds.x = (p.x == 0.f) ? 0.f : p.x * (dp.x - d_r) * scale;
+    ds.y = (p.y == 0.f) ? 0.f : p.y * (dp.y - d_r) * scale;
+    ds.z = (p.z == 0.f) ? 0.f : p.z * (dp.z - d_r) * scale;
+    ds.w = 0.f;
+  }
+  scores_to_probs[idx] = p;
+  dprob_to_dscore[idx] = ds;
+}
+
+// Exact-FP32 cuBLAS strided-batched backward folding GQA group G into M=G*Tq
+// per KV head: eliminates K/V head expansion and all atomicAdd contention on
+// dQ/dK/dV while bounding scratch memory to <= 256 MiB via bhkv chunking.
+std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_fp32_gemm_backward_cuda(
+    const Tensor& q_in, const Tensor& k_in, const Tensor& v_in,
+    const Tensor& go_in, const Tensor& lse_in, const Tensor& delta_in,
+    int64_t B, int64_t Hq, int64_t Hkv, int64_t Tq, int64_t Tk, int64_t D,
+    double scale, bool is_causal, cudaStream_t stream) {
+  const int64_t group = Hq / Hkv;
+  const int64_t bhkv = B * Hkv;
+  const int64_t M = group * Tq;
+  constexpr int64_t kMaxScoreElemsPerBuf = 32LL * 1024 * 1024;  // 128 MiB/buf
+  if (M <= 0 || Tk <= 0 || D <= 0 || bhkv <= 0) return std::nullopt;
+  if (M > kMaxScoreElemsPerBuf / Tk) return std::nullopt;
+  const int64_t chunk_bh =
+      std::max<int64_t>(1, std::min<int64_t>(bhkv, kMaxScoreElemsPerBuf / (M * Tk)));
+
+  Tensor q_c = q_in.is_contiguous() ? q_in : q_in.contiguous();
+  Tensor k_c = k_in.is_contiguous() ? k_in : k_in.contiguous();
+  Tensor v_c = v_in.is_contiguous() ? v_in : v_in.contiguous();
+  Tensor go_c = go_in.is_contiguous() ? go_in : go_in.contiguous();
+  Tensor lse_c = lse_in.is_contiguous() ? lse_in : lse_in.contiguous();
+  Tensor delta_c = delta_in.is_contiguous() ? delta_in : delta_in.contiguous();
+
+  Tensor q_cat = q_c.reshape({bhkv, M, D});
+  Tensor k_cat = k_c.reshape({bhkv, Tk, D});
+  Tensor v_cat = v_c.reshape({bhkv, Tk, D});
+  Tensor go_cat = go_c.reshape({bhkv, M, D});
+  Tensor lse_cat = lse_c.reshape({bhkv, M});
+  Tensor delta_cat = delta_c.reshape({bhkv, M});
+
+  Tensor dQ = Tensor::empty({B, Hq, Tq, D}, DType::Float32, q_in.device());
+  Tensor dK = Tensor::empty({B, Hkv, Tk, D}, DType::Float32, q_in.device());
+  Tensor dV = Tensor::empty({B, Hkv, Tk, D}, DType::Float32, q_in.device());
+  Tensor dq_cat = dQ.reshape({bhkv, M, D});
+  Tensor dk_cat = dK.reshape({bhkv, Tk, D});
+  Tensor dv_cat = dV.reshape({bhkv, Tk, D});
+
+  Tensor probs_buf = Tensor::empty({chunk_bh, M, Tk}, DType::Float32, q_in.device());
+  Tensor dprob_buf = Tensor::empty({chunk_bh, M, Tk}, DType::Float32, q_in.device());
+  const long long md = static_cast<long long>(M) * D;
+  const long long tkd = static_cast<long long>(Tk) * D;
+  const long long mtk = static_cast<long long>(M) * Tk;
+  const float scale_f = static_cast<float>(scale);
+  constexpr int kThreads = 256;
+
+  for (int64_t bh0 = 0; bh0 < bhkv; bh0 += chunk_bh) {
+    const int64_t ch = std::min<int64_t>(chunk_bh, bhkv - bh0);
+    const bool full = (ch == bhkv && bh0 == 0);
+    Tensor q_ch = full ? q_cat : q_cat.slice(0, bh0, bh0 + ch);
+    Tensor k_ch = full ? k_cat : k_cat.slice(0, bh0, bh0 + ch);
+    Tensor v_ch = full ? v_cat : v_cat.slice(0, bh0, bh0 + ch);
+    Tensor go_ch = full ? go_cat : go_cat.slice(0, bh0, bh0 + ch);
+    Tensor dq_ch = full ? dq_cat : dq_cat.slice(0, bh0, bh0 + ch);
+    Tensor dk_ch = full ? dk_cat : dk_cat.slice(0, bh0, bh0 + ch);
+    Tensor dv_ch = full ? dv_cat : dv_cat.slice(0, bh0, bh0 + ch);
+    Tensor lse_ch = full ? lse_cat : lse_cat.slice(0, bh0, bh0 + ch);
+    Tensor delta_ch = full ? delta_cat : delta_cat.slice(0, bh0, bh0 + ch);
+    Tensor probs = (ch == chunk_bh) ? probs_buf : probs_buf.slice(0, 0, ch);
+    Tensor dprob = (ch == chunk_bh) ? dprob_buf : dprob_buf.slice(0, 0, ch);
+
+    gemm_strided_batched_3d_op(q_ch, k_ch, probs, ch, M, Tk, D, md, tkd,
+                               /*transpose_b=*/true, scale, 0.0);
+    gemm_strided_batched_3d_op(go_ch, v_ch, dprob, ch, M, Tk, D, md, tkd,
+                               /*transpose_b=*/true, 1.0, 0.0);
+
+    const int64_t total_rows = ch * M;
+    if ((Tk & 3) == 0) {
+      const int64_t tk4 = Tk >> 2;
+      const int64_t total4 = total_rows * tk4;
+      sdpa_bwd_gqa_scores_from_lse_vec4_kernel<<<
+          static_cast<unsigned>((total4 + kThreads - 1) / kThreads), kThreads, 0,
+          stream>>>(reinterpret_cast<float4*>(probs.data_ptr<float>()),
+                    reinterpret_cast<float4*>(dprob.data_ptr<float>()),
+                    lse_ch.data_ptr<float>(), delta_ch.data_ptr<float>(),
+                    total_rows, Tq, tk4, scale_f, is_causal);
+    } else {
+      const int64_t total = total_rows * Tk;
+      sdpa_bwd_gqa_scores_from_lse_kernel<<<
+          static_cast<unsigned>((total + kThreads - 1) / kThreads), kThreads, 0,
+          stream>>>(probs.data_ptr<float>(), dprob.data_ptr<float>(),
+                    lse_ch.data_ptr<float>(), delta_ch.data_ptr<float>(),
+                    total_rows, Tq, Tk, scale_f, is_causal);
+    }
+    TP_CUDA_CHECK(cudaGetLastError());
+
+    gemm_strided_batched_3d_ops(probs, go_ch, dv_ch, ch, Tk, D, M, mtk, md,
+                                /*transpose_a=*/true, /*transpose_b=*/false,
+                                1.0, 0.0);
+    gemm_strided_batched_3d(dprob, k_ch, dq_ch, ch, M, D, Tk, mtk, tkd,
+                            1.0, 0.0);
+    gemm_strided_batched_3d_ops(dprob, q_ch, dk_ch, ch, Tk, D, M, mtk, md,
+                                /*transpose_a=*/true, /*transpose_b=*/false,
+                                1.0, 0.0);
+  }
+  return std::make_tuple(std::move(dQ), std::move(dK), std::move(dV));
+}
+
 std::optional<std::tuple<Tensor, Tensor, Tensor>> sdpa_fp32_tiled_backward_cuda(
     const Tensor& grad_output, const Tensor& query, const Tensor& key,
     const Tensor& value, const Tensor& output, const Tensor& logsumexp,
@@ -3587,6 +3764,35 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> sdpa_fp32_tiled_backward_cuda(
       getCurrentCUDAStream().device_index()));
   const bool has_softcap = softcap > 0.0;
   if (has_softcap && mask.mode != 0) return std::nullopt;
+  const int64_t group = Hq / Hkv;
+#if !defined(USE_DCU)
+  if (!has_softcap && mask.mode == 0 && (D >= 128 || (group > 1 && Tq == 1))) {
+    auto feature_contiguous_fast = [](const Tensor& t) {
+      return t.stride(3) == 1 ? t : t.contiguous();
+    };
+    const Tensor o_fast = feature_contiguous_fast(output);
+    const Tensor go_fast = feature_contiguous_fast(grad_output);
+    const Tensor lse_fast =
+        logsumexp.is_contiguous() ? logsumexp : logsumexp.contiguous();
+    Tensor delta_fast = Tensor::empty({B, Hq, Tq}, DType::Float32, query.device());
+    cudaStream_t stream_fast = getCurrentCUDAStream().stream();
+    const int64_t total_rows_fast = B * Hq * Tq;
+    constexpr int kDeltaWarpsFast = 4;
+    sdpa_fp32_bwd_delta_strided_kernel<<<
+        static_cast<unsigned>((total_rows_fast + kDeltaWarpsFast - 1) /
+                              kDeltaWarpsFast),
+        kDeltaWarpsFast * 32, 0, stream_fast>>>(
+        go_fast.data_ptr<float>(), o_fast.data_ptr<float>(),
+        delta_fast.data_ptr<float>(), B, Hq, Tq, D, go_fast.stride(0),
+        go_fast.stride(1), go_fast.stride(2), o_fast.stride(0), o_fast.stride(1),
+        o_fast.stride(2));
+    TP_CUDA_CHECK(cudaGetLastError());
+    auto gemm_bwd = try_sdpa_fp32_gemm_backward_cuda(
+        query, key, value, go_fast, lse_fast, delta_fast, B, Hq, Hkv, Tq, Tk, D,
+        scale, is_causal, stream_fast);
+    if (gemm_bwd.has_value()) return *gemm_bwd;
+  }
+#endif
 #if defined(USE_DCU)
   // DCU 64 KB LDS fits only D <= 64 tiled FP32 backward.
   if (D > 64) return std::nullopt;
@@ -3614,7 +3820,6 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> sdpa_fp32_tiled_backward_cuda(
                                     : (D <= 64 ? (max_smem >= 84 * 1024 ? 64 : 32)
                                        : (D <= 128 ? 32 : 16)));
 #endif
-  const int64_t group = Hq / Hkv;
   Tensor delta = Tensor::empty({B, Hq, Tq}, DType::Float32, query.device());
   Tensor dQ = (Tk <= chosen_kBN && mask.mode == 0)
       ? Tensor::empty({B, Hq, Tq, D}, DType::Float32, query.device())
