@@ -4,10 +4,27 @@
 namespace tensorplay {
 namespace cuda {
 
+// Evaluates Half/BFloat16 truncation in float32 rather than double.
+struct TruncFastFunctor {
+    template <typename T>
+    __host__ __device__ T operator()(T x) const {
+        if constexpr (std::is_integral_v<T>) {
+            return x;
+        } else if constexpr (std::is_same_v<T, float>) {
+            return ::truncf(x);
+        } else if constexpr (std::is_same_v<T, Half> ||
+                             std::is_same_v<T, BFloat16>) {
+            return static_cast<T>(::truncf(static_cast<float>(x)));
+        } else {
+            return ::trunc(static_cast<double>(x));
+        }
+    }
+};
+
 Tensor ceil_kernel_cuda(const Tensor& self) { return unary_op_kernel_v2(self, CeilFunctor()); }
 Tensor floor_kernel_cuda(const Tensor& self) { return unary_op_kernel_v2(self, FloorFunctor()); }
 Tensor round_kernel_cuda(const Tensor& self) { return unary_op_kernel_v2(self, RoundFunctor()); }
-Tensor trunc_kernel_cuda(const Tensor& self) { return unary_op_kernel_v2(self, TruncFunctor()); }
+Tensor trunc_kernel_cuda(const Tensor& self) { return unary_op_kernel_v2(self, TruncFastFunctor()); }
 Tensor frac_kernel_cuda(const Tensor& self) {
     if (isIntegralType(self.dtype())) {
         TP_THROW(NotImplementedError, "frac is not implemented for integral tensors");
@@ -29,7 +46,7 @@ Tensor frac_kernel_cuda(const Tensor& self) {
         return unary_op_kernel_out(self, out, FunctorType());                 \
     }
 
-TP_KEEP_UNARY_OUT(trunc, TruncFunctor)
+TP_KEEP_UNARY_OUT(trunc, TruncFastFunctor)
 TP_KEEP_UNARY_OUT(ceil, CeilFunctor)
 TP_KEEP_UNARY_OUT(floor, FloorFunctor)
 TP_KEEP_UNARY_OUT(round, RoundFunctor)

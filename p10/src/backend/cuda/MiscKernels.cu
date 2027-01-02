@@ -344,7 +344,13 @@ Tensor& hash_tensor_out_cuda(const Tensor& input,
 namespace {
 
 // out[i] = a * sigmoid(b) with a and b read from the two halves of one axis.
-__device__ __forceinline__ float glu_exp(float v) { return ::expf(v); }
+__device__ __forceinline__ float glu_exp(float v) {
+#if defined(__CUDA_ARCH__) && !defined(USE_ROCM)
+    return __expf(v);
+#else
+    return ::expf(v);
+#endif
+}
 __device__ __forceinline__ double glu_exp(double v) { return ::exp(v); }
 
 template <typename T, typename acc_t, typename index_t>
@@ -381,6 +387,31 @@ __global__ void glu_backward_fused_kernel(index_t n, index_t block,
 // so a thread can take four output elements with one wide load from each half
 // instead of two scalar loads per element.  The wide path needs the halves to
 // be four-element aligned; the caller checks that before choosing it.
+template <typename T, int kVec>
+__global__ void glu_fused_vec16_kernel(int n_vecs, int block_vecs,
+                                       const uint4* __restrict__ src,
+                                       uint4* __restrict__ out) {
+    const int stride = static_cast<int>(blockDim.x) * gridDim.x;
+    for (int vi = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                  static_cast<int>(threadIdx.x);
+         vi < n_vecs; vi += stride) {
+        union { uint4 u; T v[kVec]; } a, b, r;
+        a.u = src[vi];
+        b.u = src[vi + block_vecs];
+#pragma unroll
+        for (int k = 0; k < kVec; ++k) {
+            const float bv = static_cast<float>(b.v[k]);
+#if defined(__CUDA_ARCH__) && !defined(USE_ROCM)
+            const float sig = __fdividef(1.0f, 1.0f + __expf(-bv));
+#else
+            const float sig = 1.0f / (1.0f + ::expf(-bv));
+#endif
+            r.v[k] = static_cast<T>(static_cast<float>(a.v[k]) * sig);
+        }
+        out[vi] = r.u;
+    }
+}
+
 __global__ void glu_fused_vec_f32_kernel(int n, int block, const float* src,
                                          float* out) {
     const int stride = static_cast<int>(blockDim.x) * gridDim.x * 4;
@@ -389,14 +420,14 @@ __global__ void glu_fused_vec_f32_kernel(int n, int block, const float* src,
         if (li + 4 <= n) {
             const float4 a = *reinterpret_cast<const float4*>(src + li);
             const float4 b = *reinterpret_cast<const float4*>(src + li + block);
-            const float4 r = {a.x / (1.0f + ::expf(-b.x)),
-                              a.y / (1.0f + ::expf(-b.y)),
-                              a.z / (1.0f + ::expf(-b.z)),
-                              a.w / (1.0f + ::expf(-b.w))};
+            const float4 r = {a.x / (1.0f + glu_exp(-b.x)),
+                              a.y / (1.0f + glu_exp(-b.y)),
+                              a.z / (1.0f + glu_exp(-b.z)),
+                              a.w / (1.0f + glu_exp(-b.w))};
             *reinterpret_cast<float4*>(out + li) = r;
         } else {
             for (int j = 0; li + j < n; ++j) {
-                out[li + j] = src[li + j] / (1.0f + ::expf(-src[li + j + block]));
+                out[li + j] = src[li + j] / (1.0f + glu_exp(-src[li + j + block]));
             }
         }
     }
@@ -440,6 +471,31 @@ Tensor glu_cuda(const Tensor& self, int64_t dim) {
         // contiguous runs and a wide load per half feeds four elements at
         // once.  The wide path needs both halves four-element aligned.
         const int64_t outer = self.numel() / (nIn * inner);
+        if ((self.dtype() == DType::Float16 ||
+             self.dtype() == DType::BFloat16) &&
+            outer == 1 && (block_len % 8) == 0 && (n % 8) == 0 &&
+            ((reinterpret_cast<uintptr_t>(self.data_ptr()) |
+              reinterpret_cast<uintptr_t>(out.data_ptr())) & 15u) == 0 &&
+            (n / 8) <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) &&
+            (block_len / 8) <= static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+            constexpr int kVecThreads = 256;
+            const int n_vecs = static_cast<int>(n / 8);
+            const int block_vecs = static_cast<int>(block_len / 8);
+            const int chunks = (n_vecs + kVecThreads - 1) / kVecThreads;
+            if (self.dtype() == DType::Float16) {
+                glu_fused_vec16_kernel<Half, 8><<<chunks, kVecThreads, 0, stream>>>(
+                    n_vecs, block_vecs,
+                    reinterpret_cast<const uint4*>(self.data_ptr()),
+                    reinterpret_cast<uint4*>(out.data_ptr()));
+            } else {
+                glu_fused_vec16_kernel<BFloat16, 8><<<chunks, kVecThreads, 0, stream>>>(
+                    n_vecs, block_vecs,
+                    reinterpret_cast<const uint4*>(self.data_ptr()),
+                    reinterpret_cast<uint4*>(out.data_ptr()));
+            }
+            checkCuda(cudaGetLastError(), "glu vec16 kernel");
+            return out;
+        }
         if (self.dtype() == DType::Float32 && outer == 1 &&
             (block_len % 4) == 0 &&
             n <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) &&

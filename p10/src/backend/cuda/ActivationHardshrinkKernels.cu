@@ -17,6 +17,7 @@
 #include <cudnn.h>
 #endif
 #include <type_traits>
+#include <cmath>
 #include <limits>
 #include "OutWrite.h"
 
@@ -56,12 +57,37 @@ struct HardshrinkFunctor {
         return (x >= -l && x <= l) ? static_cast<T>(0) : x;
     }
 };
+struct HardshrinkFastFn {
+    float l_;
+    __host__ __device__ explicit HardshrinkFastFn(float l) : l_(l) {}
+    template <typename T>
+    __host__ __device__ T operator()(T x) const {
+        const float lt = static_cast<float>(static_cast<T>(l_));
+        const float v = static_cast<float>(x);
+        return (v >= -lt && v <= lt) ? static_cast<T>(0.0f) : x;
+    }
+};
+
+struct HardshrinkBwdFastFn {
+    float l_;
+    __host__ __device__ explicit HardshrinkBwdFastFn(float l) : l_(l) {}
+    template <typename T>
+    __host__ __device__ T operator()(T g, T s) const {
+        const float lt = static_cast<float>(static_cast<T>(l_));
+        const float v = static_cast<float>(s);
+        return (v >= -lt && v <= lt) ? static_cast<T>(0.0f) : g;
+    }
+};
+
 Tensor hardshrink_cuda(const Tensor& self, const Scalar& lambd) {
     check_shrink_dtype(self, "hardshrink");
     double l = lambd.toDouble();
     if (full_precision_float(self.dtype())) {
-        // lambd.to<scalar_t>(), so float32 boundary values compare exactly.
         return unary_float_op_kernel_v2(self, HardshrinkFunctor{l});
+    }
+    if (std::isfinite(l)) {
+        return dtype_unary_cuda(
+            self, HardshrinkFastFn{static_cast<float>(l)}, "hardshrink");
     }
     return dtype_unary_cuda(self, HFn54{l}, "hardshrink");
 }
@@ -69,6 +95,13 @@ Tensor hardshrink_cuda(const Tensor& self, const Scalar& lambd) {
 Tensor hardshrink_backward_cuda(const Tensor& grad_out, const Tensor& self, const Scalar& lambd) {
     check_shrink_dtype(self, "hardshrink_backward");
     double l = lambd.toDouble();
+    if ((self.dtype() == DType::Float16 || self.dtype() == DType::BFloat16 ||
+         self.dtype() == DType::Float32) &&
+        grad_out.dtype() == self.dtype() && std::isfinite(l)) {
+        return binary_same_cuda(grad_out, self,
+                                HardshrinkBwdFastFn{static_cast<float>(l)},
+                                "hardshrink_backward");
+    }
     return binary_same_cuda(grad_out, self,
                             HFn56{l},
                             "hardshrink_backward");

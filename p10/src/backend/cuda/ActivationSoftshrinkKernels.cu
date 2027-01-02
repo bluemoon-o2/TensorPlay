@@ -17,6 +17,7 @@
 #include <cudnn.h>
 #endif
 #include <type_traits>
+#include <cmath>
 #include <limits>
 #include "OutWrite.h"
 
@@ -58,12 +59,39 @@ struct SoftshrinkFunctor {
         return static_cast<T>(x * static_cast<T>(0));
     }
 };
+struct SoftshrinkFastFn {
+    float l_;
+    __host__ __device__ explicit SoftshrinkFastFn(float l) : l_(l) {}
+    template <typename T>
+    __host__ __device__ T operator()(T x) const {
+        const float lt = static_cast<float>(static_cast<T>(l_));
+        const float v = static_cast<float>(x);
+        if (v > lt) return static_cast<T>(v - lt);
+        if (v < -lt) return static_cast<T>(v + lt);
+        return static_cast<T>(v * 0.0f);
+    }
+};
+
+struct SoftshrinkBwdFastFn {
+    float l_;
+    __host__ __device__ explicit SoftshrinkBwdFastFn(float l) : l_(l) {}
+    template <typename T>
+    __host__ __device__ T operator()(T g, T s) const {
+        const float lt = static_cast<float>(static_cast<T>(l_));
+        const float v = static_cast<float>(s);
+        return (v >= -lt && v <= lt) ? static_cast<T>(0.0f) : g;
+    }
+};
+
 Tensor softshrink_cuda(const Tensor& self, const Scalar& lambd) {
     check_shrink_dtype(self, "softshrink");
     double l = lambd.toDouble();
     if (full_precision_float(self.dtype())) {
-        // (a < -l ? a+l : 0)); the x*0 middle branch keeps NaN propagating.
         return unary_float_op_kernel_v2(self, SoftshrinkFunctor{l});
+    }
+    if (std::isfinite(l)) {
+        return dtype_unary_cuda(
+            self, SoftshrinkFastFn{static_cast<float>(l)}, "softshrink");
     }
     return dtype_unary_cuda(self, HFn55{l}, "softshrink");
 }
@@ -71,6 +99,13 @@ Tensor softshrink_cuda(const Tensor& self, const Scalar& lambd) {
 Tensor softshrink_backward_cuda(const Tensor& grad_output, const Tensor& self, const Scalar& lambd) {
     check_shrink_dtype(self, "softshrink_backward");
     double l = lambd.toDouble();
+    if ((self.dtype() == DType::Float16 || self.dtype() == DType::BFloat16 ||
+         self.dtype() == DType::Float32) &&
+        grad_output.dtype() == self.dtype() && std::isfinite(l)) {
+        return binary_same_cuda(grad_output, self,
+                                SoftshrinkBwdFastFn{static_cast<float>(l)},
+                                "softshrink_backward");
+    }
     return binary_same_cuda(grad_output, self,
                             HFn57{l},
                             "softshrink_backward");

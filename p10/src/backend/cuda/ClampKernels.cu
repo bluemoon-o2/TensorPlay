@@ -28,8 +28,89 @@ namespace tensorplay {
 namespace cuda {
 namespace {
 
+// Single-precision clamp functors for float/Half/BFloat16 so consumer GPUs
+// avoid 64-bit compares on every element; integer/double keep HFn48/HFn49.
+struct ClampMinFastFn {
+    float lo_f;
+    __host__ __device__ explicit ClampMinFastFn(float lo) : lo_f(lo) {}
+    template <typename T>
+    __host__ __device__ T operator()(T x) const {
+        if constexpr (std::is_same_v<T, float>) {
+            return x < lo_f ? lo_f : x;
+        } else {
+            const T lo_t = static_cast<T>(lo_f);
+            return static_cast<float>(x) < static_cast<float>(lo_t) ? lo_t : x;
+        }
+    }
+};
+
+struct ClampMaxFastFn {
+    float hi_f;
+    __host__ __device__ explicit ClampMaxFastFn(float hi) : hi_f(hi) {}
+    template <typename T>
+    __host__ __device__ T operator()(T x) const {
+        if constexpr (std::is_same_v<T, float>) {
+            return x > hi_f ? hi_f : x;
+        } else {
+            const T hi_t = static_cast<T>(hi_f);
+            return static_cast<float>(x) > static_cast<float>(hi_t) ? hi_t : x;
+        }
+    }
+};
+
+inline bool is_clamp_fast_float(DType dt) {
+    return dt == DType::Float16 || dt == DType::BFloat16 ||
+           dt == DType::Float32;
+}
+
+template <typename Fn>
+inline Tensor clamp_fast_unary_cuda(const Tensor& self, Fn fn) {
+    Tensor out = Tensor::empty(shape_of(self), self.dtype(), self.device());
+    if (self.numel() == 0) return out;
+    if (packed_pointwise_destination(self, out)) {
+        switch (self.dtype()) {
+            case DType::Float16:
+                launch_packed_unary(self, out, [fn] __host__ __device__(Half v) -> Half { return fn(v); });
+                CUDA_CHECK(cudaGetLastError());
+                return out;
+            case DType::BFloat16:
+                launch_packed_unary(self, out, [fn] __host__ __device__(BFloat16 v) -> BFloat16 { return fn(v); });
+                CUDA_CHECK(cudaGetLastError());
+                return out;
+            case DType::Float32:
+                launch_packed_unary(self, out, [fn] __host__ __device__(float v) -> float { return fn(v); });
+                CUDA_CHECK(cudaGetLastError());
+                return out;
+            default: break;
+        }
+    }
+    TensorIterator iter = TensorIteratorConfig()
+        .check_all_same_dtype(true)
+        .add_output(out)
+        .add_const_input(self)
+        .build();
+    switch (self.dtype()) {
+        case DType::Float16:
+            gpu_kernel(iter, [fn] __host__ __device__(Half v) -> Half { return fn(v); });
+            break;
+        case DType::BFloat16:
+            gpu_kernel(iter, [fn] __host__ __device__(BFloat16 v) -> BFloat16 { return fn(v); });
+            break;
+        case DType::Float32:
+            gpu_kernel(iter, [fn] __host__ __device__(float v) -> float { return fn(v); });
+            break;
+        default: break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return out;
+}
+
 Tensor clamp_min_scalar_cuda(const Tensor& self, const Scalar& min) {
     double lo = min.toDouble();
+    if (is_clamp_fast_float(self.dtype()) &&
+        (lo == lo) && std::isfinite(lo)) {
+        return clamp_fast_unary_cuda(self, ClampMinFastFn{static_cast<float>(lo)});
+    }
     return dtype_unary_cuda(self,
                             HFn48{lo},
                             "clamp_min");
@@ -37,6 +118,10 @@ Tensor clamp_min_scalar_cuda(const Tensor& self, const Scalar& min) {
 
 Tensor clamp_max_scalar_cuda(const Tensor& self, const Scalar& max) {
     double hi = max.toDouble();
+    if (is_clamp_fast_float(self.dtype()) &&
+        (hi == hi) && std::isfinite(hi)) {
+        return clamp_fast_unary_cuda(self, ClampMaxFastFn{static_cast<float>(hi)});
+    }
     return dtype_unary_cuda(self,
                             HFn49{hi},
                             "clamp_max");

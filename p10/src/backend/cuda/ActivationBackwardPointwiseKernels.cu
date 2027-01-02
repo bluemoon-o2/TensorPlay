@@ -116,11 +116,15 @@ struct SoftplusBackwardFunctor {
     double beta_, threshold_;
     SoftplusBackwardFunctor(double beta, double threshold) : beta_(beta), threshold_(threshold) {}
     template<typename T> __device__ T operator()(T dy, T a) const {
-        //   beta*a > threshold ? dy : dy * sigmoid(beta*a)
         T beta_in = static_cast<T>(beta_);
-        return a * beta_in > static_cast<T>(threshold_)
-            ? dy
-            : dy / (static_cast<T>(1) + ::exp(-a * beta_in));
+        T x = a * beta_in;
+        if (x > static_cast<T>(threshold_)) return dy;
+#if defined(__CUDA_ARCH__) && !defined(USE_ROCM)
+        if constexpr (std::is_same_v<T, float>) {
+            return dy * __fdividef(1.0f, 1.0f + __expf(-x));
+        }
+#endif
+        return dy / (static_cast<T>(1) + ::exp(-x));
     }
 };
 

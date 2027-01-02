@@ -2225,7 +2225,7 @@ __global__ void softmax_backward_data_kernel(
     const compute_t o = static_cast<compute_t>(row_out[j * inner_size]);
     compute_t v;
     if constexpr (LOG_MODE) {
-      v = g - std::exp(o) * factor;
+      v = g - softmax_fast_exp(o) * factor;
     } else {
       v = o * (g - factor);
     }
@@ -2273,7 +2273,7 @@ softmax_bwd_reg_kernel(scalar_t* grad_in,
       const compute_t g = static_cast<compute_t>(vg[i]);
       const compute_t o = static_cast<compute_t>(vo[i]);
       grad_in[base + slot] = static_cast<scalar_t>(
-          LOG_MODE ? g - std::exp(o) * factor : o * (g - factor));
+          LOG_MODE ? g - softmax_fast_exp(o) * factor : o * (g - factor));
     }
   }
 }
@@ -2402,7 +2402,7 @@ __global__ void softmax_bwd_wide_kernel(scalar_t* __restrict__ grad_in,
         const compute_t g = static_cast<compute_t>(vg.v[k]);
         const compute_t o = static_cast<compute_t>(vo.v[k]);
         r.v[k] = static_cast<scalar_t>(
-            LOG_MODE ? g - std::exp(o) * factor : o * (g - factor));
+            LOG_MODE ? g - softmax_fast_exp(o) * factor : o * (g - factor));
       }
       softmax_store_stream(dst + slot, r);
     }
@@ -2414,7 +2414,7 @@ __global__ void softmax_bwd_wide_kernel(scalar_t* __restrict__ grad_in,
     const compute_t g = static_cast<compute_t>(row_grad[logical]);
     const compute_t o = static_cast<compute_t>(row_out[logical]);
     row_in[logical] = static_cast<scalar_t>(
-        LOG_MODE ? g - std::exp(o) * factor : o * (g - factor));
+        LOG_MODE ? g - softmax_fast_exp(o) * factor : o * (g - factor));
   }
 }
 

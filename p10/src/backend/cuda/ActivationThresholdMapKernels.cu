@@ -15,6 +15,7 @@
 #include <cudnn.h>
 #endif
 #include <type_traits>
+#include <cmath>
 #include <limits>
 #include "OutWrite.h"
 
@@ -34,17 +35,32 @@ struct ThresholdFunctor {
     }
 };
 
+struct ThresholdFastFn {
+    float t_;
+    float v_;
+    __host__ __device__ ThresholdFastFn(float t, float v) : t_(t), v_(v) {}
+    template <typename T>
+    __host__ __device__ T operator()(T x) const {
+        const float tt = static_cast<float>(static_cast<T>(t_));
+        return static_cast<float>(x) <= tt ? static_cast<T>(v_) : x;
+    }
+};
+
 // eps>=0 values outside [eps, 1-eps] (compared in the element dtype) are
 // masked to zero. Exact 0/1 fall through to the division (dy/0 -> inf).
 Tensor threshold_cuda(const Tensor& self, const Scalar& threshold, const Scalar& value) {
     if (isQuantizedType(self.dtype())) return quantized::activation(self, 6, threshold.toDouble(), value.toDouble());
 
     double t = threshold.toDouble(), val = value.toDouble();
-    // The full-precision floats take the single-precision compare; reduced
-    // floats and integral operands keep the element-typed widening path, where
-    // the scalar is rounded to the element width before it is compared.
     if (full_precision_float(self.dtype())) {
         return unary_float_op_kernel_v2(self, ThresholdFunctor{t, val});
+    }
+    if ((self.dtype() == DType::Float16 || self.dtype() == DType::BFloat16) &&
+        std::isfinite(t) && std::isfinite(val)) {
+        return dtype_unary_cuda(
+            self,
+            ThresholdFastFn{static_cast<float>(t), static_cast<float>(val)},
+            "threshold");
     }
     return dtype_unary_cuda(self,
                             HFn61{t, val},
@@ -62,6 +78,13 @@ Tensor& threshold_out_cuda(const Tensor& self, const Scalar& threshold,
     double t = threshold.toDouble(), val = value.toDouble();
     if (full_precision_float(self.dtype())) {
         return unary_float_op_kernel_out(self, out, ThresholdFunctor{t, val});
+    }
+    if ((self.dtype() == DType::Float16 || self.dtype() == DType::BFloat16) &&
+        std::isfinite(t) && std::isfinite(val)) {
+        return dtype_unary_out(
+            self, out,
+            ThresholdFastFn{static_cast<float>(t), static_cast<float>(val)},
+            "threshold");
     }
     return dtype_unary_out(self, out, HFn61{t, val}, "threshold");
 }

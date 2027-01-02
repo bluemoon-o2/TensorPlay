@@ -6,8 +6,10 @@
 #include "CUDALoops.cuh"
 #include "Complex.h"
 #include "Exception.h"
+#include "StreamingAccess.cuh"
 #include "Utils.h"
 
+#include <algorithm>
 #include <vector>
 
 namespace tensorplay {
@@ -189,8 +191,42 @@ Tensor conj_cuda(const Tensor& self) {
     return Tensor(std::move(view_impl));
 }
 
+__global__ void conj_f4_kernel(int64_t vec_n, const float4* src,
+                               float4* dst) {
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < vec_n; i += stride) {
+        float4 v = tp_ldcs(src + i);
+        v.y = -v.y;
+        v.w = -v.w;
+        tp_stcs(dst + i, v);
+    }
+}
+
 void conj_physical_dispatch_cuda(const Tensor& src, const Tensor& dst) {
     if (dst.numel() == 0) return;
+    if (src.dtype() == DType::ComplexFloat &&
+        src.is_contiguous() && dst.is_contiguous() &&
+        ((reinterpret_cast<uintptr_t>(src.data_ptr()) |
+          reinterpret_cast<uintptr_t>(dst.data_ptr())) & 15u) == 0 &&
+        dst.numel() >= 2) {
+        const int64_t n = dst.numel();
+        const int64_t vec_n = n / 2;
+        constexpr int kThreads = 256;
+        const int64_t blocks =
+            std::min<int64_t>((vec_n + kThreads - 1) / kThreads, 4096);
+        auto stream = getCurrentCUDAStream().stream();
+        conj_f4_kernel<<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(
+            vec_n,
+            reinterpret_cast<const float4*>(src.data_ptr()),
+            reinterpret_cast<float4*>(dst.data_ptr()));
+        if (n & 1) {
+            const Tensor s_tail = src.reshape({n}).slice(0, n - 1, n);
+            const Tensor d_tail = dst.reshape({n}).slice(0, n - 1, n);
+            conj_loop<tensorplay::complex<float>>(s_tail, d_tail);
+        }
+        return;
+    }
     switch (src.dtype()) {
         case DType::ComplexHalf:
             conj_loop<tensorplay::complex<Half>>(src, dst);
@@ -211,7 +247,11 @@ void conj_physical_dispatch_cuda(const Tensor& src, const Tensor& dst) {
 
 Tensor conj_physical_cuda(const Tensor& self) {
     if (!is_cplx(self.dtype())) {
-        return ::tensorplay::detail::contiguous_clone(self);
+        // Real inputs are already physically conjugated; return an alias
+        // (fresh metadata handle when autograd tracks the operand).
+        if (!self.requires_grad()) return self;
+        return self.as_strided(static_cast<std::vector<int64_t>>(self.shape()),
+                               static_cast<std::vector<int64_t>>(self.strides()));
     }
     if (self.is_conj()) {
         auto raw_impl = make_intrusive<TensorImpl>(*self.unsafeGetTensorImpl());
