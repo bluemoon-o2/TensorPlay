@@ -1,4 +1,5 @@
 #include "Tensor.h"
+#include "GradMode.h"
 #include "QuantizedViews.h"
 #include "Dispatcher.h"
 #include "Exception.h"
@@ -394,6 +395,34 @@ static inline void copy_bytes_nt_aarch64_nofence(char* __restrict dst,
         i = head;
     }
     const auto* s = reinterpret_cast<const uint8_t*>(src);
+    const size_t pf_limit = (nbytes > 576u) ? (nbytes - 576u) : 0u;
+    for (; i + 128u <= nbytes; i += 128u) {
+        if (i < pf_limit) {
+            __builtin_prefetch(s + i + 512, 0, 3);
+            __builtin_prefetch(s + i + 576, 0, 3);
+        }
+        const uint8x16_t v0 = vld1q_u8(s + i);
+        const uint8x16_t v1 = vld1q_u8(s + i + 16);
+        const uint8x16_t v2 = vld1q_u8(s + i + 32);
+        const uint8x16_t v3 = vld1q_u8(s + i + 48);
+        const uint8x16_t v4 = vld1q_u8(s + i + 64);
+        const uint8x16_t v5 = vld1q_u8(s + i + 80);
+        const uint8x16_t v6 = vld1q_u8(s + i + 96);
+        const uint8x16_t v7 = vld1q_u8(s + i + 112);
+        char* p = dst + i;
+        asm volatile(
+            "stnp %q0, %q1, [%4]\n\t"
+            "stnp %q2, %q3, [%4, #32]\n\t"
+            :
+            : "w"(v0), "w"(v1), "w"(v2), "w"(v3), "r"(p)
+            : "memory");
+        asm volatile(
+            "stnp %q0, %q1, [%4, #64]\n\t"
+            "stnp %q2, %q3, [%4, #96]\n\t"
+            :
+            : "w"(v4), "w"(v5), "w"(v6), "w"(v7), "r"(p)
+            : "memory");
+    }
     for (; i + 64u <= nbytes; i += 64u) {
         const uint8x16_t v0 = vld1q_u8(s + i);
         const uint8x16_t v1 = vld1q_u8(s + i + 16);
@@ -410,6 +439,86 @@ static inline void copy_bytes_nt_aarch64_nofence(char* __restrict dst,
     if (i < nbytes) {
         std::memcpy(dst + i, src + i, nbytes - i);
     }
+}
+
+static inline void copy_bytes_neon_128(char* __restrict dst,
+                                       const char* __restrict src,
+                                       size_t nbytes) {
+    if (nbytes == 0) return;
+    size_t i = 0;
+    const size_t misalign = reinterpret_cast<uintptr_t>(dst) & 63u;
+    if (misalign != 0u) {
+        const size_t head = std::min(nbytes, size_t{64} - misalign);
+        std::memcpy(dst, src, head);
+        i = head;
+    }
+    const auto* s = reinterpret_cast<const uint8_t*>(src);
+    const size_t pf_limit = (nbytes > 576u) ? (nbytes - 576u) : 0u;
+    for (; i + 128u <= nbytes; i += 128u) {
+        if (i < pf_limit) {
+            __builtin_prefetch(s + i + 512, 0, 3);
+            __builtin_prefetch(s + i + 576, 0, 3);
+        }
+        const uint8x16_t v0 = vld1q_u8(s + i);
+        const uint8x16_t v1 = vld1q_u8(s + i + 16);
+        const uint8x16_t v2 = vld1q_u8(s + i + 32);
+        const uint8x16_t v3 = vld1q_u8(s + i + 48);
+        const uint8x16_t v4 = vld1q_u8(s + i + 64);
+        const uint8x16_t v5 = vld1q_u8(s + i + 80);
+        const uint8x16_t v6 = vld1q_u8(s + i + 96);
+        const uint8x16_t v7 = vld1q_u8(s + i + 112);
+        char* p = dst + i;
+        asm volatile(
+            "stp %q0, %q1, [%4]\n\t"
+            "stp %q2, %q3, [%4, #32]\n\t"
+            :
+            : "w"(v0), "w"(v1), "w"(v2), "w"(v3), "r"(p)
+            : "memory");
+        asm volatile(
+            "stp %q0, %q1, [%4, #64]\n\t"
+            "stp %q2, %q3, [%4, #96]\n\t"
+            :
+            : "w"(v4), "w"(v5), "w"(v6), "w"(v7), "r"(p)
+            : "memory");
+    }
+    for (; i + 64u <= nbytes; i += 64u) {
+        const uint8x16_t v0 = vld1q_u8(s + i);
+        const uint8x16_t v1 = vld1q_u8(s + i + 16);
+        const uint8x16_t v2 = vld1q_u8(s + i + 32);
+        const uint8x16_t v3 = vld1q_u8(s + i + 48);
+        char* p = dst + i;
+        asm volatile(
+            "stp %q0, %q1, [%4]\n\t"
+            "stp %q2, %q3, [%4, #32]\n\t"
+            :
+            : "w"(v0), "w"(v1), "w"(v2), "w"(v3), "r"(p)
+            : "memory");
+    }
+    if (i < nbytes) {
+        std::memcpy(dst + i, src + i, nbytes - i);
+    }
+}
+
+static inline void copy_small_neon(char* __restrict dst,
+                                   const char* __restrict src,
+                                   size_t nbytes) {
+    const auto* s = reinterpret_cast<const uint8_t*>(src);
+    auto* d = reinterpret_cast<uint8_t*>(dst);
+    size_t i = 0;
+    for (; i + 64u <= nbytes; i += 64u) {
+        const uint8x16_t v0 = vld1q_u8(s + i);
+        const uint8x16_t v1 = vld1q_u8(s + i + 16);
+        const uint8x16_t v2 = vld1q_u8(s + i + 32);
+        const uint8x16_t v3 = vld1q_u8(s + i + 48);
+        vst1q_u8(d + i, v0);
+        vst1q_u8(d + i + 16, v1);
+        vst1q_u8(d + i + 32, v2);
+        vst1q_u8(d + i + 48, v3);
+    }
+    for (; i + 16u <= nbytes; i += 16u) {
+        vst1q_u8(d + i, vld1q_u8(s + i));
+    }
+    if (i < nbytes) std::memcpy(d + i, s + i, nbytes - i);
 }
 #endif
 
@@ -460,6 +569,18 @@ void cat_runs_bytes(char* dst, const char* const* srcs, const int64_t* sizes,
                 if (rb1 > 0) std::memcpy(d + rb0, s1, static_cast<size_t>(rb1));
                 return;
             }
+#if defined(__aarch64__)
+            if (rb0 <= 512 && rb1 <= 512 && (rb0 & 15) == 0 && (rb1 & 15) == 0) {
+                for (int64_t o = 0; o < outer; ++o) {
+                    if (rb0 > 0) copy_small_neon(d, s0, static_cast<size_t>(rb0));
+                    if (rb1 > 0) copy_small_neon(d + rb0, s1, static_cast<size_t>(rb1));
+                    s0 += rb0;
+                    s1 += rb1;
+                    d += out_row_bytes;
+                }
+                return;
+            }
+#endif
             for (int64_t o = 0; o < outer; ++o) {
                 if (rb0 > 0) std::memcpy(d, s0, static_cast<size_t>(rb0));
                 if (rb1 > 0) std::memcpy(d + rb0, s1, static_cast<size_t>(rb1));
@@ -645,27 +766,68 @@ inline void fast_clone_copy_bytes(void* dst, const void* src, size_t nbytes) {
     if (nbytes == 0) return;
     constexpr size_t kParallelBytes = 131072;  // 128 KiB
     const int64_t nthreads = parallel::get_num_threads();
+    auto* d = static_cast<char*>(dst);
+    const auto* s = static_cast<const char*>(src);
     if (nbytes < kParallelBytes || nthreads <= 1 || parallel::in_parallel_region()) {
+#if defined(__aarch64__)
+        if (nbytes >= 65536u) {
+            copy_bytes_neon_128(d, s, nbytes);
+            return;
+        }
+#endif
         std::memcpy(dst, src, nbytes);
         return;
     }
     const int64_t nchunks = std::max<int64_t>(
         1, std::min<int64_t>(nthreads, static_cast<int64_t>(nbytes / 65536u)));
     if (nchunks <= 1) {
+#if defined(__aarch64__)
+        copy_bytes_neon_128(d, s, nbytes);
+        return;
+#else
         std::memcpy(dst, src, nbytes);
         return;
+#endif
     }
     const size_t raw_chunk =
         (nbytes + static_cast<size_t>(nchunks) - 1u) / static_cast<size_t>(nchunks);
     const size_t chunk = (raw_chunk + 63u) & ~size_t(63u);
-    auto* d = static_cast<char*>(dst);
-    const auto* s = static_cast<const char*>(src);
+#if defined(__aarch64__)
+    const bool use_nt = (nbytes >= (size_t{2} << 20));
+#endif
     parallel::parallel_for(0, nchunks, 1, [&](int64_t b, int64_t e) {
         const size_t off = static_cast<size_t>(b) * chunk;
         if (off >= nbytes) return;
         const size_t end_off = std::min(nbytes, static_cast<size_t>(e) * chunk);
-        std::memcpy(d + off, s + off, end_off - off);
+        const size_t len = end_off - off;
+#if defined(__aarch64__)
+        if (use_nt) {
+            copy_bytes_nt_aarch64_nofence(d + off, s + off, len);
+            asm volatile("dmb ishst" ::: "memory");
+        } else {
+            copy_bytes_neon_128(d + off, s + off, len);
+        }
+#else
+        std::memcpy(d + off, s + off, len);
+#endif
     });
+}
+
+inline Tensor alloc_dense_cpu_view_out(std::vector<int64_t> shape, DType dt) {
+    int64_t numel = 1;
+    for (int64_t s : shape) numel *= s;
+    const size_t nbytes = static_cast<size_t>(numel) * elementSize(dt);
+    Storage storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+    return Tensor(make_intrusive<TensorImpl>(
+        std::move(storage), std::move(shape), dt));
+}
+
+inline bool any_tensor_requires_grad(const std::vector<Tensor>& tensors) {
+    if (!GradMode::is_enabled()) return false;
+    for (const auto& t : tensors) {
+        if (t.requires_grad()) return true;
+    }
+    return false;
 }
 
 }  // namespace
@@ -738,7 +900,10 @@ Tensor cat_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
         out_shape.push_back(0);
     }
 
-    Tensor out = Tensor::empty(out_shape, out_dtype, first_dev);
+    Tensor out = (first_dev.is_cpu() && !isQuantizedType(out_dtype) &&
+                  subByteElementPerByte(out_dtype) == 1)
+        ? alloc_dense_cpu_view_out(out_shape, out_dtype)
+        : Tensor::empty(out_shape, out_dtype, first_dev);
 
     // Dense same-dtype contiguous inputs (any byte-addressed dtype) can be
     // filled directly run-by-run without per-input slice/copy_ overhead.
@@ -1262,6 +1427,229 @@ Tensor slice_backward_kernel(const Tensor& grad_output, const Tensor& self,
 }
 
 
+Tensor vstack_kernel(const std::vector<Tensor>& tensors) {
+    if (tensors.empty()) {
+        TP_THROW(RuntimeError, "vstack expects a non-empty TensorList");
+    }
+    // Fast direct CPU path when autograd is inactive: bypasses atleast_2d
+    // view creation, TensorList vector copies, Tensor::cat dispatch, and
+    // ops::empty dispatch.
+    if (!any_tensor_requires_grad(tensors)) {
+        const size_t n = tensors.size();
+        const Tensor& t0 = tensors[0];
+        const DType dt = t0.dtype();
+        const int64_t nd0 = t0.dim();
+        if (t0.device().is_cpu() && !isQuantizedType(dt) &&
+            subByteElementPerByte(dt) == 1 && !t0.is_sparse() && !t0.is_nested() &&
+            !t0.is_conj() && !t0.unsafeGetTensorImpl()->has_quantizer() &&
+            nd0 >= 1 && !join_detail::should_skip(t0) &&
+            is_row_major_contiguous_view(t0)) {
+            const IntArrayRef sz0 = t0.sizes();
+            bool fast_ok = true;
+            if (nd0 >= 2) {
+                int64_t dim0_sum = sz0[0];
+                for (size_t i = 1; i < n; ++i) {
+                    const Tensor& ti = tensors[i];
+                    if (ti.device() != t0.device() || ti.dtype() != dt ||
+                        ti.dim() != nd0 || ti.is_sparse() || ti.is_nested() ||
+                        ti.is_conj() || ti.unsafeGetTensorImpl()->has_quantizer() ||
+                        join_detail::should_skip(ti) || !is_row_major_contiguous_view(ti)) {
+                        fast_ok = false;
+                        break;
+                    }
+                    const IntArrayRef szi = ti.sizes();
+                    for (int64_t d = 1; d < nd0; ++d) {
+                        if (szi[static_cast<size_t>(d)] != sz0[static_cast<size_t>(d)]) {
+                            fast_ok = false;
+                            break;
+                        }
+                    }
+                    if (!fast_ok) break;
+                    dim0_sum = checked_shape_add(dim0_sum, szi[0], "cat");
+                }
+                if (fast_ok) {
+                    std::vector<int64_t> out_shape(sz0.begin(), sz0.end());
+                    out_shape[0] = dim0_sum;
+                    Tensor out = alloc_dense_cpu_view_out(out_shape, dt);
+                    const int64_t elem_bytes = static_cast<int64_t>(elementSize(dt));
+                    int64_t inner = 1;
+                    for (int64_t d = 1; d < nd0; ++d) inner *= sz0[static_cast<size_t>(d)];
+                    const int64_t inner_bytes = inner * elem_bytes;
+                    const int64_t total_bytes = dim0_sum * inner_bytes;
+                    if (total_bytes > 0) {
+                        if (n == 2 && total_bytes <= 131072) {
+                            char* dp = static_cast<char*>(out.data_ptr());
+                            const size_t b0 = static_cast<size_t>(sz0[0] * inner_bytes);
+                            const size_t b1 = static_cast<size_t>(tensors[1].size(0) * inner_bytes);
+                            if (b0 > 0) std::memcpy(dp, t0.data_ptr(), b0);
+                            if (b1 > 0) std::memcpy(dp + b0, tensors[1].data_ptr(), b1);
+                            return out;
+                        }
+                        const char* srcs_stack[16];
+                        int64_t sizes_stack[16];
+                        std::vector<const char*> srcs_heap;
+                        std::vector<int64_t> sizes_heap;
+                        const char** srcs = srcs_stack;
+                        int64_t* sizes = sizes_stack;
+                        if (n > 16u) {
+                            srcs_heap.resize(n);
+                            sizes_heap.resize(n);
+                            srcs = srcs_heap.data();
+                            sizes = sizes_heap.data();
+                        }
+                        for (size_t i = 0; i < n; ++i) {
+                            srcs[i] = static_cast<const char*>(tensors[i].data_ptr());
+                            sizes[i] = tensors[i].size(0);
+                        }
+                        cat_runs_bytes(static_cast<char*>(out.data_ptr()), srcs, sizes,
+                                       static_cast<int64_t>(n), 1, inner_bytes, dim0_sum);
+                    }
+                    return out;
+                }
+            } else {
+                // All 1D tensors of matching length -> (n, L)
+                const int64_t L = sz0[0];
+                for (size_t i = 1; i < n; ++i) {
+                    const Tensor& ti = tensors[i];
+                    if (ti.device() != t0.device() || ti.dtype() != dt ||
+                        ti.dim() != 1 || ti.size(0) != L || ti.is_sparse() ||
+                        ti.is_nested() || ti.is_conj() ||
+                        ti.unsafeGetTensorImpl()->has_quantizer() ||
+                        !is_row_major_contiguous_view(ti)) {
+                        fast_ok = false;
+                        break;
+                    }
+                }
+                if (fast_ok) {
+                    Tensor out = alloc_dense_cpu_view_out({static_cast<int64_t>(n), L}, dt);
+                    const int64_t inner_bytes = L * static_cast<int64_t>(elementSize(dt));
+                    const int64_t total_bytes = static_cast<int64_t>(n) * inner_bytes;
+                    if (total_bytes > 0) {
+                        if (n == 2 && total_bytes <= 131072) {
+                            char* dp = static_cast<char*>(out.data_ptr());
+                            std::memcpy(dp, t0.data_ptr(), static_cast<size_t>(inner_bytes));
+                            std::memcpy(dp + inner_bytes, tensors[1].data_ptr(),
+                                        static_cast<size_t>(inner_bytes));
+                            return out;
+                        }
+                        const char* srcs_stack[16];
+                        int64_t sizes_stack[16];
+                        std::vector<const char*> srcs_heap;
+                        std::vector<int64_t> sizes_heap;
+                        const char** srcs = srcs_stack;
+                        int64_t* sizes = sizes_stack;
+                        if (n > 16u) {
+                            srcs_heap.resize(n);
+                            sizes_heap.resize(n);
+                            srcs = srcs_heap.data();
+                            sizes = sizes_heap.data();
+                        }
+                        for (size_t i = 0; i < n; ++i) {
+                            srcs[i] = static_cast<const char*>(tensors[i].data_ptr());
+                            sizes[i] = 1;
+                        }
+                        cat_runs_bytes(static_cast<char*>(out.data_ptr()), srcs, sizes,
+                                       static_cast<int64_t>(n), 1, inner_bytes,
+                                       static_cast<int64_t>(n));
+                    }
+                    return out;
+                }
+            }
+        }
+    }
+    std::vector<Tensor> rep;
+    rep.reserve(tensors.size());
+    for (const auto& t : tensors) {
+        if (t.dim() == 0) rep.push_back(t.reshape({1, 1}));
+        else if (t.dim() == 1) rep.push_back(t.unsqueeze(0));
+        else rep.push_back(t);
+    }
+    return Tensor::cat(rep, 0);
+}
+
+Tensor hstack_kernel(const std::vector<Tensor>& tensors) {
+    if (tensors.empty()) {
+        TP_THROW(RuntimeError, "hstack expects a non-empty TensorList");
+    }
+    if (!any_tensor_requires_grad(tensors)) {
+        const size_t n = tensors.size();
+        const Tensor& t0 = tensors[0];
+        const DType dt = t0.dtype();
+        const int64_t nd0 = t0.dim();
+        if (t0.device().is_cpu() && !isQuantizedType(dt) &&
+            subByteElementPerByte(dt) == 1 && !t0.is_sparse() && !t0.is_nested() &&
+            !t0.is_conj() && !t0.unsafeGetTensorImpl()->has_quantizer() &&
+            nd0 >= 1 && !join_detail::should_skip(t0) &&
+            is_row_major_contiguous_view(t0)) {
+            const int64_t cat_dim = (nd0 == 1) ? 0 : 1;
+            const IntArrayRef sz0 = t0.sizes();
+            bool fast_ok = true;
+            int64_t cat_sum = sz0[static_cast<size_t>(cat_dim)];
+            for (size_t i = 1; i < n; ++i) {
+                const Tensor& ti = tensors[i];
+                if (ti.device() != t0.device() || ti.dtype() != dt ||
+                    ti.dim() != nd0 || ti.is_sparse() || ti.is_nested() ||
+                    ti.is_conj() || ti.unsafeGetTensorImpl()->has_quantizer() ||
+                    join_detail::should_skip(ti) || !is_row_major_contiguous_view(ti)) {
+                    fast_ok = false;
+                    break;
+                }
+                const IntArrayRef szi = ti.sizes();
+                for (int64_t d = 0; d < nd0; ++d) {
+                    if (d == cat_dim) continue;
+                    if (szi[static_cast<size_t>(d)] != sz0[static_cast<size_t>(d)]) {
+                        fast_ok = false;
+                        break;
+                    }
+                }
+                if (!fast_ok) break;
+                cat_sum = checked_shape_add(cat_sum, szi[static_cast<size_t>(cat_dim)], "cat");
+            }
+            if (fast_ok) {
+                std::vector<int64_t> out_shape(sz0.begin(), sz0.end());
+                out_shape[static_cast<size_t>(cat_dim)] = cat_sum;
+                Tensor out = alloc_dense_cpu_view_out(out_shape, dt);
+                const int64_t elem_bytes = static_cast<int64_t>(elementSize(dt));
+                const int64_t outer = (cat_dim == 0) ? 1 : sz0[0];
+                int64_t inner = 1;
+                for (int64_t d = cat_dim + 1; d < nd0; ++d) {
+                    inner *= sz0[static_cast<size_t>(d)];
+                }
+                const int64_t inner_bytes = inner * elem_bytes;
+                const int64_t total_bytes = outer * cat_sum * inner_bytes;
+                if (total_bytes > 0) {
+                    const char* srcs_stack[16];
+                    int64_t sizes_stack[16];
+                    std::vector<const char*> srcs_heap;
+                    std::vector<int64_t> sizes_heap;
+                    const char** srcs = srcs_stack;
+                    int64_t* sizes = sizes_stack;
+                    if (n > 16u) {
+                        srcs_heap.resize(n);
+                        sizes_heap.resize(n);
+                        srcs = srcs_heap.data();
+                        sizes = sizes_heap.data();
+                    }
+                    for (size_t i = 0; i < n; ++i) {
+                        srcs[i] = static_cast<const char*>(tensors[i].data_ptr());
+                        sizes[i] = tensors[i].size(cat_dim);
+                    }
+                    cat_runs_bytes(static_cast<char*>(out.data_ptr()), srcs, sizes,
+                                   static_cast<int64_t>(n), outer, inner_bytes, cat_sum);
+                }
+                return out;
+            }
+        }
+    }
+    std::vector<Tensor> rep;
+    rep.reserve(tensors.size());
+    for (const auto& t : tensors) {
+        rep.push_back(t.dim() == 0 ? t.reshape({1}) : t);
+    }
+    if (rep[0].dim() == 1) return Tensor::cat(rep, 0);
+    return Tensor::cat(rep, 1);
+}
+
 TENSORPLAY_LIBRARY_IMPL(CPU, ViewKernels) {
     m.impl("view_as_real", view_as_real_cpu);
     m.impl("view_as_complex", view_as_complex_cpu);
@@ -1285,6 +1673,8 @@ TENSORPLAY_LIBRARY_IMPL(CPU, ViewKernels) {
     m.impl("movedim", movedim_kernel);
     m.impl("cat", cat_kernel);
     m.impl("stack", stack_kernel);
+    m.impl("hstack", hstack_kernel);
+    m.impl("vstack", vstack_kernel);
     m.impl("split", split_kernel);
     m.impl("split.sizes", split_sizes_kernel);
     m.impl("chunk", chunk_kernel);

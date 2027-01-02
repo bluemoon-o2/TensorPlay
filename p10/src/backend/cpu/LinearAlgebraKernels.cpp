@@ -1587,8 +1587,8 @@ struct FloatRouteKeyHash {
     }
 };
 
-// How much faster the array library has to be before it replaces the default.
-constexpr double kArrayRouteMargin = 1.01;
+// Pick whichever route measured faster (symmetric 2-run min timing).
+constexpr double kArrayRouteMargin = 1.00;
 
 std::mutex g_float_route_mutex;
 std::unordered_map<FloatRouteKey, FloatRoute, FloatRouteKeyHash> g_float_routes;
@@ -3059,16 +3059,110 @@ namespace {
 // per-slice GEMM can consume the stack through strides without a copy.
 bool batch_items_contiguous_or_transposed(const Tensor& t) {
     if (t.dim() != 3) return false;
-    const auto sizes = static_cast<std::vector<int64_t>>(t.shape());
-    const auto strides = t.strides();
+    const int64_t s1 = t.size(1), s2 = t.size(2);
+    const int64_t st1 = t.stride(1), st2 = t.stride(2);
     // Per-slice row-major (column stride 1, row stride covering the inner
     // extent) or its transposed-storage mirror (row stride 1, column stride
     // covering the outer extent).  Both must hold strictly: a size-1 inner
     // dimension with arbitrary strides can satisfy the stride pattern while
     // violating CBLAS's lead-dimension validation.
-    return (strides[2] == 1 && strides[1] >= sizes[2]) ||
-           (strides[1] == 1 && strides[2] >= sizes[1]);
+    return (st2 == 1 && st1 >= s2) ||
+           (st1 == 1 && st2 >= s1);
 }
+
+#ifdef USE_MKL
+// Bounded (<= 64 entry) cache of MKL JIT small-GEMM microkernels for small
+// batched Float32/Float64 products (e.g. bmm[16x64x64]).  A JIT microkernel
+// is inherently single-threaded and skips CBLAS dispatch, argument checks,
+// and per-worker MKL_Set_Num_Threads_Local calls inside parallel_for.
+struct MklJitGemmKey {
+    MKL_INT m = 0, n = 0, k = 0, lda = 0, ldb = 0, ldc = 0;
+    uint64_t alpha_bits = 0, beta_bits = 0;
+    bool trans_a = false, trans_b = false, is_double = false;
+    bool operator==(const MklJitGemmKey& o) const {
+        return m == o.m && n == o.n && k == o.k &&
+               lda == o.lda && ldb == o.ldb && ldc == o.ldc &&
+               alpha_bits == o.alpha_bits && beta_bits == o.beta_bits &&
+               trans_a == o.trans_a && trans_b == o.trans_b &&
+               is_double == o.is_double;
+    }
+};
+
+struct MklJitGemmEntry {
+    std::shared_ptr<void> jitter;
+    sgemm_jit_kernel_t sfn = nullptr;
+    dgemm_jit_kernel_t dfn = nullptr;
+};
+
+class MklJitGemmCache {
+public:
+    MklJitGemmEntry get_or_create(const MklJitGemmKey& key,
+                                  double alpha, double beta) {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            for (size_t i = 0; i < entries_.size(); ++i) {
+                if (entries_[i].first == key) {
+                    if (i != 0) {
+                        auto hit = std::move(entries_[i]);
+                        entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
+                        entries_.insert(entries_.begin(), std::move(hit));
+                    }
+                    return entries_.front().second;
+                }
+            }
+        }
+        void* raw = nullptr;
+        const MKL_TRANSPOSE ta = key.trans_a ? MKL_TRANS : MKL_NOTRANS;
+        const MKL_TRANSPOSE tb = key.trans_b ? MKL_TRANS : MKL_NOTRANS;
+        MklJitGemmEntry created;
+        mkl_jit_status_t st = MKL_JIT_ERROR;
+        if (key.is_double) {
+            st = mkl_jit_create_dgemm(&raw, MKL_ROW_MAJOR, ta, tb,
+                                      key.m, key.n, key.k,
+                                      alpha, key.lda, key.ldb, beta, key.ldc);
+            if (st == MKL_JIT_SUCCESS && raw != nullptr) {
+                created.jitter = std::shared_ptr<void>(raw, [](void* p) {
+                    if (p) mkl_jit_destroy(p);
+                });
+                created.dfn = mkl_jit_get_dgemm_ptr(raw);
+            } else if (raw != nullptr) {
+                mkl_jit_destroy(raw);
+            }
+        } else {
+            st = mkl_jit_create_sgemm(&raw, MKL_ROW_MAJOR, ta, tb,
+                                      key.m, key.n, key.k,
+                                      static_cast<float>(alpha), key.lda, key.ldb,
+                                      static_cast<float>(beta), key.ldc);
+            if (st == MKL_JIT_SUCCESS && raw != nullptr) {
+                created.jitter = std::shared_ptr<void>(raw, [](void* p) {
+                    if (p) mkl_jit_destroy(p);
+                });
+                created.sfn = mkl_jit_get_sgemm_ptr(raw);
+            } else if (raw != nullptr) {
+                mkl_jit_destroy(raw);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            for (const auto& e : entries_) {
+                if (e.first == key) return e.second;
+            }
+            entries_.insert(entries_.begin(), {key, created});
+            if (entries_.size() > 64) entries_.pop_back();
+        }
+        return created;
+    }
+
+private:
+    std::mutex mtx_;
+    std::vector<std::pair<MklJitGemmKey, MklJitGemmEntry>> entries_;
+};
+
+MklJitGemmCache& mkl_jit_gemm_cache() {
+    static MklJitGemmCache* cache = new MklJitGemmCache();
+    return *cache;
+}
+#endif
 
 template <typename T>
 void bgemm_batch(const Tensor& batch1, const Tensor& batch2, Tensor& result,
@@ -3208,6 +3302,65 @@ void bgemm_batch(const Tensor& batch1, const Tensor& batch2, Tensor& result,
         if (B >= 4 && slice_macs <= 1048576.0 &&
             nthreads > 1 && !parallel::in_parallel_region()) {
             const int64_t grain = std::max<int64_t>(1, B / nthreads);
+            if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>) {
+                if (M <= 128 && N <= 128 && K <= 128) {
+                    MklJitGemmKey jkey;
+                    jkey.m = m; jkey.n = n; jkey.k = k;
+                    jkey.lda = lda_mkl; jkey.ldb = ldb_mkl; jkey.ldc = ldc_mkl;
+                    jkey.trans_a = trans_a; jkey.trans_b = trans_b;
+                    jkey.is_double = std::is_same_v<T, double>;
+                    if constexpr (std::is_same_v<T, float>) {
+                        uint32_t ab = 0, bb = 0;
+                        std::memcpy(&ab, &alpha_t, sizeof(float));
+                        std::memcpy(&bb, &beta_t, sizeof(float));
+                        jkey.alpha_bits = ab; jkey.beta_bits = bb;
+                    } else {
+                        std::memcpy(&jkey.alpha_bits, &alpha_t, sizeof(double));
+                        std::memcpy(&jkey.beta_bits, &beta_t, sizeof(double));
+                    }
+                    struct TlJitSlot {
+                        bool valid = false;
+                        MklJitGemmKey key;
+                        MklJitGemmEntry entry;
+                    };
+                    thread_local TlJitSlot tl_jit;
+                    if (!tl_jit.valid || !(tl_jit.key == jkey)) {
+                        tl_jit.key = jkey;
+                        tl_jit.entry = mkl_jit_gemm_cache().get_or_create(
+                            jkey, static_cast<double>(alpha_t),
+                            static_cast<double>(beta_t));
+                        tl_jit.valid = true;
+                    }
+                    if (tl_jit.entry.jitter) {
+                        void* jitter = tl_jit.entry.jitter.get();
+                        if constexpr (std::is_same_v<T, float>) {
+                            sgemm_jit_kernel_t jfn = tl_jit.entry.sfn;
+                            if (jfn != nullptr) {
+                                parallel::parallel_for(0, B, grain, [&](int64_t begin, int64_t end) {
+                                    for (int64_t bi = begin; bi < end; ++bi) {
+                                        jfn(jitter, const_cast<float*>(A + bi * s1_0),
+                                            const_cast<float*>(Bp + bi * s2_0),
+                                            C + bi * sr_0);
+                                    }
+                                });
+                                return;
+                            }
+                        } else {
+                            dgemm_jit_kernel_t jfn = tl_jit.entry.dfn;
+                            if (jfn != nullptr) {
+                                parallel::parallel_for(0, B, grain, [&](int64_t begin, int64_t end) {
+                                    for (int64_t bi = begin; bi < end; ++bi) {
+                                        jfn(jitter, const_cast<double*>(A + bi * s1_0),
+                                            const_cast<double*>(Bp + bi * s2_0),
+                                            C + bi * sr_0);
+                                    }
+                                });
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
             parallel::parallel_for(0, B, grain, [&](int64_t begin, int64_t end) {
                 MklLocalOneThreadGuard guard;
                 for (int64_t bi = begin; bi < end; ++bi) {
@@ -3236,24 +3389,38 @@ void bgemm_batch(const Tensor& batch1, const Tensor& batch2, Tensor& result,
             return;
         }
         if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>) {
-            std::vector<const T*> a_ptrs(static_cast<size_t>(B));
-            std::vector<const T*> b_ptrs(static_cast<size_t>(B));
-            std::vector<T*> c_ptrs(static_cast<size_t>(B));
+            const T* a_stack[64];
+            const T* b_stack[64];
+            T* c_stack[64];
+            std::vector<const T*> a_vec;
+            std::vector<const T*> b_vec;
+            std::vector<T*> c_vec;
+            const T** a_ptrs = a_stack;
+            const T** b_ptrs = b_stack;
+            T** c_ptrs = c_stack;
+            if (B > 64) {
+                a_vec.resize(static_cast<size_t>(B));
+                b_vec.resize(static_cast<size_t>(B));
+                c_vec.resize(static_cast<size_t>(B));
+                a_ptrs = a_vec.data();
+                b_ptrs = b_vec.data();
+                c_ptrs = c_vec.data();
+            }
             for (int64_t bi = 0; bi < B; ++bi) {
-                a_ptrs[static_cast<size_t>(bi)] = A + bi * s1_0;
-                b_ptrs[static_cast<size_t>(bi)] = Bp + bi * s2_0;
-                c_ptrs[static_cast<size_t>(bi)] = C + bi * sr_0;
+                a_ptrs[bi] = A + bi * s1_0;
+                b_ptrs[bi] = Bp + bi * s2_0;
+                c_ptrs[bi] = C + bi * sr_0;
             }
             if constexpr (std::is_same_v<T, float>) {
                 cblas_sgemm_batch(
                     CblasRowMajor, &TA, &TB, &m, &n, &k, &alpha_t,
-                    a_ptrs.data(), &lda_mkl, b_ptrs.data(), &ldb_mkl,
-                    &beta_t, c_ptrs.data(), &ldc_mkl, group_count, &group_size);
+                    a_ptrs, &lda_mkl, b_ptrs, &ldb_mkl,
+                    &beta_t, c_ptrs, &ldc_mkl, group_count, &group_size);
             } else {
                 cblas_dgemm_batch(
                     CblasRowMajor, &TA, &TB, &m, &n, &k, &alpha_t,
-                    a_ptrs.data(), &lda_mkl, b_ptrs.data(), &ldb_mkl,
-                    &beta_t, c_ptrs.data(), &ldc_mkl, group_count, &group_size);
+                    a_ptrs, &lda_mkl, b_ptrs, &ldb_mkl,
+                    &beta_t, c_ptrs, &ldc_mkl, group_count, &group_size);
             }
         } else {
             std::vector<const void*> a_ptrs(static_cast<size_t>(B));
@@ -4077,6 +4244,16 @@ Tensor inner_kernel(const Tensor& self, const Tensor& other) {
     }
     if (self.dim() == 1 && other.dim() == 1) {
         return dot_kernel(self, other);
+    }
+    if (self.dim() == 2 && other.dim() == 2 &&
+        self.dtype() == other.dtype() &&
+        self.device() == other.device() &&
+        (self.dtype() == DType::Float32 || self.dtype() == DType::Float64 ||
+         self.dtype() == DType::Float16 || self.dtype() == DType::BFloat16)) {
+        Tensor result = Tensor::empty({self.size(0), other.size(0)},
+                                      self.dtype(), self.device());
+        mm_into_impl(self, transpose_last_two_view(other), result);
+        return result;
     }
 
     // Contract the last dimension: flatten all leading dims to rows and run

@@ -3404,6 +3404,384 @@ Tensor avg_pool3d_backward_cpu(const Tensor& grad_output, const Tensor& input,
     return grad_input;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f"), noinline))
+static void adaptive_avg_pool3d_f32_vols_avx512(
+        const float* __restrict in, float* __restrict out,
+        int64_t nc_begin, int64_t nc_end,
+        int64_t D, int64_t H, int64_t W,
+        int64_t oD, int64_t oH, int64_t oW,
+        const int64_t* ds, const int64_t* de,
+        const int64_t* hs, const int64_t* he,
+        const int64_t* ws, const int64_t* we) {
+    const int64_t in_slice = H * W;
+    const int64_t in_vol = D * in_slice;
+    const int64_t out_vol = oD * oH * oW;
+    if (oD == 1 && oH == 1 && oW == 1) {
+        const float inv = 1.0f / static_cast<float>(in_vol);
+        for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+            const float* p = in + nc * in_vol;
+            __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+            __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+            int64_t i = 0;
+            for (; i + 64 <= in_vol; i += 64) {
+                a0 = _mm512_add_ps(a0, _mm512_loadu_ps(p + i));
+                a1 = _mm512_add_ps(a1, _mm512_loadu_ps(p + i + 16));
+                a2 = _mm512_add_ps(a2, _mm512_loadu_ps(p + i + 32));
+                a3 = _mm512_add_ps(a3, _mm512_loadu_ps(p + i + 48));
+            }
+            __m512 acc = _mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3));
+            for (; i + 16 <= in_vol; i += 16) acc = _mm512_add_ps(acc, _mm512_loadu_ps(p + i));
+            const __m256 s256 = _mm256_add_ps(
+                _mm512_castps512_ps256(acc),
+                _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(acc), 1)));
+            __m128 s = _mm_add_ps(_mm256_castps256_ps128(s256), _mm256_extractf128_ps(s256, 1));
+            s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+            float total = _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps(s, s, 1)));
+            for (; i < in_vol; ++i) total += p[i];
+            out[nc] = total * inv;
+        }
+        return;
+    }
+    for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+        const float* vin = in + nc * in_vol;
+        float* vout = out + nc * out_vol;
+        for (int64_t d = 0; d < oD; ++d) {
+            const int64_t d0 = ds[d], d1 = de[d], kd = d1 - d0;
+            for (int64_t h = 0; h < oH; ++h) {
+                const int64_t h0 = hs[h], h1 = he[h], kh = h1 - h0;
+                float* orow = vout + (d * oH + h) * oW;
+                int64_t w = 0;
+                while (w < oW) {
+                    const int64_t w0 = ws[w], w1 = we[w], kw = w1 - w0;
+                    if (kw == 4 && w + 3 < oW &&
+                        ws[w + 1] == w0 + 4 && we[w + 1] == w0 + 8 &&
+                        ws[w + 2] == w0 + 8 && we[w + 2] == w0 + 12 &&
+                        ws[w + 3] == w0 + 12 && we[w + 3] == w0 + 16) {
+                        __m512 acc = _mm512_setzero_ps();
+                        for (int64_t z = d0; z < d1; ++z) {
+                            const float* sl = vin + z * in_slice + w0;
+                            for (int64_t y = h0; y < h1; ++y) {
+                                acc = _mm512_add_ps(acc, _mm512_loadu_ps(sl + y * W));
+                            }
+                        }
+                        const float inv = 1.0f / static_cast<float>(kd * kh * 4);
+                        const __m256 lo8 = _mm512_castps512_ps256(acc);
+                        const __m256 hi8 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(acc), 1));
+                        const __m128 b0 = _mm256_castps256_ps128(lo8);
+                        const __m128 b1 = _mm256_extractf128_ps(lo8, 1);
+                        const __m128 b2 = _mm256_castps256_ps128(hi8);
+                        const __m128 b3 = _mm256_extractf128_ps(hi8, 1);
+                        const __m128 s01 = _mm_hadd_ps(b0, b1);
+                        const __m128 s23 = _mm_hadd_ps(b2, b3);
+                        _mm_storeu_ps(orow + w, _mm_mul_ps(_mm_hadd_ps(s01, s23), _mm_set1_ps(inv)));
+                        w += 4;
+                        continue;
+                    }
+                    const float inv = 1.0f / static_cast<float>(kd * kh * kw);
+                    float total = 0.0f;
+                    if (kw >= 8) {
+                        __m256 acc = _mm256_setzero_ps();
+                        const int64_t w_vec = w0 + (kw & ~int64_t(7));
+                        for (int64_t z = d0; z < d1; ++z) {
+                            const float* sl = vin + z * in_slice;
+                            for (int64_t y = h0; y < h1; ++y) {
+                                const float* row = sl + y * W;
+                                for (int64_t x = w0; x < w_vec; x += 8) acc = _mm256_add_ps(acc, _mm256_loadu_ps(row + x));
+                                for (int64_t x = w_vec; x < w1; ++x) total += row[x];
+                            }
+                        }
+                        __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+                        s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+                        total += _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps(s, s, 1)));
+                    } else if (kw >= 4) {
+                        __m128 acc = _mm_setzero_ps();
+                        for (int64_t z = d0; z < d1; ++z) {
+                            const float* sl = vin + z * in_slice;
+                            for (int64_t y = h0; y < h1; ++y) {
+                                const float* row = sl + y * W;
+                                acc = _mm_add_ps(acc, _mm_loadu_ps(row + w0));
+                                for (int64_t x = w0 + 4; x < w1; ++x) total += row[x];
+                            }
+                        }
+                        __m128 s = _mm_add_ps(acc, _mm_movehl_ps(acc, acc));
+                        total += _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps(s, s, 1)));
+                    } else {
+                        for (int64_t z = d0; z < d1; ++z) {
+                            const float* sl = vin + z * in_slice;
+                            for (int64_t y = h0; y < h1; ++y) {
+                                const float* row = sl + y * W;
+                                for (int64_t x = w0; x < w1; ++x) total += row[x];
+                            }
+                        }
+                    }
+                    orow[w] = total * inv;
+                    ++w;
+                }
+            }
+        }
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+static void adaptive_avg_pool3d_f32_vols_avx2(
+        const float* __restrict in, float* __restrict out,
+        int64_t nc_begin, int64_t nc_end,
+        int64_t D, int64_t H, int64_t W,
+        int64_t oD, int64_t oH, int64_t oW,
+        const int64_t* ds, const int64_t* de,
+        const int64_t* hs, const int64_t* he,
+        const int64_t* ws, const int64_t* we) {
+    const int64_t in_slice = H * W;
+    const int64_t in_vol = D * in_slice;
+    const int64_t out_vol = oD * oH * oW;
+    if (oD == 1 && oH == 1 && oW == 1) {
+        const float inv = 1.0f / static_cast<float>(in_vol);
+        for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+            const float* p = in + nc * in_vol;
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+            int64_t i = 0;
+            for (; i + 32 <= in_vol; i += 32) {
+                a0 = _mm256_add_ps(a0, _mm256_loadu_ps(p + i));
+                a1 = _mm256_add_ps(a1, _mm256_loadu_ps(p + i + 8));
+                a2 = _mm256_add_ps(a2, _mm256_loadu_ps(p + i + 16));
+                a3 = _mm256_add_ps(a3, _mm256_loadu_ps(p + i + 24));
+            }
+            __m256 acc = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+            for (; i + 8 <= in_vol; i += 8) acc = _mm256_add_ps(acc, _mm256_loadu_ps(p + i));
+            __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+            s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+            float total = _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps(s, s, 1)));
+            for (; i < in_vol; ++i) total += p[i];
+            out[nc] = total * inv;
+        }
+        return;
+    }
+    for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+        const float* vin = in + nc * in_vol;
+        float* vout = out + nc * out_vol;
+        for (int64_t d = 0; d < oD; ++d) {
+            const int64_t d0 = ds[d], d1 = de[d], kd = d1 - d0;
+            for (int64_t h = 0; h < oH; ++h) {
+                const int64_t h0 = hs[h], h1 = he[h], kh = h1 - h0;
+                float* orow = vout + (d * oH + h) * oW;
+                int64_t w = 0;
+                while (w < oW) {
+                    const int64_t w0 = ws[w], w1 = we[w], kw = w1 - w0;
+                    if (kw == 4 && w + 3 < oW &&
+                        ws[w + 1] == w0 + 4 && we[w + 1] == w0 + 8 &&
+                        ws[w + 2] == w0 + 8 && we[w + 2] == w0 + 12 &&
+                        ws[w + 3] == w0 + 12 && we[w + 3] == w0 + 16) {
+                        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                        for (int64_t z = d0; z < d1; ++z) {
+                            const float* sl = vin + z * in_slice + w0;
+                            for (int64_t y = h0; y < h1; ++y) {
+                                const float* r = sl + y * W;
+                                a0 = _mm256_add_ps(a0, _mm256_loadu_ps(r));
+                                a1 = _mm256_add_ps(a1, _mm256_loadu_ps(r + 8));
+                            }
+                        }
+                        const float inv = 1.0f / static_cast<float>(kd * kh * 4);
+                        const __m128 b0 = _mm256_castps256_ps128(a0);
+                        const __m128 b1 = _mm256_extractf128_ps(a0, 1);
+                        const __m128 b2 = _mm256_castps256_ps128(a1);
+                        const __m128 b3 = _mm256_extractf128_ps(a1, 1);
+                        const __m128 s01 = _mm_hadd_ps(b0, b1);
+                        const __m128 s23 = _mm_hadd_ps(b2, b3);
+                        _mm_storeu_ps(orow + w, _mm_mul_ps(_mm_hadd_ps(s01, s23), _mm_set1_ps(inv)));
+                        w += 4;
+                        continue;
+                    }
+                    if (kw == 4 && w + 1 < oW && ws[w + 1] == w0 + 4 && we[w + 1] == w0 + 8) {
+                        __m256 acc = _mm256_setzero_ps();
+                        for (int64_t z = d0; z < d1; ++z) {
+                            const float* sl = vin + z * in_slice + w0;
+                            for (int64_t y = h0; y < h1; ++y) {
+                                acc = _mm256_add_ps(acc, _mm256_loadu_ps(sl + y * W));
+                            }
+                        }
+                        const float inv = 1.0f / static_cast<float>(kd * kh * 4);
+                        const __m128 b0 = _mm256_castps256_ps128(acc);
+                        const __m128 b1 = _mm256_extractf128_ps(acc, 1);
+                        const __m128 s0 = _mm_add_ps(b0, _mm_movehl_ps(b0, b0));
+                        const __m128 s1 = _mm_add_ps(b1, _mm_movehl_ps(b1, b1));
+                        orow[w]     = _mm_cvtss_f32(_mm_add_ss(s0, _mm_shuffle_ps(s0, s0, 1))) * inv;
+                        orow[w + 1] = _mm_cvtss_f32(_mm_add_ss(s1, _mm_shuffle_ps(s1, s1, 1))) * inv;
+                        w += 2;
+                        continue;
+                    }
+                    const float inv = 1.0f / static_cast<float>(kd * kh * kw);
+                    float total = 0.0f;
+                    if (kw >= 8) {
+                        __m256 acc = _mm256_setzero_ps();
+                        const int64_t w_vec = w0 + (kw & ~int64_t(7));
+                        for (int64_t z = d0; z < d1; ++z) {
+                            const float* sl = vin + z * in_slice;
+                            for (int64_t y = h0; y < h1; ++y) {
+                                const float* row = sl + y * W;
+                                for (int64_t x = w0; x < w_vec; x += 8) acc = _mm256_add_ps(acc, _mm256_loadu_ps(row + x));
+                                for (int64_t x = w_vec; x < w1; ++x) total += row[x];
+                            }
+                        }
+                        __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+                        s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+                        total += _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps(s, s, 1)));
+                    } else if (kw >= 4) {
+                        __m128 acc = _mm_setzero_ps();
+                        for (int64_t z = d0; z < d1; ++z) {
+                            const float* sl = vin + z * in_slice;
+                            for (int64_t y = h0; y < h1; ++y) {
+                                const float* row = sl + y * W;
+                                acc = _mm_add_ps(acc, _mm_loadu_ps(row + w0));
+                                for (int64_t x = w0 + 4; x < w1; ++x) total += row[x];
+                            }
+                        }
+                        __m128 s = _mm_add_ps(acc, _mm_movehl_ps(acc, acc));
+                        total += _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps(s, s, 1)));
+                    } else {
+                        for (int64_t z = d0; z < d1; ++z) {
+                            const float* sl = vin + z * in_slice;
+                            for (int64_t y = h0; y < h1; ++y) {
+                                const float* row = sl + y * W;
+                                for (int64_t x = w0; x < w1; ++x) total += row[x];
+                            }
+                        }
+                    }
+                    orow[w] = total * inv;
+                    ++w;
+                }
+            }
+        }
+    }
+}
+#elif defined(__aarch64__)
+static inline void adaptive_avg_pool3d_f32_vols_neon(
+        const float* __restrict in, float* __restrict out,
+        int64_t nc_begin, int64_t nc_end,
+        int64_t D, int64_t H, int64_t W,
+        int64_t oD, int64_t oH, int64_t oW,
+        const int64_t* ds, const int64_t* de,
+        const int64_t* hs, const int64_t* he,
+        const int64_t* ws, const int64_t* we) {
+    const int64_t in_slice = H * W;
+    const int64_t in_vol = D * in_slice;
+    const int64_t out_vol = oD * oH * oW;
+    if (oD == 1 && oH == 1 && oW == 1) {
+        const float inv = 1.0f / static_cast<float>(in_vol);
+        for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+            const float* p = in + nc * in_vol;
+            float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
+            int64_t i = 0;
+            for (; i + 16 <= in_vol; i += 16) {
+                a0 = vaddq_f32(a0, vld1q_f32(p + i));
+                a1 = vaddq_f32(a1, vld1q_f32(p + i + 4));
+                a2 = vaddq_f32(a2, vld1q_f32(p + i + 8));
+                a3 = vaddq_f32(a3, vld1q_f32(p + i + 12));
+            }
+            float32x4_t acc = vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3));
+            for (; i + 4 <= in_vol; i += 4) acc = vaddq_f32(acc, vld1q_f32(p + i));
+            float total = vaddvq_f32(acc);
+            for (; i < in_vol; ++i) total += p[i];
+            out[nc] = total * inv;
+        }
+        return;
+    }
+    for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+        const float* vin = in + nc * in_vol;
+        float* vout = out + nc * out_vol;
+        for (int64_t d = 0; d < oD; ++d) {
+            const int64_t d0 = ds[d], d1 = de[d], kd = d1 - d0;
+            for (int64_t h = 0; h < oH; ++h) {
+                const int64_t h0 = hs[h], h1 = he[h], kh = h1 - h0;
+                float* orow = vout + (d * oH + h) * oW;
+                int64_t w = 0;
+                while (w < oW) {
+                    const int64_t w0 = ws[w], w1 = we[w], kw = w1 - w0;
+                    if (kw == 4 && w + 3 < oW &&
+                        ws[w + 1] == w0 + 4 && we[w + 1] == w0 + 8 &&
+                        ws[w + 2] == w0 + 8 && we[w + 2] == w0 + 12 &&
+                        ws[w + 3] == w0 + 12 && we[w + 3] == w0 + 16) {
+                        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
+                        for (int64_t z = d0; z < d1; ++z) {
+                            const float* sl = vin + z * in_slice + w0;
+                            for (int64_t y = h0; y < h1; ++y) {
+                                const float* r = sl + y * W;
+                                a0 = vaddq_f32(a0, vld1q_f32(r));
+                                a1 = vaddq_f32(a1, vld1q_f32(r + 4));
+                                a2 = vaddq_f32(a2, vld1q_f32(r + 8));
+                                a3 = vaddq_f32(a3, vld1q_f32(r + 12));
+                            }
+                        }
+                        const float inv = 1.0f / static_cast<float>(kd * kh * 4);
+                        const float32x4_t s01 = vpaddq_f32(a0, a1);
+                        const float32x4_t s23 = vpaddq_f32(a2, a3);
+                        vst1q_f32(orow + w, vmulq_f32(vpaddq_f32(s01, s23), vdupq_n_f32(inv)));
+                        w += 4;
+                        continue;
+                    }
+                    if (kw == 4 && w + 1 < oW && ws[w + 1] == w0 + 4 && we[w + 1] == w0 + 8) {
+                        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+                        for (int64_t z = d0; z < d1; ++z) {
+                            const float* sl = vin + z * in_slice + w0;
+                            for (int64_t y = h0; y < h1; ++y) {
+                                const float* r = sl + y * W;
+                                a0 = vaddq_f32(a0, vld1q_f32(r));
+                                a1 = vaddq_f32(a1, vld1q_f32(r + 4));
+                            }
+                        }
+                        const float inv = 1.0f / static_cast<float>(kd * kh * 4);
+                        orow[w]     = vaddvq_f32(a0) * inv;
+                        orow[w + 1] = vaddvq_f32(a1) * inv;
+                        w += 2;
+                        continue;
+                    }
+                    const float inv = 1.0f / static_cast<float>(kd * kh * kw);
+                    float total = 0.0f;
+                    if (kw >= 8) {
+                        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+                        const int64_t w_vec = w0 + (kw & ~int64_t(7));
+                        for (int64_t z = d0; z < d1; ++z) {
+                            const float* sl = vin + z * in_slice;
+                            for (int64_t y = h0; y < h1; ++y) {
+                                const float* row = sl + y * W;
+                                for (int64_t x = w0; x < w_vec; x += 8) {
+                                    a0 = vaddq_f32(a0, vld1q_f32(row + x));
+                                    a1 = vaddq_f32(a1, vld1q_f32(row + x + 4));
+                                }
+                                for (int64_t x = w_vec; x < w1; ++x) total += row[x];
+                            }
+                        }
+                        total += vaddvq_f32(vaddq_f32(a0, a1));
+                    } else if (kw >= 4) {
+                        float32x4_t a0 = vdupq_n_f32(0.0f);
+                        for (int64_t z = d0; z < d1; ++z) {
+                            const float* sl = vin + z * in_slice;
+                            for (int64_t y = h0; y < h1; ++y) {
+                                const float* row = sl + y * W;
+                                a0 = vaddq_f32(a0, vld1q_f32(row + w0));
+                                for (int64_t x = w0 + 4; x < w1; ++x) total += row[x];
+                            }
+                        }
+                        total += vaddvq_f32(a0);
+                    } else {
+                        for (int64_t z = d0; z < d1; ++z) {
+                            const float* sl = vin + z * in_slice;
+                            for (int64_t y = h0; y < h1; ++y) {
+                                const float* row = sl + y * W;
+                                for (int64_t x = w0; x < w1; ++x) total += row[x];
+                            }
+                        }
+                    }
+                    orow[w] = total * inv;
+                    ++w;
+                }
+            }
+        }
+    }
+}
+#endif
+
 // start = floor(i * in / out), end = ceil((i+1) * in / out).
 Tensor adaptive_avg_pool3d_cpu(const Tensor& input, const std::vector<int64_t>& output_size) {
     if (isQuantizedType(input.dtype())) return quant::pool_cpu(input, output_size, {}, {}, {}, false, false, {}, 1);
@@ -3431,7 +3809,84 @@ Tensor adaptive_avg_pool3d_cpu(const Tensor& input, const std::vector<int64_t>& 
         return out;
     }
     Tensor out = Tensor::empty({N, C, oD, oH, oW}, input.dtype(), input.device());
-    const Tensor input_c = input.contiguous();
+    if (N == 0 || C == 0 || oD == 0 || oH == 0 || oW == 0) return out;
+    const Tensor input_c = input.is_contiguous() ? input : input.contiguous();
+    if (input.dtype() == DType::Float32 && D > 0 && H > 0 && W > 0) {
+        int64_t bounds_stack[256];
+        std::vector<int64_t> bounds_heap;
+        int64_t* bounds = bounds_stack;
+        if (2 * (oD + oH + oW) > 256) {
+            bounds_heap.resize(static_cast<size_t>(2 * (oD + oH + oW)));
+            bounds = bounds_heap.data();
+        }
+        int64_t* ds = bounds;
+        int64_t* de = ds + oD;
+        int64_t* hs = de + oD;
+        int64_t* he = hs + oH;
+        int64_t* ws = he + oH;
+        int64_t* we = ws + oW;
+        for (int64_t d = 0; d < oD; ++d) {
+            ds[d] = (d * D) / oD;
+            de[d] = 1 + (((d + 1) * D) - 1) / oD;
+        }
+        for (int64_t h = 0; h < oH; ++h) {
+            hs[h] = (h * H) / oH;
+            he[h] = 1 + (((h + 1) * H) - 1) / oH;
+        }
+        for (int64_t w = 0; w < oW; ++w) {
+            ws[w] = (w * W) / oW;
+            we[w] = 1 + (((w + 1) * W) - 1) / oW;
+        }
+        const float* ip = input_c.data_ptr<float>();
+        float* op = out.data_ptr<float>();
+        const int64_t vols = N * C;
+        const int64_t in_vol = D * H * W;
+        const int64_t vol_grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(in_vol, 1));
+        auto run_vols = [&](int64_t b, int64_t e) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (pool_has_avx512()) {
+                adaptive_avg_pool3d_f32_vols_avx512(ip, op, b, e, D, H, W, oD, oH, oW, ds, de, hs, he, ws, we);
+                return;
+            }
+            if (pool_has_avx2()) {
+                adaptive_avg_pool3d_f32_vols_avx2(ip, op, b, e, D, H, W, oD, oH, oW, ds, de, hs, he, ws, we);
+                return;
+            }
+#elif defined(__aarch64__)
+            adaptive_avg_pool3d_f32_vols_neon(ip, op, b, e, D, H, W, oD, oH, oW, ds, de, hs, he, ws, we);
+            return;
+#endif
+            const int64_t in_slice = H * W;
+            const int64_t out_vol = oD * oH * oW;
+            for (int64_t nc = b; nc < e; ++nc) {
+                const float* vin = ip + nc * in_vol;
+                float* vout = op + nc * out_vol;
+                for (int64_t d = 0; d < oD; ++d) {
+                    const int64_t d0 = ds[d], d1 = de[d], kd = d1 - d0;
+                    for (int64_t h = 0; h < oH; ++h) {
+                        const int64_t h0 = hs[h], h1 = he[h], kh = h1 - h0;
+                        float* orow = vout + (d * oH + h) * oW;
+                        for (int64_t w = 0; w < oW; ++w) {
+                            const int64_t w0 = ws[w], w1 = we[w];
+                            float sum = 0.0f;
+                            for (int64_t z = d0; z < d1; ++z)
+                            for (int64_t y = h0; y < h1; ++y) {
+                                const float* row = vin + z * in_slice + y * W;
+                                for (int64_t x = w0; x < w1; ++x) sum += row[x];
+                            }
+                            orow[w] = sum / static_cast<float>(kd * kh * (w1 - w0));
+                        }
+                    }
+                }
+            }
+        };
+        if (vols * in_vol <= 32768) {
+            run_vols(0, vols);
+        } else {
+            parallel_for(0, vols, vol_grain, run_vols);
+        }
+        return out;
+    }
     TP_DISPATCH_FLOATING_TYPES_AND_LONG(input.dtype(), "adaptive_avg_pool3d", [&]() {
         scalar_t* op = out.data_ptr<scalar_t>();
         const scalar_t* ip = input_c.data_ptr<scalar_t>();

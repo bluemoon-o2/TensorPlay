@@ -10,6 +10,9 @@
 #include <cmath>
 #include <limits>
 #include <utility>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace tensorplay {
 namespace cpu {
@@ -116,10 +119,36 @@ Tensor mean_dim_kernel(const Tensor& self, const std::vector<int64_t>& dims, boo
             float* p = s.data_ptr<float>();
             if (is_pow2) {
                 const float inv = 1.0f / static_cast<float>(count);
-                for (int64_t i = 0; i < sn; ++i) p[i] *= inv;
+                int64_t i = 0;
+#if defined(__aarch64__)
+                const float32x4_t vinv = vdupq_n_f32(inv);
+                for (; i + 16 <= sn; i += 16) {
+                    vst1q_f32(p + i +  0, vmulq_f32(vld1q_f32(p + i +  0), vinv));
+                    vst1q_f32(p + i +  4, vmulq_f32(vld1q_f32(p + i +  4), vinv));
+                    vst1q_f32(p + i +  8, vmulq_f32(vld1q_f32(p + i +  8), vinv));
+                    vst1q_f32(p + i + 12, vmulq_f32(vld1q_f32(p + i + 12), vinv));
+                }
+                for (; i + 4 <= sn; i += 4) {
+                    vst1q_f32(p + i, vmulq_f32(vld1q_f32(p + i), vinv));
+                }
+#endif
+                for (; i < sn; ++i) p[i] *= inv;
             } else {
                 const float denom = static_cast<float>(count);
-                for (int64_t i = 0; i < sn; ++i) p[i] /= denom;
+                int64_t i = 0;
+#if defined(__aarch64__)
+                const float32x4_t vden = vdupq_n_f32(denom);
+                for (; i + 16 <= sn; i += 16) {
+                    vst1q_f32(p + i +  0, vdivq_f32(vld1q_f32(p + i +  0), vden));
+                    vst1q_f32(p + i +  4, vdivq_f32(vld1q_f32(p + i +  4), vden));
+                    vst1q_f32(p + i +  8, vdivq_f32(vld1q_f32(p + i +  8), vden));
+                    vst1q_f32(p + i + 12, vdivq_f32(vld1q_f32(p + i + 12), vden));
+                }
+                for (; i + 4 <= sn; i += 4) {
+                    vst1q_f32(p + i, vdivq_f32(vld1q_f32(p + i), vden));
+                }
+#endif
+                for (; i < sn; ++i) p[i] /= denom;
             }
             return true;
         }
@@ -127,10 +156,36 @@ Tensor mean_dim_kernel(const Tensor& self, const std::vector<int64_t>& dims, boo
             double* p = s.data_ptr<double>();
             if (is_pow2) {
                 const double inv = 1.0 / static_cast<double>(count);
-                for (int64_t i = 0; i < sn; ++i) p[i] *= inv;
+                int64_t i = 0;
+#if defined(__aarch64__)
+                const float64x2_t vinv = vdupq_n_f64(inv);
+                for (; i + 8 <= sn; i += 8) {
+                    vst1q_f64(p + i + 0, vmulq_f64(vld1q_f64(p + i + 0), vinv));
+                    vst1q_f64(p + i + 2, vmulq_f64(vld1q_f64(p + i + 2), vinv));
+                    vst1q_f64(p + i + 4, vmulq_f64(vld1q_f64(p + i + 4), vinv));
+                    vst1q_f64(p + i + 6, vmulq_f64(vld1q_f64(p + i + 6), vinv));
+                }
+                for (; i + 2 <= sn; i += 2) {
+                    vst1q_f64(p + i, vmulq_f64(vld1q_f64(p + i), vinv));
+                }
+#endif
+                for (; i < sn; ++i) p[i] *= inv;
             } else {
                 const double denom = static_cast<double>(count);
-                for (int64_t i = 0; i < sn; ++i) p[i] /= denom;
+                int64_t i = 0;
+#if defined(__aarch64__)
+                const float64x2_t vden = vdupq_n_f64(denom);
+                for (; i + 8 <= sn; i += 8) {
+                    vst1q_f64(p + i + 0, vdivq_f64(vld1q_f64(p + i + 0), vden));
+                    vst1q_f64(p + i + 2, vdivq_f64(vld1q_f64(p + i + 2), vden));
+                    vst1q_f64(p + i + 4, vdivq_f64(vld1q_f64(p + i + 4), vden));
+                    vst1q_f64(p + i + 6, vdivq_f64(vld1q_f64(p + i + 6), vden));
+                }
+                for (; i + 2 <= sn; i += 2) {
+                    vst1q_f64(p + i, vdivq_f64(vld1q_f64(p + i), vden));
+                }
+#endif
+                for (; i < sn; ++i) p[i] /= denom;
             }
             return true;
         }

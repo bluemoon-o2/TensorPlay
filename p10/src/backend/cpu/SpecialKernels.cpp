@@ -20,6 +20,7 @@
 #include <arm_neon.h>
 #endif
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -260,12 +261,615 @@ Tensor zeta_cpu(const Tensor& s, const Tensor& q) {
         return zeta(a, b);
     }, "zeta");
 }
+static inline Tensor alloc_contiguous_cpu_special(const Tensor& like, DType dt) {
+    const IntArrayRef sz = like.sizes();
+    const size_t nbytes = static_cast<size_t>(like.numel()) * elementSize(dt);
+    Storage storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+    auto out_impl = make_intrusive<TensorImpl>(
+        std::move(storage),
+        std::vector<int64_t>(sz.begin(), sz.end()),
+        dt);
+    return Tensor(std::move(out_impl));
+}
+
+// ---------------------------------------------------------------------------
+// Vectorized Float32 regularized incomplete gamma (igamma / igammac).
+//
+// Uses rational Lanczos (g = 5, strictly positive coefficients -> 1 division):
+//   fac(a, x) = x^a * exp(-x) / Gamma(a)
+//             = exp(a * log(x / t) + (t - x)) * sqrt(t) * D(a) / N_s(a)
+// with t = a + 4.5.  Since max_{x>0} (a*log(x/t) + t - x) <= 4.5, the exponent
+// never overflows.  Stack-local 256-element mini-tile bucketing separates
+// series (x < a + 1) and Modified Lentz continued-fraction (x >= a + 1) lanes
+// so every SIMD vector executes homogeneously without branch divergence.
+// Boundary/asymptotic/tiny-a/non-convergent lanes fall back to exact scalar
+// calc_igamma / calc_igammac.
+// ---------------------------------------------------------------------------
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f,avx512dq"), always_inline))
+static inline __m512 igam_log_f32_512(__m512 x) {
+    const __m512i ix = _mm512_castps_si512(x);
+    const __m512i biased = _mm512_srli_epi32(_mm512_add_epi32(ix, _mm512_set1_epi32(0x00400000)), 23);
+    const __m512i ei = _mm512_sub_epi32(biased, _mm512_set1_epi32(127));
+    const __m512 m = _mm512_castsi512_ps(_mm512_sub_epi32(ix, _mm512_slli_epi32(ei, 23)));
+    const __m512 u = _mm512_sub_ps(m, _mm512_set1_ps(1.0f));
+    __m512 p = _mm512_set1_ps(-4.413553457e-2f);
+    p = _mm512_fmadd_ps(p, u, _mm512_set1_ps(1.032194468e-1f));
+    p = _mm512_fmadd_ps(p, u, _mm512_set1_ps(-1.310681637e-1f));
+    p = _mm512_fmadd_ps(p, u, _mm512_set1_ps(1.448485294e-1f));
+    p = _mm512_fmadd_ps(p, u, _mm512_set1_ps(-1.665304757e-1f));
+    p = _mm512_fmadd_ps(p, u, _mm512_set1_ps(1.999078531e-1f));
+    p = _mm512_fmadd_ps(p, u, _mm512_set1_ps(-2.499990939e-1f));
+    p = _mm512_fmadd_ps(p, u, _mm512_set1_ps(3.333346255e-1f));
+    p = _mm512_fmadd_ps(p, u, _mm512_set1_ps(-5.000000213e-1f));
+    p = _mm512_fmadd_ps(p, u, _mm512_set1_ps(9.999999972e-1f));
+    return _mm512_fmadd_ps(_mm512_cvtepi32_ps(ei), _mm512_set1_ps(0.693147182464599609375f),
+                           _mm512_mul_ps(u, p));
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+static inline __m512 igam_exp_f32_512(__m512 x) {
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 k = _mm512_roundscale_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.44269504088896341f)),
+                                          _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m512i ki = _mm512_cvtps_epi32(k);
+    __m512 r = _mm512_fnmadd_ps(k, _mm512_set1_ps(0.693145751953125f), x);
+    r = _mm512_fnmadd_ps(k, _mm512_set1_ps(1.428606765330187e-6f), r);
+    __m512 p = _mm512_set1_ps(1.3888889e-3f);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(8.3333338e-3f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.1666668e-2f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.6666667e-1f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5f));
+    p = _mm512_fmadd_ps(p, r, one);
+    p = _mm512_fmadd_ps(p, r, one);
+    const __m512 s = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_add_epi32(ki, _mm512_set1_epi32(127)), 23));
+    return _mm512_mul_ps(p, s);
+}
+
+__attribute__((target("avx512f,avx512dq"), always_inline))
+static inline __m512 igam_fac_f32_512(__m512 a, __m512 x) {
+    const __m512 t = _mm512_add_ps(a, _mm512_set1_ps(4.5f));
+    const __m512 arg = _mm512_fmadd_ps(a, igam_log_f32_512(_mm512_div_ps(x, t)), _mm512_sub_ps(t, x));
+    const __mmask16 alive = _mm512_cmp_ps_mask(arg, _mm512_set1_ps(-87.0f), _CMP_GE_OQ);
+    const __m512 e = igam_exp_f32_512(_mm512_max_ps(arg, _mm512_set1_ps(-87.0f)));
+    __m512 den = _mm512_add_ps(a, _mm512_set1_ps(15.0f));
+    den = _mm512_fmadd_ps(den, a, _mm512_set1_ps(85.0f));
+    den = _mm512_fmadd_ps(den, a, _mm512_set1_ps(225.0f));
+    den = _mm512_fmadd_ps(den, a, _mm512_set1_ps(274.0f));
+    den = _mm512_fmadd_ps(den, a, _mm512_set1_ps(120.0f));
+    den = _mm512_mul_ps(den, a);
+    __m512 num = _mm512_set1_ps(2.506628275107297f);
+    num = _mm512_fmadd_ps(num, a, _mm512_set1_ps(68.8278346917514f));
+    num = _mm512_fmadd_ps(num, a, _mm512_set1_ps(787.1878972068438f));
+    num = _mm512_fmadd_ps(num, a, _mm512_set1_ps(4800.082795806557f));
+    num = _mm512_fmadd_ps(num, a, _mm512_set1_ps(16459.041605996215f));
+    num = _mm512_fmadd_ps(num, a, _mm512_set1_ps(30090.36576389956f));
+    num = _mm512_fmadd_ps(num, a, _mm512_set1_ps(22914.620627169163f));
+    const __m512 res = _mm512_div_ps(_mm512_mul_ps(_mm512_mul_ps(e, _mm512_sqrt_ps(t)), den), num);
+    return _mm512_maskz_mov_ps(alive, res);
+}
+
+template <bool IsGamma>
+__attribute__((target("avx512f,avx512dq"), noinline))
+static void igamma_f32_avx512(const float* ap, const float* xp, float* dp, int64_t n) {
+    constexpr int kTile = 256;
+    alignas(64) float sa[kTile + 16], sx[kTile + 16], sout[kTile + 16];
+    alignas(64) float ca[kTile + 16], cx[kTile + 16], cout[kTile + 16];
+    uint16_t sidx[kTile], cidx[kTile];
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const __m512 zero = _mm512_setzero_ps();
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 two = _mm512_set1_ps(2.0f);
+    const __m512 eps_ser = _mm512_set1_ps(1.2e-7f);
+    const __m512 eps_cf = _mm512_set1_ps(2.4e-7f);
+    const __m512 tiny = _mm512_set1_ps(1.0e-30f);
+    const __m512 huge = _mm512_set1_ps(1.0e30f);
+
+    for (int64_t base = 0; base < n; base += kTile) {
+        const int len = static_cast<int>(std::min<int64_t>(kTile, n - base));
+        int ns = 0, nc = 0;
+        for (int j = 0; j < len; ++j) {
+            const float a = ap[base + j];
+            const float x = xp[base + j];
+            if (a < 0.0f || x < 0.0f) {
+                dp[base + j] = qnan;
+            } else if (a >= 0.05f && a < 20.0f && x >= 1.0e-34f && x < 40.0f) {
+                if (x < a + 1.0f) {
+                    if (IsGamma || a >= 0.8f || x < 0.5f * a) {
+                        sa[ns] = a; sx[ns] = x; sidx[ns] = static_cast<uint16_t>(j); ++ns;
+                    } else {
+                        dp[base + j] = calc_igammac(a, x);
+                    }
+                } else {
+                    ca[nc] = a; cx[nc] = x; cidx[nc] = static_cast<uint16_t>(j); ++nc;
+                }
+            } else {
+                dp[base + j] = IsGamma ? calc_igamma(a, x) : calc_igammac(a, x);
+            }
+        }
+        if (ns > 0) {
+            const int nsp = (ns + 15) & ~15;
+            for (int k = ns; k < nsp; ++k) { sa[k] = 1.0f; sx[k] = 0.5f; }
+            for (int k = 0; k < nsp; k += 16) {
+                const __m512 a = _mm512_load_ps(sa + k);
+                const __m512 x = _mm512_load_ps(sx + k);
+                const __m512 fac = igam_fac_f32_512(a, x);
+                __m512 r = a, c = one, ans = one;
+                bool conv = false;
+                for (int it = 0; it < 80; ++it) {
+                    r = _mm512_add_ps(r, one);
+                    c = _mm512_mul_ps(c, _mm512_div_ps(x, r));
+                    ans = _mm512_add_ps(ans, c);
+                    if (_mm512_cmp_ps_mask(c, _mm512_mul_ps(eps_ser, ans), _CMP_NLE_UQ) == 0) {
+                        conv = true;
+                        break;
+                    }
+                }
+                if (__builtin_expect(conv, 1)) {
+                    __m512 p = _mm512_div_ps(_mm512_mul_ps(ans, fac), a);
+                    p = _mm512_min_ps(one, _mm512_max_ps(zero, p));
+                    _mm512_store_ps(sout + k, IsGamma ? p : _mm512_sub_ps(one, p));
+                } else {
+                    for (int m = 0; m < 16 && k + m < ns; ++m) {
+                        sout[k + m] = IsGamma ? calc_igamma(sa[k + m], sx[k + m])
+                                              : calc_igammac(sa[k + m], sx[k + m]);
+                    }
+                }
+            }
+            for (int k = 0; k < ns; ++k) dp[base + sidx[k]] = sout[k];
+        }
+        if (nc > 0) {
+            const int ncp = (nc + 15) & ~15;
+            for (int k = nc; k < ncp; ++k) { ca[k] = 1.0f; cx[k] = 3.0f; }
+            for (int k = 0; k < ncp; k += 16) {
+                const __m512 a = _mm512_load_ps(ca + k);
+                const __m512 x = _mm512_load_ps(cx + k);
+                const __m512 fac = igam_fac_f32_512(a, x);
+                __m512 b = _mm512_sub_ps(_mm512_add_ps(x, one), a);
+                __m512 c = huge;
+                __m512 d = _mm512_div_ps(one, b);
+                __m512 h = d;
+                bool conv = false;
+                for (int it = 1; it <= 80; ++it) {
+                    const __m512 fi = _mm512_set1_ps(static_cast<float>(it));
+                    const __m512 an = _mm512_mul_ps(fi, _mm512_sub_ps(a, fi));
+                    b = _mm512_add_ps(b, two);
+                    d = _mm512_fmadd_ps(an, d, b);
+                    d = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(_mm512_abs_ps(d), tiny, _CMP_LT_OQ), d, tiny);
+                    c = _mm512_add_ps(b, _mm512_div_ps(an, c));
+                    c = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(_mm512_abs_ps(c), tiny, _CMP_LT_OQ), c, tiny);
+                    d = _mm512_div_ps(one, d);
+                    const __m512 delta = _mm512_mul_ps(d, c);
+                    h = _mm512_mul_ps(h, delta);
+                    if (_mm512_cmp_ps_mask(_mm512_abs_ps(_mm512_sub_ps(delta, one)), eps_cf, _CMP_NLE_UQ) == 0) {
+                        conv = true;
+                        break;
+                    }
+                }
+                if (__builtin_expect(conv, 1)) {
+                    __m512 q = _mm512_mul_ps(h, fac);
+                    q = _mm512_min_ps(one, _mm512_max_ps(zero, q));
+                    _mm512_store_ps(cout + k, IsGamma ? _mm512_sub_ps(one, q) : q);
+                } else {
+                    for (int m = 0; m < 16 && k + m < nc; ++m) {
+                        cout[k + m] = IsGamma ? calc_igamma(ca[k + m], cx[k + m])
+                                              : calc_igammac(ca[k + m], cx[k + m]);
+                    }
+                }
+            }
+            for (int k = 0; k < nc; ++k) dp[base + cidx[k]] = cout[k];
+        }
+    }
+}
+
+__attribute__((target("avx2,fma"), always_inline))
+static inline __m256 igam_log_f32_256(__m256 x) {
+    const __m256i ix = _mm256_castps_si256(x);
+    const __m256i biased = _mm256_srli_epi32(_mm256_add_epi32(ix, _mm256_set1_epi32(0x00400000)), 23);
+    const __m256i ei = _mm256_sub_epi32(biased, _mm256_set1_epi32(127));
+    const __m256 m = _mm256_castsi256_ps(_mm256_sub_epi32(ix, _mm256_slli_epi32(ei, 23)));
+    const __m256 u = _mm256_sub_ps(m, _mm256_set1_ps(1.0f));
+    __m256 p = _mm256_set1_ps(-4.413553457e-2f);
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(1.032194468e-1f));
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(-1.310681637e-1f));
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(1.448485294e-1f));
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(-1.665304757e-1f));
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(1.999078531e-1f));
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(-2.499990939e-1f));
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(3.333346255e-1f));
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(-5.000000213e-1f));
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(9.999999972e-1f));
+    return _mm256_fmadd_ps(_mm256_cvtepi32_ps(ei), _mm256_set1_ps(0.693147182464599609375f),
+                           _mm256_mul_ps(u, p));
+}
+
+__attribute__((target("avx2,fma"), always_inline))
+static inline __m256 igam_exp_f32_256(__m256 x) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 k = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504088896341f)),
+                                     _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256i ki = _mm256_cvtps_epi32(k);
+    __m256 r = _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693145751953125f), x);
+    r = _mm256_fnmadd_ps(k, _mm256_set1_ps(1.428606765330187e-6f), r);
+    __m256 p = _mm256_set1_ps(1.3888889e-3f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3333338e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1666668e-2f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666667e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5f));
+    p = _mm256_fmadd_ps(p, r, one);
+    p = _mm256_fmadd_ps(p, r, one);
+    const __m256 s = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ki, _mm256_set1_epi32(127)), 23));
+    return _mm256_mul_ps(p, s);
+}
+
+__attribute__((target("avx2,fma"), always_inline))
+static inline __m256 igam_fac_f32_256(__m256 a, __m256 x) {
+    const __m256 t = _mm256_add_ps(a, _mm256_set1_ps(4.5f));
+    const __m256 arg = _mm256_fmadd_ps(a, igam_log_f32_256(_mm256_div_ps(x, t)), _mm256_sub_ps(t, x));
+    const __m256 alive = _mm256_cmp_ps(arg, _mm256_set1_ps(-87.0f), _CMP_GE_OQ);
+    const __m256 e = igam_exp_f32_256(_mm256_max_ps(arg, _mm256_set1_ps(-87.0f)));
+    __m256 den = _mm256_add_ps(a, _mm256_set1_ps(15.0f));
+    den = _mm256_fmadd_ps(den, a, _mm256_set1_ps(85.0f));
+    den = _mm256_fmadd_ps(den, a, _mm256_set1_ps(225.0f));
+    den = _mm256_fmadd_ps(den, a, _mm256_set1_ps(274.0f));
+    den = _mm256_fmadd_ps(den, a, _mm256_set1_ps(120.0f));
+    den = _mm256_mul_ps(den, a);
+    __m256 num = _mm256_set1_ps(2.506628275107297f);
+    num = _mm256_fmadd_ps(num, a, _mm256_set1_ps(68.8278346917514f));
+    num = _mm256_fmadd_ps(num, a, _mm256_set1_ps(787.1878972068438f));
+    num = _mm256_fmadd_ps(num, a, _mm256_set1_ps(4800.082795806557f));
+    num = _mm256_fmadd_ps(num, a, _mm256_set1_ps(16459.041605996215f));
+    num = _mm256_fmadd_ps(num, a, _mm256_set1_ps(30090.36576389956f));
+    num = _mm256_fmadd_ps(num, a, _mm256_set1_ps(22914.620627169163f));
+    const __m256 res = _mm256_div_ps(_mm256_mul_ps(_mm256_mul_ps(e, _mm256_sqrt_ps(t)), den), num);
+    return _mm256_and_ps(alive, res);
+}
+
+template <bool IsGamma>
+__attribute__((target("avx2,fma"), noinline))
+static void igamma_f32_avx2(const float* ap, const float* xp, float* dp, int64_t n) {
+    constexpr int kTile = 256;
+    alignas(32) float sa[kTile + 8], sx[kTile + 8], sout[kTile + 8];
+    alignas(32) float ca[kTile + 8], cx[kTile + 8], cout[kTile + 8];
+    uint16_t sidx[kTile], cidx[kTile];
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 two = _mm256_set1_ps(2.0f);
+    const __m256 signbit = _mm256_set1_ps(-0.0f);
+    const __m256 eps_ser = _mm256_set1_ps(1.2e-7f);
+    const __m256 eps_cf = _mm256_set1_ps(2.4e-7f);
+    const __m256 tiny = _mm256_set1_ps(1.0e-30f);
+    const __m256 huge = _mm256_set1_ps(1.0e30f);
+
+    for (int64_t base = 0; base < n; base += kTile) {
+        const int len = static_cast<int>(std::min<int64_t>(kTile, n - base));
+        int ns = 0, nc = 0;
+        for (int j = 0; j < len; ++j) {
+            const float a = ap[base + j];
+            const float x = xp[base + j];
+            if (a < 0.0f || x < 0.0f) {
+                dp[base + j] = qnan;
+            } else if (a >= 0.05f && a < 20.0f && x >= 1.0e-34f && x < 40.0f) {
+                if (x < a + 1.0f) {
+                    if (IsGamma || a >= 0.8f || x < 0.5f * a) {
+                        sa[ns] = a; sx[ns] = x; sidx[ns] = static_cast<uint16_t>(j); ++ns;
+                    } else {
+                        dp[base + j] = calc_igammac(a, x);
+                    }
+                } else {
+                    ca[nc] = a; cx[nc] = x; cidx[nc] = static_cast<uint16_t>(j); ++nc;
+                }
+            } else {
+                dp[base + j] = IsGamma ? calc_igamma(a, x) : calc_igammac(a, x);
+            }
+        }
+        if (ns > 0) {
+            const int nsp = (ns + 7) & ~7;
+            for (int k = ns; k < nsp; ++k) { sa[k] = 1.0f; sx[k] = 0.5f; }
+            for (int k = 0; k < nsp; k += 8) {
+                const __m256 a = _mm256_load_ps(sa + k);
+                const __m256 x = _mm256_load_ps(sx + k);
+                const __m256 fac = igam_fac_f32_256(a, x);
+                __m256 r = a, c = one, ans = one;
+                bool conv = false;
+                for (int it = 0; it < 80; ++it) {
+                    r = _mm256_add_ps(r, one);
+                    c = _mm256_mul_ps(c, _mm256_div_ps(x, r));
+                    ans = _mm256_add_ps(ans, c);
+                    if (_mm256_movemask_ps(_mm256_cmp_ps(c, _mm256_mul_ps(eps_ser, ans), _CMP_NLE_UQ)) == 0) {
+                        conv = true;
+                        break;
+                    }
+                }
+                if (__builtin_expect(conv, 1)) {
+                    __m256 p = _mm256_div_ps(_mm256_mul_ps(ans, fac), a);
+                    p = _mm256_min_ps(one, _mm256_max_ps(zero, p));
+                    _mm256_store_ps(sout + k, IsGamma ? p : _mm256_sub_ps(one, p));
+                } else {
+                    for (int m = 0; m < 8 && k + m < ns; ++m) {
+                        sout[k + m] = IsGamma ? calc_igamma(sa[k + m], sx[k + m])
+                                              : calc_igammac(sa[k + m], sx[k + m]);
+                    }
+                }
+            }
+            for (int k = 0; k < ns; ++k) dp[base + sidx[k]] = sout[k];
+        }
+        if (nc > 0) {
+            const int ncp = (nc + 7) & ~7;
+            for (int k = nc; k < ncp; ++k) { ca[k] = 1.0f; cx[k] = 3.0f; }
+            for (int k = 0; k < ncp; k += 8) {
+                const __m256 a = _mm256_load_ps(ca + k);
+                const __m256 x = _mm256_load_ps(cx + k);
+                const __m256 fac = igam_fac_f32_256(a, x);
+                __m256 b = _mm256_sub_ps(_mm256_add_ps(x, one), a);
+                __m256 c = huge;
+                __m256 d = _mm256_div_ps(one, b);
+                __m256 h = d;
+                bool conv = false;
+                for (int it = 1; it <= 80; ++it) {
+                    const __m256 fi = _mm256_set1_ps(static_cast<float>(it));
+                    const __m256 an = _mm256_mul_ps(fi, _mm256_sub_ps(a, fi));
+                    b = _mm256_add_ps(b, two);
+                    d = _mm256_fmadd_ps(an, d, b);
+                    d = _mm256_blendv_ps(d, tiny, _mm256_cmp_ps(_mm256_andnot_ps(signbit, d), tiny, _CMP_LT_OQ));
+                    c = _mm256_add_ps(b, _mm256_div_ps(an, c));
+                    c = _mm256_blendv_ps(c, tiny, _mm256_cmp_ps(_mm256_andnot_ps(signbit, c), tiny, _CMP_LT_OQ));
+                    d = _mm256_div_ps(one, d);
+                    const __m256 delta = _mm256_mul_ps(d, c);
+                    h = _mm256_mul_ps(h, delta);
+                    if (_mm256_movemask_ps(_mm256_cmp_ps(_mm256_andnot_ps(signbit, _mm256_sub_ps(delta, one)), eps_cf, _CMP_NLE_UQ)) == 0) {
+                        conv = true;
+                        break;
+                    }
+                }
+                if (__builtin_expect(conv, 1)) {
+                    __m256 q = _mm256_mul_ps(h, fac);
+                    q = _mm256_min_ps(one, _mm256_max_ps(zero, q));
+                    _mm256_store_ps(cout + k, IsGamma ? _mm256_sub_ps(one, q) : q);
+                } else {
+                    for (int m = 0; m < 8 && k + m < nc; ++m) {
+                        cout[k + m] = IsGamma ? calc_igamma(ca[k + m], cx[k + m])
+                                              : calc_igammac(ca[k + m], cx[k + m]);
+                    }
+                }
+            }
+            for (int k = 0; k < nc; ++k) dp[base + cidx[k]] = cout[k];
+        }
+    }
+}
+#elif defined(__aarch64__)
+static inline float32x4_t igam_log_f32_neon(float32x4_t x) {
+    const uint32x4_t ux = vreinterpretq_u32_f32(x);
+    const uint32x4_t biased = vshrq_n_u32(vaddq_u32(ux, vdupq_n_u32(0x00400000u)), 23);
+    const int32x4_t ei = vsubq_s32(vreinterpretq_s32_u32(biased), vdupq_n_s32(127));
+    const float32x4_t m = vreinterpretq_f32_u32(vsubq_u32(ux, vreinterpretq_u32_s32(vshlq_n_s32(ei, 23))));
+    const float32x4_t u = vsubq_f32(m, vdupq_n_f32(1.0f));
+    float32x4_t p = vdupq_n_f32(-4.413553457e-2f);
+    p = vfmaq_f32(vdupq_n_f32(1.032194468e-1f), p, u);
+    p = vfmaq_f32(vdupq_n_f32(-1.310681637e-1f), p, u);
+    p = vfmaq_f32(vdupq_n_f32(1.448485294e-1f), p, u);
+    p = vfmaq_f32(vdupq_n_f32(-1.665304757e-1f), p, u);
+    p = vfmaq_f32(vdupq_n_f32(1.999078531e-1f), p, u);
+    p = vfmaq_f32(vdupq_n_f32(-2.499990939e-1f), p, u);
+    p = vfmaq_f32(vdupq_n_f32(3.333346255e-1f), p, u);
+    p = vfmaq_f32(vdupq_n_f32(-5.000000213e-1f), p, u);
+    p = vfmaq_f32(vdupq_n_f32(9.999999972e-1f), p, u);
+    return vfmaq_f32(vmulq_f32(u, p), vcvtq_f32_s32(ei), vdupq_n_f32(0.693147182464599609375f));
+}
+
+static inline float32x4_t igam_exp_f32_neon(float32x4_t x) {
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t k = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(1.44269504088896341f)));
+    const int32x4_t ki = vcvtq_s32_f32(k);
+    float32x4_t r = vfmsq_f32(x, k, vdupq_n_f32(0.693145751953125f));
+    r = vfmsq_f32(r, k, vdupq_n_f32(1.428606765330187e-6f));
+    float32x4_t p = vdupq_n_f32(1.3888889e-3f);
+    p = vfmaq_f32(vdupq_n_f32(8.3333338e-3f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(4.1666668e-2f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.6666667e-1f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(0.5f), p, r);
+    p = vfmaq_f32(one, p, r);
+    p = vfmaq_f32(one, p, r);
+    const float32x4_t s = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(ki, vdupq_n_s32(127)), 23));
+    return vmulq_f32(p, s);
+}
+
+static inline float32x4_t igam_fac_f32_neon(float32x4_t a, float32x4_t x) {
+    const float32x4_t t = vaddq_f32(a, vdupq_n_f32(4.5f));
+    const float32x4_t arg = vfmaq_f32(vsubq_f32(t, x), a, igam_log_f32_neon(vdivq_f32(x, t)));
+    const uint32x4_t alive = vcgeq_f32(arg, vdupq_n_f32(-87.0f));
+    const float32x4_t e = igam_exp_f32_neon(vmaxq_f32(arg, vdupq_n_f32(-87.0f)));
+    float32x4_t den = vaddq_f32(a, vdupq_n_f32(15.0f));
+    den = vfmaq_f32(vdupq_n_f32(85.0f), den, a);
+    den = vfmaq_f32(vdupq_n_f32(225.0f), den, a);
+    den = vfmaq_f32(vdupq_n_f32(274.0f), den, a);
+    den = vfmaq_f32(vdupq_n_f32(120.0f), den, a);
+    den = vmulq_f32(den, a);
+    float32x4_t num = vdupq_n_f32(2.506628275107297f);
+    num = vfmaq_f32(vdupq_n_f32(68.8278346917514f), num, a);
+    num = vfmaq_f32(vdupq_n_f32(787.1878972068438f), num, a);
+    num = vfmaq_f32(vdupq_n_f32(4800.082795806557f), num, a);
+    num = vfmaq_f32(vdupq_n_f32(16459.041605996215f), num, a);
+    num = vfmaq_f32(vdupq_n_f32(30090.36576389956f), num, a);
+    num = vfmaq_f32(vdupq_n_f32(22914.620627169163f), num, a);
+    const float32x4_t res = vdivq_f32(vmulq_f32(vmulq_f32(e, vsqrtq_f32(t)), den), num);
+    return vreinterpretq_f32_u32(vandq_u32(alive, vreinterpretq_u32_f32(res)));
+}
+
+template <bool IsGamma>
+__attribute__((noinline))
+static void igamma_f32_neon(const float* ap, const float* xp, float* dp, int64_t n) {
+    constexpr int kTile = 256;
+    alignas(16) float sa[kTile + 4], sx[kTile + 4], sout[kTile + 4];
+    alignas(16) float ca[kTile + 4], cx[kTile + 4], cout[kTile + 4];
+    uint16_t sidx[kTile], cidx[kTile];
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t two = vdupq_n_f32(2.0f);
+    const float32x4_t eps_ser = vdupq_n_f32(1.2e-7f);
+    const float32x4_t eps_cf = vdupq_n_f32(2.4e-7f);
+    const float32x4_t tiny = vdupq_n_f32(1.0e-30f);
+    const float32x4_t huge = vdupq_n_f32(1.0e30f);
+
+    for (int64_t base = 0; base < n; base += kTile) {
+        const int len = static_cast<int>(std::min<int64_t>(kTile, n - base));
+        int ns = 0, nc = 0;
+        for (int j = 0; j < len; ++j) {
+            const float a = ap[base + j];
+            const float x = xp[base + j];
+            if (a < 0.0f || x < 0.0f) {
+                dp[base + j] = qnan;
+            } else if (a >= 0.05f && a < 20.0f && x >= 1.0e-34f && x < 40.0f) {
+                if (x < a + 1.0f) {
+                    if (IsGamma || a >= 0.8f || x < 0.5f * a) {
+                        sa[ns] = a; sx[ns] = x; sidx[ns] = static_cast<uint16_t>(j); ++ns;
+                    } else {
+                        dp[base + j] = calc_igammac(a, x);
+                    }
+                } else {
+                    ca[nc] = a; cx[nc] = x; cidx[nc] = static_cast<uint16_t>(j); ++nc;
+                }
+            } else {
+                dp[base + j] = IsGamma ? calc_igamma(a, x) : calc_igammac(a, x);
+            }
+        }
+        if (ns > 0) {
+            const int nsp = (ns + 3) & ~3;
+            for (int k = ns; k < nsp; ++k) { sa[k] = 1.0f; sx[k] = 0.5f; }
+            for (int k = 0; k < nsp; k += 4) {
+                const float32x4_t a = vld1q_f32(sa + k);
+                const float32x4_t x = vld1q_f32(sx + k);
+                const float32x4_t fac = igam_fac_f32_neon(a, x);
+                float32x4_t r = a, c = one, ans = one;
+                bool conv = false;
+                for (int it = 0; it < 80; ++it) {
+                    r = vaddq_f32(r, one);
+                    c = vmulq_f32(c, vdivq_f32(x, r));
+                    ans = vaddq_f32(ans, c);
+                    if (vminvq_u32(vcleq_f32(c, vmulq_f32(eps_ser, ans))) != 0) {
+                        conv = true;
+                        break;
+                    }
+                }
+                if (__builtin_expect(conv, 1)) {
+                    float32x4_t p = vdivq_f32(vmulq_f32(ans, fac), a);
+                    p = vminq_f32(one, vmaxq_f32(zero, p));
+                    vst1q_f32(sout + k, IsGamma ? p : vsubq_f32(one, p));
+                } else {
+                    for (int m = 0; m < 4 && k + m < ns; ++m) {
+                        sout[k + m] = IsGamma ? calc_igamma(sa[k + m], sx[k + m])
+                                              : calc_igammac(sa[k + m], sx[k + m]);
+                    }
+                }
+            }
+            for (int k = 0; k < ns; ++k) dp[base + sidx[k]] = sout[k];
+        }
+        if (nc > 0) {
+            const int ncp = (nc + 3) & ~3;
+            for (int k = nc; k < ncp; ++k) { ca[k] = 1.0f; cx[k] = 3.0f; }
+            for (int k = 0; k < ncp; k += 4) {
+                const float32x4_t a = vld1q_f32(ca + k);
+                const float32x4_t x = vld1q_f32(cx + k);
+                const float32x4_t fac = igam_fac_f32_neon(a, x);
+                float32x4_t b = vsubq_f32(vaddq_f32(x, one), a);
+                float32x4_t c = huge;
+                float32x4_t d = vdivq_f32(one, b);
+                float32x4_t h = d;
+                bool conv = false;
+                for (int it = 1; it <= 80; ++it) {
+                    const float32x4_t fi = vdupq_n_f32(static_cast<float>(it));
+                    const float32x4_t an = vmulq_f32(fi, vsubq_f32(a, fi));
+                    b = vaddq_f32(b, two);
+                    d = vfmaq_f32(b, an, d);
+                    d = vbslq_f32(vcltq_f32(vabsq_f32(d), tiny), tiny, d);
+                    c = vaddq_f32(b, vdivq_f32(an, c));
+                    c = vbslq_f32(vcltq_f32(vabsq_f32(c), tiny), tiny, c);
+                    d = vdivq_f32(one, d);
+                    const float32x4_t delta = vmulq_f32(d, c);
+                    h = vmulq_f32(h, delta);
+                    if (vminvq_u32(vcleq_f32(vabsq_f32(vsubq_f32(delta, one)), eps_cf)) != 0) {
+                        conv = true;
+                        break;
+                    }
+                }
+                if (__builtin_expect(conv, 1)) {
+                    float32x4_t q = vmulq_f32(h, fac);
+                    q = vminq_f32(one, vmaxq_f32(zero, q));
+                    vst1q_f32(cout + k, IsGamma ? vsubq_f32(one, q) : q);
+                } else {
+                    for (int m = 0; m < 4 && k + m < nc; ++m) {
+                        cout[k + m] = IsGamma ? calc_igamma(ca[k + m], cx[k + m])
+                                              : calc_igammac(ca[k + m], cx[k + m]);
+                    }
+                }
+            }
+            for (int k = 0; k < nc; ++k) dp[base + cidx[k]] = cout[k];
+        }
+    }
+}
+#endif
+
+template <bool IsGamma>
+static inline void run_igamma_f32_flat(const float* ap, const float* xp, float* dp, int64_t numel) {
+    if (numel == 0) return;
+    constexpr int64_t kIgammaGrain = 2048;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const bool use_512 = cpu::vecunary::avx512_available();
+    const bool use_256 = !use_512 && ::tp_cpu_supports_avx2() && ::tp_cpu_supports_fma();
+    if (use_512 || use_256) {
+        if (numel <= kIgammaGrain) {
+            if (use_512) igamma_f32_avx512<IsGamma>(ap, xp, dp, numel);
+            else igamma_f32_avx2<IsGamma>(ap, xp, dp, numel);
+        } else {
+            parallel_for(0, numel, kIgammaGrain, [&](int64_t beg, int64_t end) {
+                if (use_512) igamma_f32_avx512<IsGamma>(ap + beg, xp + beg, dp + beg, end - beg);
+                else igamma_f32_avx2<IsGamma>(ap + beg, xp + beg, dp + beg, end - beg);
+            });
+        }
+        return;
+    }
+#elif defined(__aarch64__)
+    if (numel <= kIgammaGrain) {
+        igamma_f32_neon<IsGamma>(ap, xp, dp, numel);
+    } else {
+        parallel_for(0, numel, kIgammaGrain, [&](int64_t beg, int64_t end) {
+            igamma_f32_neon<IsGamma>(ap + beg, xp + beg, dp + beg, end - beg);
+        });
+    }
+    return;
+#endif
+    parallel_for(0, numel, kIgammaGrain, [&](int64_t beg, int64_t end) {
+        for (int64_t i = beg; i < end; ++i) {
+            dp[i] = IsGamma ? calc_igamma(ap[i], xp[i]) : calc_igammac(ap[i], xp[i]);
+        }
+    });
+}
+
 Tensor gammainc_cpu(const Tensor& a, const Tensor& x) {
+    if (a.dtype() == DType::Float32 && x.dtype() == DType::Float32 &&
+        a.is_contiguous() && x.is_contiguous() &&
+        a.device().is_cpu() && x.device().is_cpu() && a.sizes() == x.sizes()) {
+        Tensor out = alloc_contiguous_cpu_special(a, DType::Float32);
+        run_igamma_f32_flat<true>(a.data_ptr<float>(), x.data_ptr<float>(),
+                                  out.data_ptr<float>(), a.numel());
+        return out;
+    }
     return binary_float_kernel(a, x, [](auto p, auto v) {
         return calc_igamma(p, v);
     }, "gammainc");
 }
 Tensor gammaincc_cpu(const Tensor& a, const Tensor& x) {
+    if (a.dtype() == DType::Float32 && x.dtype() == DType::Float32 &&
+        a.is_contiguous() && x.is_contiguous() &&
+        a.device().is_cpu() && x.device().is_cpu() && a.sizes() == x.sizes()) {
+        Tensor out = alloc_contiguous_cpu_special(a, DType::Float32);
+        run_igamma_f32_flat<false>(a.data_ptr<float>(), x.data_ptr<float>(),
+                                   out.data_ptr<float>(), a.numel());
+        return out;
+    }
     return binary_float_kernel(a, x, [](auto p, auto v) {
         return calc_igammac(p, v);
     }, "gammaincc");
@@ -294,17 +898,6 @@ static void require_polygamma_order(int64_t n) {
     if (n > std::numeric_limits<int>::max()) {
         TP_THROW(RuntimeError, "polygamma order is too large: ", n);
     }
-}
-
-static inline Tensor alloc_contiguous_cpu_special(const Tensor& like, DType dt) {
-    const IntArrayRef sz = like.sizes();
-    const size_t nbytes = static_cast<size_t>(like.numel()) * elementSize(dt);
-    Storage storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
-    auto out_impl = make_intrusive<TensorImpl>(
-        std::move(storage),
-        std::vector<int64_t>(sz.begin(), sz.end()),
-        dt);
-    return Tensor(std::move(out_impl));
 }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -642,15 +1235,69 @@ struct IgammacPair {
 };
 
 Tensor igamma_cpu(const Tensor& a, const Tensor& x) {
+    if (a.dtype() == DType::Float32 && x.dtype() == DType::Float32 &&
+        a.is_contiguous() && x.is_contiguous() &&
+        a.device().is_cpu() && x.device().is_cpu() && a.sizes() == x.sizes()) {
+        Tensor out = alloc_contiguous_cpu_special(a, DType::Float32);
+        run_igamma_f32_flat<true>(a.data_ptr<float>(), x.data_ptr<float>(),
+                                  out.data_ptr<float>(), a.numel());
+        return out;
+    }
     return binary_float_kernel(a, x, IgammaPair{}, "igamma");
 }
 Tensor& igamma_out_cpu(const Tensor& a, const Tensor& x, Tensor& out) {
+    if (a.dtype() == DType::Float32 && x.dtype() == DType::Float32 &&
+        out.dtype() == DType::Float32 && a.is_contiguous() && x.is_contiguous() &&
+        out.is_contiguous() && a.device().is_cpu() && x.device().is_cpu() &&
+        out.device().is_cpu() && a.sizes() == x.sizes() && a.sizes() == out.sizes()) {
+        const int64_t numel = a.numel();
+        const float* ap = a.data_ptr<float>();
+        const float* xp = x.data_ptr<float>();
+        float* dp = out.data_ptr<float>();
+        const auto pa = reinterpret_cast<uintptr_t>(ap);
+        const auto px = reinterpret_cast<uintptr_t>(xp);
+        const auto pd = reinterpret_cast<uintptr_t>(dp);
+        const size_t nbytes = static_cast<size_t>(numel) * sizeof(float);
+        const bool ok_a = (pd == pa || pd + nbytes <= pa || pa + nbytes <= pd);
+        const bool ok_x = (pd == px || pd + nbytes <= px || px + nbytes <= pd);
+        if (ok_a && ok_x) {
+            run_igamma_f32_flat<true>(ap, xp, dp, numel);
+            return out;
+        }
+    }
     return binary_float_out_kernel(a, x, out, igamma_cpu, IgammaPair{}, "igamma");
 }
 Tensor igammac_cpu(const Tensor& a, const Tensor& x) {
+    if (a.dtype() == DType::Float32 && x.dtype() == DType::Float32 &&
+        a.is_contiguous() && x.is_contiguous() &&
+        a.device().is_cpu() && x.device().is_cpu() && a.sizes() == x.sizes()) {
+        Tensor out = alloc_contiguous_cpu_special(a, DType::Float32);
+        run_igamma_f32_flat<false>(a.data_ptr<float>(), x.data_ptr<float>(),
+                                   out.data_ptr<float>(), a.numel());
+        return out;
+    }
     return binary_float_kernel(a, x, IgammacPair{}, "igammac");
 }
 Tensor& igammac_out_cpu(const Tensor& a, const Tensor& x, Tensor& out) {
+    if (a.dtype() == DType::Float32 && x.dtype() == DType::Float32 &&
+        out.dtype() == DType::Float32 && a.is_contiguous() && x.is_contiguous() &&
+        out.is_contiguous() && a.device().is_cpu() && x.device().is_cpu() &&
+        out.device().is_cpu() && a.sizes() == x.sizes() && a.sizes() == out.sizes()) {
+        const int64_t numel = a.numel();
+        const float* ap = a.data_ptr<float>();
+        const float* xp = x.data_ptr<float>();
+        float* dp = out.data_ptr<float>();
+        const auto pa = reinterpret_cast<uintptr_t>(ap);
+        const auto px = reinterpret_cast<uintptr_t>(xp);
+        const auto pd = reinterpret_cast<uintptr_t>(dp);
+        const size_t nbytes = static_cast<size_t>(numel) * sizeof(float);
+        const bool ok_a = (pd == pa || pd + nbytes <= pa || pa + nbytes <= pd);
+        const bool ok_x = (pd == px || pd + nbytes <= px || px + nbytes <= pd);
+        if (ok_a && ok_x) {
+            run_igamma_f32_flat<false>(ap, xp, dp, numel);
+            return out;
+        }
+    }
     return binary_float_out_kernel(a, x, out, igammac_cpu, IgammacPair{}, "igammac");
 }
 

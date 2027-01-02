@@ -20,6 +20,7 @@
 #include <string>
 #if defined(USE_MKL)
 #include <mkl_dfti.h>
+#include <mkl_service.h>
 #include <memory>
 #include <mutex>
 #endif
@@ -143,12 +144,13 @@ struct DirectDftiKey {
     int32_t nthreads = 1;
     DirectDftiKind kind = DirectDftiKind::C2C_Fwd;
     bool is_double = false;
+    bool explicit_tlim = false;
 
     bool operator==(const DirectDftiKey& o) const {
         return n == o.n && batch == o.batch && in_dist == o.in_dist &&
                out_dist == o.out_dist && norm == o.norm &&
                nthreads == o.nthreads && kind == o.kind &&
-               is_double == o.is_double;
+               is_double == o.is_double && explicit_tlim == o.explicit_tlim;
     }
 };
 
@@ -198,6 +200,7 @@ bool run_mkl_1d_lastdim(const Tensor& x, Tensor& out, int64_t n_eff,
     if (batch <= 0) return false;
     const bool is_double = (x.dtype() == DType::Float64 || x.dtype() == DType::ComplexDouble);
     const int32_t nthreads = std::max(1, tensorplay::parallel::get_num_threads());
+    const bool explicit_tlim = (nthreads != mkl_get_max_threads());
 
     DirectDftiKey key;
     key.n = n_eff;
@@ -205,55 +208,77 @@ bool run_mkl_1d_lastdim(const Tensor& x, Tensor& out, int64_t n_eff,
     key.in_dist = in_dim_len;
     key.out_dist = out_dim_len;
     key.norm = static_cast<int32_t>(mode);
-    key.nthreads = nthreads;
+    key.nthreads = explicit_tlim ? nthreads : 0;
     key.kind = kind;
     key.is_double = is_double;
+    key.explicit_tlim = explicit_tlim;
 
-    auto desc = direct_dfti_cache().get(key);
-    if (!desc) {
-        const DFTI_CONFIG_VALUE prec = is_double ? DFTI_DOUBLE : DFTI_SINGLE;
-        const DFTI_CONFIG_VALUE domain =
-            (kind == DirectDftiKind::R2C || kind == DirectDftiKind::C2R)
-                ? DFTI_REAL : DFTI_COMPLEX;
-        DFTI_DESCRIPTOR* raw = nullptr;
-        if (DftiCreateDescriptor(&raw, prec, domain, 1, static_cast<MKL_LONG>(n_eff)) != DFTI_NO_ERROR) {
-            return false;
-        }
-        std::shared_ptr<DFTI_DESCRIPTOR> created(raw, DirectDftiDeleter{});
-        const bool forward = (kind == DirectDftiKind::C2C_Fwd || kind == DirectDftiKind::R2C);
-        if (DftiSetValue(created.get(), DFTI_PLACEMENT, DFTI_NOT_INPLACE) != DFTI_NO_ERROR ||
-            DftiSetValue(created.get(), DFTI_NUMBER_OF_TRANSFORMS, static_cast<MKL_LONG>(batch)) != DFTI_NO_ERROR ||
-            DftiSetValue(created.get(), DFTI_INPUT_DISTANCE, static_cast<MKL_LONG>(in_dim_len)) != DFTI_NO_ERROR ||
-            DftiSetValue(created.get(), DFTI_OUTPUT_DISTANCE, static_cast<MKL_LONG>(out_dim_len)) != DFTI_NO_ERROR ||
-            DftiSetValue(created.get(), DFTI_THREAD_LIMIT, static_cast<MKL_LONG>(nthreads)) != DFTI_NO_ERROR) {
-            return false;
-        }
-        if (domain == DFTI_REAL) {
-            if (DftiSetValue(created.get(), DFTI_CONJUGATE_EVEN_STORAGE, DFTI_COMPLEX_COMPLEX) != DFTI_NO_ERROR) {
+    // Thread-local 1-entry fast path: avoids global mutex + shared_ptr atomic
+    // refcount traffic on repeated transforms of the same shape.
+    struct TlDftiSlot {
+        DirectDftiKey key;
+        std::shared_ptr<DFTI_DESCRIPTOR> desc;
+    };
+    thread_local TlDftiSlot tl_slot;
+    DFTI_DESCRIPTOR* desc_raw = nullptr;
+    if (tl_slot.desc && tl_slot.key == key) {
+        desc_raw = tl_slot.desc.get();
+    } else {
+        auto desc = direct_dfti_cache().get(key);
+        if (!desc) {
+            const DFTI_CONFIG_VALUE prec = is_double ? DFTI_DOUBLE : DFTI_SINGLE;
+            const DFTI_CONFIG_VALUE domain =
+                (kind == DirectDftiKind::R2C || kind == DirectDftiKind::C2R)
+                    ? DFTI_REAL : DFTI_COMPLEX;
+            DFTI_DESCRIPTOR* raw = nullptr;
+            if (DftiCreateDescriptor(&raw, prec, domain, 1, static_cast<MKL_LONG>(n_eff)) != DFTI_NO_ERROR) {
                 return false;
             }
-        }
-        if (mode != fft_norm_mode::none) {
-            const double sc = (mode == fft_norm_mode::by_root_n)
-                ? (1.0 / std::sqrt(static_cast<double>(n_eff)))
-                : (1.0 / static_cast<double>(n_eff));
-            if (DftiSetValue(created.get(),
-                             forward ? DFTI_FORWARD_SCALE : DFTI_BACKWARD_SCALE,
-                             sc) != DFTI_NO_ERROR) {
+            std::shared_ptr<DFTI_DESCRIPTOR> created(raw, DirectDftiDeleter{});
+            const bool forward = (kind == DirectDftiKind::C2C_Fwd || kind == DirectDftiKind::R2C);
+            MKL_LONG unit_strides[2] = {0, 1};
+            if (DftiSetValue(created.get(), DFTI_PLACEMENT, DFTI_NOT_INPLACE) != DFTI_NO_ERROR ||
+                DftiSetValue(created.get(), DFTI_NUMBER_OF_TRANSFORMS, static_cast<MKL_LONG>(batch)) != DFTI_NO_ERROR ||
+                DftiSetValue(created.get(), DFTI_INPUT_DISTANCE, static_cast<MKL_LONG>(in_dim_len)) != DFTI_NO_ERROR ||
+                DftiSetValue(created.get(), DFTI_OUTPUT_DISTANCE, static_cast<MKL_LONG>(out_dim_len)) != DFTI_NO_ERROR ||
+                DftiSetValue(created.get(), DFTI_INPUT_STRIDES, unit_strides) != DFTI_NO_ERROR ||
+                DftiSetValue(created.get(), DFTI_OUTPUT_STRIDES, unit_strides) != DFTI_NO_ERROR) {
                 return false;
             }
+            if (explicit_tlim &&
+                DftiSetValue(created.get(), DFTI_THREAD_LIMIT, static_cast<MKL_LONG>(nthreads)) != DFTI_NO_ERROR) {
+                return false;
+            }
+            if (domain == DFTI_REAL) {
+                if (DftiSetValue(created.get(), DFTI_CONJUGATE_EVEN_STORAGE, DFTI_COMPLEX_COMPLEX) != DFTI_NO_ERROR) {
+                    return false;
+                }
+            }
+            if (mode != fft_norm_mode::none) {
+                const double sc = (mode == fft_norm_mode::by_root_n)
+                    ? (1.0 / std::sqrt(static_cast<double>(n_eff)))
+                    : (1.0 / static_cast<double>(n_eff));
+                if (DftiSetValue(created.get(),
+                                 forward ? DFTI_FORWARD_SCALE : DFTI_BACKWARD_SCALE,
+                                 sc) != DFTI_NO_ERROR) {
+                    return false;
+                }
+            }
+            if (DftiCommitDescriptor(created.get()) != DFTI_NO_ERROR) {
+                return false;
+            }
+            direct_dfti_cache().put(key, created);
+            desc = std::move(created);
         }
-        if (DftiCommitDescriptor(created.get()) != DFTI_NO_ERROR) {
-            return false;
-        }
-        direct_dfti_cache().put(key, created);
-        desc = std::move(created);
+        tl_slot.key = key;
+        tl_slot.desc = std::move(desc);
+        desc_raw = tl_slot.desc.get();
     }
 
     const bool forward = (kind == DirectDftiKind::C2C_Fwd || kind == DirectDftiKind::R2C);
     const MKL_LONG st = forward
-        ? DftiComputeForward(desc.get(), const_cast<void*>(x.data_ptr()), out.data_ptr())
-        : DftiComputeBackward(desc.get(), const_cast<void*>(x.data_ptr()), out.data_ptr());
+        ? DftiComputeForward(desc_raw, const_cast<void*>(x.data_ptr()), out.data_ptr())
+        : DftiComputeBackward(desc_raw, const_cast<void*>(x.data_ptr()), out.data_ptr());
     return st == DFTI_NO_ERROR;
 }
 #endif
@@ -447,19 +472,33 @@ Tensor fft_rfft_cpu(const Tensor& self, int64_t n, int64_t dim, const std::strin
     TP_CHECK(!is_cplx(self.dtype()), "fft.rfft expects a real input");
     TP_CHECK(self.dim() >= 1, "rfft expects at least 1 dimension");
     dim = wrap_dim(dim, self.dim());
-    Tensor x = self.contiguous();
-    const int64_t N = x.size(dim);
+    Tensor x_owned;
+    const Tensor* x_ptr = self.is_contiguous() ? &self : &(x_owned = self.contiguous());
+    const int64_t N = x_ptr->size(dim);
     const int64_t n_eff = n > 0 ? n : N;
     TP_CHECK(n == -1 || n >= 1, "Invalid number of data points (", n, ") specified");
     TP_CHECK(n_eff >= 1, "Invalid number of data points (", n_eff, ") specified");
-    if (n > 0 && n != N) x = resize_input_dim(x, dim, n);
+    if (n > 0 && n != N) {
+        x_owned = resize_input_dim(*x_ptr, dim, n);
+        x_ptr = &x_owned;
+    }
+    const Tensor& x = *x_ptr;
     const auto mode = norm_from_string(norm, true);
 #if defined(USE_MKL)
     if (dim == x.dim() - 1 && x.is_contiguous() && n_eff >= 2 && x.numel() > 0 &&
         (x.dtype() == DType::Float32 || x.dtype() == DType::Float64)) {
-        auto out_sizes = sizes_of(x);
-        out_sizes.back() = n_eff / 2 + 1;
-        Tensor out(out_sizes, complex_of_real(x.dtype()), x.device());
+        const int64_t out_last = n_eff / 2 + 1;
+        const DType out_dt = complex_of_real(x.dtype());
+        Tensor out;
+        if (x.dim() == 2) {
+            out = Tensor::empty({x.size(0), out_last}, out_dt, x.device());
+        } else if (x.dim() == 1) {
+            out = Tensor::empty({out_last}, out_dt, x.device());
+        } else {
+            auto out_sizes = sizes_of(x);
+            out_sizes.back() = out_last;
+            out = Tensor::empty(out_sizes, out_dt, x.device());
+        }
         if (run_mkl_1d_lastdim(x, out, n_eff, mode, DirectDftiKind::R2C)) return out;
     }
     return _fft_r2c_cpu(x, {dim}, static_cast<int64_t>(mode), /*onesided=*/true);
@@ -474,8 +513,9 @@ Tensor fft_irfft_cpu(const Tensor& self, int64_t n, int64_t dim, const std::stri
     TP_CHECK(is_cplx(self.dtype()), "fft.irfft expects a complex input");
     TP_CHECK(self.dim() >= 1, "irfft expects at least 1 dimension");
     dim = wrap_dim(dim, self.dim());
-    Tensor x = self.contiguous();
-    const int64_t F = x.size(dim);
+    Tensor x_owned;
+    const Tensor* x_ptr = self.is_contiguous() ? &self : &(x_owned = self.contiguous());
+    const int64_t F = x_ptr->size(dim);
     const int64_t n_eff = n > 0 ? n : 2 * (F - 1);
     TP_CHECK(n == -1 || n >= 1, "Invalid number of data points (", n, ") specified");
     TP_CHECK(n_eff >= 1, "Invalid number of data points (", n_eff, ") specified");
@@ -483,15 +523,28 @@ Tensor fft_irfft_cpu(const Tensor& self, int64_t n, int64_t dim, const std::stri
 #if defined(USE_MKL)
     // A shorter spectrum means the absent high-frequency bins are zero.
     const int64_t half_bins = n_eff / 2 + 1;
-    if (F < half_bins) x = resize_input_dim(x, dim, half_bins);
+    if (F < half_bins) {
+        x_owned = resize_input_dim(*x_ptr, dim, half_bins);
+        x_ptr = &x_owned;
+    }
+    const Tensor& x = *x_ptr;
     if (dim == x.dim() - 1 && x.is_contiguous() && n_eff >= 2 && x.numel() > 0) {
-        auto out_sizes = sizes_of(x);
-        out_sizes.back() = n_eff;
-        Tensor out(out_sizes, real_of_complex(x.dtype()), x.device());
+        const DType out_dt = real_of_complex(x.dtype());
+        Tensor out;
+        if (x.dim() == 2) {
+            out = Tensor::empty({x.size(0), n_eff}, out_dt, x.device());
+        } else if (x.dim() == 1) {
+            out = Tensor::empty({n_eff}, out_dt, x.device());
+        } else {
+            auto out_sizes = sizes_of(x);
+            out_sizes.back() = n_eff;
+            out = Tensor::empty(out_sizes, out_dt, x.device());
+        }
         if (run_mkl_1d_lastdim(x, out, n_eff, mode, DirectDftiKind::C2R)) return out;
     }
     return _fft_c2r_cpu(x, {dim}, static_cast<int64_t>(mode), n_eff);
 #else
+    const Tensor& x = *x_ptr;
     if (x.dtype() == DType::ComplexFloat)
         return core_c2r<float>(x, dim, n_eff, mode);
     return core_c2r<double>(x, dim, n_eff, mode);

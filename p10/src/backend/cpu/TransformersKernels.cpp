@@ -970,40 +970,39 @@ static void flash_decode_single_q_f32_neon(
     const float32x4_t q14 = vld1q_f32(qp + 56);
     const float32x4_t q15 = vld1q_f32(qp + 60);
 
-#define TP_SDPA_Q64_STEP(qv, off)                    \
-    a0 = vfmaq_f32(a0, qv, vld1q_f32(k0 + (off)));   \
-    a1 = vfmaq_f32(a1, qv, vld1q_f32(k1 + (off)));   \
-    a2 = vfmaq_f32(a2, qv, vld1q_f32(k2 + (off)));   \
-    a3 = vfmaq_f32(a3, qv, vld1q_f32(k3 + (off)));
+#define TP_SDPA_Q64_PAIR(qa, qb, off)                              \
+    a0 = vfmaq_f32(a0, qa, vld1q_f32(k0 + (off)));                 \
+    a0 = vfmaq_f32(a0, qb, vld1q_f32(k0 + (off) + 4));             \
+    a1 = vfmaq_f32(a1, qa, vld1q_f32(k1 + (off)));                 \
+    a1 = vfmaq_f32(a1, qb, vld1q_f32(k1 + (off) + 4));             \
+    a2 = vfmaq_f32(a2, qa, vld1q_f32(k2 + (off)));                 \
+    a2 = vfmaq_f32(a2, qb, vld1q_f32(k2 + (off) + 4));             \
+    a3 = vfmaq_f32(a3, qa, vld1q_f32(k3 + (off)));                 \
+    a3 = vfmaq_f32(a3, qb, vld1q_f32(k3 + (off) + 4));
 
     for (; c + 4 <= kvb; c += 4) {
       const float* k0 = kp + (c + 0) * kst;
       const float* k1 = kp + (c + 1) * kst;
       const float* k2 = kp + (c + 2) * kst;
       const float* k3 = kp + (c + 3) * kst;
-      if (c + 8 < kvb) {
-        __builtin_prefetch(kp + (c + 8) * kst, 0, 0);
-        __builtin_prefetch(kp + (c + 9) * kst, 0, 0);
-      }
-      float32x4_t a0 = vmulq_f32(q0, vld1q_f32(k0 + 0));
-      float32x4_t a1 = vmulq_f32(q0, vld1q_f32(k1 + 0));
-      float32x4_t a2 = vmulq_f32(q0, vld1q_f32(k2 + 0));
-      float32x4_t a3 = vmulq_f32(q0, vld1q_f32(k3 + 0));
-      TP_SDPA_Q64_STEP(q1,  4);
-      TP_SDPA_Q64_STEP(q2,  8);  TP_SDPA_Q64_STEP(q3,  12);
-      TP_SDPA_Q64_STEP(q4,  16); TP_SDPA_Q64_STEP(q5,  20);
-      TP_SDPA_Q64_STEP(q6,  24); TP_SDPA_Q64_STEP(q7,  28);
-      TP_SDPA_Q64_STEP(q8,  32); TP_SDPA_Q64_STEP(q9,  36);
-      TP_SDPA_Q64_STEP(q10, 40); TP_SDPA_Q64_STEP(q11, 44);
-      TP_SDPA_Q64_STEP(q12, 48); TP_SDPA_Q64_STEP(q13, 52);
-      TP_SDPA_Q64_STEP(q14, 56); TP_SDPA_Q64_STEP(q15, 60);
+      float32x4_t a0 = vfmaq_f32(vmulq_f32(q0, vld1q_f32(k0 + 0)), q1, vld1q_f32(k0 + 4));
+      float32x4_t a1 = vfmaq_f32(vmulq_f32(q0, vld1q_f32(k1 + 0)), q1, vld1q_f32(k1 + 4));
+      float32x4_t a2 = vfmaq_f32(vmulq_f32(q0, vld1q_f32(k2 + 0)), q1, vld1q_f32(k2 + 4));
+      float32x4_t a3 = vfmaq_f32(vmulq_f32(q0, vld1q_f32(k3 + 0)), q1, vld1q_f32(k3 + 4));
+      TP_SDPA_Q64_PAIR(q2,  q3,  8);
+      TP_SDPA_Q64_PAIR(q4,  q5,  16);
+      TP_SDPA_Q64_PAIR(q6,  q7,  24);
+      TP_SDPA_Q64_PAIR(q8,  q9,  32);
+      TP_SDPA_Q64_PAIR(q10, q11, 40);
+      TP_SDPA_Q64_PAIR(q12, q13, 48);
+      TP_SDPA_Q64_PAIR(q14, q15, 56);
       float32x4_t s = vmulq_f32(
           vpaddq_f32(vpaddq_f32(a0, a1), vpaddq_f32(a2, a3)), vscale);
       if (mp != nullptr) s = vaddq_f32(s, vld1q_f32(mp + c));
       vmax = vmaxq_f32(vmax, s);
       vst1q_f32(qk + c, s);
     }
-#undef TP_SDPA_Q64_STEP
+#undef TP_SDPA_Q64_PAIR
 
     float mx = vmaxvq_f32(vmax);
     for (; c < kvb; ++c) {
@@ -1075,37 +1074,60 @@ static void flash_decode_single_q_f32_neon(
     float32x4_t o8  = o0, o9  = o0, o10 = o0, o11 = o0;
     float32x4_t o12 = o0, o13 = o0, o14 = o0, o15 = o0;
 
-#define TP_SDPA_V64_LANE(vptr, wv, lane)                             \
-    o0  = vfmaq_laneq_f32(o0,  vld1q_f32((vptr) + 0),  wv, lane);    \
-    o1  = vfmaq_laneq_f32(o1,  vld1q_f32((vptr) + 4),  wv, lane);    \
-    o2  = vfmaq_laneq_f32(o2,  vld1q_f32((vptr) + 8),  wv, lane);    \
-    o3  = vfmaq_laneq_f32(o3,  vld1q_f32((vptr) + 12), wv, lane);    \
-    o4  = vfmaq_laneq_f32(o4,  vld1q_f32((vptr) + 16), wv, lane);    \
-    o5  = vfmaq_laneq_f32(o5,  vld1q_f32((vptr) + 20), wv, lane);    \
-    o6  = vfmaq_laneq_f32(o6,  vld1q_f32((vptr) + 24), wv, lane);    \
-    o7  = vfmaq_laneq_f32(o7,  vld1q_f32((vptr) + 28), wv, lane);    \
-    o8  = vfmaq_laneq_f32(o8,  vld1q_f32((vptr) + 32), wv, lane);    \
-    o9  = vfmaq_laneq_f32(o9,  vld1q_f32((vptr) + 36), wv, lane);    \
-    o10 = vfmaq_laneq_f32(o10, vld1q_f32((vptr) + 40), wv, lane);    \
-    o11 = vfmaq_laneq_f32(o11, vld1q_f32((vptr) + 44), wv, lane);    \
-    o12 = vfmaq_laneq_f32(o12, vld1q_f32((vptr) + 48), wv, lane);    \
-    o13 = vfmaq_laneq_f32(o13, vld1q_f32((vptr) + 52), wv, lane);    \
-    o14 = vfmaq_laneq_f32(o14, vld1q_f32((vptr) + 56), wv, lane);    \
-    o15 = vfmaq_laneq_f32(o15, vld1q_f32((vptr) + 60), wv, lane);
+#define TP_SDPA_V64_ROW(vptr, wv)                           \
+    do {                                                    \
+      const float* _vp = (vptr);                            \
+      o0  = vfmaq_f32(o0,  vld1q_f32(_vp + 0),  (wv));      \
+      o1  = vfmaq_f32(o1,  vld1q_f32(_vp + 4),  (wv));      \
+      o2  = vfmaq_f32(o2,  vld1q_f32(_vp + 8),  (wv));      \
+      o3  = vfmaq_f32(o3,  vld1q_f32(_vp + 12), (wv));      \
+      o4  = vfmaq_f32(o4,  vld1q_f32(_vp + 16), (wv));      \
+      o5  = vfmaq_f32(o5,  vld1q_f32(_vp + 20), (wv));      \
+      o6  = vfmaq_f32(o6,  vld1q_f32(_vp + 24), (wv));      \
+      o7  = vfmaq_f32(o7,  vld1q_f32(_vp + 28), (wv));      \
+      o8  = vfmaq_f32(o8,  vld1q_f32(_vp + 32), (wv));      \
+      o9  = vfmaq_f32(o9,  vld1q_f32(_vp + 36), (wv));      \
+      o10 = vfmaq_f32(o10, vld1q_f32(_vp + 40), (wv));      \
+      o11 = vfmaq_f32(o11, vld1q_f32(_vp + 44), (wv));      \
+      o12 = vfmaq_f32(o12, vld1q_f32(_vp + 48), (wv));      \
+      o13 = vfmaq_f32(o13, vld1q_f32(_vp + 52), (wv));      \
+      o14 = vfmaq_f32(o14, vld1q_f32(_vp + 56), (wv));      \
+      o15 = vfmaq_f32(o15, vld1q_f32(_vp + 60), (wv));      \
+    } while (0)
 
     c = 0;
-    for (; c + 4 <= kvb; c += 4) {
-      if (c + 8 < kvb) {
-        __builtin_prefetch(vp + (c + 8) * vst, 0, 0);
-        __builtin_prefetch(vp + (c + 9) * vst, 0, 0);
-      }
-      const float32x4_t w = vld1q_f32(qk + c);
-      TP_SDPA_V64_LANE(vp + (c + 0) * vst, w, 0);
-      TP_SDPA_V64_LANE(vp + (c + 1) * vst, w, 1);
-      TP_SDPA_V64_LANE(vp + (c + 2) * vst, w, 2);
-      TP_SDPA_V64_LANE(vp + (c + 3) * vst, w, 3);
+    if (kvb >= 4) {
+      const float32x4_t w = vld1q_f32(qk);
+      const float32x4_t w0 = vdupq_laneq_f32(w, 0);
+      o0  = vmulq_f32(vld1q_f32(vp + 0),  w0);
+      o1  = vmulq_f32(vld1q_f32(vp + 4),  w0);
+      o2  = vmulq_f32(vld1q_f32(vp + 8),  w0);
+      o3  = vmulq_f32(vld1q_f32(vp + 12), w0);
+      o4  = vmulq_f32(vld1q_f32(vp + 16), w0);
+      o5  = vmulq_f32(vld1q_f32(vp + 20), w0);
+      o6  = vmulq_f32(vld1q_f32(vp + 24), w0);
+      o7  = vmulq_f32(vld1q_f32(vp + 28), w0);
+      o8  = vmulq_f32(vld1q_f32(vp + 32), w0);
+      o9  = vmulq_f32(vld1q_f32(vp + 36), w0);
+      o10 = vmulq_f32(vld1q_f32(vp + 40), w0);
+      o11 = vmulq_f32(vld1q_f32(vp + 44), w0);
+      o12 = vmulq_f32(vld1q_f32(vp + 48), w0);
+      o13 = vmulq_f32(vld1q_f32(vp + 52), w0);
+      o14 = vmulq_f32(vld1q_f32(vp + 56), w0);
+      o15 = vmulq_f32(vld1q_f32(vp + 60), w0);
+      TP_SDPA_V64_ROW(vp + 1 * vst, vdupq_laneq_f32(w, 1));
+      TP_SDPA_V64_ROW(vp + 2 * vst, vdupq_laneq_f32(w, 2));
+      TP_SDPA_V64_ROW(vp + 3 * vst, vdupq_laneq_f32(w, 3));
+      c = 4;
     }
-#undef TP_SDPA_V64_LANE
+    for (; c + 4 <= kvb; c += 4) {
+      const float32x4_t w = vld1q_f32(qk + c);
+      TP_SDPA_V64_ROW(vp + (c + 0) * vst, vdupq_laneq_f32(w, 0));
+      TP_SDPA_V64_ROW(vp + (c + 1) * vst, vdupq_laneq_f32(w, 1));
+      TP_SDPA_V64_ROW(vp + (c + 2) * vst, vdupq_laneq_f32(w, 2));
+      TP_SDPA_V64_ROW(vp + (c + 3) * vst, vdupq_laneq_f32(w, 3));
+    }
+#undef TP_SDPA_V64_ROW
 
     for (; c < kvb; ++c) {
       const float32x4_t w = vdupq_n_f32(qk[c]);
@@ -2241,7 +2263,6 @@ FlashStridedTensor<A> flash_prepare_input(const Tensor& src, DType acc_dtype,
       src.stride(3) == 1 && src.stride(0) >= 0 && src.stride(1) >= 0 &&
       (seq_len <= 1 || src.stride(2) >= head_dim);
   if (direct_ok) {
-    view.owner = src;
     view.data = src.data_ptr<A>();
     view.sb = src.stride(0);
     view.sh = src.stride(1);
@@ -2292,14 +2313,8 @@ void flash_forward(const FlashStridedTensor<A>& qv,
           ? (q_split * Skv * D)
           : INT64_MAX;
   const int64_t total_slices = B * H * q_slices;
-  int64_t slice_grain =
+  const int64_t slice_grain =
       std::max<int64_t>(1, 32768 / std::max<int64_t>(slice_work, 1));
-  // When every slice performs identical work (non-causal), split evenly across
-  // threads in one pass instead of many tiny atomic work-stealing chunks.
-  if (!is_causal && total_slices >= threads) {
-    slice_grain = std::max<int64_t>(
-        slice_grain, (total_slices + threads - 1) / threads);
-  }
   const bool use_stack_qk =
       single_kv_block && q_split == 1 && kv_split <= 1024 && std::is_same_v<A, float>;
   parallel::parallel_for(0, total_slices, slice_grain, [&](int64_t begin, int64_t end) {

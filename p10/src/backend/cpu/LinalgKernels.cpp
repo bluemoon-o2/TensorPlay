@@ -417,10 +417,101 @@ int64_t batch_count_of(const Tensor& t) {
 // matrices into column-major buffers for LAPACK without dispatcher/thread-pool
 // overhead on small/medium matrices (e.g. 128x128).
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+inline bool linalg_has_avx512f() {
+    static const bool ok = __builtin_cpu_supports("avx512f");
+    return ok;
+}
+
 inline bool linalg_has_avx2() {
     static const bool ok = __builtin_cpu_supports("avx2");
     return ok;
 }
+
+__attribute__((target("avx512f"), noinline))
+static void transpose_f32_avx512(const float* __restrict__ src,
+                                 float* __restrict__ dst,
+                                 int64_t m, int64_t n, int64_t dst_ld) {
+    int64_t i = 0;
+    for (; i + 16 <= m; i += 16) {
+        int64_t j = 0;
+        for (; j + 16 <= n; j += 16) {
+            __m512 r[16];
+            for (int k = 0; k < 16; ++k) {
+                r[k] = _mm512_loadu_ps(src + (i + k) * n + j);
+            }
+            __m512 t[16];
+            for (int k = 0; k < 8; ++k) {
+                t[2 * k]     = _mm512_unpacklo_ps(r[2 * k], r[2 * k + 1]);
+                t[2 * k + 1] = _mm512_unpackhi_ps(r[2 * k], r[2 * k + 1]);
+            }
+            __m512 s[16];
+            for (int g = 0; g < 4; ++g) {
+                s[4 * g + 0] = _mm512_shuffle_ps(t[4 * g + 0], t[4 * g + 2], 0x44);
+                s[4 * g + 1] = _mm512_shuffle_ps(t[4 * g + 0], t[4 * g + 2], 0xEE);
+                s[4 * g + 2] = _mm512_shuffle_ps(t[4 * g + 1], t[4 * g + 3], 0x44);
+                s[4 * g + 3] = _mm512_shuffle_ps(t[4 * g + 1], t[4 * g + 3], 0xEE);
+            }
+            for (int c = 0; c < 4; ++c) {
+                const __m512 u0 = _mm512_shuffle_f32x4(s[0 + c],  s[4 + c],  0x44);
+                const __m512 u1 = _mm512_shuffle_f32x4(s[0 + c],  s[4 + c],  0xEE);
+                const __m512 u2 = _mm512_shuffle_f32x4(s[8 + c],  s[12 + c], 0x44);
+                const __m512 u3 = _mm512_shuffle_f32x4(s[8 + c],  s[12 + c], 0xEE);
+                _mm512_storeu_ps(dst + (j + 0 + c)  * dst_ld + i, _mm512_shuffle_f32x4(u0, u2, 0x88));
+                _mm512_storeu_ps(dst + (j + 4 + c)  * dst_ld + i, _mm512_shuffle_f32x4(u0, u2, 0xDD));
+                _mm512_storeu_ps(dst + (j + 8 + c)  * dst_ld + i, _mm512_shuffle_f32x4(u1, u3, 0x88));
+                _mm512_storeu_ps(dst + (j + 12 + c) * dst_ld + i, _mm512_shuffle_f32x4(u1, u3, 0xDD));
+            }
+        }
+        for (; j < n; ++j) {
+            for (int64_t ii = 0; ii < 16; ++ii) {
+                dst[j * dst_ld + (i + ii)] = src[(i + ii) * n + j];
+            }
+        }
+    }
+    for (; i < m; ++i) {
+        const float* srow = src + i * n;
+        for (int64_t j = 0; j < n; ++j) dst[j * dst_ld + i] = srow[j];
+    }
+}
+
+#ifdef USE_MKL
+__attribute__((target("avx2"), noinline))
+static bool max_abs_and_finite_f32_avx2(const float* __restrict__ p,
+                                        int64_t n, float& out_max) {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256 v_flt_max = _mm256_set1_ps(std::numeric_limits<float>::max());
+    __m256 vmax0 = _mm256_setzero_ps();
+    __m256 vmax1 = _mm256_setzero_ps();
+    __m256 vbad = _mm256_setzero_ps();
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256 a0 = _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(p + i));
+        const __m256 a1 = _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(p + i + 8));
+        vbad = _mm256_or_ps(vbad, _mm256_cmp_ps(a0, v_flt_max, _CMP_NLE_UQ));
+        vbad = _mm256_or_ps(vbad, _mm256_cmp_ps(a1, v_flt_max, _CMP_NLE_UQ));
+        vmax0 = _mm256_max_ps(vmax0, a0);
+        vmax1 = _mm256_max_ps(vmax1, a1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m256 a0 = _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(p + i));
+        vbad = _mm256_or_ps(vbad, _mm256_cmp_ps(a0, v_flt_max, _CMP_NLE_UQ));
+        vmax0 = _mm256_max_ps(vmax0, a0);
+    }
+    if (_mm256_movemask_ps(vbad) != 0) return false;
+    vmax0 = _mm256_max_ps(vmax0, vmax1);
+    const __m128 h4 = _mm_max_ps(_mm256_castps256_ps128(vmax0),
+                                 _mm256_extractf128_ps(vmax0, 1));
+    const __m128 h2 = _mm_max_ps(h4, _mm_movehl_ps(h4, h4));
+    float mx = _mm_cvtss_f32(_mm_max_ss(h2, _mm_shuffle_ps(h2, h2, 1)));
+    for (; i < n; ++i) {
+        const float v = std::abs(p[i]);
+        if (!std::isfinite(v)) return false;
+        if (v > mx) mx = v;
+    }
+    out_max = mx;
+    return true;
+}
+#endif
 
 __attribute__((target("avx2"), noinline))
 static void transpose_f32_avx2(const float* __restrict__ src,
@@ -568,6 +659,10 @@ static void transpose_rm_to_cm(const T* __restrict__ src, T* __restrict__ dst,
     if (dst_ld < 0) dst_ld = m;
     if constexpr (std::is_same_v<T, float>) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (linalg_has_avx512f() && m >= 16 && n >= 16) {
+            transpose_f32_avx512(src, dst, m, n, dst_ld);
+            return;
+        }
         if (linalg_has_avx2()) { transpose_f32_avx2(src, dst, m, n, dst_ld); return; }
 #elif defined(__aarch64__)
         transpose_f32_neon(src, dst, m, n, dst_ld);
@@ -1175,10 +1270,68 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> linalg_solve_ex_internal_kernel(
     }
 
     const bool simple_2d = (A.dim() == 2 && B_2d.dim() == 2);
+    const int64_t n = A.size(-2);
+    if (simple_2d && left &&
+        (A.dtype() == DType::Float32 || A.dtype() == DType::Float64) &&
+        A.is_contiguous() && B_2d.is_contiguous() &&
+        !A.unsafeGetTensorImpl()->storage().is_negated() &&
+        !B_2d.unsafeGetTensorImpl()->storage().is_negated() &&
+        n > 0 && B_2d.size(-1) > 0) {
+        const int64_t nrhs = B_2d.size(-1);
+        Tensor LU_work = empty_column_major({n, n}, A.dtype(), A.device());
+        Tensor work_cm = empty_column_major({n, nrhs}, A.dtype(), A.device());
+        Tensor pivots = Tensor::empty({n}, DType::Int32, A.device());
+        Tensor info = Tensor::empty({}, DType::Int32, A.device());
+        auto run_fast_2d = [&](auto tag) {
+            using T = std::remove_pointer_t<decltype(tag)>;
+            const T* a_src = A.data_ptr<T>();
+            const T* b_src = B_2d.data_ptr<T>();
+            T* lu_dst = LU_work.data_ptr<T>();
+            T* b_dst = work_cm.data_ptr<T>();
+            const int64_t total_elems = n * (n + nrhs);
+            if (total_elems >= 32768 && n >= 64 &&
+                get_num_threads() >= 2 && !in_parallel_region()) {
+                const int64_t align_r = std::is_same_v<T, float> ? 16 : 8;
+                const int64_t chunks = std::min<int64_t>(get_num_threads(), n / (2 * align_r));
+                if (chunks >= 2) {
+                    parallel_for(0, chunks, 1, [&](int64_t c0, int64_t c1) {
+                        auto bound = [&](int64_t c) -> int64_t {
+                            if (c <= 0) return 0;
+                            if (c >= chunks) return n;
+                            const int64_t raw = (n * c) / chunks;
+                            return std::min<int64_t>(n, ((raw + align_r - 1) / align_r) * align_r);
+                        };
+                        const int64_t r0 = bound(c0);
+                        const int64_t r1 = bound(c1);
+                        if (r0 < r1) {
+                            transpose_rm_to_cm(a_src + r0 * n, lu_dst + r0, r1 - r0, n, n);
+                            transpose_rm_to_cm(b_src + r0 * nrhs, b_dst + r0, r1 - r0, nrhs, n);
+                        }
+                    });
+                } else {
+                    transpose_rm_to_cm(a_src, lu_dst, n, n);
+                    transpose_rm_to_cm(b_src, b_dst, n, nrhs);
+                }
+            } else {
+                transpose_rm_to_cm(a_src, lu_dst, n, n);
+                transpose_rm_to_cm(b_src, b_dst, n, nrhs);
+            }
+            apply_lu_factor<T>(LU_work, pivots, info);
+            if (info.data_ptr<int32_t>()[0] == 0) {
+                getrs_inplace<T>('N', LU_work, 0, pivots.data_ptr<int32_t>(),
+                                 n, work_cm, 0);
+            }
+        };
+        if (A.dtype() == DType::Float32) run_fast_2d(static_cast<float*>(nullptr));
+        else run_fast_2d(static_cast<double*>(nullptr));
+        Tensor result = vector_case ? work_cm.squeeze(-1) : work_cm;
+        if (check_errors) linalg_check_errors(info, api, A.dim() == 2 && B.dim() == 2);
+        return {result, LU_work, pivots, info};
+    }
+
     const std::vector<int64_t> batch = simple_2d ? std::vector<int64_t>{}
                                                  : broadcast_batch(A, B_2d);
     Tensor LU_work = clone_batched_column_major(simple_2d ? A : expand_to_batch(A, batch));
-    const int64_t n = A.size(-2);
     Tensor pivots = empty_pivots(A, batch, n);
     Tensor info = empty_info_like(A, batch);
     run_linalg(A.dtype(), [&](auto tag) {
@@ -1804,35 +1957,54 @@ Tensor& linalg_eigvals_out_kernel(const Tensor& A, Tensor& values) {
 #ifdef USE_MKL
 // Fast real square SVD for medium single matrices (64 <= n <= 224) under MKL:
 // runs bidiagonal reduction (gebrd) and divide-and-conquer (bdsdc) on 1 MKL
-// thread (eliminating libgomp barrier stalls on small Householder panels and
-// tiny D&C subproblems), then applies Q_B to column slices of U and P_B^T to
-// row slices of Vh concurrently in ONE parallel_for on TensorPlay's warm
-// IntraopThreadPool (64B-aligned boundaries avoid false sharing).
+// thread for n <= 192 (eliminating libgomp barrier stalls on small Householder
+// panels and tiny D&C subproblems while using queried optimal block workspace),
+// then applies Q_B to column slices of U and P_B^T to row slices of Vh
+// concurrently in ONE parallel_for (64B-aligned boundaries avoid false sharing).
+// Accepts a contiguous row-major or column-major input tensor directly and
+// transposes into a bounded TLS workspace to avoid heap-allocating a_copy.
 template <typename T>
-bool apply_svd_fast_square_mkl(const Tensor& A, const Tensor& U,
-                               const Tensor& S, const Tensor& Vh,
-                               bool& a_dirtied) {
+bool apply_svd_fast_square_mkl(const Tensor& A_in, const Tensor& U,
+                               const Tensor& S, const Tensor& Vh) {
     static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>);
-    const int64_t n = A.size(-1);
-    const int64_t lda = A.stride(-1);
+    const int64_t n = A_in.size(-1);
     const int64_t ldu = U.stride(-1);
     const int64_t ldvt = Vh.stride(-1);
-    if (A.size(-2) != n || A.stride(-2) != 1 || U.stride(-2) != 1 ||
-        Vh.stride(-2) != 1 || lda != n || ldu != n || ldvt != n) return false;
-    T* a_data = A.data_ptr<T>();
+    const bool in_rm = A_in.is_contiguous();
+    const bool in_cm = (A_in.stride(-2) == 1 && A_in.stride(-1) == n);
+    if (A_in.size(-2) != n || (!in_rm && !in_cm) ||
+        A_in.unsafeGetTensorImpl()->storage().is_negated() ||
+        U.stride(-2) != 1 || Vh.stride(-2) != 1 ||
+        ldu != n || ldvt != n) return false;
+    const T* src_data = A_in.data_ptr<T>();
     T* u_data = U.data_ptr<T>();
     T* s_data = S.data_ptr<T>();
     T* vh_data = Vh.data_ptr<T>();
 
-    // Range/finiteness pre-check before touching a_data: delegate NaN, Inf,
-    // or extreme-exponent matrices to sgesdd/dgesdd so LAPACK handles scaling
-    // and error codes identically.
+    // Range/finiteness pre-check before touching scratch buffers: delegate
+    // NaN, Inf, or extreme-exponent matrices to sgesdd/dgesdd so LAPACK
+    // handles scaling and error codes identically.
     T anrm = T(0);
     const int64_t n2 = n * n;
-    for (int64_t i = 0; i < n2; ++i) {
-        const T v = std::abs(a_data[i]);
-        if (!std::isfinite(v)) return false;
-        if (v > anrm) anrm = v;
+    if constexpr (std::is_same_v<T, float>) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (linalg_has_avx2()) {
+            if (!max_abs_and_finite_f32_avx2(src_data, n2, anrm)) return false;
+        } else
+#endif
+        {
+            for (int64_t i = 0; i < n2; ++i) {
+                const T v = std::abs(src_data[i]);
+                if (!std::isfinite(v)) return false;
+                if (v > anrm) anrm = v;
+            }
+        }
+    } else {
+        for (int64_t i = 0; i < n2; ++i) {
+            const T v = std::abs(src_data[i]);
+            if (!std::isfinite(v)) return false;
+            if (v > anrm) anrm = v;
+        }
     }
     if (anrm == T(0)) {
         std::memset(s_data, 0, static_cast<size_t>(n) * sizeof(T));
@@ -1848,63 +2020,84 @@ bool apply_svd_fast_square_mkl(const Tensor& A, const Tensor& U,
     constexpr T kBig = std::is_same_v<T, float> ? static_cast<T>(1e10) : static_cast<T>(1e100);
     if (anrm < kSml || anrm > kBig) return false;
 
-    a_dirtied = true;
     const MKL_INT nn = static_cast<MKL_INT>(n);
     MKL_INT info = 0;
-    // Query optimal workspace for ?gebrd so AVX-512 never under-blocks.
-    T brd_wq = T(0);
-    MKL_INT lq = -1;
-    if constexpr (std::is_same_v<T, float>) {
-        sgebrd_(&nn, &nn, a_data, &nn, s_data, s_data, s_data, s_data, &brd_wq, &lq, &info);
-    } else {
-        dgebrd_(&nn, &nn, a_data, &nn, s_data, s_data, s_data, s_data, &brd_wq, &lq, &info);
+
+    // Cache queried optimal ?gebrd / ?ormbr workspace sizes for this (n, T).
+    struct SvdLworkCache {
+        int64_t n = 0;
+        MKL_INT lw_brd = 0;
+        MKL_INT lw_orm = 0;
+    };
+    thread_local SvdLworkCache tl_lwork;
+    if (tl_lwork.n != n) {
+        T brd_wq = T(0), orm_wq = T(0), dummy = T(0);
+        MKL_INT lq = -1;
+        char vq = 'Q', sL = 'L', trN = 'N';
+        if constexpr (std::is_same_v<T, float>) {
+            sgebrd_(&nn, &nn, &dummy, &nn, &dummy, &dummy, &dummy, &dummy, &brd_wq, &lq, &info);
+            sormbr_(&vq, &sL, &trN, &nn, &nn, &nn, &dummy, &nn, &dummy, &dummy, &nn, &orm_wq, &lq, &info);
+        } else {
+            dgebrd_(&nn, &nn, &dummy, &nn, &dummy, &dummy, &dummy, &dummy, &brd_wq, &lq, &info);
+            dormbr_(&vq, &sL, &trN, &nn, &nn, &nn, &dummy, &nn, &dummy, &dummy, &nn, &orm_wq, &lq, &info);
+        }
+        tl_lwork.n = n;
+        tl_lwork.lw_brd = std::max<MKL_INT>(static_cast<MKL_INT>(2 * n * 32),
+                                            static_cast<MKL_INT>(brd_wq));
+        tl_lwork.lw_orm = std::max<MKL_INT>(static_cast<MKL_INT>(n * 64),
+                                            static_cast<MKL_INT>(orm_wq));
     }
-    const MKL_INT lw_brd = std::max<MKL_INT>(
-        static_cast<MKL_INT>(2 * n * 32),
-        static_cast<MKL_INT>(brd_wq));
+    const MKL_INT lw_brd = tl_lwork.lw_brd;
+    const MKL_INT lw_orm = tl_lwork.lw_orm;
     const size_t seq_work_elems = static_cast<size_t>(std::max<int64_t>(4 * n * n + 4 * n, lw_brd));
 
+    thread_local std::vector<char> tl_a_work;
     thread_local std::vector<char> tl_seq_work;
-    thread_local std::vector<char> tl_aux; // d[n], e[n], tauq[n], taup[n]
+    thread_local std::vector<char> tl_aux; // e[n], tauq[n], taup[n]
     thread_local std::vector<MKL_INT> tl_iwork;
+    std::vector<char> a_work_fallback;
     std::vector<char> seq_work_fallback;
     std::vector<char> aux_fallback;
     std::vector<MKL_INT> iwork_fallback;
+    T* a_data = acquire_linalg_tls_bytes<T>(tl_a_work, a_work_fallback, static_cast<size_t>(n2) * sizeof(T));
     T* work = acquire_linalg_tls_bytes<T>(tl_seq_work, seq_work_fallback, seq_work_elems * sizeof(T));
-    T* d = acquire_linalg_tls_bytes<T>(tl_aux, aux_fallback, static_cast<size_t>(4 * n) * sizeof(T));
+    T* e = acquire_linalg_tls_bytes<T>(tl_aux, aux_fallback, static_cast<size_t>(3 * n) * sizeof(T));
     MKL_INT* iwork = acquire_linalg_tls(tl_iwork, iwork_fallback, static_cast<size_t>(8 * n));
-    T* e = d + n;
     T* tauq = e + n;
     T* taup = tauq + n;
 
+    if (in_cm) {
+        std::memcpy(a_data, src_data, static_cast<size_t>(n2) * sizeof(T));
+    } else {
+        transpose_rm_to_cm(src_data, a_data, n, n);
+    }
+
     {
-        // Pin tiny matrices (< 112x112) to 1 MKL thread where OpenMP barriers
-        // dominate; for 112..224 (e.g. 128x128), let MKL run ?gebrd/?bdsdc on
-        // its configured thread team (matching ?gesdd's 2-thread speedup on
-        // Xeon/EPYC) and then run U and Vh ?ormbr concurrently in parallel_for.
-        const bool pin_seq = (n < 112);
+        // Pin n <= 192 (e.g. 128x128) to 1 MKL thread for ?gebrd + ?bdsdc
+        // where OpenMP barriers dominate small panels/D&C (~14% faster on
+        // Gaussian 128x128), then run U and Vh ?ormbr concurrently below.
+        const bool pin_seq = (n <= 192);
         const int prev_mkl = pin_seq ? MKL_Set_Num_Threads_Local(1) : 0;
         if constexpr (std::is_same_v<T, float>) {
-            sgebrd_(&nn, &nn, a_data, &nn, d, e, tauq, taup, work, &lw_brd, &info);
+            sgebrd_(&nn, &nn, a_data, &nn, s_data, e, tauq, taup, work, &lw_brd, &info);
         } else {
-            dgebrd_(&nn, &nn, a_data, &nn, d, e, tauq, taup, work, &lw_brd, &info);
+            dgebrd_(&nn, &nn, a_data, &nn, s_data, e, tauq, taup, work, &lw_brd, &info);
         }
         if (info == 0) {
             char uplo = 'U', compq = 'I';
             T q_dummy = T(0);
             MKL_INT iq_dummy = 0;
             if constexpr (std::is_same_v<T, float>) {
-                sbdsdc_(&uplo, &compq, &nn, d, e, u_data, &nn, vh_data, &nn,
+                sbdsdc_(&uplo, &compq, &nn, s_data, e, u_data, &nn, vh_data, &nn,
                         &q_dummy, &iq_dummy, work, iwork, &info);
             } else {
-                dbdsdc_(&uplo, &compq, &nn, d, e, u_data, &nn, vh_data, &nn,
+                dbdsdc_(&uplo, &compq, &nn, s_data, e, u_data, &nn, vh_data, &nn,
                         &q_dummy, &iq_dummy, work, iwork, &info);
             }
         }
         if (pin_seq) MKL_Set_Num_Threads_Local(prev_mkl);
         if (info != 0) return false;
     }
-    std::memcpy(s_data, d, static_cast<size_t>(n) * sizeof(T));
 
     const int64_t nthreads = get_num_threads();
     const int64_t max_tasks = std::min<int64_t>(nthreads, 8);
@@ -1925,7 +2118,6 @@ bool apply_svd_fast_square_mkl(const Tensor& A, const Tensor& U,
         LinalgMklOneThreadGuard guard;
         thread_local std::vector<char> tl_orm_work;
         std::vector<char> orm_work_fallback;
-        const MKL_INT lw_orm = static_cast<MKL_INT>(n * 64);
         const size_t need_bytes = static_cast<size_t>(lw_orm) * sizeof(T);
         T* lwk = acquire_linalg_tls_bytes<T>(tl_orm_work, orm_work_fallback, need_bytes);
         for (int64_t t = tb; t < te; ++t) {
@@ -2143,24 +2335,20 @@ std::tuple<Tensor, Tensor, Tensor> svd_impl(const Tensor& A, bool full_matrices,
             }
         }
     } else {
-        Tensor a_copy = clone_batched_column_major(A);
         bool fast_done = false;
 #ifdef USE_MKL
         if (bs == 1 && compute_uv && m == n && m >= 64 && m <= 224 &&
             (A.dtype() == DType::Float32 || A.dtype() == DType::Float64) &&
             get_num_threads() >= 2 && !in_parallel_region()) {
-            bool a_dirtied = false;
             if (A.dtype() == DType::Float32) {
-                fast_done = apply_svd_fast_square_mkl<float>(a_copy, U, S, Vh, a_dirtied);
+                fast_done = apply_svd_fast_square_mkl<float>(A, U, S, Vh);
             } else {
-                fast_done = apply_svd_fast_square_mkl<double>(a_copy, U, S, Vh, a_dirtied);
-            }
-            if (!fast_done && a_dirtied) {
-                a_copy = clone_batched_column_major(A);
+                fast_done = apply_svd_fast_square_mkl<double>(A, U, S, Vh);
             }
         }
 #endif
         if (!fast_done) {
+            Tensor a_copy = clone_batched_column_major(A);
             run_linalg(A.dtype(), [&](auto tag) {
                 using T = std::remove_pointer_t<decltype(tag)>;
                 apply_svd<T>(a_copy, full_matrices, compute_uv, U, S, Vh, info_ptr);

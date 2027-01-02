@@ -6022,6 +6022,194 @@ inline float32x4_t neon_eval_f32(VOp op, VParams prm, float32x4_t x) {
     }
 }
 
+// Mike Giles's float32 erfinv piecewise polynomials (< 2.6e-7 max_rel over (-1, 1)).
+// Assumes w = -log((1 - |x|) * (1 + |x|)) for |x| < 1.
+static inline float32x4_t neon_erfinv_poly_lt5(float32x4_t x, float32x4_t w) {
+    const float32x4_t t = vsubq_f32(w, vdupq_n_f32(2.5f));
+    float32x4_t p = vdupq_n_f32(2.81022636e-08f);
+    p = vfmaq_f32(vdupq_n_f32(3.43273939e-07f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(-3.52338770e-06f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(-4.39150654e-06f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(0.00021858087f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(-0.00125372503f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(-0.00417768164f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(0.246640727f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(1.50140941f), p, t);
+    return vmulq_f32(p, x);
+}
+
+static inline float32x4_t neon_erfinv_poly_ge5(float32x4_t x, float32x4_t w) {
+    const float32x4_t t = vsubq_f32(vsqrtq_f32(vmaxq_f32(w, vdupq_n_f32(0.0f))), vdupq_n_f32(3.0f));
+    float32x4_t p = vdupq_n_f32(-0.000200214257f);
+    p = vfmaq_f32(vdupq_n_f32(0.000100950558f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(0.00134934322f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(-0.00367342844f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(0.00573950773f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(-0.00762246130f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(0.00943887047f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(1.00167406f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(2.83297682f), p, t);
+    return vmulq_f32(p, x);
+}
+
+// 4-way interleaved range-checked Newton-Raphson chunks for ARM64 NEON
+// sqrt / reciprocal / rsqrt: unsigned-exponent check [2^-118, 2^117) rejects
+// <=0, subnormals, >=2^117, Inf, and NaN in 8 integer ops per 16 floats and
+// falls back to exact hardware vsqrtq_f32 / vdivq_f32 for those blocks.
+#define TP_NEON_SQRT_BODY(S_PTR, D_PTR)                                        \
+    const uint32x4_t lo_u = vdupq_n_u32(0x04800000u);                          \
+    constexpr uint32_t kSpan = 0x75800000u;                                    \
+    int64_t i = 0;                                                             \
+    for (; i + 16 <= n; i += 16) {                                             \
+        __builtin_prefetch((S_PTR) + i + 64, 0, 1);                            \
+        const float32x4_t x0 = vld1q_f32((S_PTR) + i);                         \
+        const float32x4_t x1 = vld1q_f32((S_PTR) + i + 4);                     \
+        const float32x4_t x2 = vld1q_f32((S_PTR) + i + 8);                     \
+        const float32x4_t x3 = vld1q_f32((S_PTR) + i + 12);                    \
+        const uint32x4_t d0 = vsubq_u32(vreinterpretq_u32_f32(x0), lo_u);      \
+        const uint32x4_t d1 = vsubq_u32(vreinterpretq_u32_f32(x1), lo_u);      \
+        const uint32x4_t d2 = vsubq_u32(vreinterpretq_u32_f32(x2), lo_u);      \
+        const uint32x4_t d3 = vsubq_u32(vreinterpretq_u32_f32(x3), lo_u);      \
+        const uint32x4_t m = vmaxq_u32(vmaxq_u32(d0, d1), vmaxq_u32(d2, d3));  \
+        if (__builtin_expect(vmaxvq_u32(m) < kSpan, 1)) {                      \
+            float32x4_t y0 = vrsqrteq_f32(x0);                                 \
+            float32x4_t y1 = vrsqrteq_f32(x1);                                 \
+            float32x4_t y2 = vrsqrteq_f32(x2);                                 \
+            float32x4_t y3 = vrsqrteq_f32(x3);                                 \
+            y0 = vmulq_f32(y0, vrsqrtsq_f32(vmulq_f32(x0, y0), y0));           \
+            y1 = vmulq_f32(y1, vrsqrtsq_f32(vmulq_f32(x1, y1), y1));           \
+            y2 = vmulq_f32(y2, vrsqrtsq_f32(vmulq_f32(x2, y2), y2));           \
+            y3 = vmulq_f32(y3, vrsqrtsq_f32(vmulq_f32(x3, y3), y3));           \
+            y0 = vmulq_f32(y0, vrsqrtsq_f32(vmulq_f32(x0, y0), y0));           \
+            y1 = vmulq_f32(y1, vrsqrtsq_f32(vmulq_f32(x1, y1), y1));           \
+            y2 = vmulq_f32(y2, vrsqrtsq_f32(vmulq_f32(x2, y2), y2));           \
+            y3 = vmulq_f32(y3, vrsqrtsq_f32(vmulq_f32(x3, y3), y3));           \
+            vst1q_f32((D_PTR) + i,      vmulq_f32(x0, y0));                    \
+            vst1q_f32((D_PTR) + i + 4,  vmulq_f32(x1, y1));                    \
+            vst1q_f32((D_PTR) + i + 8,  vmulq_f32(x2, y2));                    \
+            vst1q_f32((D_PTR) + i + 12, vmulq_f32(x3, y3));                    \
+        } else {                                                               \
+            vst1q_f32((D_PTR) + i,      vsqrtq_f32(x0));                       \
+            vst1q_f32((D_PTR) + i + 4,  vsqrtq_f32(x1));                       \
+            vst1q_f32((D_PTR) + i + 8,  vsqrtq_f32(x2));                       \
+            vst1q_f32((D_PTR) + i + 12, vsqrtq_f32(x3));                       \
+        }                                                                      \
+    }                                                                          \
+    for (; i + 4 <= n; i += 4) vst1q_f32((D_PTR) + i, vsqrtq_f32(vld1q_f32((S_PTR) + i))); \
+    for (; i < n; ++i) (D_PTR)[i] = std::sqrt((S_PTR)[i]);
+
+__attribute__((noinline))
+static void neon_sqrt_f32_chunk_restrict(const float* __restrict s,
+                                         float* __restrict d, int64_t n) {
+    TP_NEON_SQRT_BODY(s, d)
+}
+
+__attribute__((noinline))
+static void neon_sqrt_f32_chunk_alias(const float* s, float* d, int64_t n) {
+    TP_NEON_SQRT_BODY(s, d)
+}
+#undef TP_NEON_SQRT_BODY
+
+#define TP_NEON_RCP_BODY(S_PTR, D_PTR)                                         \
+    const uint32x4_t lo_u = vdupq_n_u32(0x04800000u);                          \
+    const float32x4_t one = vdupq_n_f32(1.0f);                                 \
+    constexpr uint32_t kSpan = 0x75800000u;                                    \
+    int64_t i = 0;                                                             \
+    for (; i + 16 <= n; i += 16) {                                             \
+        __builtin_prefetch((S_PTR) + i + 64, 0, 1);                            \
+        const float32x4_t x0 = vld1q_f32((S_PTR) + i);                         \
+        const float32x4_t x1 = vld1q_f32((S_PTR) + i + 4);                     \
+        const float32x4_t x2 = vld1q_f32((S_PTR) + i + 8);                     \
+        const float32x4_t x3 = vld1q_f32((S_PTR) + i + 12);                    \
+        const uint32x4_t d0 = vsubq_u32(vreinterpretq_u32_f32(vabsq_f32(x0)), lo_u); \
+        const uint32x4_t d1 = vsubq_u32(vreinterpretq_u32_f32(vabsq_f32(x1)), lo_u); \
+        const uint32x4_t d2 = vsubq_u32(vreinterpretq_u32_f32(vabsq_f32(x2)), lo_u); \
+        const uint32x4_t d3 = vsubq_u32(vreinterpretq_u32_f32(vabsq_f32(x3)), lo_u); \
+        const uint32x4_t m = vmaxq_u32(vmaxq_u32(d0, d1), vmaxq_u32(d2, d3));  \
+        if (__builtin_expect(vmaxvq_u32(m) < kSpan, 1)) {                      \
+            float32x4_t r0 = vrecpeq_f32(x0);                                  \
+            float32x4_t r1 = vrecpeq_f32(x1);                                  \
+            float32x4_t r2 = vrecpeq_f32(x2);                                  \
+            float32x4_t r3 = vrecpeq_f32(x3);                                  \
+            r0 = vmulq_f32(r0, vrecpsq_f32(x0, r0));                           \
+            r1 = vmulq_f32(r1, vrecpsq_f32(x1, r1));                           \
+            r2 = vmulq_f32(r2, vrecpsq_f32(x2, r2));                           \
+            r3 = vmulq_f32(r3, vrecpsq_f32(x3, r3));                           \
+            r0 = vmulq_f32(r0, vrecpsq_f32(x0, r0));                           \
+            r1 = vmulq_f32(r1, vrecpsq_f32(x1, r1));                           \
+            r2 = vmulq_f32(r2, vrecpsq_f32(x2, r2));                           \
+            r3 = vmulq_f32(r3, vrecpsq_f32(x3, r3));                           \
+            vst1q_f32((D_PTR) + i,      r0);                                   \
+            vst1q_f32((D_PTR) + i + 4,  r1);                                   \
+            vst1q_f32((D_PTR) + i + 8,  r2);                                   \
+            vst1q_f32((D_PTR) + i + 12, r3);                                   \
+        } else {                                                               \
+            vst1q_f32((D_PTR) + i,      vdivq_f32(one, x0));                   \
+            vst1q_f32((D_PTR) + i + 4,  vdivq_f32(one, x1));                   \
+            vst1q_f32((D_PTR) + i + 8,  vdivq_f32(one, x2));                   \
+            vst1q_f32((D_PTR) + i + 12, vdivq_f32(one, x3));                   \
+        }                                                                      \
+    }                                                                          \
+    for (; i + 4 <= n; i += 4) vst1q_f32((D_PTR) + i, vdivq_f32(one, vld1q_f32((S_PTR) + i))); \
+    for (; i < n; ++i) (D_PTR)[i] = 1.0f / (S_PTR)[i];
+
+__attribute__((noinline))
+static void neon_rcp_f32_chunk_restrict(const float* __restrict s,
+                                        float* __restrict d, int64_t n) {
+    TP_NEON_RCP_BODY(s, d)
+}
+
+__attribute__((noinline))
+static void neon_rcp_f32_chunk_alias(const float* s, float* d, int64_t n) {
+    TP_NEON_RCP_BODY(s, d)
+}
+#undef TP_NEON_RCP_BODY
+
+__attribute__((noinline))
+static void neon_rsqrt_f32_chunk(const float* s, float* d, int64_t n) {
+    const uint32x4_t lo_u = vdupq_n_u32(0x04800000u);
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    constexpr uint32_t kSpan = 0x75800000u;
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __builtin_prefetch(s + i + 64, 0, 1);
+        const float32x4_t x0 = vld1q_f32(s + i);
+        const float32x4_t x1 = vld1q_f32(s + i + 4);
+        const float32x4_t x2 = vld1q_f32(s + i + 8);
+        const float32x4_t x3 = vld1q_f32(s + i + 12);
+        const uint32x4_t d0 = vsubq_u32(vreinterpretq_u32_f32(x0), lo_u);
+        const uint32x4_t d1 = vsubq_u32(vreinterpretq_u32_f32(x1), lo_u);
+        const uint32x4_t d2 = vsubq_u32(vreinterpretq_u32_f32(x2), lo_u);
+        const uint32x4_t d3 = vsubq_u32(vreinterpretq_u32_f32(x3), lo_u);
+        const uint32x4_t m = vmaxq_u32(vmaxq_u32(d0, d1), vmaxq_u32(d2, d3));
+        if (__builtin_expect(vmaxvq_u32(m) < kSpan, 1)) {
+            float32x4_t y0 = vrsqrteq_f32(x0);
+            float32x4_t y1 = vrsqrteq_f32(x1);
+            float32x4_t y2 = vrsqrteq_f32(x2);
+            float32x4_t y3 = vrsqrteq_f32(x3);
+            y0 = vmulq_f32(y0, vrsqrtsq_f32(vmulq_f32(x0, y0), y0));
+            y1 = vmulq_f32(y1, vrsqrtsq_f32(vmulq_f32(x1, y1), y1));
+            y2 = vmulq_f32(y2, vrsqrtsq_f32(vmulq_f32(x2, y2), y2));
+            y3 = vmulq_f32(y3, vrsqrtsq_f32(vmulq_f32(x3, y3), y3));
+            y0 = vmulq_f32(y0, vrsqrtsq_f32(vmulq_f32(x0, y0), y0));
+            y1 = vmulq_f32(y1, vrsqrtsq_f32(vmulq_f32(x1, y1), y1));
+            y2 = vmulq_f32(y2, vrsqrtsq_f32(vmulq_f32(x2, y2), y2));
+            y3 = vmulq_f32(y3, vrsqrtsq_f32(vmulq_f32(x3, y3), y3));
+            vst1q_f32(d + i,      y0);
+            vst1q_f32(d + i + 4,  y1);
+            vst1q_f32(d + i + 8,  y2);
+            vst1q_f32(d + i + 12, y3);
+        } else {
+            vst1q_f32(d + i,      vdivq_f32(one, vsqrtq_f32(x0)));
+            vst1q_f32(d + i + 4,  vdivq_f32(one, vsqrtq_f32(x1)));
+            vst1q_f32(d + i + 8,  vdivq_f32(one, vsqrtq_f32(x2)));
+            vst1q_f32(d + i + 12, vdivq_f32(one, vsqrtq_f32(x3)));
+        }
+    }
+    for (; i + 4 <= n; i += 4) vst1q_f32(d + i, vdivq_f32(one, vsqrtq_f32(vld1q_f32(s + i))));
+    for (; i < n; ++i) d[i] = 1.0f / std::sqrt(s[i]);
+}
+
 #define TP_NEON_LOOP_8X(EXPR)                                              \
     {                                                                      \
         for (; i + 32 <= n; i += 32) {                                     \
@@ -6059,6 +6247,7 @@ inline float32x4_t neon_eval_f32(VOp op, VParams prm, float32x4_t x) {
 #define TP_NEON_LOOP_4X(EXPR)                                              \
     {                                                                      \
         for (; i + 16 <= n; i += 16) {                                     \
+            __builtin_prefetch(s + i + 64, 0, 1);                          \
             const float32x4_t x0 = vld1q_f32(s + i);                       \
             const float32x4_t x1 = vld1q_f32(s + i + 4);                   \
             const float32x4_t x2 = vld1q_f32(s + i + 8);                   \
@@ -6079,35 +6268,36 @@ inline float32x4_t neon_eval_f32(VOp op, VParams prm, float32x4_t x) {
     }
 
 // Compact simple bandwidth-bound NEON loops with disjoint (__restrict) and
-// aliased variants: load-8/compute-8/store-8 lets AArch64 emit paired ldp/stp
-// and saturate all ASIMD/FP pipes (critical for floor/ceil/trunc/round/relu).
-#define TP_F32_SIMPLE_SWITCH_NEON                                          \
+// aliased variants: cache-line 4x unroll (64B = 2 ldp + 4 ops + 2 stp +
+// prefetch) avoids Neoverse N1 128B store-buffer bursts and callee-saved
+// v8-v15 spills while saturating both ASIMD pipes.
+#define TP_F32_SIMPLE_SWITCH_NEON(IS_RESTRICT)                             \
     const float32x4_t z = vdupq_n_f32(0.0f);                               \
     int64_t i = 0;                                                         \
     switch (op) {                                                          \
         case VOp::Abs:                                                     \
-            TP_NEON_LOOP_8X(vabsq_f32(x));                                 \
+            TP_NEON_LOOP_4X(vabsq_f32(x));                                 \
             break;                                                         \
         case VOp::Neg:                                                     \
-            TP_NEON_LOOP_8X(vnegq_f32(x));                                 \
+            TP_NEON_LOOP_4X(vnegq_f32(x));                                 \
             break;                                                         \
         case VOp::Square:                                                  \
-            TP_NEON_LOOP_8X(vmulq_f32(x, x));                              \
+            TP_NEON_LOOP_4X(vmulq_f32(x, x));                              \
             break;                                                         \
         case VOp::Relu:                                                    \
-            TP_NEON_LOOP_8X(vmaxq_f32(z, x));                              \
+            TP_NEON_LOOP_4X(vmaxq_f32(z, x));                              \
             break;                                                         \
         case VOp::Floor:                                                   \
-            TP_NEON_LOOP_8X(vrndmq_f32(x));                                \
+            TP_NEON_LOOP_4X(vrndmq_f32(x));                                \
             break;                                                         \
         case VOp::Ceil:                                                    \
-            TP_NEON_LOOP_8X(vrndpq_f32(x));                                \
+            TP_NEON_LOOP_4X(vrndpq_f32(x));                                \
             break;                                                         \
         case VOp::Trunc:                                                   \
-            TP_NEON_LOOP_8X(vrndq_f32(x));                                 \
+            TP_NEON_LOOP_4X(vrndq_f32(x));                                 \
             break;                                                         \
         case VOp::Round:                                                   \
-            TP_NEON_LOOP_8X(vrndnq_f32(x));                                \
+            TP_NEON_LOOP_4X(vrndnq_f32(x));                                \
             break;                                                         \
         case VOp::Frac:                                                    \
             TP_NEON_LOOP_4X(vsubq_f32(x, vrndq_f32(x)));                   \
@@ -6116,8 +6306,9 @@ inline float32x4_t neon_eval_f32(VOp op, VParams prm, float32x4_t x) {
             const uint32x4_t sign_mask = vdupq_n_u32(0x80000000u);         \
             const uint32x4_t one_bits = vdupq_n_u32(0x3f800000u);          \
             TP_NEON_LOOP_4X(vreinterpretq_f32_u32(vandq_u32(               \
-                vcgtq_f32(vabsq_f32(x), z),                                \
-                vbslq_u32(sign_mask, vreinterpretq_u32_f32(x), one_bits)))); \
+                vcagtq_f32(x, z),                                          \
+                vorrq_u32(vandq_u32(vreinterpretq_u32_f32(x), sign_mask),  \
+                          one_bits))));                                    \
             break;                                                         \
         }                                                                  \
         case VOp::Relu6: {                                                 \
@@ -6135,9 +6326,9 @@ inline float32x4_t neon_eval_f32(VOp op, VParams prm, float32x4_t x) {
             const float sl_f = static_cast<float>(prm.p0);                 \
             const float32x4_t sl = vdupq_n_f32(sl_f);                      \
             if (sl_f > 0.0f && sl_f <= 1.0f) {                             \
-                TP_NEON_LOOP_8X(vmaxq_f32(vmulq_f32(x, sl), x));           \
+                TP_NEON_LOOP_4X(vmaxq_f32(vmulq_f32(x, sl), x));           \
             } else if (sl_f > 1.0f && std::isfinite(sl_f)) {               \
-                TP_NEON_LOOP_8X(vminq_f32(vmulq_f32(x, sl), x));           \
+                TP_NEON_LOOP_4X(vminq_f32(vmulq_f32(x, sl), x));           \
             } else {                                                       \
                 TP_NEON_LOOP_4X(vbslq_f32(vcltq_f32(x, z), vmulq_f32(x, sl), x)); \
             }                                                              \
@@ -6160,13 +6351,13 @@ inline float32x4_t neon_eval_f32(VOp op, VParams prm, float32x4_t x) {
             break;                                                         \
         }                                                                  \
         case VOp::Sqrt:                                                    \
-            TP_NEON_LOOP_8X(vsqrtq_f32(x));                                \
-            break;                                                         \
-        case VOp::Reciprocal: {                                            \
-            const float32x4_t one = vdupq_n_f32(1.0f);                     \
-            TP_NEON_LOOP_8X(vdivq_f32(one, x));                            \
-            break;                                                         \
-        }                                                                  \
+            if constexpr (IS_RESTRICT) neon_sqrt_f32_chunk_restrict(s, d, n); \
+            else neon_sqrt_f32_chunk_alias(s, d, n);                       \
+            return;                                                        \
+        case VOp::Reciprocal:                                              \
+            if constexpr (IS_RESTRICT) neon_rcp_f32_chunk_restrict(s, d, n); \
+            else neon_rcp_f32_chunk_alias(s, d, n);                        \
+            return;                                                        \
         case VOp::Threshold: {                                             \
             const float32x4_t thr = vdupq_n_f32(static_cast<float>(prm.p0)); \
             const float32x4_t val = vdupq_n_f32(static_cast<float>(prm.p1)); \
@@ -6194,13 +6385,13 @@ __attribute__((noinline))
 static void f32_simple_chunk_neon_restrict(VOp op, VParams prm,
                                            const float* __restrict s,
                                            float* __restrict d, int64_t n) {
-    TP_F32_SIMPLE_SWITCH_NEON
+    TP_F32_SIMPLE_SWITCH_NEON(true)
 }
 
 __attribute__((noinline))
 static void f32_simple_chunk_neon_alias(VOp op, VParams prm,
                                         const float* s, float* d, int64_t n) {
-    TP_F32_SIMPLE_SWITCH_NEON
+    TP_F32_SIMPLE_SWITCH_NEON(false)
 }
 #undef TP_F32_SIMPLE_SWITCH_NEON
 
@@ -6368,44 +6559,82 @@ void f32_chunk_neon(VOp op, VParams prm, const float* src, float* dst, int64_t b
     int64_t i = 0;
 
     switch (op) {
-        case VOp::Reciprocal: {
-            const float32x4_t o = vdupq_n_f32(1.0f);
-            TP_NEON_LOOP_8X(vdivq_f32(o, x));
-            break;
-        }
-        case VOp::Sqrt: {
-            TP_NEON_LOOP_8X(vsqrtq_f32(x));
-            break;
-        }
-        case VOp::Rsqrt: {
-            const float32x4_t o = vdupq_n_f32(1.0f);
-            const float32x4_t lo = vdupq_n_f32(1.1754944e-38f);
-            const float32x4_t hi = vdupq_n_f32(1.0e37f);
+        case VOp::Reciprocal:
+            neon_rcp_f32_chunk_alias(s, d, n);
+            return;
+        case VOp::Sqrt:
+            neon_sqrt_f32_chunk_alias(s, d, n);
+            return;
+        case VOp::Rsqrt:
+            neon_rsqrt_f32_chunk(s, d, n);
+            return;
+        case VOp::ErfInv: {
+            const float32x4_t zero = vdupq_n_f32(0.0f);
+            const float32x4_t one = vdupq_n_f32(1.0f);
+            const float32x4_t five = vdupq_n_f32(5.0f);
+            const float32x4_t qnan = vdupq_n_f32(std::numeric_limits<float>::quiet_NaN());
+            const uint32x4_t sign_mask = vdupq_n_u32(0x80000000u);
+            const uint32x4_t inf_bits = vdupq_n_u32(0x7f800000u);
             for (; i + 16 <= n; i += 16) {
-                const float32x4_t x0 = vld1q_f32(s + i),     x1 = vld1q_f32(s + i + 4);
-                const float32x4_t x2 = vld1q_f32(s + i + 8), x3 = vld1q_f32(s + i + 12);
-                const uint32x4_t ok = vandq_u32(
-                    vandq_u32(vandq_u32(vcgeq_f32(x0, lo), vcleq_f32(x0, hi)),
-                              vandq_u32(vcgeq_f32(x1, lo), vcleq_f32(x1, hi))),
-                    vandq_u32(vandq_u32(vcgeq_f32(x2, lo), vcleq_f32(x2, hi)),
-                              vandq_u32(vcgeq_f32(x3, lo), vcleq_f32(x3, hi))));
-                if (vminvq_u32(ok) != 0) {
-                    const float32x4_t y0 = neon_rsqrt_nr_f32(x0);
-                    const float32x4_t y1 = neon_rsqrt_nr_f32(x1);
-                    const float32x4_t y2 = neon_rsqrt_nr_f32(x2);
-                    const float32x4_t y3 = neon_rsqrt_nr_f32(x3);
-                    vst1q_f32(d + i,      y0);
-                    vst1q_f32(d + i + 4,  y1);
-                    vst1q_f32(d + i + 8,  y2);
-                    vst1q_f32(d + i + 12, y3);
+                const float32x4_t x0 = vld1q_f32(s + i);
+                const float32x4_t x1 = vld1q_f32(s + i + 4);
+                const float32x4_t x2 = vld1q_f32(s + i + 8);
+                const float32x4_t x3 = vld1q_f32(s + i + 12);
+                const float32x4_t ax0 = vabsq_f32(x0);
+                const float32x4_t ax1 = vabsq_f32(x1);
+                const float32x4_t ax2 = vabsq_f32(x2);
+                const float32x4_t ax3 = vabsq_f32(x3);
+                const uint32x4_t in0 = vcltq_f32(ax0, one);
+                const uint32x4_t in1 = vcltq_f32(ax1, one);
+                const uint32x4_t in2 = vcltq_f32(ax2, one);
+                const uint32x4_t in3 = vcltq_f32(ax3, one);
+                const float32x4_t sax0 = vbslq_f32(in0, ax0, zero);
+                const float32x4_t sax1 = vbslq_f32(in1, ax1, zero);
+                const float32x4_t sax2 = vbslq_f32(in2, ax2, zero);
+                const float32x4_t sax3 = vbslq_f32(in3, ax3, zero);
+                const float32x4_t sx0 = vbslq_f32(in0, x0, zero);
+                const float32x4_t sx1 = vbslq_f32(in1, x1, zero);
+                const float32x4_t sx2 = vbslq_f32(in2, x2, zero);
+                const float32x4_t sx3 = vbslq_f32(in3, x3, zero);
+                const float32x4_t w0 = vnegq_f32(neon_log_f32_fast<NeonLogBase::E>(
+                    vmulq_f32(vsubq_f32(one, sax0), vaddq_f32(one, sax0))));
+                const float32x4_t w1 = vnegq_f32(neon_log_f32_fast<NeonLogBase::E>(
+                    vmulq_f32(vsubq_f32(one, sax1), vaddq_f32(one, sax1))));
+                const float32x4_t w2 = vnegq_f32(neon_log_f32_fast<NeonLogBase::E>(
+                    vmulq_f32(vsubq_f32(one, sax2), vaddq_f32(one, sax2))));
+                const float32x4_t w3 = vnegq_f32(neon_log_f32_fast<NeonLogBase::E>(
+                    vmulq_f32(vsubq_f32(one, sax3), vaddq_f32(one, sax3))));
+                float32x4_t y0, y1, y2, y3;
+                const float32x4_t max_w = vmaxq_f32(vmaxq_f32(w0, w1), vmaxq_f32(w2, w3));
+                if (__builtin_expect(vmaxvq_f32(max_w) < 5.0f, 1)) {
+                    y0 = neon_erfinv_poly_lt5(sx0, w0);
+                    y1 = neon_erfinv_poly_lt5(sx1, w1);
+                    y2 = neon_erfinv_poly_lt5(sx2, w2);
+                    y3 = neon_erfinv_poly_lt5(sx3, w3);
                 } else {
-                    vst1q_f32(d + i,      vdivq_f32(o, vsqrtq_f32(x0)));
-                    vst1q_f32(d + i + 4,  vdivq_f32(o, vsqrtq_f32(x1)));
-                    vst1q_f32(d + i + 8,  vdivq_f32(o, vsqrtq_f32(x2)));
-                    vst1q_f32(d + i + 12, vdivq_f32(o, vsqrtq_f32(x3)));
+                    y0 = vbslq_f32(vcltq_f32(w0, five), neon_erfinv_poly_lt5(sx0, w0), neon_erfinv_poly_ge5(sx0, w0));
+                    y1 = vbslq_f32(vcltq_f32(w1, five), neon_erfinv_poly_lt5(sx1, w1), neon_erfinv_poly_ge5(sx1, w1));
+                    y2 = vbslq_f32(vcltq_f32(w2, five), neon_erfinv_poly_lt5(sx2, w2), neon_erfinv_poly_ge5(sx2, w2));
+                    y3 = vbslq_f32(vcltq_f32(w3, five), neon_erfinv_poly_lt5(sx3, w3), neon_erfinv_poly_ge5(sx3, w3));
                 }
+                const uint32x4_t all_in = vandq_u32(vandq_u32(in0, in1), vandq_u32(in2, in3));
+                if (__builtin_expect(vminvq_u32(all_in) == 0, 0)) {
+                    const float32x4_t inf0 = vreinterpretq_f32_u32(vorrq_u32(vandq_u32(vreinterpretq_u32_f32(x0), sign_mask), inf_bits));
+                    const float32x4_t inf1 = vreinterpretq_f32_u32(vorrq_u32(vandq_u32(vreinterpretq_u32_f32(x1), sign_mask), inf_bits));
+                    const float32x4_t inf2 = vreinterpretq_f32_u32(vorrq_u32(vandq_u32(vreinterpretq_u32_f32(x2), sign_mask), inf_bits));
+                    const float32x4_t inf3 = vreinterpretq_f32_u32(vorrq_u32(vandq_u32(vreinterpretq_u32_f32(x3), sign_mask), inf_bits));
+                    y0 = vbslq_f32(in0, y0, vbslq_f32(vceqq_f32(ax0, one), inf0, qnan));
+                    y1 = vbslq_f32(in1, y1, vbslq_f32(vceqq_f32(ax1, one), inf1, qnan));
+                    y2 = vbslq_f32(in2, y2, vbslq_f32(vceqq_f32(ax2, one), inf2, qnan));
+                    y3 = vbslq_f32(in3, y3, vbslq_f32(vceqq_f32(ax3, one), inf3, qnan));
+                }
+                vst1q_f32(d + i,      y0);
+                vst1q_f32(d + i + 4,  y1);
+                vst1q_f32(d + i + 8,  y2);
+                vst1q_f32(d + i + 12, y3);
             }
-            break;
+            for (; i < n; ++i) d[i] = scalar_apply(op, prm, s[i]);
+            return;
         }
         case VOp::Exp: {
             const float32x4_t lim = vdupq_n_f32(87.0f);
@@ -6923,9 +7152,12 @@ void f32_chunk_neon(VOp op, VParams prm, const float* src, float* dst, int64_t b
             break;
         }
         case VOp::Logit: {
+            const float32x4_t zero = vdupq_n_f32(0.0f);
+            const float32x4_t half = vdupq_n_f32(0.5f);
             const float32x4_t one = vdupq_n_f32(1.0f);
             const float32x4_t lo = vdupq_n_f32(1.0e-37f);
             const float32x4_t hi = vdupq_n_f32(1.0f - 1.0e-6f);
+            const float32x4_t qnan = vdupq_n_f32(std::numeric_limits<float>::quiet_NaN());
             const float eps = static_cast<float>(prm.p0);
             const bool clamp = prm.p0 >= 0.0;
             const float32x4_t veps = vdupq_n_f32(eps);
@@ -6939,12 +7171,12 @@ void f32_chunk_neon(VOp op, VParams prm, const float* src, float* dst, int64_t b
                     p2 = vminq_f32(vmaxq_f32(p2, veps), vhi);
                     p3 = vminq_f32(vmaxq_f32(p3, veps), vhi);
                 }
-                const uint32x4_t ok = vandq_u32(
-                    vandq_u32(vandq_u32(vcgeq_f32(p0, lo), vcleq_f32(p0, hi)),
-                              vandq_u32(vcgeq_f32(p1, lo), vcleq_f32(p1, hi))),
-                    vandq_u32(vandq_u32(vcgeq_f32(p2, lo), vcleq_f32(p2, hi)),
-                              vandq_u32(vcgeq_f32(p3, lo), vcleq_f32(p3, hi))));
-                if (vminvq_u32(ok) != 0) {
+                const uint32x4_t v0 = vandq_u32(vcgeq_f32(p0, lo), vcleq_f32(p0, hi));
+                const uint32x4_t v1 = vandq_u32(vcgeq_f32(p1, lo), vcleq_f32(p1, hi));
+                const uint32x4_t v2 = vandq_u32(vcgeq_f32(p2, lo), vcleq_f32(p2, hi));
+                const uint32x4_t v3 = vandq_u32(vcgeq_f32(p3, lo), vcleq_f32(p3, hi));
+                const uint32x4_t all_v = vandq_u32(vandq_u32(v0, v1), vandq_u32(v2, v3));
+                if (vminvq_u32(all_v) != 0) {
                     const float32x4_t y0 = neon_log_f32_fast<NeonLogBase::E>(vmulq_f32(p0, neon_rcp_nr_f32(vsubq_f32(one, p0))));
                     const float32x4_t y1 = neon_log_f32_fast<NeonLogBase::E>(vmulq_f32(p1, neon_rcp_nr_f32(vsubq_f32(one, p1))));
                     const float32x4_t y2 = neon_log_f32_fast<NeonLogBase::E>(vmulq_f32(p2, neon_rcp_nr_f32(vsubq_f32(one, p2))));
@@ -6954,10 +7186,42 @@ void f32_chunk_neon(VOp op, VParams prm, const float* src, float* dst, int64_t b
                     vst1q_f32(d + i + 8,  y2);
                     vst1q_f32(d + i + 12, y3);
                 } else {
-                    vst1q_f32(d + i,      tensorplay::tpsleef::log(vdivq_f32(p0, vsubq_f32(one, p0))));
-                    vst1q_f32(d + i + 4,  tensorplay::tpsleef::log(vdivq_f32(p1, vsubq_f32(one, p1))));
-                    vst1q_f32(d + i + 8,  tensorplay::tpsleef::log(vdivq_f32(p2, vsubq_f32(one, p2))));
-                    vst1q_f32(d + i + 12, tensorplay::tpsleef::log(vdivq_f32(p3, vsubq_f32(one, p3))));
+                    // Out-of-domain (p < 0 || p > 1 || NaN) always maps to NaN;
+                    // only boundary lanes in [0, 1e-37) or (1 - 1e-6, 1] need SLEEF.
+                    const uint32x4_t oob0 = vmvnq_u32(vandq_u32(vcgeq_f32(p0, zero), vcleq_f32(p0, one)));
+                    const uint32x4_t oob1 = vmvnq_u32(vandq_u32(vcgeq_f32(p1, zero), vcleq_f32(p1, one)));
+                    const uint32x4_t oob2 = vmvnq_u32(vandq_u32(vcgeq_f32(p2, zero), vcleq_f32(p2, one)));
+                    const uint32x4_t oob3 = vmvnq_u32(vandq_u32(vcgeq_f32(p3, zero), vcleq_f32(p3, one)));
+                    const uint32x4_t ok_mix = vandq_u32(
+                        vandq_u32(vorrq_u32(v0, oob0), vorrq_u32(v1, oob1)),
+                        vandq_u32(vorrq_u32(v2, oob2), vorrq_u32(v3, oob3)));
+                    if (__builtin_expect(vminvq_u32(ok_mix) != 0, 1)) {
+                        const uint32x4_t any_v = vorrq_u32(vorrq_u32(v0, v1), vorrq_u32(v2, v3));
+                        if (vmaxvq_u32(any_v) == 0) {
+                            vst1q_f32(d + i,      qnan);
+                            vst1q_f32(d + i + 4,  qnan);
+                            vst1q_f32(d + i + 8,  qnan);
+                            vst1q_f32(d + i + 12, qnan);
+                        } else {
+                            const float32x4_t sp0 = vbslq_f32(v0, p0, half);
+                            const float32x4_t sp1 = vbslq_f32(v1, p1, half);
+                            const float32x4_t sp2 = vbslq_f32(v2, p2, half);
+                            const float32x4_t sp3 = vbslq_f32(v3, p3, half);
+                            const float32x4_t y0 = neon_log_f32_fast<NeonLogBase::E>(vmulq_f32(sp0, neon_rcp_nr_f32(vsubq_f32(one, sp0))));
+                            const float32x4_t y1 = neon_log_f32_fast<NeonLogBase::E>(vmulq_f32(sp1, neon_rcp_nr_f32(vsubq_f32(one, sp1))));
+                            const float32x4_t y2 = neon_log_f32_fast<NeonLogBase::E>(vmulq_f32(sp2, neon_rcp_nr_f32(vsubq_f32(one, sp2))));
+                            const float32x4_t y3 = neon_log_f32_fast<NeonLogBase::E>(vmulq_f32(sp3, neon_rcp_nr_f32(vsubq_f32(one, sp3))));
+                            vst1q_f32(d + i,      vbslq_f32(v0, y0, qnan));
+                            vst1q_f32(d + i + 4,  vbslq_f32(v1, y1, qnan));
+                            vst1q_f32(d + i + 8,  vbslq_f32(v2, y2, qnan));
+                            vst1q_f32(d + i + 12, vbslq_f32(v3, y3, qnan));
+                        }
+                    } else {
+                        vst1q_f32(d + i,      tensorplay::tpsleef::log(vdivq_f32(p0, vsubq_f32(one, p0))));
+                        vst1q_f32(d + i + 4,  tensorplay::tpsleef::log(vdivq_f32(p1, vsubq_f32(one, p1))));
+                        vst1q_f32(d + i + 8,  tensorplay::tpsleef::log(vdivq_f32(p2, vsubq_f32(one, p2))));
+                        vst1q_f32(d + i + 12, tensorplay::tpsleef::log(vdivq_f32(p3, vsubq_f32(one, p3))));
+                    }
                 }
             }
             for (; i + 4 <= n; i += 4) {
@@ -7407,6 +7671,12 @@ void run_f32(VOp op, VParams prm, const float* src, float* dst, int64_t b, int64
 #ifdef USE_MKL
     if (Vml32Entry fn = vml32_entry(op)) {
         run_f32_mkl_vml(fn, src, dst, b, e);
+        return;
+    }
+#endif
+#ifdef TP_VECUNARY_NEON
+    if (op == VOp::ErfInv) {
+        f32_chunk_neon(op, prm, src, dst, b, e);
         return;
     }
 #endif

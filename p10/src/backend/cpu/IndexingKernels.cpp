@@ -2122,6 +2122,66 @@ static void index_select_flat(T* d, const T* s, const int64_t* ip, int64_t n_idx
     });
 }
 
+#if defined(__aarch64__)
+static inline void copy_bytes_nt_aarch64_nofence_idx(char* __restrict dst,
+                                                     const char* __restrict src,
+                                                     size_t nbytes) {
+    if (nbytes == 0) return;
+    size_t i = 0;
+    const size_t misalign = reinterpret_cast<uintptr_t>(dst) & 63u;
+    if (misalign != 0u) {
+        const size_t head = std::min(nbytes, size_t{64} - misalign);
+        std::memcpy(dst, src, head);
+        i = head;
+    }
+    const auto* s = reinterpret_cast<const uint8_t*>(src);
+    const size_t pf_limit = (nbytes > 576u) ? (nbytes - 576u) : 0u;
+    for (; i + 128u <= nbytes; i += 128u) {
+        if (i < pf_limit) {
+            __builtin_prefetch(s + i + 512, 0, 3);
+            __builtin_prefetch(s + i + 576, 0, 3);
+        }
+        const uint8x16_t v0 = vld1q_u8(s + i);
+        const uint8x16_t v1 = vld1q_u8(s + i + 16);
+        const uint8x16_t v2 = vld1q_u8(s + i + 32);
+        const uint8x16_t v3 = vld1q_u8(s + i + 48);
+        const uint8x16_t v4 = vld1q_u8(s + i + 64);
+        const uint8x16_t v5 = vld1q_u8(s + i + 80);
+        const uint8x16_t v6 = vld1q_u8(s + i + 96);
+        const uint8x16_t v7 = vld1q_u8(s + i + 112);
+        char* p = dst + i;
+        asm volatile(
+            "stnp %q0, %q1, [%4]\n\t"
+            "stnp %q2, %q3, [%4, #32]\n\t"
+            :
+            : "w"(v0), "w"(v1), "w"(v2), "w"(v3), "r"(p)
+            : "memory");
+        asm volatile(
+            "stnp %q0, %q1, [%4, #64]\n\t"
+            "stnp %q2, %q3, [%4, #96]\n\t"
+            :
+            : "w"(v4), "w"(v5), "w"(v6), "w"(v7), "r"(p)
+            : "memory");
+    }
+    for (; i + 64u <= nbytes; i += 64u) {
+        const uint8x16_t v0 = vld1q_u8(s + i);
+        const uint8x16_t v1 = vld1q_u8(s + i + 16);
+        const uint8x16_t v2 = vld1q_u8(s + i + 32);
+        const uint8x16_t v3 = vld1q_u8(s + i + 48);
+        char* p = dst + i;
+        asm volatile(
+            "stnp %q0, %q1, [%4]\n\t"
+            "stnp %q2, %q3, [%4, #32]\n\t"
+            :
+            : "w"(v0), "w"(v1), "w"(v2), "w"(v3), "r"(p)
+            : "memory");
+    }
+    if (i < nbytes) {
+        std::memcpy(dst + i, src + i, nbytes - i);
+    }
+}
+#endif
+
 // The selection of rows along a dimension.  A caller that counts negative
 // indices from the end (take) says so, and the index is then read where it
 // lies: the walk below needs the values, not a copy of them.
@@ -2135,10 +2195,9 @@ static Tensor index_select_rows(const Tensor& self, int64_t dim,
     dim = wrap_dim(dim, nd);
     // A 0-dim index is treated as a single-element vector, matching the
     // behaviour of the reference implementation.
-    Tensor index_t = index;
-    if (index_t.dim() == 0) {
-        index_t = index_t.reshape({1});
-    } else if (index_t.dim() != 1) {
+    Tensor index_owned;
+    const Tensor& index_t = (index.dim() == 0) ? (index_owned = index.reshape({1})) : index;
+    if (index_t.dim() != 1) {
         TP_THROW(IndexError, "index_select(): index should be a vector");
     }
     const int64_t row = self_sizes[static_cast<size_t>(dim)];
@@ -2152,20 +2211,66 @@ static Tensor index_select_rows(const Tensor& self, int64_t dim,
     const int64_t* ip = idx.data_ptr<int64_t>();
     std::vector<int64_t> out_shape(self_sizes.begin(), self_sizes.end());
     out_shape[static_cast<size_t>(dim)] = n_idx;
-    Tensor result = Tensor::empty(out_shape, self.dtype(), self.device());
+    Tensor result = [&]() {
+        if (self.device().is_cpu() && subByteElementPerByte(self.dtype()) == 1) {
+            const size_t nbytes = static_cast<size_t>(outer) * static_cast<size_t>(n_idx) *
+                static_cast<size_t>(inner) * elementSize(self.dtype());
+            Storage storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+            return Tensor(make_intrusive<TensorImpl>(
+                std::move(storage), std::move(out_shape), self.dtype()));
+        }
+        return Tensor::empty(out_shape, self.dtype(), self.device());
+    }();
     if (n_idx == 0 || outer == 0 || inner == 0) return result;
-    Tensor self_c = self.is_contiguous() ? self : self.contiguous();
+    Tensor self_owned;
+    const Tensor& self_c = self.is_contiguous() ? self : (self_owned = self.contiguous());
 
     // Fast path for dim == 0 row selection (outer == 1, inner > 1):
     // dtype-independent byte-row copies with lookahead software prefetching to
     // hide random L3/DRAM miss latency across large source tables.
     if (outer == 1 && inner > 1 && subByteElementPerByte(self.dtype()) == 1) {
         const size_t row_bytes = static_cast<size_t>(inner) * self_c.itemsize();
+        const size_t total_bytes = static_cast<size_t>(n_idx) * row_bytes;
         const char* s_bytes = static_cast<const char*>(self_c.data_ptr());
         char* d_bytes = static_cast<char*>(result.data_ptr());
         const uint64_t u_row = static_cast<uint64_t>(row);
+#if defined(__aarch64__)
+        const bool use_nt = (total_bytes >= (size_t{2} << 20)) && (row_bytes >= 256u);
+#else
+        (void)total_bytes;
+#endif
         auto copy_rows = [&](int64_t b, int64_t e) {
             constexpr int64_t kPrefetchAhead = 2;
+#if defined(__aarch64__)
+            if (use_nt) {
+                for (int64_t k = b; k < e; ++k) {
+                    if (k + kPrefetchAhead < e) {
+                        int64_t nv = ip[k + kPrefetchAhead];
+                        if (nv < 0 && wrap_negative) nv += row;
+                        if (static_cast<uint64_t>(nv) < u_row) {
+                            const char* ps = s_bytes + static_cast<size_t>(nv) * row_bytes;
+                            prefetch_read(ps);
+                            prefetch_read(ps + 64);
+                            prefetch_read(ps + 128);
+                            prefetch_read(ps + 192);
+                        }
+                    }
+                    int64_t v = ip[k];
+                    if (static_cast<uint64_t>(v) >= u_row) {
+                        if (v < 0 && wrap_negative) v += row;
+                        if (static_cast<uint64_t>(v) >= u_row) {
+                            TP_THROW(IndexError, op, ": index out of range");
+                        }
+                    }
+                    copy_bytes_nt_aarch64_nofence_idx(
+                        d_bytes + static_cast<size_t>(k) * row_bytes,
+                        s_bytes + static_cast<size_t>(v) * row_bytes,
+                        row_bytes);
+                }
+                asm volatile("dmb ishst" ::: "memory");
+                return;
+            }
+#endif
             for (int64_t k = b; k < e; ++k) {
                 if (k + kPrefetchAhead < e) {
                     int64_t nv = ip[k + kPrefetchAhead];

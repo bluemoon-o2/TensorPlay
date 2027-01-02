@@ -727,6 +727,7 @@ static void prelu_f32_sweep_neon(const float* __restrict x, float* __restrict d,
     const float32x4_t vw = vdupq_n_f32(w);
     if (w > 0.0f && w <= 1.0f) {
         for (; i + 16 <= n; i += 16) {
+            __builtin_prefetch(x + i + 64, 0, 1);
             const float32x4_t x0 = vld1q_f32(x + i);
             const float32x4_t x1 = vld1q_f32(x + i + 4);
             const float32x4_t x2 = vld1q_f32(x + i + 8);
@@ -746,6 +747,7 @@ static void prelu_f32_sweep_neon(const float* __restrict x, float* __restrict d,
         }
     } else if (w > 1.0f && std::isfinite(w)) {
         for (; i + 16 <= n; i += 16) {
+            __builtin_prefetch(x + i + 64, 0, 1);
             const float32x4_t x0 = vld1q_f32(x + i);
             const float32x4_t x1 = vld1q_f32(x + i + 4);
             const float32x4_t x2 = vld1q_f32(x + i + 8);
@@ -766,6 +768,7 @@ static void prelu_f32_sweep_neon(const float* __restrict x, float* __restrict d,
     } else {
         const float32x4_t zero = vdupq_n_f32(0.0f);
         for (; i + 16 <= n; i += 16) {
+            __builtin_prefetch(x + i + 64, 0, 1);
             const float32x4_t x0 = vld1q_f32(x + i);
             const float32x4_t x1 = vld1q_f32(x + i + 4);
             const float32x4_t x2 = vld1q_f32(x + i + 8);
@@ -841,8 +844,9 @@ Tensor _prelu_kernel_cpu(const Tensor& self, const Tensor& weight_in) {
 
     // The caller pre-shapes the weight (rank equal to self, channel dim at
     // position 1); broadcasting handles the trailing singleton dims.
-    Tensor weight =
-        weight_in.dtype() == self.dtype() ? weight_in : weight_in.to(self.dtype());
+    Tensor weight_buf;
+    const Tensor& weight =
+        weight_in.dtype() == self.dtype() ? weight_in : (weight_buf = weight_in.to(self.dtype()));
     Tensor result = self.device().is_cpu()
         ? alloc_contiguous_cpu_actm(self, self.dtype())
         : Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()),

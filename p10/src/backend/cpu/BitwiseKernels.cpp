@@ -23,6 +23,7 @@
 
 #include "Tensor.h"
 #include "TensorImpl.h"
+#include "Allocator.h"
 #include "Dispatcher.h"
 #include "Scalar.h"
 #include "DType.h"
@@ -49,6 +50,17 @@ namespace cpu {
 using namespace tensorplay::parallel;
 
 namespace {
+
+static inline Tensor alloc_contiguous_cpu_bw(const Tensor& like, DType dt) {
+    const IntArrayRef sz = like.sizes();
+    const size_t nbytes = static_cast<size_t>(like.numel()) * elementSize(dt);
+    Storage storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+    auto out_impl = make_intrusive<TensorImpl>(
+        std::move(storage),
+        std::vector<int64_t>(sz.begin(), sz.end()),
+        dt);
+    return Tensor(std::move(out_impl));
+}
 
 inline void bitwise_check_cpu(const Tensor& t, const char* name) {
     if (t.unsafeGetTensorImpl() && t.unsafeGetTensorImpl()->is_batched()) {
@@ -480,9 +492,34 @@ static void bitwise_shift_i32_avx2(const int32_t* __restrict a,
     }
 }
 #elif defined(__aarch64__)
+__attribute__((noinline))
 static void bitwise_not_bytes_neon(const uint8_t* s, uint8_t* d, int64_t n) {
     int64_t i = 0;
     for (; i + 64 <= n; i += 64) {
+        __builtin_prefetch(s + i + 256, 0, 1);
+        const uint8x16_t v0 = vld1q_u8(s + i);
+        const uint8x16_t v1 = vld1q_u8(s + i + 16);
+        const uint8x16_t v2 = vld1q_u8(s + i + 32);
+        const uint8x16_t v3 = vld1q_u8(s + i + 48);
+        const uint8x16_t r0 = vmvnq_u8(v0);
+        const uint8x16_t r1 = vmvnq_u8(v1);
+        const uint8x16_t r2 = vmvnq_u8(v2);
+        const uint8x16_t r3 = vmvnq_u8(v3);
+        vst1q_u8(d + i,      r0);
+        vst1q_u8(d + i + 16, r1);
+        vst1q_u8(d + i + 32, r2);
+        vst1q_u8(d + i + 48, r3);
+    }
+    for (; i + 16 <= n; i += 16) vst1q_u8(d + i, vmvnq_u8(vld1q_u8(s + i)));
+    for (; i < n; ++i) d[i] = static_cast<uint8_t>(~s[i]);
+}
+
+__attribute__((noinline))
+static void bitwise_not_bytes_neon_restrict(const uint8_t* __restrict s,
+                                            uint8_t* __restrict d, int64_t n) {
+    int64_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        __builtin_prefetch(s + i + 256, 0, 1);
         const uint8x16_t v0 = vld1q_u8(s + i);
         const uint8x16_t v1 = vld1q_u8(s + i + 16);
         const uint8x16_t v2 = vld1q_u8(s + i + 32);
@@ -735,15 +772,21 @@ static void run_bitwise_not_flat(const void* src_ptr, void* dst_ptr,
         return;
     }
 #elif defined(__aarch64__)
+    const bool disjoint = (dp + nbytes <= sp) || (sp + nbytes <= dp);
     if (nbytes <= 65536) {
-        bitwise_not_bytes_neon(sp, dp, nbytes);
+        if (disjoint) bitwise_not_bytes_neon_restrict(sp, dp, nbytes);
+        else bitwise_not_bytes_neon(sp, dp, nbytes);
     } else {
         const int64_t blocks = nbytes >> 6;
         parallel_for(0, blocks, 512, [&](int64_t b, int64_t e) {
-            bitwise_not_bytes_neon(sp + (b << 6), dp + (b << 6), (e - b) << 6);
+            if (disjoint) bitwise_not_bytes_neon_restrict(sp + (b << 6), dp + (b << 6), (e - b) << 6);
+            else bitwise_not_bytes_neon(sp + (b << 6), dp + (b << 6), (e - b) << 6);
         });
         const int64_t rem = nbytes & 63;
-        if (rem) bitwise_not_bytes_neon(sp + (blocks << 6), dp + (blocks << 6), rem);
+        if (rem) {
+            if (disjoint) bitwise_not_bytes_neon_restrict(sp + (blocks << 6), dp + (blocks << 6), rem);
+            else bitwise_not_bytes_neon(sp + (blocks << 6), dp + (blocks << 6), rem);
+        }
     }
     return;
 #endif
@@ -752,8 +795,10 @@ static void run_bitwise_not_flat(const void* src_ptr, void* dst_ptr,
 
 Tensor bitwise_not_cpu(const Tensor& self) {
     bitwise_check_cpu(self, "bitwise_not");
-    Tensor out = Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()),
-                               self.dtype(), self.device());
+    Tensor out = self.device().is_cpu()
+        ? alloc_contiguous_cpu_bw(self, self.dtype())
+        : Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()),
+                        self.dtype(), self.device());
     const int64_t n = out.numel();
     if (n == 0) return out;
     if (self.is_contiguous()) {
@@ -785,7 +830,9 @@ Tensor bitwise_shift_tensor_cpu(const Tensor& a_in, const Tensor& b_in, const ch
     if (fast_same) {
         ap_raw = a_in.data_ptr();
         bp_raw = b_in.data_ptr();
-        out = Tensor::empty(static_cast<std::vector<int64_t>>(a_in.shape()), dt, a_in.device());
+        out = a_in.device().is_cpu()
+            ? alloc_contiguous_cpu_bw(a_in, dt)
+            : Tensor::empty(static_cast<std::vector<int64_t>>(a_in.shape()), dt, a_in.device());
     } else {
         std::vector<int64_t> out_shape = broadcast_shapes(
             static_cast<std::vector<int64_t>>(a_in.shape()),

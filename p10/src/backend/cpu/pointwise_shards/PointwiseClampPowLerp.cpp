@@ -6,6 +6,274 @@
 namespace tensorplay {
 namespace cpu {
 
+namespace {
+
+static inline Tensor alloc_contiguous_cpu_cpl(const Tensor& like, DType dt) {
+    const IntArrayRef sz = like.sizes();
+    const size_t nbytes = static_cast<size_t>(like.numel()) * elementSize(dt);
+    Storage storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+    auto out_impl = make_intrusive<TensorImpl>(
+        std::move(storage),
+        std::vector<int64_t>(sz.begin(), sz.end()),
+        dt);
+    return Tensor(std::move(out_impl));
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f"), noinline))
+static void pow3_f32_avx512(const float* s, float* d, int64_t n) {
+    int64_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        const __m512 x0 = _mm512_loadu_ps(s + i);
+        const __m512 x1 = _mm512_loadu_ps(s + i + 16);
+        const __m512 x2 = _mm512_loadu_ps(s + i + 32);
+        const __m512 x3 = _mm512_loadu_ps(s + i + 48);
+        const __m512 y0 = _mm512_mul_ps(_mm512_mul_ps(x0, x0), x0);
+        const __m512 y1 = _mm512_mul_ps(_mm512_mul_ps(x1, x1), x1);
+        const __m512 y2 = _mm512_mul_ps(_mm512_mul_ps(x2, x2), x2);
+        const __m512 y3 = _mm512_mul_ps(_mm512_mul_ps(x3, x3), x3);
+        _mm512_storeu_ps(d + i,      y0);
+        _mm512_storeu_ps(d + i + 16, y1);
+        _mm512_storeu_ps(d + i + 32, y2);
+        _mm512_storeu_ps(d + i + 48, y3);
+    }
+    for (; i + 16 <= n; i += 16) {
+        const __m512 x = _mm512_loadu_ps(s + i);
+        _mm512_storeu_ps(d + i, _mm512_mul_ps(_mm512_mul_ps(x, x), x));
+    }
+    for (; i < n; ++i) { const float x = s[i]; d[i] = x * x * x; }
+}
+
+__attribute__((target("avx2"), noinline))
+static void pow3_f32_avx2(const float* s, float* d, int64_t n) {
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m256 x0 = _mm256_loadu_ps(s + i);
+        const __m256 x1 = _mm256_loadu_ps(s + i + 8);
+        const __m256 x2 = _mm256_loadu_ps(s + i + 16);
+        const __m256 x3 = _mm256_loadu_ps(s + i + 24);
+        const __m256 y0 = _mm256_mul_ps(_mm256_mul_ps(x0, x0), x0);
+        const __m256 y1 = _mm256_mul_ps(_mm256_mul_ps(x1, x1), x1);
+        const __m256 y2 = _mm256_mul_ps(_mm256_mul_ps(x2, x2), x2);
+        const __m256 y3 = _mm256_mul_ps(_mm256_mul_ps(x3, x3), x3);
+        _mm256_storeu_ps(d + i,      y0);
+        _mm256_storeu_ps(d + i + 8,  y1);
+        _mm256_storeu_ps(d + i + 16, y2);
+        _mm256_storeu_ps(d + i + 24, y3);
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m256 x = _mm256_loadu_ps(s + i);
+        _mm256_storeu_ps(d + i, _mm256_mul_ps(_mm256_mul_ps(x, x), x));
+    }
+    for (; i < n; ++i) { const float x = s[i]; d[i] = x * x * x; }
+}
+
+__attribute__((target("avx512f"), noinline))
+static void pow3_f64_avx512(const double* s, double* d, int64_t n) {
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m512d x0 = _mm512_loadu_pd(s + i);
+        const __m512d x1 = _mm512_loadu_pd(s + i + 8);
+        const __m512d x2 = _mm512_loadu_pd(s + i + 16);
+        const __m512d x3 = _mm512_loadu_pd(s + i + 24);
+        const __m512d y0 = _mm512_mul_pd(_mm512_mul_pd(x0, x0), x0);
+        const __m512d y1 = _mm512_mul_pd(_mm512_mul_pd(x1, x1), x1);
+        const __m512d y2 = _mm512_mul_pd(_mm512_mul_pd(x2, x2), x2);
+        const __m512d y3 = _mm512_mul_pd(_mm512_mul_pd(x3, x3), x3);
+        _mm512_storeu_pd(d + i,      y0);
+        _mm512_storeu_pd(d + i + 8,  y1);
+        _mm512_storeu_pd(d + i + 16, y2);
+        _mm512_storeu_pd(d + i + 24, y3);
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m512d x = _mm512_loadu_pd(s + i);
+        _mm512_storeu_pd(d + i, _mm512_mul_pd(_mm512_mul_pd(x, x), x));
+    }
+    for (; i < n; ++i) { const double x = s[i]; d[i] = x * x * x; }
+}
+
+__attribute__((target("avx2"), noinline))
+static void pow3_f64_avx2(const double* s, double* d, int64_t n) {
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256d x0 = _mm256_loadu_pd(s + i);
+        const __m256d x1 = _mm256_loadu_pd(s + i + 4);
+        const __m256d x2 = _mm256_loadu_pd(s + i + 8);
+        const __m256d x3 = _mm256_loadu_pd(s + i + 12);
+        const __m256d y0 = _mm256_mul_pd(_mm256_mul_pd(x0, x0), x0);
+        const __m256d y1 = _mm256_mul_pd(_mm256_mul_pd(x1, x1), x1);
+        const __m256d y2 = _mm256_mul_pd(_mm256_mul_pd(x2, x2), x2);
+        const __m256d y3 = _mm256_mul_pd(_mm256_mul_pd(x3, x3), x3);
+        _mm256_storeu_pd(d + i,      y0);
+        _mm256_storeu_pd(d + i + 4,  y1);
+        _mm256_storeu_pd(d + i + 8,  y2);
+        _mm256_storeu_pd(d + i + 12, y3);
+    }
+    for (; i + 4 <= n; i += 4) {
+        const __m256d x = _mm256_loadu_pd(s + i);
+        _mm256_storeu_pd(d + i, _mm256_mul_pd(_mm256_mul_pd(x, x), x));
+    }
+    for (; i < n; ++i) { const double x = s[i]; d[i] = x * x * x; }
+}
+#elif defined(__aarch64__)
+__attribute__((noinline))
+static void pow3_f32_neon(const float* s, float* d, int64_t n) {
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __builtin_prefetch(s + i + 64, 0, 1);
+        const float32x4_t x0 = vld1q_f32(s + i);
+        const float32x4_t x1 = vld1q_f32(s + i + 4);
+        const float32x4_t x2 = vld1q_f32(s + i + 8);
+        const float32x4_t x3 = vld1q_f32(s + i + 12);
+        const float32x4_t y0 = vmulq_f32(vmulq_f32(x0, x0), x0);
+        const float32x4_t y1 = vmulq_f32(vmulq_f32(x1, x1), x1);
+        const float32x4_t y2 = vmulq_f32(vmulq_f32(x2, x2), x2);
+        const float32x4_t y3 = vmulq_f32(vmulq_f32(x3, x3), x3);
+        vst1q_f32(d + i,      y0);
+        vst1q_f32(d + i + 4,  y1);
+        vst1q_f32(d + i + 8,  y2);
+        vst1q_f32(d + i + 12, y3);
+    }
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t x = vld1q_f32(s + i);
+        vst1q_f32(d + i, vmulq_f32(vmulq_f32(x, x), x));
+    }
+    for (; i < n; ++i) { const float x = s[i]; d[i] = x * x * x; }
+}
+
+__attribute__((noinline))
+static void pow3_f64_neon(const double* s, double* d, int64_t n) {
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const float64x2_t x0 = vld1q_f64(s + i);
+        const float64x2_t x1 = vld1q_f64(s + i + 2);
+        const float64x2_t x2 = vld1q_f64(s + i + 4);
+        const float64x2_t x3 = vld1q_f64(s + i + 6);
+        const float64x2_t y0 = vmulq_f64(vmulq_f64(x0, x0), x0);
+        const float64x2_t y1 = vmulq_f64(vmulq_f64(x1, x1), x1);
+        const float64x2_t y2 = vmulq_f64(vmulq_f64(x2, x2), x2);
+        const float64x2_t y3 = vmulq_f64(vmulq_f64(x3, x3), x3);
+        vst1q_f64(d + i,     y0);
+        vst1q_f64(d + i + 2, y1);
+        vst1q_f64(d + i + 4, y2);
+        vst1q_f64(d + i + 6, y3);
+    }
+    for (; i + 2 <= n; i += 2) {
+        const float64x2_t x = vld1q_f64(s + i);
+        vst1q_f64(d + i, vmulq_f64(vmulq_f64(x, x), x));
+    }
+    for (; i < n; ++i) { const double x = s[i]; d[i] = x * x * x; }
+}
+#endif
+
+static inline Tensor run_pow_vop_f32_direct(const Tensor& self, vecunary::VOp op) {
+    Tensor out = alloc_contiguous_cpu_cpl(self, DType::Float32);
+    const int64_t n = self.numel();
+    if (n == 0) return out;
+    const float* s = self.data_ptr<float>();
+    float* d = out.data_ptr<float>();
+    if (n <= GRAIN_SIZE) {
+        vecunary::run_f32(op, vecunary::VParams{}, s, d, 0, n);
+    } else {
+        parallel_for(0, n, kUnaryGrain, [&](int64_t beg, int64_t end) {
+            vecunary::run_f32(op, vecunary::VParams{}, s, d, beg, end);
+        });
+    }
+    return out;
+}
+
+static inline Tensor run_pow_vop_f64_direct(const Tensor& self, vecunary::VOp op) {
+    Tensor out = alloc_contiguous_cpu_cpl(self, DType::Float64);
+    const int64_t n = self.numel();
+    if (n == 0) return out;
+    const double* s = self.data_ptr<double>();
+    double* d = out.data_ptr<double>();
+    if (n <= GRAIN_SIZE) {
+        vecunary::run_f64(op, vecunary::VParams{}, s, d, 0, n);
+    } else {
+        parallel_for(0, n, kUnaryGrain, [&](int64_t beg, int64_t end) {
+            vecunary::run_f64(op, vecunary::VParams{}, s, d, beg, end);
+        });
+    }
+    return out;
+}
+
+static inline Tensor run_pow3_f32_direct(const Tensor& self) {
+    Tensor out = alloc_contiguous_cpu_cpl(self, DType::Float32);
+    const int64_t n = self.numel();
+    if (n == 0) return out;
+    const float* s = self.data_ptr<float>();
+    float* d = out.data_ptr<float>();
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const bool use512 = vecunary::avx512_available();
+    const bool use256 = !use512 && vecunary::avx2_available();
+    if (use512 || use256) {
+        if (n <= GRAIN_SIZE) {
+            if (use512) pow3_f32_avx512(s, d, n);
+            else pow3_f32_avx2(s, d, n);
+        } else {
+            parallel_for(0, n, kUnaryGrain, [&](int64_t beg, int64_t end) {
+                if (use512) pow3_f32_avx512(s + beg, d + beg, end - beg);
+                else pow3_f32_avx2(s + beg, d + beg, end - beg);
+            });
+        }
+        return out;
+    }
+#elif defined(__aarch64__)
+    if (n <= GRAIN_SIZE) {
+        pow3_f32_neon(s, d, n);
+    } else {
+        parallel_for(0, n, kUnaryGrain, [&](int64_t beg, int64_t end) {
+            pow3_f32_neon(s + beg, d + beg, end - beg);
+        });
+    }
+    return out;
+#endif
+    parallel_for(0, n, kUnaryGrain, [&](int64_t beg, int64_t end) {
+        for (int64_t i = beg; i < end; ++i) { const float x = s[i]; d[i] = x * x * x; }
+    });
+    return out;
+}
+
+static inline Tensor run_pow3_f64_direct(const Tensor& self) {
+    Tensor out = alloc_contiguous_cpu_cpl(self, DType::Float64);
+    const int64_t n = self.numel();
+    if (n == 0) return out;
+    const double* s = self.data_ptr<double>();
+    double* d = out.data_ptr<double>();
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const bool use512 = vecunary::avx512_available();
+    const bool use256 = !use512 && vecunary::avx2_available();
+    if (use512 || use256) {
+        if (n <= GRAIN_SIZE) {
+            if (use512) pow3_f64_avx512(s, d, n);
+            else pow3_f64_avx2(s, d, n);
+        } else {
+            parallel_for(0, n, kUnaryGrain, [&](int64_t beg, int64_t end) {
+                if (use512) pow3_f64_avx512(s + beg, d + beg, end - beg);
+                else pow3_f64_avx2(s + beg, d + beg, end - beg);
+            });
+        }
+        return out;
+    }
+#elif defined(__aarch64__)
+    if (n <= GRAIN_SIZE) {
+        pow3_f64_neon(s, d, n);
+    } else {
+        parallel_for(0, n, kUnaryGrain, [&](int64_t beg, int64_t end) {
+            pow3_f64_neon(s + beg, d + beg, end - beg);
+        });
+    }
+    return out;
+#endif
+    parallel_for(0, n, kUnaryGrain, [&](int64_t beg, int64_t end) {
+        for (int64_t i = beg; i < end; ++i) { const double x = s[i]; d[i] = x * x * x; }
+    });
+    return out;
+}
+
+} // namespace
+
 Tensor pow_scalar_kernel(const Tensor& self, const Scalar& exponent) {
     if (self.dtype() == DType::Bool) TP_THROW(TypeError, "pow is not supported for bool tensors");
     if (isComplexType(self.dtype()) || exponent.isComplex()) {
@@ -48,6 +316,25 @@ Tensor pow_scalar_kernel(const Tensor& self, const Scalar& exponent) {
     }
     if (isIntegralType(self.dtype()) && exponent.isIntegral() && exponent.to<int64_t>() < 0) {
         TP_THROW(RuntimeError, "Integers to negative integer powers are not allowed.");
+    }
+    // Direct contiguous CPU float32/float64 fast paths for the common algebraic
+    // exponents: skip Tensor::empty dispatcher hop, Shape copy, and
+    // unary_op_kernel layout checks.
+    if (self.is_contiguous() && self.device().is_cpu() && vecunary::vec_ready()) {
+        const DType dt = self.dtype();
+        if (dt == DType::Float32) {
+            const double ev = exponent.toDouble();
+            if (ev == 2.0) return run_pow_vop_f32_direct(self, vecunary::VOp::Square);
+            if (ev == 0.5) return run_pow_vop_f32_direct(self, vecunary::VOp::Sqrt);
+            if (ev == -0.5) return run_pow_vop_f32_direct(self, vecunary::VOp::Rsqrt);
+            if (ev == -1.0) return run_pow_vop_f32_direct(self, vecunary::VOp::Reciprocal);
+            if (ev == 3.0) return run_pow3_f32_direct(self);
+        } else if (dt == DType::Float64) {
+            const double ev = exponent.toDouble();
+            if (ev == 2.0) return run_pow_vop_f64_direct(self, vecunary::VOp::Square);
+            if (ev == -1.0) return run_pow_vop_f64_direct(self, vecunary::VOp::Reciprocal);
+            if (ev == 3.0) return run_pow3_f64_direct(self);
+        }
     }
     if (exponent.isFloatingPoint()) {
         double exp_val = exponent.toDouble();
@@ -100,17 +387,6 @@ static constexpr auto angle_real_map = [](auto x) {
 };
 
 namespace {
-
-static inline Tensor alloc_contiguous_cpu_cpl(const Tensor& like, DType dt) {
-    const IntArrayRef sz = like.sizes();
-    const size_t nbytes = static_cast<size_t>(like.numel()) * elementSize(dt);
-    Storage storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
-    auto out_impl = make_intrusive<TensorImpl>(
-        std::move(storage),
-        std::vector<int64_t>(sz.begin(), sz.end()),
-        dt);
-    return Tensor(std::move(out_impl));
-}
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("avx512f"), noinline))
@@ -492,12 +768,29 @@ Tensor& angle_out_cpu(const Tensor& self, Tensor& out) {
 
 #if defined(__x86_64__)
 namespace {
-__attribute__((target("avx512f")))
+// The bound stays the first operand of max/min, so a NaN lane is returned
+// unchanged exactly like the scalar tail.  4x unrolled to saturate AVX-512/AVX2
+// load/store bandwidth on L2/L3-resident tensors.
+__attribute__((target("avx512f"), noinline))
 void clamp_f32_avx512(const float* src, float* dst, int64_t n,
                       float lo, float hi) {
     const __m512 vlo = _mm512_set1_ps(lo);
     const __m512 vhi = _mm512_set1_ps(hi);
     int64_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        const __m512 x0 = _mm512_loadu_ps(src + i);
+        const __m512 x1 = _mm512_loadu_ps(src + i + 16);
+        const __m512 x2 = _mm512_loadu_ps(src + i + 32);
+        const __m512 x3 = _mm512_loadu_ps(src + i + 48);
+        const __m512 y0 = _mm512_min_ps(vhi, _mm512_max_ps(vlo, x0));
+        const __m512 y1 = _mm512_min_ps(vhi, _mm512_max_ps(vlo, x1));
+        const __m512 y2 = _mm512_min_ps(vhi, _mm512_max_ps(vlo, x2));
+        const __m512 y3 = _mm512_min_ps(vhi, _mm512_max_ps(vlo, x3));
+        _mm512_storeu_ps(dst + i,      y0);
+        _mm512_storeu_ps(dst + i + 16, y1);
+        _mm512_storeu_ps(dst + i + 32, y2);
+        _mm512_storeu_ps(dst + i + 48, y3);
+    }
     for (; i + 16 <= n; i += 16) {
         __m512 v = _mm512_loadu_ps(src + i);
         v = _mm512_max_ps(vlo, v);
@@ -512,12 +805,26 @@ void clamp_f32_avx512(const float* src, float* dst, int64_t n,
     }
 }
 
-__attribute__((target("avx512f")))
+__attribute__((target("avx512f"), noinline))
 void clamp_f64_avx512(const double* src, double* dst, int64_t n,
                       double lo, double hi) {
     const __m512d vlo = _mm512_set1_pd(lo);
     const __m512d vhi = _mm512_set1_pd(hi);
     int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m512d x0 = _mm512_loadu_pd(src + i);
+        const __m512d x1 = _mm512_loadu_pd(src + i + 8);
+        const __m512d x2 = _mm512_loadu_pd(src + i + 16);
+        const __m512d x3 = _mm512_loadu_pd(src + i + 24);
+        const __m512d y0 = _mm512_min_pd(vhi, _mm512_max_pd(vlo, x0));
+        const __m512d y1 = _mm512_min_pd(vhi, _mm512_max_pd(vlo, x1));
+        const __m512d y2 = _mm512_min_pd(vhi, _mm512_max_pd(vlo, x2));
+        const __m512d y3 = _mm512_min_pd(vhi, _mm512_max_pd(vlo, x3));
+        _mm512_storeu_pd(dst + i,      y0);
+        _mm512_storeu_pd(dst + i + 8,  y1);
+        _mm512_storeu_pd(dst + i + 16, y2);
+        _mm512_storeu_pd(dst + i + 24, y3);
+    }
     for (; i + 8 <= n; i += 8) {
         __m512d v = _mm512_loadu_pd(src + i);
         v = _mm512_max_pd(vlo, v);
@@ -532,14 +839,26 @@ void clamp_f64_avx512(const double* src, double* dst, int64_t n,
     }
 }
 
-// 256-bit twins.  The bound stays the first operand of max/min, so a NaN
-// lane is returned unchanged exactly like the scalar tail.
-__attribute__((target("avx2")))
+__attribute__((target("avx2"), noinline))
 void clamp_f32_avx2(const float* src, float* dst, int64_t n,
                     float lo, float hi) {
     const __m256 vlo = _mm256_set1_ps(lo);
     const __m256 vhi = _mm256_set1_ps(hi);
     int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m256 x0 = _mm256_loadu_ps(src + i);
+        const __m256 x1 = _mm256_loadu_ps(src + i + 8);
+        const __m256 x2 = _mm256_loadu_ps(src + i + 16);
+        const __m256 x3 = _mm256_loadu_ps(src + i + 24);
+        const __m256 y0 = _mm256_min_ps(vhi, _mm256_max_ps(vlo, x0));
+        const __m256 y1 = _mm256_min_ps(vhi, _mm256_max_ps(vlo, x1));
+        const __m256 y2 = _mm256_min_ps(vhi, _mm256_max_ps(vlo, x2));
+        const __m256 y3 = _mm256_min_ps(vhi, _mm256_max_ps(vlo, x3));
+        _mm256_storeu_ps(dst + i,      y0);
+        _mm256_storeu_ps(dst + i + 8,  y1);
+        _mm256_storeu_ps(dst + i + 16, y2);
+        _mm256_storeu_ps(dst + i + 24, y3);
+    }
     for (; i + 8 <= n; i += 8) {
         __m256 v = _mm256_loadu_ps(src + i);
         v = _mm256_max_ps(vlo, v);
@@ -554,12 +873,26 @@ void clamp_f32_avx2(const float* src, float* dst, int64_t n,
     }
 }
 
-__attribute__((target("avx2")))
+__attribute__((target("avx2"), noinline))
 void clamp_f64_avx2(const double* src, double* dst, int64_t n,
                     double lo, double hi) {
     const __m256d vlo = _mm256_set1_pd(lo);
     const __m256d vhi = _mm256_set1_pd(hi);
     int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256d x0 = _mm256_loadu_pd(src + i);
+        const __m256d x1 = _mm256_loadu_pd(src + i + 4);
+        const __m256d x2 = _mm256_loadu_pd(src + i + 8);
+        const __m256d x3 = _mm256_loadu_pd(src + i + 12);
+        const __m256d y0 = _mm256_min_pd(vhi, _mm256_max_pd(vlo, x0));
+        const __m256d y1 = _mm256_min_pd(vhi, _mm256_max_pd(vlo, x1));
+        const __m256d y2 = _mm256_min_pd(vhi, _mm256_max_pd(vlo, x2));
+        const __m256d y3 = _mm256_min_pd(vhi, _mm256_max_pd(vlo, x3));
+        _mm256_storeu_pd(dst + i,      y0);
+        _mm256_storeu_pd(dst + i + 4,  y1);
+        _mm256_storeu_pd(dst + i + 8,  y2);
+        _mm256_storeu_pd(dst + i + 12, y3);
+    }
     for (; i + 4 <= n; i += 4) {
         __m256d v = _mm256_loadu_pd(src + i);
         v = _mm256_max_pd(vlo, v);
@@ -574,6 +907,69 @@ void clamp_f64_avx2(const double* src, double* dst, int64_t n,
     }
 }
 } // namespace
+#elif defined(__aarch64__)
+namespace {
+__attribute__((noinline))
+void clamp_f32_neon(const float* s, float* d, int64_t n, float lo_f, float hi_f) {
+    const float32x4_t vlo = vdupq_n_f32(lo_f);
+    const float32x4_t vhi = vdupq_n_f32(hi_f);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __builtin_prefetch(s + i + 64, 0, 1);
+        const float32x4_t x0 = vld1q_f32(s + i);
+        const float32x4_t x1 = vld1q_f32(s + i + 4);
+        const float32x4_t x2 = vld1q_f32(s + i + 8);
+        const float32x4_t x3 = vld1q_f32(s + i + 12);
+        const float32x4_t y0 = vminq_f32(vmaxq_f32(x0, vlo), vhi);
+        const float32x4_t y1 = vminq_f32(vmaxq_f32(x1, vlo), vhi);
+        const float32x4_t y2 = vminq_f32(vmaxq_f32(x2, vlo), vhi);
+        const float32x4_t y3 = vminq_f32(vmaxq_f32(x3, vlo), vhi);
+        vst1q_f32(d + i, y0);
+        vst1q_f32(d + i + 4, y1);
+        vst1q_f32(d + i + 8, y2);
+        vst1q_f32(d + i + 12, y3);
+    }
+    for (; i + 4 <= n; i += 4) {
+        vst1q_f32(d + i, vminq_f32(vmaxq_f32(vld1q_f32(s + i), vlo), vhi));
+    }
+    for (; i < n; ++i) {
+        float v = s[i];
+        if (v < lo_f) v = lo_f;
+        if (v > hi_f) v = hi_f;
+        d[i] = v;
+    }
+}
+
+__attribute__((noinline))
+void clamp_f64_neon(const double* s, double* d, int64_t n, double lo_d, double hi_d) {
+    const float64x2_t vlo = vdupq_n_f64(lo_d);
+    const float64x2_t vhi = vdupq_n_f64(hi_d);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const float64x2_t x0 = vld1q_f64(s + i);
+        const float64x2_t x1 = vld1q_f64(s + i + 2);
+        const float64x2_t x2 = vld1q_f64(s + i + 4);
+        const float64x2_t x3 = vld1q_f64(s + i + 6);
+        const float64x2_t y0 = vminq_f64(vmaxq_f64(x0, vlo), vhi);
+        const float64x2_t y1 = vminq_f64(vmaxq_f64(x1, vlo), vhi);
+        const float64x2_t y2 = vminq_f64(vmaxq_f64(x2, vlo), vhi);
+        const float64x2_t y3 = vminq_f64(vmaxq_f64(x3, vlo), vhi);
+        vst1q_f64(d + i, y0);
+        vst1q_f64(d + i + 2, y1);
+        vst1q_f64(d + i + 4, y2);
+        vst1q_f64(d + i + 6, y3);
+    }
+    for (; i + 2 <= n; i += 2) {
+        vst1q_f64(d + i, vminq_f64(vmaxq_f64(vld1q_f64(s + i), vlo), vhi));
+    }
+    for (; i < n; ++i) {
+        double v = s[i];
+        if (v < lo_d) v = lo_d;
+        if (v > hi_d) v = hi_d;
+        d[i] = v;
+    }
+}
+} // namespace
 #endif
 
 // Every branch below pairs element i of the source with element i of the
@@ -581,8 +977,10 @@ void clamp_f64_avx2(const double* src, double* dst, int64_t n,
 // functional form, the caller's own tensor for an out= or in-place call.
 Tensor clamp_write(const Tensor& self, const std::optional<Scalar>& min,
                    const std::optional<Scalar>& max, Tensor result) {
-    int64_t n = self.numel();
-    Tensor self_contig = self.contiguous();
+    const int64_t n = self.numel();
+    if (n == 0) return result;
+    Tensor contig_buf;
+    const Tensor& self_contig = self.is_contiguous() ? self : (contig_buf = self.contiguous());
 
 #if defined(_M_X64)
     // The bounded pair is a tier chunk walk: vec::clamp is the same
@@ -623,31 +1021,41 @@ Tensor clamp_write(const Tensor& self, const std::optional<Scalar>& min,
             ? min->toDouble() : -std::numeric_limits<double>::infinity();
         const double hi = max.has_value()
             ? max->toDouble() : std::numeric_limits<double>::infinity();
-        const bool use512 = vecunary::avx512_available();
-        if (self.dtype() == DType::Float32) {
-            const float* src = self_contig.data_ptr<float>();
-            float* dst = result.data_ptr<float>();
-            parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
-                if (use512)
-                    clamp_f32_avx512(src + begin, dst + begin, end - begin,
-                                     static_cast<float>(lo), static_cast<float>(hi));
-                else
-                    clamp_f32_avx2(src + begin, dst + begin, end - begin,
-                                   static_cast<float>(lo), static_cast<float>(hi));
-            });
-        } else {
-            const double* src = self_contig.data_ptr<double>();
-            double* dst = result.data_ptr<double>();
-            parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
-                if (use512)
-                    clamp_f64_avx512(src + begin, dst + begin, end - begin,
-                                     lo, hi);
-                else
-                    clamp_f64_avx2(src + begin, dst + begin, end - begin,
-                                   lo, hi);
-            });
+        if (!std::isnan(lo) && !std::isnan(hi)) {
+            const bool use512 = vecunary::avx512_available();
+            if (self.dtype() == DType::Float32) {
+                const float* src = self_contig.data_ptr<float>();
+                float* dst = result.data_ptr<float>();
+                const float lo_f = static_cast<float>(lo);
+                const float hi_f = static_cast<float>(hi);
+                if (n <= GRAIN_SIZE) {
+                    if (use512) clamp_f32_avx512(src, dst, n, lo_f, hi_f);
+                    else clamp_f32_avx2(src, dst, n, lo_f, hi_f);
+                } else {
+                    parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+                        if (use512)
+                            clamp_f32_avx512(src + begin, dst + begin, end - begin, lo_f, hi_f);
+                        else
+                            clamp_f32_avx2(src + begin, dst + begin, end - begin, lo_f, hi_f);
+                    });
+                }
+            } else {
+                const double* src = self_contig.data_ptr<double>();
+                double* dst = result.data_ptr<double>();
+                if (n <= GRAIN_SIZE) {
+                    if (use512) clamp_f64_avx512(src, dst, n, lo, hi);
+                    else clamp_f64_avx2(src, dst, n, lo, hi);
+                } else {
+                    parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+                        if (use512)
+                            clamp_f64_avx512(src + begin, dst + begin, end - begin, lo, hi);
+                        else
+                            clamp_f64_avx2(src + begin, dst + begin, end - begin, lo, hi);
+                    });
+                }
+            }
+            return result;
         }
-        return result;
     }
 #elif defined(__aarch64__)
     if (self.dtype() == DType::Float32 || self.dtype() == DType::Float64) {
@@ -661,71 +1069,23 @@ Tensor clamp_write(const Tensor& self, const std::optional<Scalar>& min,
                 float* dst = result.data_ptr<float>();
                 const float lo_f = static_cast<float>(lo_d);
                 const float hi_f = static_cast<float>(hi_d);
-                const float32x4_t vlo = vdupq_n_f32(lo_f);
-                const float32x4_t vhi = vdupq_n_f32(hi_f);
-                parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
-                    const float* s = src + begin;
-                    float* d = dst + begin;
-                    const int64_t len = end - begin;
-                    int64_t i = 0;
-                    for (; i + 16 <= len; i += 16) {
-                        const float32x4_t x0 = vld1q_f32(s + i);
-                        const float32x4_t x1 = vld1q_f32(s + i + 4);
-                        const float32x4_t x2 = vld1q_f32(s + i + 8);
-                        const float32x4_t x3 = vld1q_f32(s + i + 12);
-                        const float32x4_t y0 = vminq_f32(vmaxq_f32(x0, vlo), vhi);
-                        const float32x4_t y1 = vminq_f32(vmaxq_f32(x1, vlo), vhi);
-                        const float32x4_t y2 = vminq_f32(vmaxq_f32(x2, vlo), vhi);
-                        const float32x4_t y3 = vminq_f32(vmaxq_f32(x3, vlo), vhi);
-                        vst1q_f32(d + i, y0);
-                        vst1q_f32(d + i + 4, y1);
-                        vst1q_f32(d + i + 8, y2);
-                        vst1q_f32(d + i + 12, y3);
-                    }
-                    for (; i + 4 <= len; i += 4) {
-                        vst1q_f32(d + i, vminq_f32(vmaxq_f32(vld1q_f32(s + i), vlo), vhi));
-                    }
-                    for (; i < len; ++i) {
-                        float v = s[i];
-                        if (v < lo_f) v = lo_f;
-                        if (v > hi_f) v = hi_f;
-                        d[i] = v;
-                    }
-                });
+                if (n <= GRAIN_SIZE) {
+                    clamp_f32_neon(src, dst, n, lo_f, hi_f);
+                } else {
+                    parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+                        clamp_f32_neon(src + begin, dst + begin, end - begin, lo_f, hi_f);
+                    });
+                }
             } else {
                 const double* src = self_contig.data_ptr<double>();
                 double* dst = result.data_ptr<double>();
-                const float64x2_t vlo = vdupq_n_f64(lo_d);
-                const float64x2_t vhi = vdupq_n_f64(hi_d);
-                parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
-                    const double* s = src + begin;
-                    double* d = dst + begin;
-                    const int64_t len = end - begin;
-                    int64_t i = 0;
-                    for (; i + 8 <= len; i += 8) {
-                        const float64x2_t x0 = vld1q_f64(s + i);
-                        const float64x2_t x1 = vld1q_f64(s + i + 2);
-                        const float64x2_t x2 = vld1q_f64(s + i + 4);
-                        const float64x2_t x3 = vld1q_f64(s + i + 6);
-                        const float64x2_t y0 = vminq_f64(vmaxq_f64(x0, vlo), vhi);
-                        const float64x2_t y1 = vminq_f64(vmaxq_f64(x1, vlo), vhi);
-                        const float64x2_t y2 = vminq_f64(vmaxq_f64(x2, vlo), vhi);
-                        const float64x2_t y3 = vminq_f64(vmaxq_f64(x3, vlo), vhi);
-                        vst1q_f64(d + i, y0);
-                        vst1q_f64(d + i + 2, y1);
-                        vst1q_f64(d + i + 4, y2);
-                        vst1q_f64(d + i + 6, y3);
-                    }
-                    for (; i + 2 <= len; i += 2) {
-                        vst1q_f64(d + i, vminq_f64(vmaxq_f64(vld1q_f64(s + i), vlo), vhi));
-                    }
-                    for (; i < len; ++i) {
-                        double v = s[i];
-                        if (v < lo_d) v = lo_d;
-                        if (v > hi_d) v = hi_d;
-                        d[i] = v;
-                    }
-                });
+                if (n <= GRAIN_SIZE) {
+                    clamp_f64_neon(src, dst, n, lo_d, hi_d);
+                } else {
+                    parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+                        clamp_f64_neon(src + begin, dst + begin, end - begin, lo_d, hi_d);
+                    });
+                }
             }
             return result;
         }
@@ -811,9 +1171,11 @@ Tensor clamp_write(const Tensor& self, const std::optional<Scalar>& min,
 // clamp(self, bound, nullopt); delegate to the same kernel here.
 Tensor clamp_kernel(const Tensor& self, const std::optional<Scalar>& min,
                     const std::optional<Scalar>& max) {
-    return clamp_write(self, min, max,
-                       Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()),
-                                     self.dtype(), self.device()));
+    Tensor out = self.device().is_cpu()
+        ? alloc_contiguous_cpu_cpl(self, self.dtype())
+        : Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()),
+                        self.dtype(), self.device());
+    return clamp_write(self, min, max, std::move(out));
 }
 
 Tensor clamp_min_kernel(const Tensor& self, const Scalar& min) {

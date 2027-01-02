@@ -1,4 +1,5 @@
 #include "Tensor.h"
+#include "Allocator.h"
 #include "Dispatcher.h"
 #include "Scalar.h"
 #include "Utils.h"
@@ -240,6 +241,188 @@ Tensor amin_cpu(const Tensor& self, const std::vector<int64_t>& dim_in,
     return extrema_dim_stub(DeviceType::CPU, self, resolved, keepdim, false);
 }
 
+namespace {
+
+#if defined(TP_REDUCE_CPU_X86_AVX2)
+__attribute__((target("avx512f"), noinline))
+void aminmax_f32_chunk_avx512(const float* __restrict p, int64_t n, float& out_min, float& out_max) {
+    int64_t i = 0;
+    float lo = p[0], hi = p[0];
+    if (n >= 64) {
+        __m512 mn0 = _mm512_loadu_ps(p),      mx0 = mn0;
+        __m512 mn1 = _mm512_loadu_ps(p + 16), mx1 = mn1;
+        __m512 mn2 = _mm512_loadu_ps(p + 32), mx2 = mn2;
+        __m512 mn3 = _mm512_loadu_ps(p + 48), mx3 = mn3;
+        __mmask16 nan_k = _mm512_cmp_ps_mask(
+            _mm512_add_ps(_mm512_add_ps(mn0, mn1), _mm512_add_ps(mn2, mn3)),
+            _mm512_add_ps(_mm512_add_ps(mn0, mn1), _mm512_add_ps(mn2, mn3)),
+            _CMP_UNORD_Q);
+        i = 64;
+        for (; i + 64 <= n; i += 64) {
+            const __m512 v0 = _mm512_loadu_ps(p + i);
+            const __m512 v1 = _mm512_loadu_ps(p + i + 16);
+            const __m512 v2 = _mm512_loadu_ps(p + i + 32);
+            const __m512 v3 = _mm512_loadu_ps(p + i + 48);
+            mn0 = _mm512_min_ps(mn0, v0); mx0 = _mm512_max_ps(mx0, v0);
+            mn1 = _mm512_min_ps(mn1, v1); mx1 = _mm512_max_ps(mx1, v1);
+            mn2 = _mm512_min_ps(mn2, v2); mx2 = _mm512_max_ps(mx2, v2);
+            mn3 = _mm512_min_ps(mn3, v3); mx3 = _mm512_max_ps(mx3, v3);
+            const __m512 s = _mm512_add_ps(_mm512_add_ps(v0, v1), _mm512_add_ps(v2, v3));
+            nan_k |= _mm512_cmp_ps_mask(s, s, _CMP_UNORD_Q);
+        }
+        mn0 = _mm512_min_ps(_mm512_min_ps(mn0, mn1), _mm512_min_ps(mn2, mn3));
+        mx0 = _mm512_max_ps(_mm512_max_ps(mx0, mx1), _mm512_max_ps(mx2, mx3));
+        for (; i + 16 <= n; i += 16) {
+            const __m512 v = _mm512_loadu_ps(p + i);
+            mn0 = _mm512_min_ps(mn0, v);
+            mx0 = _mm512_max_ps(mx0, v);
+            nan_k |= _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
+        }
+        if (__builtin_expect(nan_k != 0, 0)) {
+            for (int64_t j = 0; j < n; ++j) {
+                if (std::isnan(p[j])) { out_min = p[j]; out_max = p[j]; return; }
+            }
+        }
+        const __m256 mn256 = _mm256_min_ps(_mm512_castps512_ps256(mn0),
+                                           _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(mn0), 1)));
+        const __m256 mx256 = _mm256_max_ps(_mm512_castps512_ps256(mx0),
+                                           _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(mx0), 1)));
+        __m128 mn4 = _mm_min_ps(_mm256_castps256_ps128(mn256), _mm256_extractf128_ps(mn256, 1));
+        __m128 mx4 = _mm_max_ps(_mm256_castps256_ps128(mx256), _mm256_extractf128_ps(mx256, 1));
+        mn4 = _mm_min_ps(mn4, _mm_movehl_ps(mn4, mn4));
+        mx4 = _mm_max_ps(mx4, _mm_movehl_ps(mx4, mx4));
+        lo = _mm_cvtss_f32(_mm_min_ss(mn4, _mm_shuffle_ps(mn4, mn4, 1)));
+        hi = _mm_cvtss_f32(_mm_max_ss(mx4, _mm_shuffle_ps(mx4, mx4, 1)));
+    }
+    for (; i < n; ++i) {
+        const float v = p[i];
+        if (std::isnan(v)) { out_min = v; out_max = v; return; }
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    out_min = lo;
+    out_max = hi;
+}
+
+__attribute__((target("avx2"), noinline))
+void aminmax_f32_chunk_avx2(const float* __restrict p, int64_t n, float& out_min, float& out_max) {
+    int64_t i = 0;
+    float lo = p[0], hi = p[0];
+    if (n >= 32) {
+        __m256 mn0 = _mm256_loadu_ps(p),      mx0 = mn0;
+        __m256 mn1 = _mm256_loadu_ps(p + 8),  mx1 = mn1;
+        __m256 mn2 = _mm256_loadu_ps(p + 16), mx2 = mn2;
+        __m256 mn3 = _mm256_loadu_ps(p + 24), mx3 = mn3;
+        __m256 s0 = _mm256_add_ps(_mm256_add_ps(mn0, mn1), _mm256_add_ps(mn2, mn3));
+        __m256 nan_v = _mm256_cmp_ps(s0, s0, _CMP_UNORD_Q);
+        i = 32;
+        for (; i + 32 <= n; i += 32) {
+            const __m256 v0 = _mm256_loadu_ps(p + i);
+            const __m256 v1 = _mm256_loadu_ps(p + i + 8);
+            const __m256 v2 = _mm256_loadu_ps(p + i + 16);
+            const __m256 v3 = _mm256_loadu_ps(p + i + 24);
+            mn0 = _mm256_min_ps(mn0, v0); mx0 = _mm256_max_ps(mx0, v0);
+            mn1 = _mm256_min_ps(mn1, v1); mx1 = _mm256_max_ps(mx1, v1);
+            mn2 = _mm256_min_ps(mn2, v2); mx2 = _mm256_max_ps(mx2, v2);
+            mn3 = _mm256_min_ps(mn3, v3); mx3 = _mm256_max_ps(mx3, v3);
+            const __m256 s = _mm256_add_ps(_mm256_add_ps(v0, v1), _mm256_add_ps(v2, v3));
+            nan_v = _mm256_or_ps(nan_v, _mm256_cmp_ps(s, s, _CMP_UNORD_Q));
+        }
+        mn0 = _mm256_min_ps(_mm256_min_ps(mn0, mn1), _mm256_min_ps(mn2, mn3));
+        mx0 = _mm256_max_ps(_mm256_max_ps(mx0, mx1), _mm256_max_ps(mx2, mx3));
+        for (; i + 8 <= n; i += 8) {
+            const __m256 v = _mm256_loadu_ps(p + i);
+            mn0 = _mm256_min_ps(mn0, v);
+            mx0 = _mm256_max_ps(mx0, v);
+            nan_v = _mm256_or_ps(nan_v, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
+        }
+        if (__builtin_expect(_mm256_movemask_ps(nan_v) != 0, 0)) {
+            for (int64_t j = 0; j < n; ++j) {
+                if (std::isnan(p[j])) { out_min = p[j]; out_max = p[j]; return; }
+            }
+        }
+        __m128 mn4 = _mm_min_ps(_mm256_castps256_ps128(mn0), _mm256_extractf128_ps(mn0, 1));
+        __m128 mx4 = _mm_max_ps(_mm256_castps256_ps128(mx0), _mm256_extractf128_ps(mx0, 1));
+        mn4 = _mm_min_ps(mn4, _mm_movehl_ps(mn4, mn4));
+        mx4 = _mm_max_ps(mx4, _mm_movehl_ps(mx4, mx4));
+        lo = _mm_cvtss_f32(_mm_min_ss(mn4, _mm_shuffle_ps(mn4, mn4, 1)));
+        hi = _mm_cvtss_f32(_mm_max_ss(mx4, _mm_shuffle_ps(mx4, mx4, 1)));
+    }
+    for (; i < n; ++i) {
+        const float v = p[i];
+        if (std::isnan(v)) { out_min = v; out_max = v; return; }
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    out_min = lo;
+    out_max = hi;
+}
+#elif defined(TP_REDUCE_CPU_ARM64_NEON)
+inline void aminmax_f32_chunk_neon(const float* __restrict p, int64_t n, float& out_min, float& out_max) {
+    // AArch64 FMIN/FMAX/FMINV/FMAXV natively propagate NaN.
+    int64_t i = 0;
+    float lo = p[0], hi = p[0];
+    if (n >= 16) {
+        float32x4_t mn0 = vld1q_f32(p),      mx0 = mn0;
+        float32x4_t mn1 = vld1q_f32(p + 4),  mx1 = mn1;
+        float32x4_t mn2 = vld1q_f32(p + 8),  mx2 = mn2;
+        float32x4_t mn3 = vld1q_f32(p + 12), mx3 = mn3;
+        i = 16;
+        for (; i + 16 <= n; i += 16) {
+            const float32x4_t v0 = vld1q_f32(p + i);
+            const float32x4_t v1 = vld1q_f32(p + i + 4);
+            const float32x4_t v2 = vld1q_f32(p + i + 8);
+            const float32x4_t v3 = vld1q_f32(p + i + 12);
+            mn0 = vminq_f32(mn0, v0); mx0 = vmaxq_f32(mx0, v0);
+            mn1 = vminq_f32(mn1, v1); mx1 = vmaxq_f32(mx1, v1);
+            mn2 = vminq_f32(mn2, v2); mx2 = vmaxq_f32(mx2, v2);
+            mn3 = vminq_f32(mn3, v3); mx3 = vmaxq_f32(mx3, v3);
+        }
+        mn0 = vminq_f32(vminq_f32(mn0, mn1), vminq_f32(mn2, mn3));
+        mx0 = vmaxq_f32(vmaxq_f32(mx0, mx1), vmaxq_f32(mx2, mx3));
+        for (; i + 4 <= n; i += 4) {
+            const float32x4_t v = vld1q_f32(p + i);
+            mn0 = vminq_f32(mn0, v);
+            mx0 = vmaxq_f32(mx0, v);
+        }
+        lo = vminvq_f32(mn0);
+        hi = vmaxvq_f32(mx0);
+    }
+    for (; i < n; ++i) {
+        const float v = p[i];
+        if (std::isnan(v)) { out_min = v; out_max = v; return; }
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    out_min = lo;
+    out_max = hi;
+}
+#endif
+
+inline Tensor make_scalar_reduce_tensor_f32(float val, const std::vector<int64_t>& shape) {
+    Storage storage(sizeof(float), getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+    *static_cast<float*>(storage.data()) = val;
+    auto impl = make_intrusive<TensorImpl>(std::move(storage), shape, DType::Float32);
+    return Tensor(std::move(impl));
+}
+
+inline bool reduces_all_dims(const Tensor& self, const std::vector<int64_t>& dim_in) {
+    if (dim_in.empty()) return true;
+    const int64_t ndim = self.dim();
+    if (ndim == 0 || static_cast<int64_t>(dim_in.size()) != ndim) return false;
+    if (ndim > 64) return false;
+    uint64_t mask = 0;
+    for (int64_t d : dim_in) {
+        const int64_t wd = d < 0 ? d + ndim : d;
+        if (wd < 0 || wd >= ndim) return false;
+        mask |= (uint64_t(1) << wd);
+    }
+    const uint64_t full = (ndim == 64) ? ~uint64_t(0) : ((uint64_t(1) << ndim) - 1);
+    return mask == full;
+}
+
+} // namespace
+
 std::tuple<Tensor, Tensor> aminmax_cpu(
     const Tensor& self, const std::vector<int64_t>& dim_in, bool keepdim) {
     if (self.numel() == 0) {
@@ -249,6 +432,65 @@ std::tuple<Tensor, Tensor> aminmax_cpu(
                      "the operation has no identity.");
         }
         zero_numel_check_dims(self, dim_in, "aminmax");
+    }
+    if (self.numel() > 0 && self.dtype() == DType::Float32 && self.is_contiguous() &&
+        self.device().type() == DeviceType::CPU && reduces_all_dims(self, dim_in)) {
+        const int64_t n = self.numel();
+        const float* p = self.data_ptr<float>();
+        auto run_chunk = [&](const float* ptr, int64_t len, float& mn, float& mx) {
+#if defined(TP_REDUCE_CPU_X86_AVX2)
+            static const bool has_512 = __builtin_cpu_supports("avx512f") != 0;
+            static const bool has_256 = __builtin_cpu_supports("avx2") != 0;
+            if (has_512) { aminmax_f32_chunk_avx512(ptr, len, mn, mx); return; }
+            if (has_256) { aminmax_f32_chunk_avx2(ptr, len, mn, mx); return; }
+#elif defined(TP_REDUCE_CPU_ARM64_NEON)
+            aminmax_f32_chunk_neon(ptr, len, mn, mx);
+            return;
+#endif
+            float lo = ptr[0], hi = ptr[0];
+            for (int64_t i = 0; i < len; ++i) {
+                const float v = ptr[i];
+                if (std::isnan(v)) { mn = v; mx = v; return; }
+                if (v < lo) lo = v;
+                if (v > hi) hi = v;
+            }
+            mn = lo; mx = hi;
+        };
+        float lo = 0.0f, hi = 0.0f;
+        constexpr int64_t kChunk = 32768;
+        if (n <= kChunk) {
+            run_chunk(p, n, lo, hi);
+        } else {
+            const int64_t n_chunks = (n + kChunk - 1) / kChunk;
+            float lo_stack[64], hi_stack[64];
+            std::vector<float> lo_heap, hi_heap;
+            float* los = lo_stack;
+            float* his = hi_stack;
+            if (n_chunks > 64) {
+                lo_heap.resize(static_cast<size_t>(n_chunks));
+                hi_heap.resize(static_cast<size_t>(n_chunks));
+                los = lo_heap.data();
+                his = hi_heap.data();
+            }
+            parallel_for(0, n_chunks, 1, [&](int64_t cb, int64_t ce) {
+                for (int64_t ci = cb; ci < ce; ++ci) {
+                    const int64_t b = ci * kChunk;
+                    const int64_t e = std::min<int64_t>(b + kChunk, n);
+                    run_chunk(p + b, e - b, los[ci], his[ci]);
+                }
+            });
+            lo = los[0];
+            hi = his[0];
+            for (int64_t ci = 1; ci < n_chunks; ++ci) {
+                if (std::isnan(los[ci]) || los[ci] < lo) lo = los[ci];
+                if (std::isnan(his[ci]) || his[ci] > hi) hi = his[ci];
+            }
+        }
+        const std::vector<int64_t> out_shape =
+            keepdim ? std::vector<int64_t>(static_cast<size_t>(self.dim()), 1)
+                    : std::vector<int64_t>{};
+        return {make_scalar_reduce_tensor_f32(lo, out_shape),
+                make_scalar_reduce_tensor_f32(hi, out_shape)};
     }
     std::vector<int64_t> resolved = dim_in;
     if (resolved.empty()) {
