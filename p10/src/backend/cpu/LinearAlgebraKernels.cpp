@@ -1548,29 +1548,36 @@ static void mm_blas_f32(const Tensor& self_p, const Tensor& mat2_p,
     CBLAS_TRANSPOSE TransB = transB ? CblasTrans : CblasNoTrans;
 
 #ifdef USE_MKL
-    // Medium GEMMs (e.g. 128x256x128 = 4.2M MACs): MKL's internal AVX-512
-    // heuristic can drop to 1 thread on ~4M MAC shapes while IntraopThreadPool
-    // row-partitioning keeps every worker saturated with ~1.5us launch cost
-    // and zero false sharing (64B-aligned output row strips).
+    // Medium GEMMs (e.g. 128x256x128 = 4.2M MACs, 256x256x256 = 16.8M MACs):
+    // MKL's libmkl_gnu_thread heuristic can intermittently drop to 1 thread in
+    // this band, whereas explicit row-partitioning across parallel_for keeps
+    // all workers saturated with zero false sharing and zero heap allocation
+    // (small stack-captured context fits in std::function SBO).
     const int64_t nthreads = parallel::get_num_threads();
     const double macs = static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
     if (nthreads >= 2 && !parallel::in_parallel_region() &&
-        M >= 64 && N >= 64 && K >= 64 &&
-        macs >= 2000000.0 && macs <= 10000000.0) {
-        const int64_t chunks = std::min<int64_t>(nthreads, M / 32);
-        if (chunks >= 2) {
-            parallel::parallel_for(0, chunks, 1, [&](int64_t c0, int64_t c1) {
-                MklLocalOneThreadGuard guard;
-                const int64_t m0 = (M * c0) / chunks;
-                const int64_t m1 = (M * c1) / chunks;
-                if (m0 >= m1) return;
-                const float* a_sub = transA ? (A + m0) : (A + m0 * lda);
-                cblas_sgemm(CblasRowMajor, TransA, TransB,
-                            m1 - m0, N, K, 1.0f, a_sub, lda, B, ldb,
-                            0.0f, C + m0 * N, N);
-            });
-            return;
-        }
+        M >= 32 * nthreads && N >= 64 && K >= 64 &&
+        macs >= 2000000.0 && macs <= 20000000.0) {
+        struct MmRowSplitCtx {
+            const float* A;
+            const float* B;
+            float* C;
+            int64_t M, N, K, lda, ldb, chunks;
+            CBLAS_TRANSPOSE TransA, TransB;
+            bool transA;
+        };
+        const MmRowSplitCtx ctx{A, B, C, M, N, K, lda, ldb, nthreads, TransA, TransB, transA};
+        parallel::parallel_for(0, nthreads, 1, [&ctx](int64_t c0, int64_t c1) {
+            MklLocalOneThreadGuard guard;
+            const int64_t m0 = (ctx.M * c0) / ctx.chunks;
+            const int64_t m1 = (ctx.M * c1) / ctx.chunks;
+            if (m0 >= m1) return;
+            const float* a_sub = ctx.transA ? (ctx.A + m0) : (ctx.A + m0 * ctx.lda);
+            cblas_sgemm(CblasRowMajor, ctx.TransA, ctx.TransB,
+                        m1 - m0, ctx.N, ctx.K, 1.0f, a_sub, ctx.lda, ctx.B, ctx.ldb,
+                        0.0f, ctx.C + m0 * ctx.N, ctx.N);
+        });
+        return;
     }
     cblas_sgemm(CblasRowMajor, TransA, TransB,
                 M, N, K, 1.0f, A, lda, B, ldb, 0.0f, C, N);
@@ -1989,7 +1996,19 @@ Tensor mm_kernel(const Tensor& self, const Tensor& mat2) {
                  elementTypeName(self.dtype()), " != ", elementTypeName(mat2.dtype()));
     }
     check_cpu_matmul_dtype(self.dtype());
-    Tensor result = Tensor::empty({self.size(0), mat2.size(1)}, self.dtype(), self.device());
+    const int64_t M = self.size(0);
+    const int64_t N = mat2.size(1);
+    const size_t esz = elementSize(self.dtype());
+    Tensor result;
+    if (self.device().type() == DeviceType::CPU && M > 0 && N > 0 &&
+        static_cast<size_t>(M) <= (std::numeric_limits<size_t>::max() / esz) / static_cast<size_t>(N)) {
+        const size_t nbytes = static_cast<size_t>(M) * static_cast<size_t>(N) * esz;
+        Storage result_storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+        result = Tensor(make_intrusive<TensorImpl>(
+            std::move(result_storage), std::vector<int64_t>{M, N}, self.dtype()));
+    } else {
+        result = Tensor::empty({M, N}, self.dtype(), self.device());
+    }
     mm_into_impl(self, mat2, result);
     return result;
 }
@@ -2794,6 +2813,12 @@ Tensor matmul_kernel(const Tensor& self, const Tensor& other) {
         TP_THROW(RuntimeError, "matmul(): input operands must be at least 1D");
     }
 
+    // 2D x 2D fast path before allocating shape vectors (avoids 2 heap
+    // vector copies + per-slice select views on every 2D matmul call).
+    if (dim1 == 2 && dim2 == 2) {
+        return mm_kernel(self, other);
+    }
+
     // vector/batch dimensions into matrix rows before reporting mismatches,
     // so the reported shapes depend on operand ranks:
     //   vec @ mat      -> "mat1 and mat2 shapes cannot be multiplied (1xN and KxM)"
@@ -2802,12 +2827,6 @@ Tensor matmul_kernel(const Tensor& self, const Tensor& other) {
     //   * @ batched    -> "Expected size for first two dimensions of batch2 tensor ..."
     const auto self_shape = static_cast<std::vector<int64_t>>(self.shape());
     const auto other_shape = static_cast<std::vector<int64_t>>(other.shape());
-
-    // (per-slice select views + temp result + copy_ back) that otherwise
-    // costs ~3us on top of the GEMM itself.
-    if (dim1 == 2 && dim2 == 2) {
-        return mm_kernel(self, other);
-    }
 
     if (dim1 == 1 && dim2 == 1) {
         if (self.size(0) != other.size(0)) {
@@ -4842,7 +4861,19 @@ Tensor linear_kernel(const Tensor& input, const Tensor& weight,
             std::vector<int64_t> out_sizes(static_cast<size_t>(input_dim));
             for (int64_t d = 0; d < input_dim - 1; ++d) out_sizes[static_cast<size_t>(d)] = input.size(d);
             out_sizes[static_cast<size_t>(input_dim - 1)] = out_features;
-            Tensor out = Tensor::empty(out_sizes, input.dtype(), input.device());
+            Tensor out;
+            const size_t esz = elementSize(input.dtype());
+            if (input.device().type() == DeviceType::CPU &&
+                static_cast<size_t>(M_total) <=
+                    (std::numeric_limits<size_t>::max() / esz) / static_cast<size_t>(out_features)) {
+                const size_t nbytes = static_cast<size_t>(M_total) *
+                                      static_cast<size_t>(out_features) * esz;
+                Storage out_storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+                out = Tensor(make_intrusive<TensorImpl>(
+                    std::move(out_storage), std::move(out_sizes), input.dtype()));
+            } else {
+                out = Tensor::empty(out_sizes, input.dtype(), input.device());
+            }
             if (input.dtype() == DType::Float32) {
                 float* C = out.data_ptr<float>();
                 bool gemm_done = false;
@@ -4868,11 +4899,40 @@ Tensor linear_kernel(const Tensor& input, const Tensor& weight,
 #endif
                 if (!gemm_done) {
 #ifdef USE_MKL
-                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                                M_total, out_features, in_features, 1.0f,
-                                input.data_ptr<float>(), in_features,
-                                weight.data_ptr<float>(), in_features, 0.0f,
-                                C, out_features);
+                    const int64_t nthreads = parallel::get_num_threads();
+                    const double macs = static_cast<double>(M_total) *
+                                        static_cast<double>(out_features) *
+                                        static_cast<double>(in_features);
+                    if (nthreads >= 2 && !parallel::in_parallel_region() &&
+                        M_total >= 32 * nthreads && out_features >= 64 && in_features >= 64 &&
+                        macs >= 2000000.0 && macs <= 20000000.0) {
+                        struct LinearRowSplitCtx {
+                            const float* A;
+                            const float* B;
+                            float* C;
+                            int64_t M, N, K, chunks;
+                        };
+                        const LinearRowSplitCtx ctx{
+                            input.data_ptr<float>(), weight.data_ptr<float>(), C,
+                            M_total, out_features, in_features, nthreads};
+                        parallel::parallel_for(0, nthreads, 1, [&ctx](int64_t c0, int64_t c1) {
+                            MklLocalOneThreadGuard guard;
+                            const int64_t m0 = (ctx.M * c0) / ctx.chunks;
+                            const int64_t m1 = (ctx.M * c1) / ctx.chunks;
+                            if (m0 >= m1) return;
+                            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                                        m1 - m0, ctx.N, ctx.K, 1.0f,
+                                        ctx.A + m0 * ctx.K, ctx.K,
+                                        ctx.B, ctx.K, 0.0f,
+                                        ctx.C + m0 * ctx.N, ctx.N);
+                        });
+                    } else {
+                        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                                    M_total, out_features, in_features, 1.0f,
+                                    input.data_ptr<float>(), in_features,
+                                    weight.data_ptr<float>(), in_features, 0.0f,
+                                    C, out_features);
+                    }
 #else
                     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
                                 static_cast<int>(M_total), static_cast<int>(out_features),

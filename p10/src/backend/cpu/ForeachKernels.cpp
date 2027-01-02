@@ -40,21 +40,25 @@ using namespace tensorplay::parallel;
 
 constexpr int64_t kForeachGrain = 32768;
 
-inline Tensor alloc_contiguous_cpu_foreach(const Tensor& like, DType dt) {
+inline Tensor alloc_contiguous_cpu_foreach(const Tensor& like, DType dt,
+                                           std::vector<int64_t>& shape_buf) {
     const IntArrayRef sz = like.sizes();
+    shape_buf.assign(sz.begin(), sz.end());
     const size_t nbytes = static_cast<size_t>(like.numel()) * elementSize(dt);
     Storage storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
-    auto impl = make_intrusive<TensorImpl>(
-        std::move(storage),
-        std::vector<int64_t>(sz.begin(), sz.end()),
-        dt);
+    auto impl = make_intrusive<TensorImpl>(std::move(storage), shape_buf, dt);
     return Tensor(std::move(impl));
 }
 
+inline Tensor alloc_contiguous_cpu_foreach(const Tensor& like, DType dt) {
+    std::vector<int64_t> shape_buf;
+    return alloc_contiguous_cpu_foreach(like, dt, shape_buf);
+}
+
 inline Tensor alloc_scalar_cpu_foreach(DType dt) {
+    static const std::vector<int64_t> kEmptyShape;
     Storage storage(elementSize(dt), getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
-    auto impl = make_intrusive<TensorImpl>(
-        std::move(storage), std::vector<int64_t>{}, dt);
+    auto impl = make_intrusive<TensorImpl>(std::move(storage), kEmptyShape, dt);
     return Tensor(std::move(impl));
 }
 
@@ -113,41 +117,167 @@ void foreach_binop_f32_avx512(int op_kind, float* __restrict o, const float* __r
         }
         return;
     }
+    const uintptr_t dx = (reinterpret_cast<uintptr_t>(o) - reinterpret_cast<uintptr_t>(x)) & 4095u;
+    const uintptr_t dy = (reinterpret_cast<uintptr_t>(o) - reinterpret_cast<uintptr_t>(y)) & 4095u;
+    const bool use_bwd = !use_nt && (e - b >= 256) &&
+                         (op_kind == 0 || op_kind == 1 || op_kind == 2) &&
+                         (o != x) && (o != y) &&
+                         (dx < 768u || dy < 768u) && dx <= 3328u && dy <= 3328u;
+    if (use_bwd) {
+        int64_t j = e;
+        if (op_kind == 0) {
+            for (; j - 64 >= b; j -= 64) {
+                const __m512 r3 = _mm512_add_ps(_mm512_loadu_ps(x + j - 16), _mm512_loadu_ps(y + j - 16));
+                const __m512 r2 = _mm512_add_ps(_mm512_loadu_ps(x + j - 32), _mm512_loadu_ps(y + j - 32));
+                const __m512 r1 = _mm512_add_ps(_mm512_loadu_ps(x + j - 48), _mm512_loadu_ps(y + j - 48));
+                const __m512 r0 = _mm512_add_ps(_mm512_loadu_ps(x + j - 64), _mm512_loadu_ps(y + j - 64));
+                _mm512_storeu_ps(o + j - 16, r3);
+                _mm512_storeu_ps(o + j - 32, r2);
+                _mm512_storeu_ps(o + j - 48, r1);
+                _mm512_storeu_ps(o + j - 64, r0);
+            }
+            for (; j - 16 >= b; j -= 16) _mm512_storeu_ps(o + j - 16, _mm512_add_ps(_mm512_loadu_ps(x + j - 16), _mm512_loadu_ps(y + j - 16)));
+            for (int64_t t = b; t < j; ++t) o[t] = x[t] + y[t];
+        } else if (op_kind == 1) {
+            for (; j - 64 >= b; j -= 64) {
+                const __m512 r3 = _mm512_fmadd_ps(va, _mm512_loadu_ps(y + j - 16), _mm512_loadu_ps(x + j - 16));
+                const __m512 r2 = _mm512_fmadd_ps(va, _mm512_loadu_ps(y + j - 32), _mm512_loadu_ps(x + j - 32));
+                const __m512 r1 = _mm512_fmadd_ps(va, _mm512_loadu_ps(y + j - 48), _mm512_loadu_ps(x + j - 48));
+                const __m512 r0 = _mm512_fmadd_ps(va, _mm512_loadu_ps(y + j - 64), _mm512_loadu_ps(x + j - 64));
+                _mm512_storeu_ps(o + j - 16, r3);
+                _mm512_storeu_ps(o + j - 32, r2);
+                _mm512_storeu_ps(o + j - 48, r1);
+                _mm512_storeu_ps(o + j - 64, r0);
+            }
+            for (; j - 16 >= b; j -= 16) _mm512_storeu_ps(o + j - 16, _mm512_fmadd_ps(va, _mm512_loadu_ps(y + j - 16), _mm512_loadu_ps(x + j - 16)));
+            for (int64_t t = b; t < j; ++t) o[t] = x[t] + alpha * y[t];
+        } else {
+            for (; j - 64 >= b; j -= 64) {
+                const __m512 r3 = _mm512_mul_ps(_mm512_loadu_ps(x + j - 16), _mm512_loadu_ps(y + j - 16));
+                const __m512 r2 = _mm512_mul_ps(_mm512_loadu_ps(x + j - 32), _mm512_loadu_ps(y + j - 32));
+                const __m512 r1 = _mm512_mul_ps(_mm512_loadu_ps(x + j - 48), _mm512_loadu_ps(y + j - 48));
+                const __m512 r0 = _mm512_mul_ps(_mm512_loadu_ps(x + j - 64), _mm512_loadu_ps(y + j - 64));
+                _mm512_storeu_ps(o + j - 16, r3);
+                _mm512_storeu_ps(o + j - 32, r2);
+                _mm512_storeu_ps(o + j - 48, r1);
+                _mm512_storeu_ps(o + j - 64, r0);
+            }
+            for (; j - 16 >= b; j -= 16) _mm512_storeu_ps(o + j - 16, _mm512_mul_ps(_mm512_loadu_ps(x + j - 16), _mm512_loadu_ps(y + j - 16)));
+            for (int64_t t = b; t < j; ++t) o[t] = x[t] * y[t];
+        }
+        return;
+    }
     if (op_kind == 0) {
         for (; i + 64 <= e; i += 64) {
-            _mm512_storeu_ps(o + i,      _mm512_add_ps(_mm512_loadu_ps(x + i),      _mm512_loadu_ps(y + i)));
-            _mm512_storeu_ps(o + i + 16, _mm512_add_ps(_mm512_loadu_ps(x + i + 16), _mm512_loadu_ps(y + i + 16)));
-            _mm512_storeu_ps(o + i + 32, _mm512_add_ps(_mm512_loadu_ps(x + i + 32), _mm512_loadu_ps(y + i + 32)));
-            _mm512_storeu_ps(o + i + 48, _mm512_add_ps(_mm512_loadu_ps(x + i + 48), _mm512_loadu_ps(y + i + 48)));
+            const __m512 r0 = _mm512_add_ps(_mm512_loadu_ps(x + i),      _mm512_loadu_ps(y + i));
+            const __m512 r1 = _mm512_add_ps(_mm512_loadu_ps(x + i + 16), _mm512_loadu_ps(y + i + 16));
+            const __m512 r2 = _mm512_add_ps(_mm512_loadu_ps(x + i + 32), _mm512_loadu_ps(y + i + 32));
+            const __m512 r3 = _mm512_add_ps(_mm512_loadu_ps(x + i + 48), _mm512_loadu_ps(y + i + 48));
+            _mm512_storeu_ps(o + i,      r0);
+            _mm512_storeu_ps(o + i + 16, r1);
+            _mm512_storeu_ps(o + i + 32, r2);
+            _mm512_storeu_ps(o + i + 48, r3);
         }
         for (; i + 16 <= e; i += 16) _mm512_storeu_ps(o + i, _mm512_add_ps(_mm512_loadu_ps(x + i), _mm512_loadu_ps(y + i)));
         for (; i < e; ++i) o[i] = x[i] + y[i];
     } else if (op_kind == 1) {
         for (; i + 64 <= e; i += 64) {
-            _mm512_storeu_ps(o + i,      _mm512_fmadd_ps(va, _mm512_loadu_ps(y + i),      _mm512_loadu_ps(x + i)));
-            _mm512_storeu_ps(o + i + 16, _mm512_fmadd_ps(va, _mm512_loadu_ps(y + i + 16), _mm512_loadu_ps(x + i + 16)));
-            _mm512_storeu_ps(o + i + 32, _mm512_fmadd_ps(va, _mm512_loadu_ps(y + i + 32), _mm512_loadu_ps(x + i + 32)));
-            _mm512_storeu_ps(o + i + 48, _mm512_fmadd_ps(va, _mm512_loadu_ps(y + i + 48), _mm512_loadu_ps(x + i + 48)));
+            const __m512 r0 = _mm512_fmadd_ps(va, _mm512_loadu_ps(y + i),      _mm512_loadu_ps(x + i));
+            const __m512 r1 = _mm512_fmadd_ps(va, _mm512_loadu_ps(y + i + 16), _mm512_loadu_ps(x + i + 16));
+            const __m512 r2 = _mm512_fmadd_ps(va, _mm512_loadu_ps(y + i + 32), _mm512_loadu_ps(x + i + 32));
+            const __m512 r3 = _mm512_fmadd_ps(va, _mm512_loadu_ps(y + i + 48), _mm512_loadu_ps(x + i + 48));
+            _mm512_storeu_ps(o + i,      r0);
+            _mm512_storeu_ps(o + i + 16, r1);
+            _mm512_storeu_ps(o + i + 32, r2);
+            _mm512_storeu_ps(o + i + 48, r3);
         }
         for (; i + 16 <= e; i += 16) _mm512_storeu_ps(o + i, _mm512_fmadd_ps(va, _mm512_loadu_ps(y + i), _mm512_loadu_ps(x + i)));
         for (; i < e; ++i) o[i] = x[i] + alpha * y[i];
     } else if (op_kind == 2) {
         for (; i + 64 <= e; i += 64) {
-            _mm512_storeu_ps(o + i,      _mm512_mul_ps(_mm512_loadu_ps(x + i),      _mm512_loadu_ps(y + i)));
-            _mm512_storeu_ps(o + i + 16, _mm512_mul_ps(_mm512_loadu_ps(x + i + 16), _mm512_loadu_ps(y + i + 16)));
-            _mm512_storeu_ps(o + i + 32, _mm512_mul_ps(_mm512_loadu_ps(x + i + 32), _mm512_loadu_ps(y + i + 32)));
-            _mm512_storeu_ps(o + i + 48, _mm512_mul_ps(_mm512_loadu_ps(x + i + 48), _mm512_loadu_ps(y + i + 48)));
+            const __m512 r0 = _mm512_mul_ps(_mm512_loadu_ps(x + i),      _mm512_loadu_ps(y + i));
+            const __m512 r1 = _mm512_mul_ps(_mm512_loadu_ps(x + i + 16), _mm512_loadu_ps(y + i + 16));
+            const __m512 r2 = _mm512_mul_ps(_mm512_loadu_ps(x + i + 32), _mm512_loadu_ps(y + i + 32));
+            const __m512 r3 = _mm512_mul_ps(_mm512_loadu_ps(x + i + 48), _mm512_loadu_ps(y + i + 48));
+            _mm512_storeu_ps(o + i,      r0);
+            _mm512_storeu_ps(o + i + 16, r1);
+            _mm512_storeu_ps(o + i + 32, r2);
+            _mm512_storeu_ps(o + i + 48, r3);
         }
         for (; i + 16 <= e; i += 16) _mm512_storeu_ps(o + i, _mm512_mul_ps(_mm512_loadu_ps(x + i), _mm512_loadu_ps(y + i)));
         for (; i < e; ++i) o[i] = x[i] * y[i];
     } else {
         for (; i + 64 <= e; i += 64) {
-            _mm512_storeu_ps(o + i,      _mm512_div_ps(_mm512_loadu_ps(x + i),      _mm512_loadu_ps(y + i)));
-            _mm512_storeu_ps(o + i + 16, _mm512_div_ps(_mm512_loadu_ps(x + i + 16), _mm512_loadu_ps(y + i + 16)));
-            _mm512_storeu_ps(o + i + 32, _mm512_div_ps(_mm512_loadu_ps(x + i + 32), _mm512_loadu_ps(y + i + 32)));
-            _mm512_storeu_ps(o + i + 48, _mm512_div_ps(_mm512_loadu_ps(x + i + 48), _mm512_loadu_ps(y + i + 48)));
+            const __m512 r0 = _mm512_div_ps(_mm512_loadu_ps(x + i),      _mm512_loadu_ps(y + i));
+            const __m512 r1 = _mm512_div_ps(_mm512_loadu_ps(x + i + 16), _mm512_loadu_ps(y + i + 16));
+            const __m512 r2 = _mm512_div_ps(_mm512_loadu_ps(x + i + 32), _mm512_loadu_ps(y + i + 32));
+            const __m512 r3 = _mm512_div_ps(_mm512_loadu_ps(x + i + 48), _mm512_loadu_ps(y + i + 48));
+            _mm512_storeu_ps(o + i,      r0);
+            _mm512_storeu_ps(o + i + 16, r1);
+            _mm512_storeu_ps(o + i + 32, r2);
+            _mm512_storeu_ps(o + i + 48, r3);
         }
         for (; i + 16 <= e; i += 16) _mm512_storeu_ps(o + i, _mm512_div_ps(_mm512_loadu_ps(x + i), _mm512_loadu_ps(y + i)));
+        for (; i < e; ++i) o[i] = x[i] / y[i];
+    }
+}
+
+__attribute__((target("avx512f"), noinline))
+void foreach_binop_f64_avx512(int op_kind, double* __restrict o, const double* __restrict x,
+                              const double* __restrict y, double alpha, int64_t b, int64_t e) {
+    int64_t i = b;
+    const __m512d va = _mm512_set1_pd(alpha);
+    if (op_kind == 0) {
+        for (; i + 32 <= e; i += 32) {
+            const __m512d r0 = _mm512_add_pd(_mm512_loadu_pd(x + i),      _mm512_loadu_pd(y + i));
+            const __m512d r1 = _mm512_add_pd(_mm512_loadu_pd(x + i + 8),  _mm512_loadu_pd(y + i + 8));
+            const __m512d r2 = _mm512_add_pd(_mm512_loadu_pd(x + i + 16), _mm512_loadu_pd(y + i + 16));
+            const __m512d r3 = _mm512_add_pd(_mm512_loadu_pd(x + i + 24), _mm512_loadu_pd(y + i + 24));
+            _mm512_storeu_pd(o + i,      r0);
+            _mm512_storeu_pd(o + i + 8,  r1);
+            _mm512_storeu_pd(o + i + 16, r2);
+            _mm512_storeu_pd(o + i + 24, r3);
+        }
+        for (; i + 8 <= e; i += 8) _mm512_storeu_pd(o + i, _mm512_add_pd(_mm512_loadu_pd(x + i), _mm512_loadu_pd(y + i)));
+        for (; i < e; ++i) o[i] = x[i] + y[i];
+    } else if (op_kind == 1) {
+        for (; i + 32 <= e; i += 32) {
+            const __m512d r0 = _mm512_fmadd_pd(va, _mm512_loadu_pd(y + i),      _mm512_loadu_pd(x + i));
+            const __m512d r1 = _mm512_fmadd_pd(va, _mm512_loadu_pd(y + i + 8),  _mm512_loadu_pd(x + i + 8));
+            const __m512d r2 = _mm512_fmadd_pd(va, _mm512_loadu_pd(y + i + 16), _mm512_loadu_pd(x + i + 16));
+            const __m512d r3 = _mm512_fmadd_pd(va, _mm512_loadu_pd(y + i + 24), _mm512_loadu_pd(x + i + 24));
+            _mm512_storeu_pd(o + i,      r0);
+            _mm512_storeu_pd(o + i + 8,  r1);
+            _mm512_storeu_pd(o + i + 16, r2);
+            _mm512_storeu_pd(o + i + 24, r3);
+        }
+        for (; i + 8 <= e; i += 8) _mm512_storeu_pd(o + i, _mm512_fmadd_pd(va, _mm512_loadu_pd(y + i), _mm512_loadu_pd(x + i)));
+        for (; i < e; ++i) o[i] = x[i] + alpha * y[i];
+    } else if (op_kind == 2) {
+        for (; i + 32 <= e; i += 32) {
+            const __m512d r0 = _mm512_mul_pd(_mm512_loadu_pd(x + i),      _mm512_loadu_pd(y + i));
+            const __m512d r1 = _mm512_mul_pd(_mm512_loadu_pd(x + i + 8),  _mm512_loadu_pd(y + i + 8));
+            const __m512d r2 = _mm512_mul_pd(_mm512_loadu_pd(x + i + 16), _mm512_loadu_pd(y + i + 16));
+            const __m512d r3 = _mm512_mul_pd(_mm512_loadu_pd(x + i + 24), _mm512_loadu_pd(y + i + 24));
+            _mm512_storeu_pd(o + i,      r0);
+            _mm512_storeu_pd(o + i + 8,  r1);
+            _mm512_storeu_pd(o + i + 16, r2);
+            _mm512_storeu_pd(o + i + 24, r3);
+        }
+        for (; i + 8 <= e; i += 8) _mm512_storeu_pd(o + i, _mm512_mul_pd(_mm512_loadu_pd(x + i), _mm512_loadu_pd(y + i)));
+        for (; i < e; ++i) o[i] = x[i] * y[i];
+    } else {
+        for (; i + 32 <= e; i += 32) {
+            const __m512d r0 = _mm512_div_pd(_mm512_loadu_pd(x + i),      _mm512_loadu_pd(y + i));
+            const __m512d r1 = _mm512_div_pd(_mm512_loadu_pd(x + i + 8),  _mm512_loadu_pd(y + i + 8));
+            const __m512d r2 = _mm512_div_pd(_mm512_loadu_pd(x + i + 16), _mm512_loadu_pd(y + i + 16));
+            const __m512d r3 = _mm512_div_pd(_mm512_loadu_pd(x + i + 24), _mm512_loadu_pd(y + i + 24));
+            _mm512_storeu_pd(o + i,      r0);
+            _mm512_storeu_pd(o + i + 8,  r1);
+            _mm512_storeu_pd(o + i + 16, r2);
+            _mm512_storeu_pd(o + i + 24, r3);
+        }
+        for (; i + 8 <= e; i += 8) _mm512_storeu_pd(o + i, _mm512_div_pd(_mm512_loadu_pd(x + i), _mm512_loadu_pd(y + i)));
         for (; i < e; ++i) o[i] = x[i] / y[i];
     }
 }
@@ -201,52 +331,200 @@ void foreach_binop_f32_avx2(int op_kind, float* __restrict o, const float* __res
         }
         return;
     }
+    const uintptr_t dx = (reinterpret_cast<uintptr_t>(o) - reinterpret_cast<uintptr_t>(x)) & 4095u;
+    const uintptr_t dy = (reinterpret_cast<uintptr_t>(o) - reinterpret_cast<uintptr_t>(y)) & 4095u;
+    const bool use_bwd = !use_nt && (e - b >= 256) &&
+                         (op_kind == 0 || op_kind == 1 || op_kind == 2) &&
+                         (o != x) && (o != y) &&
+                         (dx < 512u || dy < 512u) && dx <= 3584u && dy <= 3584u;
+    if (use_bwd) {
+        int64_t j = e;
+        if (op_kind == 0) {
+            for (; j - 32 >= b; j -= 32) {
+                const __m256 r3 = _mm256_add_ps(_mm256_loadu_ps(x + j - 8),  _mm256_loadu_ps(y + j - 8));
+                const __m256 r2 = _mm256_add_ps(_mm256_loadu_ps(x + j - 16), _mm256_loadu_ps(y + j - 16));
+                const __m256 r1 = _mm256_add_ps(_mm256_loadu_ps(x + j - 24), _mm256_loadu_ps(y + j - 24));
+                const __m256 r0 = _mm256_add_ps(_mm256_loadu_ps(x + j - 32), _mm256_loadu_ps(y + j - 32));
+                _mm256_storeu_ps(o + j - 8,  r3);
+                _mm256_storeu_ps(o + j - 16, r2);
+                _mm256_storeu_ps(o + j - 24, r1);
+                _mm256_storeu_ps(o + j - 32, r0);
+            }
+            for (; j - 8 >= b; j -= 8) _mm256_storeu_ps(o + j - 8, _mm256_add_ps(_mm256_loadu_ps(x + j - 8), _mm256_loadu_ps(y + j - 8)));
+            for (int64_t t = b; t < j; ++t) o[t] = x[t] + y[t];
+        } else if (op_kind == 1) {
+            for (; j - 32 >= b; j -= 32) {
+                const __m256 r3 = _mm256_fmadd_ps(va, _mm256_loadu_ps(y + j - 8),  _mm256_loadu_ps(x + j - 8));
+                const __m256 r2 = _mm256_fmadd_ps(va, _mm256_loadu_ps(y + j - 16), _mm256_loadu_ps(x + j - 16));
+                const __m256 r1 = _mm256_fmadd_ps(va, _mm256_loadu_ps(y + j - 24), _mm256_loadu_ps(x + j - 24));
+                const __m256 r0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(y + j - 32), _mm256_loadu_ps(x + j - 32));
+                _mm256_storeu_ps(o + j - 8,  r3);
+                _mm256_storeu_ps(o + j - 16, r2);
+                _mm256_storeu_ps(o + j - 24, r1);
+                _mm256_storeu_ps(o + j - 32, r0);
+            }
+            for (; j - 8 >= b; j -= 8) _mm256_storeu_ps(o + j - 8, _mm256_fmadd_ps(va, _mm256_loadu_ps(y + j - 8), _mm256_loadu_ps(x + j - 8)));
+            for (int64_t t = b; t < j; ++t) o[t] = x[t] + alpha * y[t];
+        } else {
+            for (; j - 32 >= b; j -= 32) {
+                const __m256 r3 = _mm256_mul_ps(_mm256_loadu_ps(x + j - 8),  _mm256_loadu_ps(y + j - 8));
+                const __m256 r2 = _mm256_mul_ps(_mm256_loadu_ps(x + j - 16), _mm256_loadu_ps(y + j - 16));
+                const __m256 r1 = _mm256_mul_ps(_mm256_loadu_ps(x + j - 24), _mm256_loadu_ps(y + j - 24));
+                const __m256 r0 = _mm256_mul_ps(_mm256_loadu_ps(x + j - 32), _mm256_loadu_ps(y + j - 32));
+                _mm256_storeu_ps(o + j - 8,  r3);
+                _mm256_storeu_ps(o + j - 16, r2);
+                _mm256_storeu_ps(o + j - 24, r1);
+                _mm256_storeu_ps(o + j - 32, r0);
+            }
+            for (; j - 8 >= b; j -= 8) _mm256_storeu_ps(o + j - 8, _mm256_mul_ps(_mm256_loadu_ps(x + j - 8), _mm256_loadu_ps(y + j - 8)));
+            for (int64_t t = b; t < j; ++t) o[t] = x[t] * y[t];
+        }
+        return;
+    }
     if (op_kind == 0) {  // add (alpha == 1)
         for (; i + 32 <= e; i += 32) {
-            _mm256_storeu_ps(o + i,      _mm256_add_ps(_mm256_loadu_ps(x + i),      _mm256_loadu_ps(y + i)));
-            _mm256_storeu_ps(o + i + 8,  _mm256_add_ps(_mm256_loadu_ps(x + i + 8),  _mm256_loadu_ps(y + i + 8)));
-            _mm256_storeu_ps(o + i + 16, _mm256_add_ps(_mm256_loadu_ps(x + i + 16), _mm256_loadu_ps(y + i + 16)));
-            _mm256_storeu_ps(o + i + 24, _mm256_add_ps(_mm256_loadu_ps(x + i + 24), _mm256_loadu_ps(y + i + 24)));
+            const __m256 r0 = _mm256_add_ps(_mm256_loadu_ps(x + i),      _mm256_loadu_ps(y + i));
+            const __m256 r1 = _mm256_add_ps(_mm256_loadu_ps(x + i + 8),  _mm256_loadu_ps(y + i + 8));
+            const __m256 r2 = _mm256_add_ps(_mm256_loadu_ps(x + i + 16), _mm256_loadu_ps(y + i + 16));
+            const __m256 r3 = _mm256_add_ps(_mm256_loadu_ps(x + i + 24), _mm256_loadu_ps(y + i + 24));
+            _mm256_storeu_ps(o + i,      r0);
+            _mm256_storeu_ps(o + i + 8,  r1);
+            _mm256_storeu_ps(o + i + 16, r2);
+            _mm256_storeu_ps(o + i + 24, r3);
         }
         for (; i + 8 <= e; i += 8) _mm256_storeu_ps(o + i, _mm256_add_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
         for (; i < e; ++i) o[i] = x[i] + y[i];
     } else if (op_kind == 1) {  // add scaled
         for (; i + 32 <= e; i += 32) {
-            _mm256_storeu_ps(o + i,      _mm256_fmadd_ps(va, _mm256_loadu_ps(y + i),      _mm256_loadu_ps(x + i)));
-            _mm256_storeu_ps(o + i + 8,  _mm256_fmadd_ps(va, _mm256_loadu_ps(y + i + 8),  _mm256_loadu_ps(x + i + 8)));
-            _mm256_storeu_ps(o + i + 16, _mm256_fmadd_ps(va, _mm256_loadu_ps(y + i + 16), _mm256_loadu_ps(x + i + 16)));
-            _mm256_storeu_ps(o + i + 24, _mm256_fmadd_ps(va, _mm256_loadu_ps(y + i + 24), _mm256_loadu_ps(x + i + 24)));
+            const __m256 r0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(y + i),      _mm256_loadu_ps(x + i));
+            const __m256 r1 = _mm256_fmadd_ps(va, _mm256_loadu_ps(y + i + 8),  _mm256_loadu_ps(x + i + 8));
+            const __m256 r2 = _mm256_fmadd_ps(va, _mm256_loadu_ps(y + i + 16), _mm256_loadu_ps(x + i + 16));
+            const __m256 r3 = _mm256_fmadd_ps(va, _mm256_loadu_ps(y + i + 24), _mm256_loadu_ps(x + i + 24));
+            _mm256_storeu_ps(o + i,      r0);
+            _mm256_storeu_ps(o + i + 8,  r1);
+            _mm256_storeu_ps(o + i + 16, r2);
+            _mm256_storeu_ps(o + i + 24, r3);
         }
         for (; i + 8 <= e; i += 8) _mm256_storeu_ps(o + i, _mm256_fmadd_ps(va, _mm256_loadu_ps(y + i), _mm256_loadu_ps(x + i)));
         for (; i < e; ++i) o[i] = x[i] + alpha * y[i];
     } else if (op_kind == 2) {  // mul
         for (; i + 32 <= e; i += 32) {
-            _mm256_storeu_ps(o + i,      _mm256_mul_ps(_mm256_loadu_ps(x + i),      _mm256_loadu_ps(y + i)));
-            _mm256_storeu_ps(o + i + 8,  _mm256_mul_ps(_mm256_loadu_ps(x + i + 8),  _mm256_loadu_ps(y + i + 8)));
-            _mm256_storeu_ps(o + i + 16, _mm256_mul_ps(_mm256_loadu_ps(x + i + 16), _mm256_loadu_ps(y + i + 16)));
-            _mm256_storeu_ps(o + i + 24, _mm256_mul_ps(_mm256_loadu_ps(x + i + 24), _mm256_loadu_ps(y + i + 24)));
+            const __m256 r0 = _mm256_mul_ps(_mm256_loadu_ps(x + i),      _mm256_loadu_ps(y + i));
+            const __m256 r1 = _mm256_mul_ps(_mm256_loadu_ps(x + i + 8),  _mm256_loadu_ps(y + i + 8));
+            const __m256 r2 = _mm256_mul_ps(_mm256_loadu_ps(x + i + 16), _mm256_loadu_ps(y + i + 16));
+            const __m256 r3 = _mm256_mul_ps(_mm256_loadu_ps(x + i + 24), _mm256_loadu_ps(y + i + 24));
+            _mm256_storeu_ps(o + i,      r0);
+            _mm256_storeu_ps(o + i + 8,  r1);
+            _mm256_storeu_ps(o + i + 16, r2);
+            _mm256_storeu_ps(o + i + 24, r3);
         }
         for (; i + 8 <= e; i += 8) _mm256_storeu_ps(o + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
         for (; i < e; ++i) o[i] = x[i] * y[i];
     } else {  // div
         for (; i + 32 <= e; i += 32) {
-            _mm256_storeu_ps(o + i,      _mm256_div_ps(_mm256_loadu_ps(x + i),      _mm256_loadu_ps(y + i)));
-            _mm256_storeu_ps(o + i + 8,  _mm256_div_ps(_mm256_loadu_ps(x + i + 8),  _mm256_loadu_ps(y + i + 8)));
-            _mm256_storeu_ps(o + i + 16, _mm256_div_ps(_mm256_loadu_ps(x + i + 16), _mm256_loadu_ps(y + i + 16)));
-            _mm256_storeu_ps(o + i + 24, _mm256_div_ps(_mm256_loadu_ps(x + i + 24), _mm256_loadu_ps(y + i + 24)));
+            const __m256 r0 = _mm256_div_ps(_mm256_loadu_ps(x + i),      _mm256_loadu_ps(y + i));
+            const __m256 r1 = _mm256_div_ps(_mm256_loadu_ps(x + i + 8),  _mm256_loadu_ps(y + i + 8));
+            const __m256 r2 = _mm256_div_ps(_mm256_loadu_ps(x + i + 16), _mm256_loadu_ps(y + i + 16));
+            const __m256 r3 = _mm256_div_ps(_mm256_loadu_ps(x + i + 24), _mm256_loadu_ps(y + i + 24));
+            _mm256_storeu_ps(o + i,      r0);
+            _mm256_storeu_ps(o + i + 8,  r1);
+            _mm256_storeu_ps(o + i + 16, r2);
+            _mm256_storeu_ps(o + i + 24, r3);
         }
         for (; i + 8 <= e; i += 8) _mm256_storeu_ps(o + i, _mm256_div_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
         for (; i < e; ++i) o[i] = x[i] / y[i];
     }
 }
 
+__attribute__((target("avx2,fma"), noinline))
+void foreach_binop_f64_avx2(int op_kind, double* __restrict o, const double* __restrict x,
+                            const double* __restrict y, double alpha, int64_t b, int64_t e) {
+    int64_t i = b;
+    const __m256d va = _mm256_set1_pd(alpha);
+    if (op_kind == 0) {
+        for (; i + 16 <= e; i += 16) {
+            const __m256d r0 = _mm256_add_pd(_mm256_loadu_pd(x + i),      _mm256_loadu_pd(y + i));
+            const __m256d r1 = _mm256_add_pd(_mm256_loadu_pd(x + i + 4),  _mm256_loadu_pd(y + i + 4));
+            const __m256d r2 = _mm256_add_pd(_mm256_loadu_pd(x + i + 8),  _mm256_loadu_pd(y + i + 8));
+            const __m256d r3 = _mm256_add_pd(_mm256_loadu_pd(x + i + 12), _mm256_loadu_pd(y + i + 12));
+            _mm256_storeu_pd(o + i,      r0);
+            _mm256_storeu_pd(o + i + 4,  r1);
+            _mm256_storeu_pd(o + i + 8,  r2);
+            _mm256_storeu_pd(o + i + 12, r3);
+        }
+        for (; i + 4 <= e; i += 4) _mm256_storeu_pd(o + i, _mm256_add_pd(_mm256_loadu_pd(x + i), _mm256_loadu_pd(y + i)));
+        for (; i < e; ++i) o[i] = x[i] + y[i];
+    } else if (op_kind == 1) {
+        for (; i + 16 <= e; i += 16) {
+            const __m256d r0 = _mm256_fmadd_pd(va, _mm256_loadu_pd(y + i),      _mm256_loadu_pd(x + i));
+            const __m256d r1 = _mm256_fmadd_pd(va, _mm256_loadu_pd(y + i + 4),  _mm256_loadu_pd(x + i + 4));
+            const __m256d r2 = _mm256_fmadd_pd(va, _mm256_loadu_pd(y + i + 8),  _mm256_loadu_pd(x + i + 8));
+            const __m256d r3 = _mm256_fmadd_pd(va, _mm256_loadu_pd(y + i + 12), _mm256_loadu_pd(x + i + 12));
+            _mm256_storeu_pd(o + i,      r0);
+            _mm256_storeu_pd(o + i + 4,  r1);
+            _mm256_storeu_pd(o + i + 8,  r2);
+            _mm256_storeu_pd(o + i + 12, r3);
+        }
+        for (; i + 4 <= e; i += 4) _mm256_storeu_pd(o + i, _mm256_fmadd_pd(va, _mm256_loadu_pd(y + i), _mm256_loadu_pd(x + i)));
+        for (; i < e; ++i) o[i] = x[i] + alpha * y[i];
+    } else if (op_kind == 2) {
+        for (; i + 16 <= e; i += 16) {
+            const __m256d r0 = _mm256_mul_pd(_mm256_loadu_pd(x + i),      _mm256_loadu_pd(y + i));
+            const __m256d r1 = _mm256_mul_pd(_mm256_loadu_pd(x + i + 4),  _mm256_loadu_pd(y + i + 4));
+            const __m256d r2 = _mm256_mul_pd(_mm256_loadu_pd(x + i + 8),  _mm256_loadu_pd(y + i + 8));
+            const __m256d r3 = _mm256_mul_pd(_mm256_loadu_pd(x + i + 12), _mm256_loadu_pd(y + i + 12));
+            _mm256_storeu_pd(o + i,      r0);
+            _mm256_storeu_pd(o + i + 4,  r1);
+            _mm256_storeu_pd(o + i + 8,  r2);
+            _mm256_storeu_pd(o + i + 12, r3);
+        }
+        for (; i + 4 <= e; i += 4) _mm256_storeu_pd(o + i, _mm256_mul_pd(_mm256_loadu_pd(x + i), _mm256_loadu_pd(y + i)));
+        for (; i < e; ++i) o[i] = x[i] * y[i];
+    } else {
+        for (; i + 16 <= e; i += 16) {
+            const __m256d r0 = _mm256_div_pd(_mm256_loadu_pd(x + i),      _mm256_loadu_pd(y + i));
+            const __m256d r1 = _mm256_div_pd(_mm256_loadu_pd(x + i + 4),  _mm256_loadu_pd(y + i + 4));
+            const __m256d r2 = _mm256_div_pd(_mm256_loadu_pd(x + i + 8),  _mm256_loadu_pd(y + i + 8));
+            const __m256d r3 = _mm256_div_pd(_mm256_loadu_pd(x + i + 12), _mm256_loadu_pd(y + i + 12));
+            _mm256_storeu_pd(o + i,      r0);
+            _mm256_storeu_pd(o + i + 4,  r1);
+            _mm256_storeu_pd(o + i + 8,  r2);
+            _mm256_storeu_pd(o + i + 12, r3);
+        }
+        for (; i + 4 <= e; i += 4) _mm256_storeu_pd(o + i, _mm256_div_pd(_mm256_loadu_pd(x + i), _mm256_loadu_pd(y + i)));
+        for (; i < e; ++i) o[i] = x[i] / y[i];
+    }
+}
+
 __attribute__((target("avx512f"), noinline))
 double foreach_norm2_sq_f32_avx512(const float* x, int64_t b, int64_t e) {
-    __m512 a0 = _mm512_setzero_ps();
-    __m512 a1 = _mm512_setzero_ps();
-    __m512 a2 = _mm512_setzero_ps();
-    __m512 a3 = _mm512_setzero_ps();
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+    __m512 a4 = _mm512_setzero_ps(), a5 = _mm512_setzero_ps();
+    __m512 a6 = _mm512_setzero_ps(), a7 = _mm512_setzero_ps();
     int64_t i = b;
+    for (; i + 128 <= e; i += 128) {
+        const __m512 v0 = _mm512_loadu_ps(x + i);
+        const __m512 v1 = _mm512_loadu_ps(x + i + 16);
+        const __m512 v2 = _mm512_loadu_ps(x + i + 32);
+        const __m512 v3 = _mm512_loadu_ps(x + i + 48);
+        const __m512 v4 = _mm512_loadu_ps(x + i + 64);
+        const __m512 v5 = _mm512_loadu_ps(x + i + 80);
+        const __m512 v6 = _mm512_loadu_ps(x + i + 96);
+        const __m512 v7 = _mm512_loadu_ps(x + i + 112);
+        a0 = _mm512_fmadd_ps(v0, v0, a0);
+        a1 = _mm512_fmadd_ps(v1, v1, a1);
+        a2 = _mm512_fmadd_ps(v2, v2, a2);
+        a3 = _mm512_fmadd_ps(v3, v3, a3);
+        a4 = _mm512_fmadd_ps(v4, v4, a4);
+        a5 = _mm512_fmadd_ps(v5, v5, a5);
+        a6 = _mm512_fmadd_ps(v6, v6, a6);
+        a7 = _mm512_fmadd_ps(v7, v7, a7);
+    }
+    a0 = _mm512_add_ps(a0, a4);
+    a1 = _mm512_add_ps(a1, a5);
+    a2 = _mm512_add_ps(a2, a6);
+    a3 = _mm512_add_ps(a3, a7);
     for (; i + 64 <= e; i += 64) {
         const __m512 v0 = _mm512_loadu_ps(x + i);
         const __m512 v1 = _mm512_loadu_ps(x + i + 16);
@@ -267,6 +545,38 @@ double foreach_norm2_sq_f32_avx512(const float* x, int64_t b, int64_t e) {
     double acc = 0.0;
     for (int l = 0; l < 16; ++l) acc += static_cast<double>(lanes[l]);
     for (; i < e; ++i) acc += static_cast<double>(x[i]) * x[i];
+    if (!std::isfinite(acc)) {
+        acc = 0.0;
+        for (int64_t t = b; t < e; ++t) acc += static_cast<double>(x[t]) * x[t];
+    }
+    return acc;
+}
+
+__attribute__((target("avx512f"), noinline))
+double foreach_norm2_sq_f64_avx512(const double* x, int64_t b, int64_t e) {
+    __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd();
+    __m512d a2 = _mm512_setzero_pd(), a3 = _mm512_setzero_pd();
+    int64_t i = b;
+    for (; i + 32 <= e; i += 32) {
+        const __m512d v0 = _mm512_loadu_pd(x + i);
+        const __m512d v1 = _mm512_loadu_pd(x + i + 8);
+        const __m512d v2 = _mm512_loadu_pd(x + i + 16);
+        const __m512d v3 = _mm512_loadu_pd(x + i + 24);
+        a0 = _mm512_fmadd_pd(v0, v0, a0);
+        a1 = _mm512_fmadd_pd(v1, v1, a1);
+        a2 = _mm512_fmadd_pd(v2, v2, a2);
+        a3 = _mm512_fmadd_pd(v3, v3, a3);
+    }
+    __m512d sum = _mm512_add_pd(_mm512_add_pd(a0, a1), _mm512_add_pd(a2, a3));
+    for (; i + 8 <= e; i += 8) {
+        const __m512d v = _mm512_loadu_pd(x + i);
+        sum = _mm512_fmadd_pd(v, v, sum);
+    }
+    alignas(64) double lanes[8];
+    _mm512_store_pd(lanes, sum);
+    double acc = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) +
+                 ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
+    for (; i < e; ++i) acc += x[i] * x[i];
     return acc;
 }
 
@@ -297,6 +607,37 @@ double foreach_norm2_sq_f32_avx2(const float* x, int64_t b, int64_t e) {
     double acc = static_cast<double>(lanes[0]) + lanes[1] + lanes[2] + lanes[3] +
                  lanes[4] + lanes[5] + lanes[6] + lanes[7];
     for (; i < e; ++i) acc += static_cast<double>(x[i]) * x[i];
+    if (!std::isfinite(acc)) {
+        acc = 0.0;
+        for (int64_t t = b; t < e; ++t) acc += static_cast<double>(x[t]) * x[t];
+    }
+    return acc;
+}
+
+__attribute__((target("avx2,fma"), noinline))
+double foreach_norm2_sq_f64_avx2(const double* x, int64_t b, int64_t e) {
+    __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
+    __m256d a2 = _mm256_setzero_pd(), a3 = _mm256_setzero_pd();
+    int64_t i = b;
+    for (; i + 16 <= e; i += 16) {
+        const __m256d v0 = _mm256_loadu_pd(x + i);
+        const __m256d v1 = _mm256_loadu_pd(x + i + 4);
+        const __m256d v2 = _mm256_loadu_pd(x + i + 8);
+        const __m256d v3 = _mm256_loadu_pd(x + i + 12);
+        a0 = _mm256_fmadd_pd(v0, v0, a0);
+        a1 = _mm256_fmadd_pd(v1, v1, a1);
+        a2 = _mm256_fmadd_pd(v2, v2, a2);
+        a3 = _mm256_fmadd_pd(v3, v3, a3);
+    }
+    for (; i + 4 <= e; i += 4) {
+        const __m256d v = _mm256_loadu_pd(x + i);
+        a0 = _mm256_fmadd_pd(v, v, a0);
+    }
+    const __m256d sum = _mm256_add_pd(_mm256_add_pd(a0, a1), _mm256_add_pd(a2, a3));
+    alignas(32) double lanes[4];
+    _mm256_store_pd(lanes, sum);
+    double acc = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    for (; i < e; ++i) acc += x[i] * x[i];
     return acc;
 }
 #elif defined(__aarch64__)
@@ -305,40 +646,115 @@ inline void foreach_binop_f32_neon(int op_kind, float* __restrict o, const float
     int64_t i = b;
     if (op_kind == 0) {
         for (; i + 16 <= e; i += 16) {
-            vst1q_f32(o + i,      vaddq_f32(vld1q_f32(x + i),      vld1q_f32(y + i)));
-            vst1q_f32(o + i + 4,  vaddq_f32(vld1q_f32(x + i + 4),  vld1q_f32(y + i + 4)));
-            vst1q_f32(o + i + 8,  vaddq_f32(vld1q_f32(x + i + 8),  vld1q_f32(y + i + 8)));
-            vst1q_f32(o + i + 12, vaddq_f32(vld1q_f32(x + i + 12), vld1q_f32(y + i + 12)));
+            const float32x4_t r0 = vaddq_f32(vld1q_f32(x + i),      vld1q_f32(y + i));
+            const float32x4_t r1 = vaddq_f32(vld1q_f32(x + i + 4),  vld1q_f32(y + i + 4));
+            const float32x4_t r2 = vaddq_f32(vld1q_f32(x + i + 8),  vld1q_f32(y + i + 8));
+            const float32x4_t r3 = vaddq_f32(vld1q_f32(x + i + 12), vld1q_f32(y + i + 12));
+            vst1q_f32(o + i,      r0);
+            vst1q_f32(o + i + 4,  r1);
+            vst1q_f32(o + i + 8,  r2);
+            vst1q_f32(o + i + 12, r3);
         }
         for (; i + 4 <= e; i += 4) vst1q_f32(o + i, vaddq_f32(vld1q_f32(x + i), vld1q_f32(y + i)));
         for (; i < e; ++i) o[i] = x[i] + y[i];
     } else if (op_kind == 1) {
         const float32x4_t va = vdupq_n_f32(alpha);
         for (; i + 16 <= e; i += 16) {
-            vst1q_f32(o + i,      vfmaq_f32(vld1q_f32(x + i),      vld1q_f32(y + i),      va));
-            vst1q_f32(o + i + 4,  vfmaq_f32(vld1q_f32(x + i + 4),  vld1q_f32(y + i + 4),  va));
-            vst1q_f32(o + i + 8,  vfmaq_f32(vld1q_f32(x + i + 8),  vld1q_f32(y + i + 8),  va));
-            vst1q_f32(o + i + 12, vfmaq_f32(vld1q_f32(x + i + 12), vld1q_f32(y + i + 12), va));
+            const float32x4_t r0 = vfmaq_f32(vld1q_f32(x + i),      vld1q_f32(y + i),      va);
+            const float32x4_t r1 = vfmaq_f32(vld1q_f32(x + i + 4),  vld1q_f32(y + i + 4),  va);
+            const float32x4_t r2 = vfmaq_f32(vld1q_f32(x + i + 8),  vld1q_f32(y + i + 8),  va);
+            const float32x4_t r3 = vfmaq_f32(vld1q_f32(x + i + 12), vld1q_f32(y + i + 12), va);
+            vst1q_f32(o + i,      r0);
+            vst1q_f32(o + i + 4,  r1);
+            vst1q_f32(o + i + 8,  r2);
+            vst1q_f32(o + i + 12, r3);
         }
         for (; i + 4 <= e; i += 4) vst1q_f32(o + i, vfmaq_f32(vld1q_f32(x + i), vld1q_f32(y + i), va));
         for (; i < e; ++i) o[i] = x[i] + alpha * y[i];
     } else if (op_kind == 2) {
         for (; i + 16 <= e; i += 16) {
-            vst1q_f32(o + i,      vmulq_f32(vld1q_f32(x + i),      vld1q_f32(y + i)));
-            vst1q_f32(o + i + 4,  vmulq_f32(vld1q_f32(x + i + 4),  vld1q_f32(y + i + 4)));
-            vst1q_f32(o + i + 8,  vmulq_f32(vld1q_f32(x + i + 8),  vld1q_f32(y + i + 8)));
-            vst1q_f32(o + i + 12, vmulq_f32(vld1q_f32(x + i + 12), vld1q_f32(y + i + 12)));
+            const float32x4_t r0 = vmulq_f32(vld1q_f32(x + i),      vld1q_f32(y + i));
+            const float32x4_t r1 = vmulq_f32(vld1q_f32(x + i + 4),  vld1q_f32(y + i + 4));
+            const float32x4_t r2 = vmulq_f32(vld1q_f32(x + i + 8),  vld1q_f32(y + i + 8));
+            const float32x4_t r3 = vmulq_f32(vld1q_f32(x + i + 12), vld1q_f32(y + i + 12));
+            vst1q_f32(o + i,      r0);
+            vst1q_f32(o + i + 4,  r1);
+            vst1q_f32(o + i + 8,  r2);
+            vst1q_f32(o + i + 12, r3);
         }
         for (; i + 4 <= e; i += 4) vst1q_f32(o + i, vmulq_f32(vld1q_f32(x + i), vld1q_f32(y + i)));
         for (; i < e; ++i) o[i] = x[i] * y[i];
     } else {
         for (; i + 16 <= e; i += 16) {
-            vst1q_f32(o + i,      vdivq_f32(vld1q_f32(x + i),      vld1q_f32(y + i)));
-            vst1q_f32(o + i + 4,  vdivq_f32(vld1q_f32(x + i + 4),  vld1q_f32(y + i + 4)));
-            vst1q_f32(o + i + 8,  vdivq_f32(vld1q_f32(x + i + 8),  vld1q_f32(y + i + 8)));
-            vst1q_f32(o + i + 12, vdivq_f32(vld1q_f32(x + i + 12), vld1q_f32(y + i + 12)));
+            const float32x4_t r0 = vdivq_f32(vld1q_f32(x + i),      vld1q_f32(y + i));
+            const float32x4_t r1 = vdivq_f32(vld1q_f32(x + i + 4),  vld1q_f32(y + i + 4));
+            const float32x4_t r2 = vdivq_f32(vld1q_f32(x + i + 8),  vld1q_f32(y + i + 8));
+            const float32x4_t r3 = vdivq_f32(vld1q_f32(x + i + 12), vld1q_f32(y + i + 12));
+            vst1q_f32(o + i,      r0);
+            vst1q_f32(o + i + 4,  r1);
+            vst1q_f32(o + i + 8,  r2);
+            vst1q_f32(o + i + 12, r3);
         }
         for (; i + 4 <= e; i += 4) vst1q_f32(o + i, vdivq_f32(vld1q_f32(x + i), vld1q_f32(y + i)));
+        for (; i < e; ++i) o[i] = x[i] / y[i];
+    }
+}
+
+inline void foreach_binop_f64_neon(int op_kind, double* __restrict o, const double* __restrict x,
+                                   const double* __restrict y, double alpha, int64_t b, int64_t e) {
+    int64_t i = b;
+    if (op_kind == 0) {
+        for (; i + 8 <= e; i += 8) {
+            const float64x2_t r0 = vaddq_f64(vld1q_f64(x + i),     vld1q_f64(y + i));
+            const float64x2_t r1 = vaddq_f64(vld1q_f64(x + i + 2), vld1q_f64(y + i + 2));
+            const float64x2_t r2 = vaddq_f64(vld1q_f64(x + i + 4), vld1q_f64(y + i + 4));
+            const float64x2_t r3 = vaddq_f64(vld1q_f64(x + i + 6), vld1q_f64(y + i + 6));
+            vst1q_f64(o + i,     r0);
+            vst1q_f64(o + i + 2, r1);
+            vst1q_f64(o + i + 4, r2);
+            vst1q_f64(o + i + 6, r3);
+        }
+        for (; i + 2 <= e; i += 2) vst1q_f64(o + i, vaddq_f64(vld1q_f64(x + i), vld1q_f64(y + i)));
+        for (; i < e; ++i) o[i] = x[i] + y[i];
+    } else if (op_kind == 1) {
+        const float64x2_t va = vdupq_n_f64(alpha);
+        for (; i + 8 <= e; i += 8) {
+            const float64x2_t r0 = vfmaq_f64(vld1q_f64(x + i),     vld1q_f64(y + i),     va);
+            const float64x2_t r1 = vfmaq_f64(vld1q_f64(x + i + 2), vld1q_f64(y + i + 2), va);
+            const float64x2_t r2 = vfmaq_f64(vld1q_f64(x + i + 4), vld1q_f64(y + i + 4), va);
+            const float64x2_t r3 = vfmaq_f64(vld1q_f64(x + i + 6), vld1q_f64(y + i + 6), va);
+            vst1q_f64(o + i,     r0);
+            vst1q_f64(o + i + 2, r1);
+            vst1q_f64(o + i + 4, r2);
+            vst1q_f64(o + i + 6, r3);
+        }
+        for (; i + 2 <= e; i += 2) vst1q_f64(o + i, vfmaq_f64(vld1q_f64(x + i), vld1q_f64(y + i), va));
+        for (; i < e; ++i) o[i] = x[i] + alpha * y[i];
+    } else if (op_kind == 2) {
+        for (; i + 8 <= e; i += 8) {
+            const float64x2_t r0 = vmulq_f64(vld1q_f64(x + i),     vld1q_f64(y + i));
+            const float64x2_t r1 = vmulq_f64(vld1q_f64(x + i + 2), vld1q_f64(y + i + 2));
+            const float64x2_t r2 = vmulq_f64(vld1q_f64(x + i + 4), vld1q_f64(y + i + 4));
+            const float64x2_t r3 = vmulq_f64(vld1q_f64(x + i + 6), vld1q_f64(y + i + 6));
+            vst1q_f64(o + i,     r0);
+            vst1q_f64(o + i + 2, r1);
+            vst1q_f64(o + i + 4, r2);
+            vst1q_f64(o + i + 6, r3);
+        }
+        for (; i + 2 <= e; i += 2) vst1q_f64(o + i, vmulq_f64(vld1q_f64(x + i), vld1q_f64(y + i)));
+        for (; i < e; ++i) o[i] = x[i] * y[i];
+    } else {
+        for (; i + 8 <= e; i += 8) {
+            const float64x2_t r0 = vdivq_f64(vld1q_f64(x + i),     vld1q_f64(y + i));
+            const float64x2_t r1 = vdivq_f64(vld1q_f64(x + i + 2), vld1q_f64(y + i + 2));
+            const float64x2_t r2 = vdivq_f64(vld1q_f64(x + i + 4), vld1q_f64(y + i + 4));
+            const float64x2_t r3 = vdivq_f64(vld1q_f64(x + i + 6), vld1q_f64(y + i + 6));
+            vst1q_f64(o + i,     r0);
+            vst1q_f64(o + i + 2, r1);
+            vst1q_f64(o + i + 4, r2);
+            vst1q_f64(o + i + 6, r3);
+        }
+        for (; i + 2 <= e; i += 2) vst1q_f64(o + i, vdivq_f64(vld1q_f64(x + i), vld1q_f64(y + i)));
         for (; i < e; ++i) o[i] = x[i] / y[i];
     }
 }
@@ -363,6 +779,33 @@ inline double foreach_norm2_sq_f32_neon(const float* x, int64_t b, int64_t e) {
     }
     double acc = static_cast<double>(vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3))));
     for (; i < e; ++i) acc += static_cast<double>(x[i]) * x[i];
+    if (!std::isfinite(acc)) {
+        acc = 0.0;
+        for (int64_t t = b; t < e; ++t) acc += static_cast<double>(x[t]) * x[t];
+    }
+    return acc;
+}
+
+inline double foreach_norm2_sq_f64_neon(const double* x, int64_t b, int64_t e) {
+    float64x2_t a0 = vdupq_n_f64(0.0);
+    float64x2_t a1 = a0, a2 = a0, a3 = a0;
+    int64_t i = b;
+    for (; i + 8 <= e; i += 8) {
+        const float64x2_t v0 = vld1q_f64(x + i);
+        const float64x2_t v1 = vld1q_f64(x + i + 2);
+        const float64x2_t v2 = vld1q_f64(x + i + 4);
+        const float64x2_t v3 = vld1q_f64(x + i + 6);
+        a0 = vfmaq_f64(a0, v0, v0);
+        a1 = vfmaq_f64(a1, v1, v1);
+        a2 = vfmaq_f64(a2, v2, v2);
+        a3 = vfmaq_f64(a3, v3, v3);
+    }
+    for (; i + 2 <= e; i += 2) {
+        const float64x2_t v = vld1q_f64(x + i);
+        a0 = vfmaq_f64(a0, v, v);
+    }
+    double acc = vaddvq_f64(vaddq_f64(vaddq_f64(a0, a1), vaddq_f64(a2, a3)));
+    for (; i < e; ++i) acc += x[i] * x[i];
     return acc;
 }
 #endif
@@ -584,8 +1027,9 @@ bool try_flat2_out(const std::vector<Tensor>& xs, const std::vector<Tensor>& ys,
     }
 
     int64_t total_elems = 0;
+    std::vector<int64_t> shape_buf;
     for (size_t i = 0; i < n; ++i) {
-        out.push_back(alloc_contiguous_cpu_foreach(xs[i], dtype));
+        out.push_back(alloc_contiguous_cpu_foreach(xs[i], dtype, shape_buf));
         op[i] = out[i].data_ptr();
         xp[i] = xs[i].data_ptr();
         yp[i] = ys[i].data_ptr();
@@ -594,7 +1038,9 @@ bool try_flat2_out(const std::vector<Tensor>& xs, const std::vector<Tensor>& ys,
     }
 
     const bool is32 = (dtype == DType::Float32);
-    const bool stream_out = is32 && (total_elems * static_cast<int64_t>(sizeof(float)) >= (int64_t(2) << 20));
+    // Keep outputs < 32 MiB temporal so Xeon L3-resident groups (e.g. 16x64k =
+    // 4 MiB) never bypass L3 into slow DRAM; use NT stores only for >= 32 MiB.
+    const bool stream_out = is32 && (total_elems * static_cast<int64_t>(sizeof(float)) >= (int64_t(32) << 20));
     auto call_f32 = [&](float* o, const float* x, const float* y, int64_t b, int64_t e) {
         if constexpr (std::is_invocable_v<F32, float*, const float*, const float*, int64_t, int64_t, bool>) {
             f32(o, x, y, b, e, stream_out);
@@ -664,7 +1110,6 @@ bool try_flat_scalar_out(const std::vector<Tensor>& xs, const Scalar& sc,
     if (!flat_group_ok({&xs})) return false;
     const size_t n = xs.size();
     const DType dtype = xs[0].dtype();
-    const Device device = xs[0].device();
     out.clear();
     out.reserve(n);
     std::vector<void*> op(n);
@@ -993,6 +1438,19 @@ std::vector<Tensor> foreach_add_list_cpu(const std::vector<Tensor>& self, const 
                         for (int64_t i = b; i < e; ++i) o[i] = x[i] + y[i];
                     },
                     [](double* o, const double* x, const double* y, int64_t b, int64_t e) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                        if (foreach_has_avx512f()) {
+                            foreach_binop_f64_avx512(0, o, x, y, 1.0, b, e);
+                            return;
+                        }
+                        if (vecunary::avx2_available() && vecunary::fma_available()) {
+                            foreach_binop_f64_avx2(0, o, x, y, 1.0, b, e);
+                            return;
+                        }
+#elif defined(__aarch64__)
+                        foreach_binop_f64_neon(0, o, x, y, 1.0, b, e);
+                        return;
+#endif
                         for (int64_t i = b; i < e; ++i) o[i] = x[i] + y[i];
                     })) return out;
         } else {
@@ -1018,6 +1476,19 @@ std::vector<Tensor> foreach_add_list_cpu(const std::vector<Tensor>& self, const 
                         for (int64_t i = b; i < e; ++i) o[i] = x[i] + af * y[i];
                     },
                     [a](double* o, const double* x, const double* y, int64_t b, int64_t e) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                        if (foreach_has_avx512f()) {
+                            foreach_binop_f64_avx512(1, o, x, y, a, b, e);
+                            return;
+                        }
+                        if (vecunary::avx2_available() && vecunary::fma_available()) {
+                            foreach_binop_f64_avx2(1, o, x, y, a, b, e);
+                            return;
+                        }
+#elif defined(__aarch64__)
+                        foreach_binop_f64_neon(1, o, x, y, a, b, e);
+                        return;
+#endif
                         for (int64_t i = b; i < e; ++i) o[i] = x[i] + a * y[i];
                     })) return out;
         }
@@ -1081,7 +1552,7 @@ std::vector<Tensor> foreach_##NAME##_list_cpu(const std::vector<Tensor>& self, c
                     _foreach_dispatch_binop_f32(AVX_KIND, o, x, y, b, e, nt); \
                 }, \
                 [](double* o, const double* x, const double* y, int64_t b, int64_t e) { \
-                    for (int64_t i = b; i < e; ++i) o[i] = x[i] OP_SYM y[i]; \
+                    _foreach_dispatch_binop_f64(AVX_KIND, o, x, y, b, e); \
                 })) return out; \
     } \
     return map_tensor_lists(self, other, [&](const Tensor& value, const Tensor& rhs) { return value.METHOD(rhs); }); \
@@ -1123,6 +1594,27 @@ inline void _foreach_dispatch_binop_f32(int kind, float* o, const float* x, cons
     return;
 #else
     (void)nt;
+#endif
+    if (kind == 2) {
+        for (int64_t i = b; i < e; ++i) o[i] = x[i] * y[i];
+    } else {
+        for (int64_t i = b; i < e; ++i) o[i] = x[i] / y[i];
+    }
+}
+
+inline void _foreach_dispatch_binop_f64(int kind, double* o, const double* x, const double* y, int64_t b, int64_t e) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (foreach_has_avx512f()) {
+        foreach_binop_f64_avx512(kind, o, x, y, 1.0, b, e);
+        return;
+    }
+    if (vecunary::avx2_available() && vecunary::fma_available()) {
+        foreach_binop_f64_avx2(kind, o, x, y, 1.0, b, e);
+        return;
+    }
+#elif defined(__aarch64__)
+    foreach_binop_f64_neon(kind, o, x, y, 1.0, b, e);
+    return;
 #endif
     if (kind == 2) {
         for (int64_t i = b; i < e; ++i) o[i] = x[i] * y[i];
@@ -1230,107 +1722,172 @@ std::vector<Tensor> foreach_norm_cpu(const std::vector<Tensor>& self,
         const DType out_dt = dtype.value_or(src_dt);
         if (out_dt == src_dt) {
             const size_t n = self.size();
-            const Device device = self[0].device();
-            std::vector<const void*> ptrs(n);
-            std::vector<int64_t> numels(n);
+            const bool is32 = (src_dt == DType::Float32);
+
+            const void* ptrs_stack[64];
+            int64_t numels_stack[64];
+            double totals_stack[64];
+            std::vector<const void*> ptrs_heap;
+            std::vector<int64_t> numels_heap;
+            std::vector<double> totals_heap;
+            const void** ptrs = ptrs_stack;
+            int64_t* numels = numels_stack;
+            double* totals = totals_stack;
+            if (n > 64) {
+                ptrs_heap.resize(n);
+                numels_heap.resize(n);
+                totals_heap.resize(n);
+                ptrs = ptrs_heap.data();
+                numels = numels_heap.data();
+                totals = totals_heap.data();
+            }
+
+            int64_t total_elems = 0;
             for (size_t i = 0; i < n; ++i) {
                 ptrs[i] = self[i].data_ptr();
                 numels[i] = self[i].numel();
+                totals[i] = 0.0;
+                total_elems += numels[i];
             }
-            const auto work = flat_chunks(n, numels);
-            std::vector<double> chunk_res(work.size(), 0.0);
-            const bool is32 = (src_dt == DType::Float32);
-            parallel_for(0, static_cast<int64_t>(work.size()), 1,
-                         [&](int64_t wb, int64_t we) {
-                for (int64_t k = wb; k < we; ++k) {
-                    const FlatChunk c = work[static_cast<size_t>(k)];
-                    const size_t li = static_cast<size_t>(c.list_index);
-                    if (is32) {
-                        const float* x = static_cast<const float*>(ptrs[li]);
-                        if (p == 2.0) {
+
+            auto reduce_range = [&](const void* ptr, int64_t b, int64_t e) -> double {
+                if (is32) {
+                    const float* x = static_cast<const float*>(ptr);
+                    if (p == 2.0) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-                            if (foreach_has_avx512f()) {
-                                chunk_res[static_cast<size_t>(k)] = foreach_norm2_sq_f32_avx512(x, c.begin, c.end);
-                                continue;
-                            }
-                            if (vecunary::avx2_available() && vecunary::fma_available()) {
-                                chunk_res[static_cast<size_t>(k)] = foreach_norm2_sq_f32_avx2(x, c.begin, c.end);
-                                continue;
-                            }
+                        if (foreach_has_avx512f()) {
+                            return foreach_norm2_sq_f32_avx512(x, b, e);
+                        }
+                        if (vecunary::avx2_available() && vecunary::fma_available()) {
+                            return foreach_norm2_sq_f32_avx2(x, b, e);
+                        }
 #elif defined(__aarch64__)
-                            chunk_res[static_cast<size_t>(k)] = foreach_norm2_sq_f32_neon(x, c.begin, c.end);
-                            continue;
+                        return foreach_norm2_sq_f32_neon(x, b, e);
 #endif
-                            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-                            int64_t i = c.begin;
-                            for (; i + 4 <= c.end; i += 4) {
-                                const double a = x[i], b = x[i + 1], d = x[i + 2], e = x[i + 3];
-                                s0 += a * a; s1 += b * b; s2 += d * d; s3 += e * e;
-                            }
-                            double s = (s0 + s1) + (s2 + s3);
-                            for (; i < c.end; ++i) s += static_cast<double>(x[i]) * x[i];
-                            chunk_res[static_cast<size_t>(k)] = s;
-                        } else if (p == 1.0) {
-                            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-                            int64_t i = c.begin;
-                            for (; i + 4 <= c.end; i += 4) {
-                                s0 += std::abs(static_cast<double>(x[i]));
-                                s1 += std::abs(static_cast<double>(x[i + 1]));
-                                s2 += std::abs(static_cast<double>(x[i + 2]));
-                                s3 += std::abs(static_cast<double>(x[i + 3]));
-                            }
-                            double s = (s0 + s1) + (s2 + s3);
-                            for (; i < c.end; ++i) s += std::abs(static_cast<double>(x[i]));
-                            chunk_res[static_cast<size_t>(k)] = s;
-                        } else {
-                            double m = 0.0;
-                            for (int64_t i = c.begin; i < c.end; ++i) {
-                                const double v = std::abs(static_cast<double>(x[i]));
-                                if (std::isnan(v) || v > m) m = v;
-                            }
-                            chunk_res[static_cast<size_t>(k)] = m;
+                        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                        int64_t i = b;
+                        for (; i + 4 <= e; i += 4) {
+                            const double a = x[i], bv = x[i + 1], d = x[i + 2], ev = x[i + 3];
+                            s0 += a * a; s1 += bv * bv; s2 += d * d; s3 += ev * ev;
                         }
+                        double s = (s0 + s1) + (s2 + s3);
+                        for (; i < e; ++i) s += static_cast<double>(x[i]) * x[i];
+                        return s;
+                    } else if (p == 1.0) {
+                        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                        int64_t i = b;
+                        for (; i + 4 <= e; i += 4) {
+                            s0 += std::abs(static_cast<double>(x[i]));
+                            s1 += std::abs(static_cast<double>(x[i + 1]));
+                            s2 += std::abs(static_cast<double>(x[i + 2]));
+                            s3 += std::abs(static_cast<double>(x[i + 3]));
+                        }
+                        double s = (s0 + s1) + (s2 + s3);
+                        for (; i < e; ++i) s += std::abs(static_cast<double>(x[i]));
+                        return s;
                     } else {
-                        const double* x = static_cast<const double*>(ptrs[li]);
-                        if (p == 2.0) {
-                            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-                            int64_t i = c.begin;
-                            for (; i + 4 <= c.end; i += 4) {
-                                s0 += x[i] * x[i];
-                                s1 += x[i + 1] * x[i + 1];
-                                s2 += x[i + 2] * x[i + 2];
-                                s3 += x[i + 3] * x[i + 3];
-                            }
-                            double s = (s0 + s1) + (s2 + s3);
-                            for (; i < c.end; ++i) s += x[i] * x[i];
-                            chunk_res[static_cast<size_t>(k)] = s;
-                        } else if (p == 1.0) {
-                            double s = 0.0;
-                            for (int64_t i = c.begin; i < c.end; ++i) s += std::abs(x[i]);
-                            chunk_res[static_cast<size_t>(k)] = s;
-                        } else {
-                            double m = 0.0;
-                            for (int64_t i = c.begin; i < c.end; ++i) {
-                                const double v = std::abs(x[i]);
-                                if (std::isnan(v) || v > m) m = v;
-                            }
-                            chunk_res[static_cast<size_t>(k)] = m;
+                        double m = 0.0;
+                        for (int64_t i = b; i < e; ++i) {
+                            const double v = std::abs(static_cast<double>(x[i]));
+                            if (std::isnan(v) || v > m) m = v;
                         }
-                    }
-                }
-            });
-            std::vector<double> totals(n, 0.0);
-            for (size_t k = 0; k < work.size(); ++k) {
-                const size_t li = static_cast<size_t>(work[k].list_index);
-                if (std::isinf(p)) {
-                    const double v = chunk_res[k];
-                    if (std::isnan(v) || (!std::isnan(totals[li]) && v > totals[li])) {
-                        totals[li] = v;
+                        return m;
                     }
                 } else {
-                    totals[li] += chunk_res[k];
+                    const double* x = static_cast<const double*>(ptr);
+                    if (p == 2.0) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                        if (foreach_has_avx512f()) {
+                            return foreach_norm2_sq_f64_avx512(x, b, e);
+                        }
+                        if (vecunary::avx2_available() && vecunary::fma_available()) {
+                            return foreach_norm2_sq_f64_avx2(x, b, e);
+                        }
+#elif defined(__aarch64__)
+                        return foreach_norm2_sq_f64_neon(x, b, e);
+#endif
+                        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                        int64_t i = b;
+                        for (; i + 4 <= e; i += 4) {
+                            s0 += x[i] * x[i];
+                            s1 += x[i + 1] * x[i + 1];
+                            s2 += x[i + 2] * x[i + 2];
+                            s3 += x[i + 3] * x[i + 3];
+                        }
+                        double s = (s0 + s1) + (s2 + s3);
+                        for (; i < e; ++i) s += x[i] * x[i];
+                        return s;
+                    } else if (p == 1.0) {
+                        double s = 0.0;
+                        for (int64_t i = b; i < e; ++i) s += std::abs(x[i]);
+                        return s;
+                    } else {
+                        double m = 0.0;
+                        for (int64_t i = b; i < e; ++i) {
+                            const double v = std::abs(x[i]);
+                            if (std::isnan(v) || v > m) m = v;
+                        }
+                        return m;
+                    }
+                }
+            };
+
+            if (total_elems <= kForeachGrain || get_num_threads() <= 1 || in_parallel_region()) {
+                for (size_t i = 0; i < n; ++i) {
+                    if (numels[i] > 0) totals[i] = reduce_range(ptrs[i], 0, numels[i]);
+                }
+            } else {
+                const int64_t chunk_sz = std::max<int64_t>(
+                    kForeachGrain, total_elems / std::max<int64_t>(1, get_num_threads() * 8));
+                FlatChunk work_stack[128];
+                std::vector<FlatChunk> work_heap;
+                size_t work_count = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    if (numels[i] == 0) continue;
+                    work_count += static_cast<size_t>((numels[i] + chunk_sz - 1) / chunk_sz);
+                }
+                FlatChunk* work = work_stack;
+                if (work_count > 128) {
+                    work_heap.resize(work_count);
+                    work = work_heap.data();
+                }
+                size_t wi = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    for (int64_t b = 0; b < numels[i]; b += chunk_sz) {
+                        work[wi++] = {static_cast<int64_t>(i), b,
+                                      std::min<int64_t>(b + chunk_sz, numels[i])};
+                    }
+                }
+                struct alignas(64) PaddedDouble { double v = 0.0; };
+                PaddedDouble chunk_res_stack[128];
+                std::vector<PaddedDouble> chunk_res_heap;
+                PaddedDouble* chunk_res = chunk_res_stack;
+                if (wi > 128) {
+                    chunk_res_heap.resize(wi);
+                    chunk_res = chunk_res_heap.data();
+                }
+                parallel_for(0, static_cast<int64_t>(wi), 1,
+                             [&](int64_t wb, int64_t we) {
+                    for (int64_t k = wb; k < we; ++k) {
+                        const FlatChunk c = work[static_cast<size_t>(k)];
+                        chunk_res[static_cast<size_t>(k)].v =
+                            reduce_range(ptrs[static_cast<size_t>(c.list_index)], c.begin, c.end);
+                    }
+                });
+                const bool is_inf = std::isinf(p);
+                for (size_t k = 0; k < wi; ++k) {
+                    const size_t li = static_cast<size_t>(work[k].list_index);
+                    const double v = chunk_res[k].v;
+                    if (is_inf) {
+                        if (std::isnan(v) || (!std::isnan(totals[li]) && v > totals[li])) {
+                            totals[li] = v;
+                        }
+                    } else {
+                        totals[li] += v;
+                    }
                 }
             }
+
             std::vector<Tensor> result;
             result.reserve(n);
             for (size_t i = 0; i < n; ++i) {

@@ -464,6 +464,171 @@ static inline void copy_small_neon(char* __restrict dst,
 }
 #endif
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+// Temporal 4x-unrolled AVX-512 forward copy: avoids glibc ERMS (`rep movsb`)
+// and low-threshold non-temporal L3 bypass on Xeon (e.g. Emerald Rapids).
+__attribute__((target("avx512f"), noinline))
+static void copy_fwd_avx512_view(char* __restrict dst, const char* __restrict src,
+                                 size_t nbytes) {
+    size_t i = 0;
+    const size_t misalign = reinterpret_cast<uintptr_t>(dst) & 63u;
+    if (misalign != 0u && nbytes >= 128u) {
+        const size_t head = size_t{64} - misalign;
+        std::memcpy(dst, src, head);
+        i = head;
+    }
+    for (; i + 256u <= nbytes; i += 256u) {
+        const __m512i v0 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i));
+        const __m512i v1 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i + 64));
+        const __m512i v2 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i + 128));
+        const __m512i v3 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i + 192));
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i), v0);
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 64), v1);
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 128), v2);
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 192), v3);
+    }
+    for (; i + 64u <= nbytes; i += 64u) {
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i),
+                            _mm512_loadu_si512(reinterpret_cast<const void*>(src + i)));
+    }
+    if (i < nbytes) std::memcpy(dst + i, src + i, nbytes - i);
+}
+
+// Backward 512B-lead pipelined AVX-512 temporal copy: when
+// ((dst - src) & 4095) < 768, every subsequent load sits >= 512B below every
+// in-flight store mod 4096, eliminating Xeon 4K-aliasing replay stalls (3-4x).
+__attribute__((target("avx512f"), noinline))
+static void copy_bwd_lead512_avx512_view(char* __restrict dst, const char* __restrict src,
+                                         size_t nbytes) {
+    if (nbytes < 1024u) {
+        std::memcpy(dst, src, nbytes);
+        return;
+    }
+    const size_t top_misalign = reinterpret_cast<uintptr_t>(dst + nbytes) & 63u;
+    if (top_misalign != 0u) {
+        nbytes -= top_misalign;
+        std::memcpy(dst + nbytes, src + nbytes, top_misalign);
+    }
+    size_t i = nbytes;
+    __m512i p0 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i - 256));
+    __m512i p1 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i - 192));
+    __m512i p2 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i - 128));
+    __m512i p3 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i - 64));
+    __m512i q0 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i - 512));
+    __m512i q1 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i - 448));
+    __m512i q2 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i - 384));
+    __m512i q3 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i - 320));
+    i -= 512u;
+    while (i >= 512u) {
+        const __m512i n0 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i - 256));
+        const __m512i n1 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i - 192));
+        const __m512i n2 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i - 128));
+        const __m512i n3 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i - 64));
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 256), p0);
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 320), p1);
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 384), p2);
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 448), p3);
+        const __m512i m0 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i - 512));
+        const __m512i m1 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i - 448));
+        const __m512i m2 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i - 384));
+        const __m512i m3 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i - 320));
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 0), q0);
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 64), q1);
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 128), q2);
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 192), q3);
+        p0 = n0; p1 = n1; p2 = n2; p3 = n3;
+        q0 = m0; q1 = m1; q2 = m2; q3 = m3;
+        i -= 512u;
+    }
+    _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 256), p0);
+    _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 320), p1);
+    _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 384), p2);
+    _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 448), p3);
+    _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 0), q0);
+    _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 64), q1);
+    _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 128), q2);
+    _mm512_storeu_si512(reinterpret_cast<void*>(dst + i + 192), q3);
+    if (i > 0u) std::memcpy(dst, src, i);
+}
+
+__attribute__((target("avx2"), noinline))
+static void copy_bwd_lead256_avx2_view(char* __restrict dst, const char* __restrict src,
+                                       size_t nbytes) {
+    if (nbytes < 512u) {
+        std::memcpy(dst, src, nbytes);
+        return;
+    }
+    const size_t top_misalign = reinterpret_cast<uintptr_t>(dst + nbytes) & 31u;
+    if (top_misalign != 0u) {
+        nbytes -= top_misalign;
+        std::memcpy(dst + nbytes, src + nbytes, top_misalign);
+    }
+    size_t i = nbytes;
+    __m256i p0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i - 128));
+    __m256i p1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i - 96));
+    __m256i p2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i - 64));
+    __m256i p3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i - 32));
+    __m256i q0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i - 256));
+    __m256i q1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i - 224));
+    __m256i q2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i - 192));
+    __m256i q3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i - 160));
+    i -= 256u;
+    while (i >= 256u) {
+        const __m256i n0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i - 128));
+        const __m256i n1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i - 96));
+        const __m256i n2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i - 64));
+        const __m256i n3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i - 32));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 128), p0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 160), p1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 192), p2);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 224), p3);
+        const __m256i m0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i - 256));
+        const __m256i m1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i - 224));
+        const __m256i m2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i - 192));
+        const __m256i m3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i - 160));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 0), q0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 32), q1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 64), q2);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 96), q3);
+        p0 = n0; p1 = n1; p2 = n2; p3 = n3;
+        q0 = m0; q1 = m1; q2 = m2; q3 = m3;
+        i -= 256u;
+    }
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 128), p0);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 160), p1);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 192), p2);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 224), p3);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 0), q0);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 32), q1);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 64), q2);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 96), q3);
+    if (i > 0u) std::memcpy(dst, src, i);
+}
+
+static inline void copy_bytes_x86_temporal_view(char* __restrict dst,
+                                                const char* __restrict src,
+                                                size_t nbytes) {
+    if (nbytes < 4096u || nbytes > (size_t{32} << 20)) {
+        std::memcpy(dst, src, nbytes);
+        return;
+    }
+    static const bool has_avx512 = ::tp_cpu_supports_avx512();
+    static const bool has_avx2 = ::tp_cpu_supports_avx2();
+    const size_t delta =
+        (reinterpret_cast<uintptr_t>(dst) - reinterpret_cast<uintptr_t>(src)) & 4095u;
+    if (has_avx512) {
+        if (delta < 768u) copy_bwd_lead512_avx512_view(dst, src, nbytes);
+        else copy_fwd_avx512_view(dst, src, nbytes);
+        return;
+    }
+    if (has_avx2 && delta < 512u) {
+        copy_bwd_lead256_avx2_view(dst, src, nbytes);
+        return;
+    }
+    std::memcpy(dst, src, nbytes);
+}
+#endif
+
 // Concatenation along a dimension whose slices are contiguous byte runs. Each
 // input contributes `sizes[k] * inner_bytes` consecutive bytes per outer index.
 // Small total copies run serially with stack metadata (zero heap allocations);
@@ -582,6 +747,15 @@ void cat_runs_bytes(char* dst, const char* const* srcs, const int64_t* sizes,
                         std::memcpy(dst + pos, srcs[k] + o * rb + off_in_run,
                                     static_cast<size_t>(take));
                     }
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                    if (total_bytes <= (int64_t{32} << 20)) {
+                        copy_bytes_x86_temporal_view(
+                            dst + pos, srcs[k] + o * rb + off_in_run,
+                            static_cast<size_t>(take));
+                    } else {
+                        std::memcpy(dst + pos, srcs[k] + o * rb + off_in_run,
+                                    static_cast<size_t>(take));
+                    }
 #else
                     std::memcpy(dst + pos, srcs[k] + o * rb + off_in_run,
                                 static_cast<size_t>(take));
@@ -634,8 +808,18 @@ void cat_runs_bytes(char* dst, const char* const* srcs, const int64_t* sizes,
             }
 #endif
             for (int64_t o = b; o < e; ++o) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (total_bytes <= (int64_t{32} << 20)) {
+                    if (rb0 > 0) copy_bytes_x86_temporal_view(d, s0, static_cast<size_t>(rb0));
+                    if (rb1 > 0) copy_bytes_x86_temporal_view(d + rb0, s1, static_cast<size_t>(rb1));
+                } else {
+                    if (rb0 > 0) std::memcpy(d, s0, static_cast<size_t>(rb0));
+                    if (rb1 > 0) std::memcpy(d + rb0, s1, static_cast<size_t>(rb1));
+                }
+#else
                 if (rb0 > 0) std::memcpy(d, s0, static_cast<size_t>(rb0));
                 if (rb1 > 0) std::memcpy(d + rb0, s1, static_cast<size_t>(rb1));
+#endif
                 s0 += rb0;
                 s1 += rb1;
                 d += out_row_bytes;
@@ -711,13 +895,21 @@ inline void fast_clone_copy_bytes(void* dst, const void* src, size_t nbytes) {
     auto* d = static_cast<char*>(dst);
     const auto* s = static_cast<const char*>(src);
     if (nbytes < kParallelBytes || nthreads <= 1 || parallel::in_parallel_region()) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        copy_bytes_x86_temporal_view(d, s, nbytes);
+#else
         std::memcpy(dst, src, nbytes);
+#endif
         return;
     }
     const int64_t nchunks = std::max<int64_t>(
         1, std::min<int64_t>(nthreads, static_cast<int64_t>(nbytes / 65536u)));
     if (nchunks <= 1) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        copy_bytes_x86_temporal_view(d, s, nbytes);
+#else
         std::memcpy(dst, src, nbytes);
+#endif
         return;
     }
     const size_t raw_chunk =
@@ -725,6 +917,8 @@ inline void fast_clone_copy_bytes(void* dst, const void* src, size_t nbytes) {
     const size_t chunk = (raw_chunk + 63u) & ~size_t(63u);
 #if defined(__aarch64__)
     const bool use_nt = (nbytes >= (size_t{4} << 20));
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const bool use_temporal_x86 = (nbytes <= (size_t{32} << 20));
 #endif
     parallel::parallel_for(0, nchunks, 1, [&](int64_t b, int64_t e) {
         const size_t off = static_cast<size_t>(b) * chunk;
@@ -735,6 +929,12 @@ inline void fast_clone_copy_bytes(void* dst, const void* src, size_t nbytes) {
         if (use_nt) {
             copy_bytes_nt_aarch64_nofence(d + off, s + off, len);
             asm volatile("dmb ishst" ::: "memory");
+        } else {
+            std::memcpy(d + off, s + off, len);
+        }
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (use_temporal_x86) {
+            copy_bytes_x86_temporal_view(d + off, s + off, len);
         } else {
             std::memcpy(d + off, s + off, len);
         }
@@ -935,7 +1135,9 @@ Tensor stack_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
         out_shape.insert(out_shape.end(), entry_shape.begin(), entry_shape.begin() + dim);
         out_shape.push_back(static_cast<int64_t>(tensors.size()));
         out_shape.insert(out_shape.end(), entry_shape.begin() + dim, entry_shape.end());
-        Tensor out = Tensor::empty(out_shape, first_dtype, first_dev);
+        Tensor out = first_dev.is_cpu()
+            ? alloc_dense_cpu_view_out(out_shape, first_dtype)
+            : Tensor::empty(out_shape, first_dtype, first_dev);
         const size_t elem_bytes = out.itemsize();
         if (out.numel() > 0 && elem_bytes > 0) {
             int64_t outer = 1;

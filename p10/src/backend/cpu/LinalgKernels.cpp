@@ -1727,20 +1727,110 @@ Tensor linalg_lu_solve_kernel(const Tensor& LU, const Tensor& pivots,
 // ------------------------------------------------------------------ syevd --
 
 template <typename scalar_t>
-void apply_syevd(const Tensor& vectors, const Tensor& values, const Tensor& infos,
+void apply_syevd(const Tensor& vectors, const Tensor& values, int32_t* infos_data,
                  bool upper, bool compute_eigenvectors) {
     using value_t = typename LinalgScalarTraits<scalar_t>::value_type;
     constexpr bool is_float = std::is_same_v<scalar_t, float>;
+    constexpr bool is_double = std::is_same_v<scalar_t, double>;
     const char uplo = upper ? 'U' : 'L';
     const char jobz = compute_eigenvectors ? 'V' : 'N';
     auto* vectors_data = vectors.data_ptr<scalar_t>();
     auto* values_data = values.data_ptr<value_t>();
-    auto* infos_data = infos.data_ptr<int32_t>();
     const int64_t vectors_stride = matrix_stride_of(vectors);
     const int64_t values_stride = values.size(-1);
     const int64_t batch_size = batch_count_of(vectors);
     const int64_t n = vectors.size(-1);
     const int64_t lda = std::max<int64_t>(1, n);
+    if (batch_size == 0) return;
+
+#ifdef USE_MKL
+    // For single small matrices (n <= 192), MKL divide-and-conquer OpenMP
+    // barriers inside tiny subproblems add ~200-350us overhead vs 1 thread.
+    struct ScopedMklSingleThread {
+        bool active;
+        int prev;
+        explicit ScopedMklSingleThread(bool enable)
+            : active(enable), prev(enable ? MKL_Set_Num_Threads_Local(1) : 0) {}
+        ~ScopedMklSingleThread() {
+            if (active) MKL_Set_Num_Threads_Local(prev);
+        }
+    } mkl_pin_guard(batch_size == 1 && n <= 192);
+
+    // Direct MKL ssyevd_/dsyevd_ fast path: caches queried (lwork, liwork) in
+    // TLS per (n, jobz, uplo) and uses native MKL_INT iwork TLS directly,
+    // bypassing both the per-call workspace query and Lapack.cpp's int64->MKL_INT
+    // SmallMklIntBuf conversion/copy overhead.
+    if constexpr (is_float || is_double) {
+        if (n > 0 && n <= std::numeric_limits<MKL_INT>::max()) {
+            const MKL_INT nn = static_cast<MKL_INT>(n);
+            const MKL_INT lda_mkl = static_cast<MKL_INT>(lda);
+            char jobz_c = jobz;
+            char uplo_c = uplo;
+            struct SyevdLworkCache {
+                int64_t n = 0;
+                char jobz = 0;
+                char uplo = 0;
+                MKL_INT lwork = 0;
+                MKL_INT liwork = 0;
+            };
+            thread_local SyevdLworkCache tl_lwork;
+            bool lwork_ok = (tl_lwork.n == n && tl_lwork.jobz == jobz && tl_lwork.uplo == uplo);
+            if (!lwork_ok) {
+                scalar_t wq = scalar_t(0);
+                MKL_INT iwq = 0;
+                MKL_INT lq = -1;
+                MKL_INT qinfo = 0;
+                scalar_t dummy_a = scalar_t(0);
+                value_t dummy_w = value_t(0);
+                if constexpr (is_float) {
+                    ssyevd_(&jobz_c, &uplo_c, &nn, &dummy_a, &lda_mkl, &dummy_w,
+                            &wq, &lq, &iwq, &lq, &qinfo);
+                } else {
+                    dsyevd_(&jobz_c, &uplo_c, &nn, &dummy_a, &lda_mkl, &dummy_w,
+                            &wq, &lq, &iwq, &lq, &qinfo);
+                }
+                const double wq_d = static_cast<double>(wq);
+                if (qinfo == 0 && wq_d >= 1.0 &&
+                    wq_d <= static_cast<double>(std::numeric_limits<MKL_INT>::max()) &&
+                    iwq >= 1) {
+                    tl_lwork.n = n;
+                    tl_lwork.jobz = jobz;
+                    tl_lwork.uplo = uplo;
+                    tl_lwork.lwork = static_cast<MKL_INT>(wq);
+                    tl_lwork.liwork = iwq;
+                    lwork_ok = true;
+                }
+            }
+            if (lwork_ok) {
+                MKL_INT lwork_mkl = tl_lwork.lwork;
+                MKL_INT liwork_mkl = tl_lwork.liwork;
+                thread_local std::vector<char> tl_work;
+                std::vector<char> work_fallback;
+                const size_t work_bytes = static_cast<size_t>(lwork_mkl) * sizeof(scalar_t);
+                auto* work_ptr = acquire_linalg_tls_bytes<scalar_t>(tl_work, work_fallback, work_bytes);
+                thread_local std::vector<MKL_INT> tl_iwork_mkl;
+                std::vector<MKL_INT> iwork_fallback;
+                MKL_INT* iwork_ptr = acquire_linalg_tls(tl_iwork_mkl, iwork_fallback, static_cast<size_t>(liwork_mkl));
+
+                for (int64_t i = 0; i < batch_size; ++i) {
+                    scalar_t* v = &vectors_data[i * vectors_stride];
+                    value_t* w = &values_data[i * values_stride];
+                    MKL_INT mkl_info = 0;
+                    if constexpr (is_float) {
+                        ssyevd_(&jobz_c, &uplo_c, &nn, v, &lda_mkl, w,
+                                work_ptr, &lwork_mkl, iwork_ptr, &liwork_mkl, &mkl_info);
+                    } else {
+                        dsyevd_(&jobz_c, &uplo_c, &nn, v, &lda_mkl, w,
+                                work_ptr, &lwork_mkl, iwork_ptr, &liwork_mkl, &mkl_info);
+                    }
+                    infos_data[i] = static_cast<int32_t>(mkl_info);
+                    if (mkl_info != 0) break;
+                }
+                return;
+            }
+        }
+    }
+#endif
 
     int64_t lwork = -1;
     int64_t lrwork = -1;
@@ -1748,16 +1838,10 @@ void apply_syevd(const Tensor& vectors, const Tensor& values, const Tensor& info
     scalar_t work_q = scalar_t(0);
     value_t rwork_q = value_t(0);
     int64_t iwork_q = 0;
-#ifdef USE_MKL
-    // For single small matrices (n <= 192), MKL divide-and-conquer OpenMP
-    // barriers inside tiny subproblems add ~200-350us overhead vs 1 thread.
-    const bool pin_single_mkl = (batch_size == 1 && n <= 192);
-    const int prev_mkl_threads = pin_single_mkl ? MKL_Set_Num_Threads_Local(1) : 0;
-#endif
     if constexpr (is_float) {
         lapack_ssyevd(jobz, uplo, n, vectors_data, lda, values_data,
                       &work_q, lwork, &iwork_q, liwork);
-    } else if constexpr (std::is_same_v<scalar_t, double>) {
+    } else if constexpr (is_double) {
         lapack_dsyevd(jobz, uplo, n, vectors_data, lda, values_data,
                       &work_q, lwork, &iwork_q, liwork);
     } else if constexpr (std::is_same_v<scalar_t, complex<float>>) {
@@ -1796,7 +1880,7 @@ void apply_syevd(const Tensor& vectors, const Tensor& values, const Tensor& info
         if constexpr (is_float) {
             err = lapack_ssyevd(jobz, uplo, n, v, lda, w, work_ptr, lwork,
                                 iwork_ptr, liwork);
-        } else if constexpr (std::is_same_v<scalar_t, double>) {
+        } else if constexpr (is_double) {
             err = lapack_dsyevd(jobz, uplo, n, v, lda, w, work_ptr, lwork,
                                 iwork_ptr, liwork);
         } else if constexpr (std::is_same_v<scalar_t, complex<float>>) {
@@ -1809,26 +1893,55 @@ void apply_syevd(const Tensor& vectors, const Tensor& values, const Tensor& info
         infos_data[i] = static_cast<int32_t>(err);
         if (err != 0) break;
     }
-#ifdef USE_MKL
-    if (pin_single_mkl) {
-        MKL_Set_Num_Threads_Local(prev_mkl_threads);
-    }
-#endif
 }
 
 std::tuple<Tensor, Tensor> eigh_impl(const Tensor& A, bool upper, bool compute_eigenvectors) {
     require_lapack("linalg.eigh");
     square_check_inputs(A, "linalg.eigh");
+    const int64_t n = A.size(-1);
+
+    // Zero-transpose fast path for contiguous row-major 2D real symmetric
+    // matrices: row-major bytes of A interpreted column-major are B = A^T, so
+    // B's flipped triangle (!upper) contains the exact same symmetric matrix S
+    // as A's requested triangle (upper). LAPACK overwrites B in place with S's
+    // column-major eigenvectors {1, n}, avoiding both the O(n^2) transpose and
+    // Tensor::empty / info-tensor allocation overhead.
+    if (A.dim() == 2 && n > 0 && A.device().type() == DeviceType::CPU &&
+        (A.dtype() == DType::Float32 || A.dtype() == DType::Float64) &&
+        A.is_contiguous() && !A.unsafeGetTensorImpl()->storage().is_negated()) {
+        const size_t esz = elementSize(A.dtype());
+        const size_t mat_bytes = static_cast<size_t>(n) * static_cast<size_t>(n) * esz;
+        Storage vec_st(mat_bytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+        std::memcpy(vec_st.data(), A.data_ptr(), mat_bytes);
+        Tensor vectors(make_intrusive<TensorImpl>(
+            std::move(vec_st), std::vector<int64_t>{n, n}, std::vector<int64_t>{1, n}, A.dtype()));
+        Storage val_st(static_cast<size_t>(n) * esz, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+        Tensor values(make_intrusive<TensorImpl>(
+            std::move(val_st), std::vector<int64_t>{n}, A.dtype()));
+        int32_t single_info = 0;
+        if (A.dtype() == DType::Float32) {
+            apply_syevd<float>(vectors, values, &single_info, !upper, compute_eigenvectors);
+        } else {
+            apply_syevd<double>(vectors, values, &single_info, !upper, compute_eigenvectors);
+        }
+        if (single_info != 0) {
+            Tensor info = empty_info_like(A, {});
+            info.data_ptr<int32_t>()[0] = single_info;
+            linalg_check_errors(info, "linalg.eigh", true);
+        }
+        return {std::move(values), std::move(vectors)};
+    }
+
     Tensor vectors = clone_batched_column_major(A);
     const auto batch = batch_shape_of(A);
     Tensor values = Tensor::empty(
-        batch.empty() ? std::vector<int64_t>{A.size(-1)}
-                      : cat_batch(batch, std::vector<int64_t>{A.size(-1)}),
+        batch.empty() ? std::vector<int64_t>{n}
+                      : cat_batch(batch, std::vector<int64_t>{n}),
         toRealValueType(A.dtype()), A.device());
     Tensor info = empty_info_like(A, batch);
     run_linalg(A.dtype(), [&](auto tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
-        apply_syevd<T>(vectors, values, info, upper, compute_eigenvectors);
+        apply_syevd<T>(vectors, values, info.data_ptr<int32_t>(), upper, compute_eigenvectors);
     });
     linalg_check_errors(info, "linalg.eigh", A.dim() == 2);
     return {values, vectors};

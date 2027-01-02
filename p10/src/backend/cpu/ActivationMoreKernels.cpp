@@ -511,67 +511,82 @@ Tensor& _log_softmax_backward_data_out_cpu(const Tensor& grad_output,
 // Note: we use general compare-blend for w <= 0 or non-finite w (including NaN/Inf).
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("avx512f"), noinline))
-static void prelu_f32_sweep_avx512(const float* __restrict x, float* __restrict d,
+static void prelu_f32_sweep_avx512(const float* x, float* d,
                                    float w, int64_t n) {
-    int64_t i = 0;
     const __m512 vw = _mm512_set1_ps(w);
+    const uintptr_t x0_addr = reinterpret_cast<uintptr_t>(x);
+    const uintptr_t d0_addr = reinterpret_cast<uintptr_t>(d);
+    const bool disjoint = n <= 0 || ((d0_addr >= x0_addr) ? (d0_addr - x0_addr) : (x0_addr - d0_addr)) >=
+                                    static_cast<uintptr_t>(n) * sizeof(float);
+    const uintptr_t delta4k = (d0_addr - x0_addr) & 4095u;
+    const bool backward = disjoint && (delta4k > 0u && delta4k < 2048u);
+    const int64_t n64 = n & ~int64_t(63);
+    const int64_t step = backward ? -64 : 64;
+    int64_t idx = backward ? (n64 - 64) : 0;
+    int64_t i = n64;
     if (w > 0.0f && w <= 1.0f) {
-        for (; i + 64 <= n; i += 64) {
-            const __m512 x0 = _mm512_loadu_ps(x + i);
-            const __m512 x1 = _mm512_loadu_ps(x + i + 16);
-            const __m512 x2 = _mm512_loadu_ps(x + i + 32);
-            const __m512 x3 = _mm512_loadu_ps(x + i + 48);
+        for (int64_t rem = n64; rem > 0; rem -= 64, idx += step) {
+            __m512 x0 = _mm512_loadu_ps(x + idx);
+            __m512 x1 = _mm512_loadu_ps(x + idx + 16);
+            __m512 x2 = _mm512_loadu_ps(x + idx + 32);
+            __m512 x3 = _mm512_loadu_ps(x + idx + 48);
+            asm("" : "+v"(x0), "+v"(x1), "+v"(x2), "+v"(x3));
             const __m512 r0 = _mm512_max_ps(_mm512_mul_ps(x0, vw), x0);
             const __m512 r1 = _mm512_max_ps(_mm512_mul_ps(x1, vw), x1);
             const __m512 r2 = _mm512_max_ps(_mm512_mul_ps(x2, vw), x2);
             const __m512 r3 = _mm512_max_ps(_mm512_mul_ps(x3, vw), x3);
-            _mm512_storeu_ps(d + i,      r0);
-            _mm512_storeu_ps(d + i + 16, r1);
-            _mm512_storeu_ps(d + i + 32, r2);
-            _mm512_storeu_ps(d + i + 48, r3);
+            _mm512_storeu_ps(d + idx,      r0);
+            _mm512_storeu_ps(d + idx + 16, r1);
+            _mm512_storeu_ps(d + idx + 32, r2);
+            _mm512_storeu_ps(d + idx + 48, r3);
         }
         for (; i + 16 <= n; i += 16) {
-            const __m512 v = _mm512_loadu_ps(x + i);
+            __m512 v = _mm512_loadu_ps(x + i);
+            asm("" : "+v"(v));
             _mm512_storeu_ps(d + i, _mm512_max_ps(_mm512_mul_ps(v, vw), v));
         }
     } else if (w > 1.0f && std::isfinite(w)) {
-        for (; i + 64 <= n; i += 64) {
-            const __m512 x0 = _mm512_loadu_ps(x + i);
-            const __m512 x1 = _mm512_loadu_ps(x + i + 16);
-            const __m512 x2 = _mm512_loadu_ps(x + i + 32);
-            const __m512 x3 = _mm512_loadu_ps(x + i + 48);
+        for (int64_t rem = n64; rem > 0; rem -= 64, idx += step) {
+            __m512 x0 = _mm512_loadu_ps(x + idx);
+            __m512 x1 = _mm512_loadu_ps(x + idx + 16);
+            __m512 x2 = _mm512_loadu_ps(x + idx + 32);
+            __m512 x3 = _mm512_loadu_ps(x + idx + 48);
+            asm("" : "+v"(x0), "+v"(x1), "+v"(x2), "+v"(x3));
             const __m512 r0 = _mm512_min_ps(_mm512_mul_ps(x0, vw), x0);
             const __m512 r1 = _mm512_min_ps(_mm512_mul_ps(x1, vw), x1);
             const __m512 r2 = _mm512_min_ps(_mm512_mul_ps(x2, vw), x2);
             const __m512 r3 = _mm512_min_ps(_mm512_mul_ps(x3, vw), x3);
-            _mm512_storeu_ps(d + i,      r0);
-            _mm512_storeu_ps(d + i + 16, r1);
-            _mm512_storeu_ps(d + i + 32, r2);
-            _mm512_storeu_ps(d + i + 48, r3);
+            _mm512_storeu_ps(d + idx,      r0);
+            _mm512_storeu_ps(d + idx + 16, r1);
+            _mm512_storeu_ps(d + idx + 32, r2);
+            _mm512_storeu_ps(d + idx + 48, r3);
         }
         for (; i + 16 <= n; i += 16) {
-            const __m512 v = _mm512_loadu_ps(x + i);
+            __m512 v = _mm512_loadu_ps(x + i);
+            asm("" : "+v"(v));
             _mm512_storeu_ps(d + i, _mm512_min_ps(_mm512_mul_ps(v, vw), v));
         }
     } else {
         const __m512 zero = _mm512_setzero_ps();
-        for (; i + 64 <= n; i += 64) {
-            const __m512 x0 = _mm512_loadu_ps(x + i);
-            const __m512 x1 = _mm512_loadu_ps(x + i + 16);
-            const __m512 x2 = _mm512_loadu_ps(x + i + 32);
-            const __m512 x3 = _mm512_loadu_ps(x + i + 48);
-            const __m512 r0 = _mm512_mask_mov_ps(_mm512_mul_ps(x0, vw), _mm512_cmp_ps_mask(x0, zero, _CMP_GT_OQ), x0);
-            const __m512 r1 = _mm512_mask_mov_ps(_mm512_mul_ps(x1, vw), _mm512_cmp_ps_mask(x1, zero, _CMP_GT_OQ), x1);
-            const __m512 r2 = _mm512_mask_mov_ps(_mm512_mul_ps(x2, vw), _mm512_cmp_ps_mask(x2, zero, _CMP_GT_OQ), x2);
-            const __m512 r3 = _mm512_mask_mov_ps(_mm512_mul_ps(x3, vw), _mm512_cmp_ps_mask(x3, zero, _CMP_GT_OQ), x3);
-            _mm512_storeu_ps(d + i,      r0);
-            _mm512_storeu_ps(d + i + 16, r1);
-            _mm512_storeu_ps(d + i + 32, r2);
-            _mm512_storeu_ps(d + i + 48, r3);
+        for (int64_t rem = n64; rem > 0; rem -= 64, idx += step) {
+            __m512 x0 = _mm512_loadu_ps(x + idx);
+            __m512 x1 = _mm512_loadu_ps(x + idx + 16);
+            __m512 x2 = _mm512_loadu_ps(x + idx + 32);
+            __m512 x3 = _mm512_loadu_ps(x + idx + 48);
+            asm("" : "+v"(x0), "+v"(x1), "+v"(x2), "+v"(x3));
+            const __m512 r0 = _mm512_mask_mul_ps(x0, _mm512_cmp_ps_mask(x0, zero, _CMP_NGT_UQ), x0, vw);
+            const __m512 r1 = _mm512_mask_mul_ps(x1, _mm512_cmp_ps_mask(x1, zero, _CMP_NGT_UQ), x1, vw);
+            const __m512 r2 = _mm512_mask_mul_ps(x2, _mm512_cmp_ps_mask(x2, zero, _CMP_NGT_UQ), x2, vw);
+            const __m512 r3 = _mm512_mask_mul_ps(x3, _mm512_cmp_ps_mask(x3, zero, _CMP_NGT_UQ), x3, vw);
+            _mm512_storeu_ps(d + idx,      r0);
+            _mm512_storeu_ps(d + idx + 16, r1);
+            _mm512_storeu_ps(d + idx + 32, r2);
+            _mm512_storeu_ps(d + idx + 48, r3);
         }
         for (; i + 16 <= n; i += 16) {
-            const __m512 v = _mm512_loadu_ps(x + i);
-            _mm512_storeu_ps(d + i, _mm512_mask_mov_ps(_mm512_mul_ps(v, vw), _mm512_cmp_ps_mask(v, zero, _CMP_GT_OQ), v));
+            __m512 v = _mm512_loadu_ps(x + i);
+            asm("" : "+v"(v));
+            _mm512_storeu_ps(d + i, _mm512_mask_mul_ps(v, _mm512_cmp_ps_mask(v, zero, _CMP_NGT_UQ), v, vw));
         }
     }
     for (; i < n; ++i) {
@@ -616,66 +631,81 @@ static void prelu_f32_sweep_elementwise_avx512(const float* __restrict x,
 }
 
 __attribute__((target("avx2"), noinline))
-static void prelu_f32_sweep(const float* __restrict x, float* __restrict d,
+static void prelu_f32_sweep(const float* x, float* d,
                             float w, int64_t n) {
-    int64_t i = 0;
     const __m256 vw = _mm256_set1_ps(w);
+    const uintptr_t x0_addr = reinterpret_cast<uintptr_t>(x);
+    const uintptr_t d0_addr = reinterpret_cast<uintptr_t>(d);
+    const bool disjoint = n <= 0 || ((d0_addr >= x0_addr) ? (d0_addr - x0_addr) : (x0_addr - d0_addr)) >=
+                                    static_cast<uintptr_t>(n) * sizeof(float);
+    const uintptr_t delta4k = (d0_addr - x0_addr) & 4095u;
+    const bool backward = disjoint && (delta4k > 0u && delta4k < 2048u);
+    const int64_t n32 = n & ~int64_t(31);
+    const int64_t step = backward ? -32 : 32;
+    int64_t idx = backward ? (n32 - 32) : 0;
+    int64_t i = n32;
     if (w > 0.0f && w <= 1.0f) {
-        for (; i + 32 <= n; i += 32) {
-            const __m256 x0 = _mm256_loadu_ps(x + i);
-            const __m256 x1 = _mm256_loadu_ps(x + i + 8);
-            const __m256 x2 = _mm256_loadu_ps(x + i + 16);
-            const __m256 x3 = _mm256_loadu_ps(x + i + 24);
+        for (int64_t rem = n32; rem > 0; rem -= 32, idx += step) {
+            __m256 x0 = _mm256_loadu_ps(x + idx);
+            __m256 x1 = _mm256_loadu_ps(x + idx + 8);
+            __m256 x2 = _mm256_loadu_ps(x + idx + 16);
+            __m256 x3 = _mm256_loadu_ps(x + idx + 24);
+            asm("" : "+x"(x0), "+x"(x1), "+x"(x2), "+x"(x3));
             const __m256 r0 = _mm256_max_ps(_mm256_mul_ps(x0, vw), x0);
             const __m256 r1 = _mm256_max_ps(_mm256_mul_ps(x1, vw), x1);
             const __m256 r2 = _mm256_max_ps(_mm256_mul_ps(x2, vw), x2);
             const __m256 r3 = _mm256_max_ps(_mm256_mul_ps(x3, vw), x3);
-            _mm256_storeu_ps(d + i,      r0);
-            _mm256_storeu_ps(d + i + 8,  r1);
-            _mm256_storeu_ps(d + i + 16, r2);
-            _mm256_storeu_ps(d + i + 24, r3);
+            _mm256_storeu_ps(d + idx,      r0);
+            _mm256_storeu_ps(d + idx + 8,  r1);
+            _mm256_storeu_ps(d + idx + 16, r2);
+            _mm256_storeu_ps(d + idx + 24, r3);
         }
         for (; i + 8 <= n; i += 8) {
-            const __m256 v = _mm256_loadu_ps(x + i);
+            __m256 v = _mm256_loadu_ps(x + i);
+            asm("" : "+x"(v));
             _mm256_storeu_ps(d + i, _mm256_max_ps(_mm256_mul_ps(v, vw), v));
         }
     } else if (w > 1.0f && std::isfinite(w)) {
-        for (; i + 32 <= n; i += 32) {
-            const __m256 x0 = _mm256_loadu_ps(x + i);
-            const __m256 x1 = _mm256_loadu_ps(x + i + 8);
-            const __m256 x2 = _mm256_loadu_ps(x + i + 16);
-            const __m256 x3 = _mm256_loadu_ps(x + i + 24);
+        for (int64_t rem = n32; rem > 0; rem -= 32, idx += step) {
+            __m256 x0 = _mm256_loadu_ps(x + idx);
+            __m256 x1 = _mm256_loadu_ps(x + idx + 8);
+            __m256 x2 = _mm256_loadu_ps(x + idx + 16);
+            __m256 x3 = _mm256_loadu_ps(x + idx + 24);
+            asm("" : "+x"(x0), "+x"(x1), "+x"(x2), "+x"(x3));
             const __m256 r0 = _mm256_min_ps(_mm256_mul_ps(x0, vw), x0);
             const __m256 r1 = _mm256_min_ps(_mm256_mul_ps(x1, vw), x1);
             const __m256 r2 = _mm256_min_ps(_mm256_mul_ps(x2, vw), x2);
             const __m256 r3 = _mm256_min_ps(_mm256_mul_ps(x3, vw), x3);
-            _mm256_storeu_ps(d + i,      r0);
-            _mm256_storeu_ps(d + i + 8,  r1);
-            _mm256_storeu_ps(d + i + 16, r2);
-            _mm256_storeu_ps(d + i + 24, r3);
+            _mm256_storeu_ps(d + idx,      r0);
+            _mm256_storeu_ps(d + idx + 8,  r1);
+            _mm256_storeu_ps(d + idx + 16, r2);
+            _mm256_storeu_ps(d + idx + 24, r3);
         }
         for (; i + 8 <= n; i += 8) {
-            const __m256 v = _mm256_loadu_ps(x + i);
+            __m256 v = _mm256_loadu_ps(x + i);
+            asm("" : "+x"(v));
             _mm256_storeu_ps(d + i, _mm256_min_ps(_mm256_mul_ps(v, vw), v));
         }
     } else {
         const __m256 zero = _mm256_setzero_ps();
-        for (; i + 32 <= n; i += 32) {
-            const __m256 x0 = _mm256_loadu_ps(x + i);
-            const __m256 x1 = _mm256_loadu_ps(x + i + 8);
-            const __m256 x2 = _mm256_loadu_ps(x + i + 16);
-            const __m256 x3 = _mm256_loadu_ps(x + i + 24);
+        for (int64_t rem = n32; rem > 0; rem -= 32, idx += step) {
+            __m256 x0 = _mm256_loadu_ps(x + idx);
+            __m256 x1 = _mm256_loadu_ps(x + idx + 8);
+            __m256 x2 = _mm256_loadu_ps(x + idx + 16);
+            __m256 x3 = _mm256_loadu_ps(x + idx + 24);
+            asm("" : "+x"(x0), "+x"(x1), "+x"(x2), "+x"(x3));
             const __m256 r0 = _mm256_blendv_ps(_mm256_mul_ps(x0, vw), x0, _mm256_cmp_ps(x0, zero, _CMP_GT_OQ));
             const __m256 r1 = _mm256_blendv_ps(_mm256_mul_ps(x1, vw), x1, _mm256_cmp_ps(x1, zero, _CMP_GT_OQ));
             const __m256 r2 = _mm256_blendv_ps(_mm256_mul_ps(x2, vw), x2, _mm256_cmp_ps(x2, zero, _CMP_GT_OQ));
             const __m256 r3 = _mm256_blendv_ps(_mm256_mul_ps(x3, vw), x3, _mm256_cmp_ps(x3, zero, _CMP_GT_OQ));
-            _mm256_storeu_ps(d + i,      r0);
-            _mm256_storeu_ps(d + i + 8,  r1);
-            _mm256_storeu_ps(d + i + 16, r2);
-            _mm256_storeu_ps(d + i + 24, r3);
+            _mm256_storeu_ps(d + idx,      r0);
+            _mm256_storeu_ps(d + idx + 8,  r1);
+            _mm256_storeu_ps(d + idx + 16, r2);
+            _mm256_storeu_ps(d + idx + 24, r3);
         }
         for (; i + 8 <= n; i += 8) {
-            const __m256 v = _mm256_loadu_ps(x + i);
+            __m256 v = _mm256_loadu_ps(x + i);
+            asm("" : "+x"(v));
             _mm256_storeu_ps(d + i, _mm256_blendv_ps(_mm256_mul_ps(v, vw), v, _mm256_cmp_ps(v, zero, _CMP_GT_OQ)));
         }
     }

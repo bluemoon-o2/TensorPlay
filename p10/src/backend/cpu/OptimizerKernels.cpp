@@ -58,6 +58,26 @@ std::vector<OptChunk> build_opt_work_list(const int64_t* numels, size_t count) {
     return work;
 }
 
+static inline bool sgd_ranges_disjoint(const void* a, const void* b,
+                                       int64_t begin, int64_t end, size_t esz) {
+    if (a == nullptr || b == nullptr || end <= begin) return true;
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(a) + static_cast<uintptr_t>(begin) * esz;
+    const uintptr_t a1 = reinterpret_cast<uintptr_t>(a) + static_cast<uintptr_t>(end) * esz;
+    const uintptr_t b0 = reinterpret_cast<uintptr_t>(b) + static_cast<uintptr_t>(begin) * esz;
+    const uintptr_t b1 = reinterpret_cast<uintptr_t>(b) + static_cast<uintptr_t>(end) * esz;
+    return a1 <= b0 || b1 <= a0;
+}
+
+static inline bool sgd_has_4k_alias_risk(const void* g, const void* p, const void* b) {
+    const uintptr_t ug = reinterpret_cast<uintptr_t>(g);
+    const uintptr_t up = reinterpret_cast<uintptr_t>(p);
+    const uintptr_t ub = reinterpret_cast<uintptr_t>(b);
+    return (((up - ug) & 4095u) < 768u) ||
+           (((ub - ug) & 4095u) < 768u) ||
+           (((up - ub) & 4095u) < 768u) ||
+           (((ub - up) & 4095u) < 768u);
+}
+
 #ifdef TP_OPT_X86_SIMD
 bool have_avx2() {
     static const bool ok = __builtin_cpu_supports("avx2") &&
@@ -406,6 +426,97 @@ static void FN(const T* grad, T* param, T* buf, bool has_buf,                \
     const VTYPE vdamp = _mm##W##_set1_##SUF(sc[2]);                         \
     const VTYPE vdecay = _mm##W##_set1_##SUF(sc[3]);                        \
     int64_t i = begin;                                                       \
+    const bool disjoint =                                                    \
+        sgd_ranges_disjoint(grad, param, begin, end, sizeof(T)) &&           \
+        (!has_buf || (sgd_ranges_disjoint(buf, param, begin, end, sizeof(T)) && \
+                      sgd_ranges_disjoint(buf, grad, begin, end, sizeof(T)))); \
+    if (disjoint && has_buf && !first_step && !nesterov &&                   \
+        sc[2] == static_cast<T>(1)) {                                        \
+        const T* __restrict rg = grad;                                       \
+        T* __restrict rp = param;                                            \
+        T* __restrict rb = buf;                                              \
+        if (!wd) {                                                           \
+            for (; i + 4 * VECW <= end; i += 4 * VECW) {                     \
+                const VTYPE g0 = _mm##W##_loadu_##SUF(rg + i);               \
+                const VTYPE g1 = _mm##W##_loadu_##SUF(rg + i + VECW);        \
+                const VTYPE g2 = _mm##W##_loadu_##SUF(rg + i + 2 * VECW);    \
+                const VTYPE g3 = _mm##W##_loadu_##SUF(rg + i + 3 * VECW);    \
+                const VTYPE b0 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i), g0); \
+                const VTYPE b1 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + VECW), g1); \
+                const VTYPE b2 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + 2 * VECW), g2); \
+                const VTYPE b3 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + 3 * VECW), g3); \
+                const VTYPE p0 = _mm##W##_fnmadd_##SUF(vlr, b0, _mm##W##_loadu_##SUF(rp + i)); \
+                const VTYPE p1 = _mm##W##_fnmadd_##SUF(vlr, b1, _mm##W##_loadu_##SUF(rp + i + VECW)); \
+                const VTYPE p2 = _mm##W##_fnmadd_##SUF(vlr, b2, _mm##W##_loadu_##SUF(rp + i + 2 * VECW)); \
+                const VTYPE p3 = _mm##W##_fnmadd_##SUF(vlr, b3, _mm##W##_loadu_##SUF(rp + i + 3 * VECW)); \
+                _mm##W##_storeu_##SUF(rb + i, b0);                           \
+                _mm##W##_storeu_##SUF(rb + i + VECW, b1);                    \
+                _mm##W##_storeu_##SUF(rb + i + 2 * VECW, b2);                \
+                _mm##W##_storeu_##SUF(rb + i + 3 * VECW, b3);                \
+                _mm##W##_storeu_##SUF(rp + i, p0);                           \
+                _mm##W##_storeu_##SUF(rp + i + VECW, p1);                    \
+                _mm##W##_storeu_##SUF(rp + i + 2 * VECW, p2);                \
+                _mm##W##_storeu_##SUF(rp + i + 3 * VECW, p3);                \
+            }                                                                \
+            for (; i + VECW <= end; i += VECW) {                             \
+                const VTYPE b0 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i), _mm##W##_loadu_##SUF(rg + i)); \
+                const VTYPE p0 = _mm##W##_fnmadd_##SUF(vlr, b0, _mm##W##_loadu_##SUF(rp + i)); \
+                _mm##W##_storeu_##SUF(rb + i, b0);                           \
+                _mm##W##_storeu_##SUF(rp + i, p0);                           \
+            }                                                                \
+        } else {                                                             \
+            for (; i + 4 * VECW <= end; i += 4 * VECW) {                     \
+                const VTYPE p0 = _mm##W##_loadu_##SUF(rp + i);               \
+                const VTYPE p1 = _mm##W##_loadu_##SUF(rp + i + VECW);        \
+                const VTYPE p2 = _mm##W##_loadu_##SUF(rp + i + 2 * VECW);    \
+                const VTYPE p3 = _mm##W##_loadu_##SUF(rp + i + 3 * VECW);    \
+                const VTYPE g0 = _mm##W##_fmadd_##SUF(vdecay, p0, _mm##W##_loadu_##SUF(rg + i)); \
+                const VTYPE g1 = _mm##W##_fmadd_##SUF(vdecay, p1, _mm##W##_loadu_##SUF(rg + i + VECW)); \
+                const VTYPE g2 = _mm##W##_fmadd_##SUF(vdecay, p2, _mm##W##_loadu_##SUF(rg + i + 2 * VECW)); \
+                const VTYPE g3 = _mm##W##_fmadd_##SUF(vdecay, p3, _mm##W##_loadu_##SUF(rg + i + 3 * VECW)); \
+                const VTYPE b0 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i), g0); \
+                const VTYPE b1 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + VECW), g1); \
+                const VTYPE b2 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + 2 * VECW), g2); \
+                const VTYPE b3 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + 3 * VECW), g3); \
+                _mm##W##_storeu_##SUF(rb + i, b0);                           \
+                _mm##W##_storeu_##SUF(rb + i + VECW, b1);                    \
+                _mm##W##_storeu_##SUF(rb + i + 2 * VECW, b2);                \
+                _mm##W##_storeu_##SUF(rb + i + 3 * VECW, b3);                \
+                _mm##W##_storeu_##SUF(rp + i, _mm##W##_fnmadd_##SUF(vlr, b0, p0)); \
+                _mm##W##_storeu_##SUF(rp + i + VECW, _mm##W##_fnmadd_##SUF(vlr, b1, p1)); \
+                _mm##W##_storeu_##SUF(rp + i + 2 * VECW, _mm##W##_fnmadd_##SUF(vlr, b2, p2)); \
+                _mm##W##_storeu_##SUF(rp + i + 3 * VECW, _mm##W##_fnmadd_##SUF(vlr, b3, p3)); \
+            }                                                                \
+            for (; i + VECW <= end; i += VECW) {                             \
+                const VTYPE p0 = _mm##W##_loadu_##SUF(rp + i);               \
+                const VTYPE g0 = _mm##W##_fmadd_##SUF(vdecay, p0, _mm##W##_loadu_##SUF(rg + i)); \
+                const VTYPE b0 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i), g0); \
+                _mm##W##_storeu_##SUF(rb + i, b0);                           \
+                _mm##W##_storeu_##SUF(rp + i, _mm##W##_fnmadd_##SUF(vlr, b0, p0)); \
+            }                                                                \
+        }                                                                    \
+        sgd_range_scalar(grad, param, buf, has_buf, first_step, nesterov, wd, sc, i, end); \
+        return;                                                              \
+    }                                                                        \
+    if (disjoint && !has_buf && !wd) {                                       \
+        const T* __restrict rg = grad;                                       \
+        T* __restrict rp = param;                                            \
+        for (; i + 4 * VECW <= end; i += 4 * VECW) {                         \
+            const VTYPE p0 = _mm##W##_fnmadd_##SUF(vlr, _mm##W##_loadu_##SUF(rg + i), _mm##W##_loadu_##SUF(rp + i)); \
+            const VTYPE p1 = _mm##W##_fnmadd_##SUF(vlr, _mm##W##_loadu_##SUF(rg + i + VECW), _mm##W##_loadu_##SUF(rp + i + VECW)); \
+            const VTYPE p2 = _mm##W##_fnmadd_##SUF(vlr, _mm##W##_loadu_##SUF(rg + i + 2 * VECW), _mm##W##_loadu_##SUF(rp + i + 2 * VECW)); \
+            const VTYPE p3 = _mm##W##_fnmadd_##SUF(vlr, _mm##W##_loadu_##SUF(rg + i + 3 * VECW), _mm##W##_loadu_##SUF(rp + i + 3 * VECW)); \
+            _mm##W##_storeu_##SUF(rp + i, p0);                               \
+            _mm##W##_storeu_##SUF(rp + i + VECW, p1);                        \
+            _mm##W##_storeu_##SUF(rp + i + 2 * VECW, p2);                    \
+            _mm##W##_storeu_##SUF(rp + i + 3 * VECW, p3);                    \
+        }                                                                    \
+        for (; i + VECW <= end; i += VECW) {                                 \
+            _mm##W##_storeu_##SUF(rp + i, _mm##W##_fnmadd_##SUF(vlr, _mm##W##_loadu_##SUF(rg + i), _mm##W##_loadu_##SUF(rp + i))); \
+        }                                                                    \
+        sgd_range_scalar(grad, param, buf, has_buf, first_step, nesterov, wd, sc, i, end); \
+        return;                                                              \
+    }                                                                        \
     for (; i + VECW <= end; i += VECW) {                                     \
         VTYPE g = _mm##W##_loadu_##SUF(grad + i);                           \
         VTYPE p = _mm##W##_loadu_##SUF(param + i);                          \
@@ -438,6 +549,204 @@ static void FN(T* grad, T* param, T* buf, bool has_buf, bool first_step,     \
     const VTYPE vdecay = _mm##W##_set1_##SUF(sc[3]);                        \
     const VTYPE vscale = _mm##W##_set1_##SUF(sc[4]);                        \
     int64_t i = begin;                                                       \
+    const bool disjoint =                                                    \
+        sgd_ranges_disjoint(grad, param, begin, end, sizeof(T)) &&           \
+        (!has_buf || (sgd_ranges_disjoint(buf, param, begin, end, sizeof(T)) && \
+                      sgd_ranges_disjoint(buf, grad, begin, end, sizeof(T)))); \
+    if (disjoint && !has_scale && !maximize) {                               \
+        const T* __restrict rg = grad;                                       \
+        T* __restrict rp = param;                                            \
+        T* __restrict rb = buf;                                              \
+        if (has_buf && !first_step && !nesterov && sc[2] == static_cast<T>(1)) { \
+            if (!wd) {                                                       \
+                if ((end - i) >= 16 * VECW && sgd_has_4k_alias_risk(rg, rp, rb)) { \
+                    constexpr int64_t kStrip = 16 * VECW;                    \
+                    alignas(64) T btmp[kStrip];                              \
+                    const bool bwd_bg = ((reinterpret_cast<uintptr_t>(rb) - reinterpret_cast<uintptr_t>(rg)) & 4095u) < 768u; \
+                    for (; i + kStrip <= end; i += kStrip) {                 \
+                        if (bwd_bg) {                                        \
+                            for (int64_t j = kStrip; j >= 4 * VECW; j -= 4 * VECW) { \
+                                const VTYPE b3 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + j - VECW),     _mm##W##_loadu_##SUF(rg + i + j - VECW)); \
+                                const VTYPE b2 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + j - 2 * VECW), _mm##W##_loadu_##SUF(rg + i + j - 2 * VECW)); \
+                                const VTYPE b1 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + j - 3 * VECW), _mm##W##_loadu_##SUF(rg + i + j - 3 * VECW)); \
+                                const VTYPE b0 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + j - 4 * VECW), _mm##W##_loadu_##SUF(rg + i + j - 4 * VECW)); \
+                                _mm##W##_storeu_##SUF(rb + i + j - VECW,     b3); \
+                                _mm##W##_storeu_##SUF(rb + i + j - 2 * VECW, b2); \
+                                _mm##W##_storeu_##SUF(rb + i + j - 3 * VECW, b1); \
+                                _mm##W##_storeu_##SUF(rb + i + j - 4 * VECW, b0); \
+                                _mm##W##_store_##SUF(btmp + j - VECW,     b3); \
+                                _mm##W##_store_##SUF(btmp + j - 2 * VECW, b2); \
+                                _mm##W##_store_##SUF(btmp + j - 3 * VECW, b1); \
+                                _mm##W##_store_##SUF(btmp + j - 4 * VECW, b0); \
+                            }                                                \
+                        } else {                                             \
+                            for (int64_t j = 0; j < kStrip; j += 4 * VECW) { \
+                                const VTYPE b0 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + j),            _mm##W##_loadu_##SUF(rg + i + j)); \
+                                const VTYPE b1 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + j + VECW),     _mm##W##_loadu_##SUF(rg + i + j + VECW)); \
+                                const VTYPE b2 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + j + 2 * VECW), _mm##W##_loadu_##SUF(rg + i + j + 2 * VECW)); \
+                                const VTYPE b3 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + j + 3 * VECW), _mm##W##_loadu_##SUF(rg + i + j + 3 * VECW)); \
+                                _mm##W##_storeu_##SUF(rb + i + j,            b0); \
+                                _mm##W##_storeu_##SUF(rb + i + j + VECW,     b1); \
+                                _mm##W##_storeu_##SUF(rb + i + j + 2 * VECW, b2); \
+                                _mm##W##_storeu_##SUF(rb + i + j + 3 * VECW, b3); \
+                                _mm##W##_store_##SUF(btmp + j,            b0); \
+                                _mm##W##_store_##SUF(btmp + j + VECW,     b1); \
+                                _mm##W##_store_##SUF(btmp + j + 2 * VECW, b2); \
+                                _mm##W##_store_##SUF(btmp + j + 3 * VECW, b3); \
+                            }                                                \
+                        }                                                    \
+                        const bool bwd_pt = ((reinterpret_cast<uintptr_t>(rp + i) - reinterpret_cast<uintptr_t>(btmp)) & 4095u) < 768u; \
+                        if (bwd_pt) {                                        \
+                            for (int64_t j = kStrip; j >= 4 * VECW; j -= 4 * VECW) { \
+                                const VTYPE p3 = _mm##W##_fnmadd_##SUF(vlr, _mm##W##_load_##SUF(btmp + j - VECW),     _mm##W##_loadu_##SUF(rp + i + j - VECW)); \
+                                const VTYPE p2 = _mm##W##_fnmadd_##SUF(vlr, _mm##W##_load_##SUF(btmp + j - 2 * VECW), _mm##W##_loadu_##SUF(rp + i + j - 2 * VECW)); \
+                                const VTYPE p1 = _mm##W##_fnmadd_##SUF(vlr, _mm##W##_load_##SUF(btmp + j - 3 * VECW), _mm##W##_loadu_##SUF(rp + i + j - 3 * VECW)); \
+                                const VTYPE p0 = _mm##W##_fnmadd_##SUF(vlr, _mm##W##_load_##SUF(btmp + j - 4 * VECW), _mm##W##_loadu_##SUF(rp + i + j - 4 * VECW)); \
+                                _mm##W##_storeu_##SUF(rp + i + j - VECW,     p3); \
+                                _mm##W##_storeu_##SUF(rp + i + j - 2 * VECW, p2); \
+                                _mm##W##_storeu_##SUF(rp + i + j - 3 * VECW, p1); \
+                                _mm##W##_storeu_##SUF(rp + i + j - 4 * VECW, p0); \
+                            }                                                \
+                        } else {                                             \
+                            for (int64_t j = 0; j < kStrip; j += 4 * VECW) { \
+                                const VTYPE p0 = _mm##W##_fnmadd_##SUF(vlr, _mm##W##_load_##SUF(btmp + j),            _mm##W##_loadu_##SUF(rp + i + j)); \
+                                const VTYPE p1 = _mm##W##_fnmadd_##SUF(vlr, _mm##W##_load_##SUF(btmp + j + VECW),     _mm##W##_loadu_##SUF(rp + i + j + VECW)); \
+                                const VTYPE p2 = _mm##W##_fnmadd_##SUF(vlr, _mm##W##_load_##SUF(btmp + j + 2 * VECW), _mm##W##_loadu_##SUF(rp + i + j + 2 * VECW)); \
+                                const VTYPE p3 = _mm##W##_fnmadd_##SUF(vlr, _mm##W##_load_##SUF(btmp + j + 3 * VECW), _mm##W##_loadu_##SUF(rp + i + j + 3 * VECW)); \
+                                _mm##W##_storeu_##SUF(rp + i + j,            p0); \
+                                _mm##W##_storeu_##SUF(rp + i + j + VECW,     p1); \
+                                _mm##W##_storeu_##SUF(rp + i + j + 2 * VECW, p2); \
+                                _mm##W##_storeu_##SUF(rp + i + j + 3 * VECW, p3); \
+                            }                                                \
+                        }                                                    \
+                    }                                                        \
+                }                                                            \
+                for (; i + 4 * VECW <= end; i += 4 * VECW) {                 \
+                    const VTYPE g0 = _mm##W##_loadu_##SUF(rg + i);           \
+                    const VTYPE g1 = _mm##W##_loadu_##SUF(rg + i + VECW);    \
+                    const VTYPE g2 = _mm##W##_loadu_##SUF(rg + i + 2 * VECW);\
+                    const VTYPE g3 = _mm##W##_loadu_##SUF(rg + i + 3 * VECW);\
+                    const VTYPE b0 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i), g0); \
+                    const VTYPE b1 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + VECW), g1); \
+                    const VTYPE b2 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + 2 * VECW), g2); \
+                    const VTYPE b3 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + 3 * VECW), g3); \
+                    const VTYPE p0 = _mm##W##_fnmadd_##SUF(vlr, b0, _mm##W##_loadu_##SUF(rp + i)); \
+                    const VTYPE p1 = _mm##W##_fnmadd_##SUF(vlr, b1, _mm##W##_loadu_##SUF(rp + i + VECW)); \
+                    const VTYPE p2 = _mm##W##_fnmadd_##SUF(vlr, b2, _mm##W##_loadu_##SUF(rp + i + 2 * VECW)); \
+                    const VTYPE p3 = _mm##W##_fnmadd_##SUF(vlr, b3, _mm##W##_loadu_##SUF(rp + i + 3 * VECW)); \
+                    _mm##W##_storeu_##SUF(rb + i, b0);                       \
+                    _mm##W##_storeu_##SUF(rb + i + VECW, b1);                \
+                    _mm##W##_storeu_##SUF(rb + i + 2 * VECW, b2);            \
+                    _mm##W##_storeu_##SUF(rb + i + 3 * VECW, b3);            \
+                    _mm##W##_storeu_##SUF(rp + i, p0);                       \
+                    _mm##W##_storeu_##SUF(rp + i + VECW, p1);                \
+                    _mm##W##_storeu_##SUF(rp + i + 2 * VECW, p2);            \
+                    _mm##W##_storeu_##SUF(rp + i + 3 * VECW, p3);            \
+                }                                                            \
+                for (; i + VECW <= end; i += VECW) {                         \
+                    const VTYPE b0 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i), _mm##W##_loadu_##SUF(rg + i)); \
+                    const VTYPE p0 = _mm##W##_fnmadd_##SUF(vlr, b0, _mm##W##_loadu_##SUF(rp + i)); \
+                    _mm##W##_storeu_##SUF(rb + i, b0);                       \
+                    _mm##W##_storeu_##SUF(rp + i, p0);                       \
+                }                                                            \
+            } else {                                                         \
+                for (; i + 4 * VECW <= end; i += 4 * VECW) {                 \
+                    const VTYPE p0 = _mm##W##_loadu_##SUF(rp + i);           \
+                    const VTYPE p1 = _mm##W##_loadu_##SUF(rp + i + VECW);    \
+                    const VTYPE p2 = _mm##W##_loadu_##SUF(rp + i + 2 * VECW);\
+                    const VTYPE p3 = _mm##W##_loadu_##SUF(rp + i + 3 * VECW);\
+                    const VTYPE g0 = _mm##W##_fmadd_##SUF(vdecay, p0, _mm##W##_loadu_##SUF(rg + i)); \
+                    const VTYPE g1 = _mm##W##_fmadd_##SUF(vdecay, p1, _mm##W##_loadu_##SUF(rg + i + VECW)); \
+                    const VTYPE g2 = _mm##W##_fmadd_##SUF(vdecay, p2, _mm##W##_loadu_##SUF(rg + i + 2 * VECW)); \
+                    const VTYPE g3 = _mm##W##_fmadd_##SUF(vdecay, p3, _mm##W##_loadu_##SUF(rg + i + 3 * VECW)); \
+                    const VTYPE b0 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i), g0); \
+                    const VTYPE b1 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + VECW), g1); \
+                    const VTYPE b2 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + 2 * VECW), g2); \
+                    const VTYPE b3 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + 3 * VECW), g3); \
+                    _mm##W##_storeu_##SUF(rb + i, b0);                       \
+                    _mm##W##_storeu_##SUF(rb + i + VECW, b1);                \
+                    _mm##W##_storeu_##SUF(rb + i + 2 * VECW, b2);            \
+                    _mm##W##_storeu_##SUF(rb + i + 3 * VECW, b3);            \
+                    _mm##W##_storeu_##SUF(rp + i, _mm##W##_fnmadd_##SUF(vlr, b0, p0)); \
+                    _mm##W##_storeu_##SUF(rp + i + VECW, _mm##W##_fnmadd_##SUF(vlr, b1, p1)); \
+                    _mm##W##_storeu_##SUF(rp + i + 2 * VECW, _mm##W##_fnmadd_##SUF(vlr, b2, p2)); \
+                    _mm##W##_storeu_##SUF(rp + i + 3 * VECW, _mm##W##_fnmadd_##SUF(vlr, b3, p3)); \
+                }                                                            \
+                for (; i + VECW <= end; i += VECW) {                         \
+                    const VTYPE p0 = _mm##W##_loadu_##SUF(rp + i);           \
+                    const VTYPE g0 = _mm##W##_fmadd_##SUF(vdecay, p0, _mm##W##_loadu_##SUF(rg + i)); \
+                    const VTYPE b0 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i), g0); \
+                    _mm##W##_storeu_##SUF(rb + i, b0);                       \
+                    _mm##W##_storeu_##SUF(rp + i, _mm##W##_fnmadd_##SUF(vlr, b0, p0)); \
+                }                                                            \
+            }                                                                \
+            fused_sgd_range_scalar(grad, param, buf, has_buf, first_step, nesterov, \
+                                   has_scale, maximize, wd, sc, i, end);     \
+            return;                                                          \
+        } else if (has_buf && !first_step && nesterov && sc[2] == static_cast<T>(1)) { \
+            for (; i + 4 * VECW <= end; i += 4 * VECW) {                     \
+                const VTYPE p0 = _mm##W##_loadu_##SUF(rp + i);               \
+                const VTYPE p1 = _mm##W##_loadu_##SUF(rp + i + VECW);        \
+                const VTYPE p2 = _mm##W##_loadu_##SUF(rp + i + 2 * VECW);    \
+                const VTYPE p3 = _mm##W##_loadu_##SUF(rp + i + 3 * VECW);    \
+                VTYPE g0 = _mm##W##_loadu_##SUF(rg + i);                     \
+                VTYPE g1 = _mm##W##_loadu_##SUF(rg + i + VECW);              \
+                VTYPE g2 = _mm##W##_loadu_##SUF(rg + i + 2 * VECW);          \
+                VTYPE g3 = _mm##W##_loadu_##SUF(rg + i + 3 * VECW);          \
+                if (wd) {                                                    \
+                    g0 = _mm##W##_fmadd_##SUF(vdecay, p0, g0);               \
+                    g1 = _mm##W##_fmadd_##SUF(vdecay, p1, g1);               \
+                    g2 = _mm##W##_fmadd_##SUF(vdecay, p2, g2);               \
+                    g3 = _mm##W##_fmadd_##SUF(vdecay, p3, g3);               \
+                }                                                            \
+                const VTYPE b0 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i), g0); \
+                const VTYPE b1 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + VECW), g1); \
+                const VTYPE b2 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + 2 * VECW), g2); \
+                const VTYPE b3 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i + 3 * VECW), g3); \
+                const VTYPE u0 = _mm##W##_fmadd_##SUF(vmom, b0, g0);         \
+                const VTYPE u1 = _mm##W##_fmadd_##SUF(vmom, b1, g1);         \
+                const VTYPE u2 = _mm##W##_fmadd_##SUF(vmom, b2, g2);         \
+                const VTYPE u3 = _mm##W##_fmadd_##SUF(vmom, b3, g3);         \
+                _mm##W##_storeu_##SUF(rb + i, b0);                           \
+                _mm##W##_storeu_##SUF(rb + i + VECW, b1);                    \
+                _mm##W##_storeu_##SUF(rb + i + 2 * VECW, b2);                \
+                _mm##W##_storeu_##SUF(rb + i + 3 * VECW, b3);                \
+                _mm##W##_storeu_##SUF(rp + i, _mm##W##_fnmadd_##SUF(vlr, u0, p0)); \
+                _mm##W##_storeu_##SUF(rp + i + VECW, _mm##W##_fnmadd_##SUF(vlr, u1, p1)); \
+                _mm##W##_storeu_##SUF(rp + i + 2 * VECW, _mm##W##_fnmadd_##SUF(vlr, u2, p2)); \
+                _mm##W##_storeu_##SUF(rp + i + 3 * VECW, _mm##W##_fnmadd_##SUF(vlr, u3, p3)); \
+            }                                                                \
+            for (; i + VECW <= end; i += VECW) {                             \
+                const VTYPE p0 = _mm##W##_loadu_##SUF(rp + i);               \
+                VTYPE g0 = _mm##W##_loadu_##SUF(rg + i);                     \
+                if (wd) g0 = _mm##W##_fmadd_##SUF(vdecay, p0, g0);           \
+                const VTYPE b0 = _mm##W##_fmadd_##SUF(vmom, _mm##W##_loadu_##SUF(rb + i), g0); \
+                const VTYPE u0 = _mm##W##_fmadd_##SUF(vmom, b0, g0);         \
+                _mm##W##_storeu_##SUF(rb + i, b0);                           \
+                _mm##W##_storeu_##SUF(rp + i, _mm##W##_fnmadd_##SUF(vlr, u0, p0)); \
+            }                                                                \
+            fused_sgd_range_scalar(grad, param, buf, has_buf, first_step, nesterov, \
+                                   has_scale, maximize, wd, sc, i, end);     \
+            return;                                                          \
+        } else if (!has_buf && !wd) {                                        \
+            for (; i + 4 * VECW <= end; i += 4 * VECW) {                     \
+                const VTYPE p0 = _mm##W##_fnmadd_##SUF(vlr, _mm##W##_loadu_##SUF(rg + i), _mm##W##_loadu_##SUF(rp + i)); \
+                const VTYPE p1 = _mm##W##_fnmadd_##SUF(vlr, _mm##W##_loadu_##SUF(rg + i + VECW), _mm##W##_loadu_##SUF(rp + i + VECW)); \
+                const VTYPE p2 = _mm##W##_fnmadd_##SUF(vlr, _mm##W##_loadu_##SUF(rg + i + 2 * VECW), _mm##W##_loadu_##SUF(rp + i + 2 * VECW)); \
+                const VTYPE p3 = _mm##W##_fnmadd_##SUF(vlr, _mm##W##_loadu_##SUF(rg + i + 3 * VECW), _mm##W##_loadu_##SUF(rp + i + 3 * VECW)); \
+                _mm##W##_storeu_##SUF(rp + i, p0);                           \
+                _mm##W##_storeu_##SUF(rp + i + VECW, p1);                    \
+                _mm##W##_storeu_##SUF(rp + i + 2 * VECW, p2);                \
+                _mm##W##_storeu_##SUF(rp + i + 3 * VECW, p3);                \
+            }                                                                \
+            for (; i + VECW <= end; i += VECW) {                             \
+                _mm##W##_storeu_##SUF(rp + i, _mm##W##_fnmadd_##SUF(vlr, _mm##W##_loadu_##SUF(rg + i), _mm##W##_loadu_##SUF(rp + i))); \
+            }                                                                \
+            fused_sgd_range_scalar(grad, param, buf, has_buf, first_step, nesterov, \
+                                   has_scale, maximize, wd, sc, i, end);     \
+            return;                                                          \
+        }                                                                    \
+    }                                                                        \
     for (; i + VECW <= end; i += VECW) {                                     \
         VTYPE g = _mm##W##_loadu_##SUF(grad + i);                           \
         if (has_scale) {                                                     \
@@ -1064,6 +1373,41 @@ inline void sgd_f32_neon_chunk(const float* grad, float* param, float* buf,
     const float32x4_t damp = vdupq_n_f32(sc[2]);
     const float32x4_t decay = vdupq_n_f32(sc[3]);
     int64_t i = begin;
+    const bool disjoint =
+        sgd_ranges_disjoint(grad, param, begin, end, sizeof(float)) &&
+        (!has_buf || (sgd_ranges_disjoint(buf, param, begin, end, sizeof(float)) &&
+                      sgd_ranges_disjoint(buf, grad, begin, end, sizeof(float))));
+    if (disjoint && has_buf && !first_step && !nesterov && sc[2] == 1.0f && !wd) {
+        const float* __restrict rg = grad;
+        float* __restrict rp = param;
+        float* __restrict rb = buf;
+        for (; i + 16 <= end; i += 16) {
+            const float32x4_t b0 = vfmaq_f32(vld1q_f32(rg + i),      mom, vld1q_f32(rb + i));
+            const float32x4_t b1 = vfmaq_f32(vld1q_f32(rg + i + 4),  mom, vld1q_f32(rb + i + 4));
+            const float32x4_t b2 = vfmaq_f32(vld1q_f32(rg + i + 8),  mom, vld1q_f32(rb + i + 8));
+            const float32x4_t b3 = vfmaq_f32(vld1q_f32(rg + i + 12), mom, vld1q_f32(rb + i + 12));
+            const float32x4_t p0 = vfmsq_f32(vld1q_f32(rp + i),      lr, b0);
+            const float32x4_t p1 = vfmsq_f32(vld1q_f32(rp + i + 4),  lr, b1);
+            const float32x4_t p2 = vfmsq_f32(vld1q_f32(rp + i + 8),  lr, b2);
+            const float32x4_t p3 = vfmsq_f32(vld1q_f32(rp + i + 12), lr, b3);
+            vst1q_f32(rb + i,      b0);
+            vst1q_f32(rb + i + 4,  b1);
+            vst1q_f32(rb + i + 8,  b2);
+            vst1q_f32(rb + i + 12, b3);
+            vst1q_f32(rp + i,      p0);
+            vst1q_f32(rp + i + 4,  p1);
+            vst1q_f32(rp + i + 8,  p2);
+            vst1q_f32(rp + i + 12, p3);
+        }
+        for (; i + 4 <= end; i += 4) {
+            const float32x4_t b0 = vfmaq_f32(vld1q_f32(rg + i), mom, vld1q_f32(rb + i));
+            const float32x4_t p0 = vfmsq_f32(vld1q_f32(rp + i), lr, b0);
+            vst1q_f32(rb + i, b0);
+            vst1q_f32(rp + i, p0);
+        }
+        sgd_range_scalar(grad, param, buf, has_buf, first_step, nesterov, wd, sc, i, end);
+        return;
+    }
     for (; i + 8 <= end; i += 8) {
         float32x4_t g0 = vld1q_f32(grad + i);
         float32x4_t g1 = vld1q_f32(grad + i + 4);
@@ -1097,6 +1441,74 @@ inline void fused_sgd_f32_neon_chunk(float* grad, float* param, float* buf,
     const float32x4_t decay = vdupq_n_f32(sc[3]);
     const float32x4_t inv_scale = has_scale ? vdupq_n_f32(1.0f / sc[4]) : vdupq_n_f32(1.0f);
     int64_t i = begin;
+    const bool disjoint =
+        sgd_ranges_disjoint(grad, param, begin, end, sizeof(float)) &&
+        (!has_buf || (sgd_ranges_disjoint(buf, param, begin, end, sizeof(float)) &&
+                      sgd_ranges_disjoint(buf, grad, begin, end, sizeof(float))));
+    if (disjoint && !has_scale && !maximize && has_buf && !first_step && !nesterov && sc[2] == 1.0f) {
+        const float* __restrict rg = grad;
+        float* __restrict rp = param;
+        float* __restrict rb = buf;
+        if (!wd) {
+            for (; i + 16 <= end; i += 16) {
+                const float32x4_t b0 = vfmaq_f32(vld1q_f32(rg + i),      mom, vld1q_f32(rb + i));
+                const float32x4_t b1 = vfmaq_f32(vld1q_f32(rg + i + 4),  mom, vld1q_f32(rb + i + 4));
+                const float32x4_t b2 = vfmaq_f32(vld1q_f32(rg + i + 8),  mom, vld1q_f32(rb + i + 8));
+                const float32x4_t b3 = vfmaq_f32(vld1q_f32(rg + i + 12), mom, vld1q_f32(rb + i + 12));
+                const float32x4_t p0 = vfmsq_f32(vld1q_f32(rp + i),      lr, b0);
+                const float32x4_t p1 = vfmsq_f32(vld1q_f32(rp + i + 4),  lr, b1);
+                const float32x4_t p2 = vfmsq_f32(vld1q_f32(rp + i + 8),  lr, b2);
+                const float32x4_t p3 = vfmsq_f32(vld1q_f32(rp + i + 12), lr, b3);
+                vst1q_f32(rb + i,      b0);
+                vst1q_f32(rb + i + 4,  b1);
+                vst1q_f32(rb + i + 8,  b2);
+                vst1q_f32(rb + i + 12, b3);
+                vst1q_f32(rp + i,      p0);
+                vst1q_f32(rp + i + 4,  p1);
+                vst1q_f32(rp + i + 8,  p2);
+                vst1q_f32(rp + i + 12, p3);
+            }
+            for (; i + 4 <= end; i += 4) {
+                const float32x4_t b0 = vfmaq_f32(vld1q_f32(rg + i), mom, vld1q_f32(rb + i));
+                const float32x4_t p0 = vfmsq_f32(vld1q_f32(rp + i), lr, b0);
+                vst1q_f32(rb + i, b0);
+                vst1q_f32(rp + i, p0);
+            }
+        } else {
+            for (; i + 16 <= end; i += 16) {
+                const float32x4_t p0 = vld1q_f32(rp + i);
+                const float32x4_t p1 = vld1q_f32(rp + i + 4);
+                const float32x4_t p2 = vld1q_f32(rp + i + 8);
+                const float32x4_t p3 = vld1q_f32(rp + i + 12);
+                const float32x4_t g0 = vfmaq_f32(vld1q_f32(rg + i),      decay, p0);
+                const float32x4_t g1 = vfmaq_f32(vld1q_f32(rg + i + 4),  decay, p1);
+                const float32x4_t g2 = vfmaq_f32(vld1q_f32(rg + i + 8),  decay, p2);
+                const float32x4_t g3 = vfmaq_f32(vld1q_f32(rg + i + 12), decay, p3);
+                const float32x4_t b0 = vfmaq_f32(g0, mom, vld1q_f32(rb + i));
+                const float32x4_t b1 = vfmaq_f32(g1, mom, vld1q_f32(rb + i + 4));
+                const float32x4_t b2 = vfmaq_f32(g2, mom, vld1q_f32(rb + i + 8));
+                const float32x4_t b3 = vfmaq_f32(g3, mom, vld1q_f32(rb + i + 12));
+                vst1q_f32(rb + i,      b0);
+                vst1q_f32(rb + i + 4,  b1);
+                vst1q_f32(rb + i + 8,  b2);
+                vst1q_f32(rb + i + 12, b3);
+                vst1q_f32(rp + i,      vfmsq_f32(p0, lr, b0));
+                vst1q_f32(rp + i + 4,  vfmsq_f32(p1, lr, b1));
+                vst1q_f32(rp + i + 8,  vfmsq_f32(p2, lr, b2));
+                vst1q_f32(rp + i + 12, vfmsq_f32(p3, lr, b3));
+            }
+            for (; i + 4 <= end; i += 4) {
+                const float32x4_t p0 = vld1q_f32(rp + i);
+                const float32x4_t g0 = vfmaq_f32(vld1q_f32(rg + i), decay, p0);
+                const float32x4_t b0 = vfmaq_f32(g0, mom, vld1q_f32(rb + i));
+                vst1q_f32(rb + i, b0);
+                vst1q_f32(rp + i, vfmsq_f32(p0, lr, b0));
+            }
+        }
+        fused_sgd_range_scalar(grad, param, buf, has_buf, first_step, nesterov,
+                               has_scale, maximize, wd, sc, i, end);
+        return;
+    }
     for (; i + 8 <= end; i += 8) {
         float32x4_t g0 = vld1q_f32(grad + i);
         float32x4_t g1 = vld1q_f32(grad + i + 4);
@@ -1570,7 +1982,7 @@ void validate_fused_pairs(const std::vector<Tensor>& params,
                 ": fused optimizers do not support sparse tensors");
         }
         if (isComplexType(param.dtype()) || !param.is_contiguous() ||
-            !grad.is_contiguous() || param.shape() != grad.shape() ||
+            !grad.is_contiguous() || param.sizes() != grad.sizes() ||
             param.dtype() != grad.dtype() || param.dtype() != dtype ||
             param.device() != Device(DeviceType::CPU) ||
             grad.device() != Device(DeviceType::CPU)) {
@@ -1591,7 +2003,7 @@ void validate_fused_state(const std::vector<Tensor>& params,
     }
     for (size_t i = 0; i < params.size(); ++i) {
         if (!state[i].defined() || !state[i].is_contiguous() ||
-            state[i].shape() != params[i].shape() ||
+            state[i].sizes() != params[i].sizes() ||
             state[i].dtype() != params[i].dtype() ||
             state[i].device() != params[i].device()) {
             TP_THROW(NotImplementedError, std::string(op_name) +
@@ -1677,15 +2089,7 @@ void fused_sgd_math(const std::vector<Tensor>& params,
     const bool has_wd = weight_decay != 0.0;
     const size_t count = params.size();
     if constexpr (std::is_same_v<scalar_t, math_t>) {
-        std::vector<scalar_t*> param_p(count);
-        std::vector<scalar_t*> grad_p(count);
-        std::vector<scalar_t*> buf_p(count);
-        for (size_t i = 0; i < count; ++i) {
-            param_p[i] = params[i].data_ptr<scalar_t>();
-            grad_p[i] = grads[i].data_ptr<scalar_t>();
-            buf_p[i] = has_momentum
-                ? momentum_buffers[i].data_ptr<scalar_t>() : nullptr;
-        }
+        if (count == 0) return;
         const scalar_t sc[5] = {
             static_cast<scalar_t>(lr),
             static_cast<scalar_t>(momentum),
@@ -1693,10 +2097,66 @@ void fused_sgd_math(const std::vector<Tensor>& params,
             static_cast<scalar_t>(weight_decay),
             static_cast<scalar_t>(grad_scale),
         };
-        std::vector<int64_t> numels(count);
-        for (size_t i = 0; i < count; ++i) numels[i] = params[i].numel();
-        const auto work = build_opt_work_list(numels.data(), count);
-        parallel_for(0, static_cast<int64_t>(work.size()), 1,
+        if (count == 1) {
+            const int64_t n = params[0].numel();
+            if (n == 0) return;
+            scalar_t* pp = params[0].data_ptr<scalar_t>();
+            scalar_t* gp = grads[0].data_ptr<scalar_t>();
+            scalar_t* bp = has_momentum ? momentum_buffers[0].data_ptr<scalar_t>() : nullptr;
+            parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) {
+                fused_sgd_chunk_dispatch<scalar_t>(
+                    gp, pp, bp, has_momentum, is_first_step, nesterov,
+                    has_scale, maximize, has_wd, &sc[0], b, e);
+            });
+            return;
+        }
+        scalar_t* param_stack[64];
+        scalar_t* grad_stack[64];
+        scalar_t* buf_stack[64];
+        int64_t numel_stack[64];
+        std::vector<scalar_t*> param_heap, grad_heap, buf_heap;
+        std::vector<int64_t> numel_heap;
+        scalar_t** param_p = param_stack;
+        scalar_t** grad_p = grad_stack;
+        scalar_t** buf_p = buf_stack;
+        int64_t* numels = numel_stack;
+        if (count > 64) {
+            param_heap.resize(count);
+            grad_heap.resize(count);
+            buf_heap.resize(count);
+            numel_heap.resize(count);
+            param_p = param_heap.data();
+            grad_p = grad_heap.data();
+            buf_p = buf_heap.data();
+            numels = numel_heap.data();
+        }
+        size_t work_count = 0;
+        for (size_t i = 0; i < count; ++i) {
+            param_p[i] = params[i].data_ptr<scalar_t>();
+            grad_p[i] = grads[i].data_ptr<scalar_t>();
+            buf_p[i] = has_momentum
+                ? momentum_buffers[i].data_ptr<scalar_t>() : nullptr;
+            numels[i] = params[i].numel();
+            if (numels[i] > 0) {
+                work_count += static_cast<size_t>((numels[i] + GRAIN_SIZE - 1) / GRAIN_SIZE);
+            }
+        }
+        if (work_count == 0) return;
+        OptChunk work_stack[128];
+        std::vector<OptChunk> work_heap;
+        OptChunk* work = work_stack;
+        if (work_count > 128) {
+            work_heap.resize(work_count);
+            work = work_heap.data();
+        }
+        size_t wi = 0;
+        for (size_t i = 0; i < count; ++i) {
+            for (int64_t b = 0; b < numels[i]; b += GRAIN_SIZE) {
+                work[wi++] = {static_cast<int64_t>(i), b,
+                              std::min<int64_t>(b + GRAIN_SIZE, numels[i])};
+            }
+        }
+        parallel_for(0, static_cast<int64_t>(wi), 1,
                      [&](int64_t wb, int64_t we) {
             for (int64_t k = wb; k < we; ++k) {
                 const auto& item = work[static_cast<size_t>(k)];

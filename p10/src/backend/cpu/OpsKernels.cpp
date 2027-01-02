@@ -2243,17 +2243,27 @@ Tensor& sinc_out_cpu(const Tensor& self, Tensor& out) {
 __attribute__((target("avx512f"), noinline))
 static void scale_f32_avx512(float* dp, const float* sp, int64_t n, float k) {
     const __m512 vk = _mm512_set1_ps(k);
-    int64_t i = 0;
-    for (; i + 64 <= n; i += 64) {
-        const __m512 x0 = _mm512_loadu_ps(sp + i);
-        const __m512 x1 = _mm512_loadu_ps(sp + i + 16);
-        const __m512 x2 = _mm512_loadu_ps(sp + i + 32);
-        const __m512 x3 = _mm512_loadu_ps(sp + i + 48);
-        _mm512_storeu_ps(dp + i,      _mm512_mul_ps(x0, vk));
-        _mm512_storeu_ps(dp + i + 16, _mm512_mul_ps(x1, vk));
-        _mm512_storeu_ps(dp + i + 32, _mm512_mul_ps(x2, vk));
-        _mm512_storeu_ps(dp + i + 48, _mm512_mul_ps(x3, vk));
+    const uintptr_t s0 = reinterpret_cast<uintptr_t>(sp);
+    const uintptr_t d0 = reinterpret_cast<uintptr_t>(dp);
+    const bool disjoint = n <= 0 || ((d0 >= s0) ? (d0 - s0) : (s0 - d0)) >=
+                                    static_cast<uintptr_t>(n) * sizeof(float);
+    const uintptr_t delta4k = (d0 - s0) & 4095u;
+    const bool backward = disjoint && (delta4k > 0u && delta4k < 2048u);
+    const int64_t n64 = n & ~int64_t(63);
+    const int64_t step = backward ? -64 : 64;
+    int64_t idx = backward ? (n64 - 64) : 0;
+    for (int64_t rem = n64; rem > 0; rem -= 64, idx += step) {
+        __m512 x0 = _mm512_loadu_ps(sp + idx);
+        __m512 x1 = _mm512_loadu_ps(sp + idx + 16);
+        __m512 x2 = _mm512_loadu_ps(sp + idx + 32);
+        __m512 x3 = _mm512_loadu_ps(sp + idx + 48);
+        asm("" : "+v"(x0), "+v"(x1), "+v"(x2), "+v"(x3));
+        _mm512_storeu_ps(dp + idx,      _mm512_mul_ps(x0, vk));
+        _mm512_storeu_ps(dp + idx + 16, _mm512_mul_ps(x1, vk));
+        _mm512_storeu_ps(dp + idx + 32, _mm512_mul_ps(x2, vk));
+        _mm512_storeu_ps(dp + idx + 48, _mm512_mul_ps(x3, vk));
     }
+    int64_t i = n64;
     for (; i + 16 <= n; i += 16) {
         _mm512_storeu_ps(dp + i, _mm512_mul_ps(_mm512_loadu_ps(sp + i), vk));
     }
@@ -2263,17 +2273,27 @@ static void scale_f32_avx512(float* dp, const float* sp, int64_t n, float k) {
 __attribute__((target("avx2"), noinline))
 static void scale_f32_avx2(float* dp, const float* sp, int64_t n, float k) {
     const __m256 vk = _mm256_set1_ps(k);
-    int64_t i = 0;
-    for (; i + 32 <= n; i += 32) {
-        const __m256 x0 = _mm256_loadu_ps(sp + i);
-        const __m256 x1 = _mm256_loadu_ps(sp + i + 8);
-        const __m256 x2 = _mm256_loadu_ps(sp + i + 16);
-        const __m256 x3 = _mm256_loadu_ps(sp + i + 24);
-        _mm256_storeu_ps(dp + i,      _mm256_mul_ps(x0, vk));
-        _mm256_storeu_ps(dp + i + 8,  _mm256_mul_ps(x1, vk));
-        _mm256_storeu_ps(dp + i + 16, _mm256_mul_ps(x2, vk));
-        _mm256_storeu_ps(dp + i + 24, _mm256_mul_ps(x3, vk));
+    const uintptr_t s0 = reinterpret_cast<uintptr_t>(sp);
+    const uintptr_t d0 = reinterpret_cast<uintptr_t>(dp);
+    const bool disjoint = n <= 0 || ((d0 >= s0) ? (d0 - s0) : (s0 - d0)) >=
+                                    static_cast<uintptr_t>(n) * sizeof(float);
+    const uintptr_t delta4k = (d0 - s0) & 4095u;
+    const bool backward = disjoint && (delta4k > 0u && delta4k < 2048u);
+    const int64_t n32 = n & ~int64_t(31);
+    const int64_t step = backward ? -32 : 32;
+    int64_t idx = backward ? (n32 - 32) : 0;
+    for (int64_t rem = n32; rem > 0; rem -= 32, idx += step) {
+        __m256 x0 = _mm256_loadu_ps(sp + idx);
+        __m256 x1 = _mm256_loadu_ps(sp + idx + 8);
+        __m256 x2 = _mm256_loadu_ps(sp + idx + 16);
+        __m256 x3 = _mm256_loadu_ps(sp + idx + 24);
+        asm("" : "+x"(x0), "+x"(x1), "+x"(x2), "+x"(x3));
+        _mm256_storeu_ps(dp + idx,      _mm256_mul_ps(x0, vk));
+        _mm256_storeu_ps(dp + idx + 8,  _mm256_mul_ps(x1, vk));
+        _mm256_storeu_ps(dp + idx + 16, _mm256_mul_ps(x2, vk));
+        _mm256_storeu_ps(dp + idx + 24, _mm256_mul_ps(x3, vk));
     }
+    int64_t i = n32;
     for (; i + 8 <= n; i += 8) {
         _mm256_storeu_ps(dp + i, _mm256_mul_ps(_mm256_loadu_ps(sp + i), vk));
     }
