@@ -407,12 +407,80 @@ inline bool normsq_reduced(const void*, int64_t, DType, int64_t, double*) {
 }
 #endif
 
+#if defined(__aarch64__)
+static inline float sumsq_f32_chunk_neon(const float* x, int64_t b, int64_t e) {
+    float32x4_t a0 = vdupq_n_f32(0.f), a1 = a0, a2 = a0, a3 = a0;
+    float32x4_t a4 = a0, a5 = a0, a6 = a0, a7 = a0;
+    int64_t i = b;
+    for (; i + 32 <= e; i += 32) {
+        const float32x4_t v0 = vld1q_f32(x + i +  0);
+        const float32x4_t v1 = vld1q_f32(x + i +  4);
+        const float32x4_t v2 = vld1q_f32(x + i +  8);
+        const float32x4_t v3 = vld1q_f32(x + i + 12);
+        const float32x4_t v4 = vld1q_f32(x + i + 16);
+        const float32x4_t v5 = vld1q_f32(x + i + 20);
+        const float32x4_t v6 = vld1q_f32(x + i + 24);
+        const float32x4_t v7 = vld1q_f32(x + i + 28);
+        a0 = vfmaq_f32(a0, v0, v0);
+        a1 = vfmaq_f32(a1, v1, v1);
+        a2 = vfmaq_f32(a2, v2, v2);
+        a3 = vfmaq_f32(a3, v3, v3);
+        a4 = vfmaq_f32(a4, v4, v4);
+        a5 = vfmaq_f32(a5, v5, v5);
+        a6 = vfmaq_f32(a6, v6, v6);
+        a7 = vfmaq_f32(a7, v7, v7);
+    }
+    float32x4_t acc = vaddq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)),
+                                vaddq_f32(vaddq_f32(a4, a5), vaddq_f32(a6, a7)));
+    for (; i + 4 <= e; i += 4) {
+        const float32x4_t v = vld1q_f32(x + i);
+        acc = vfmaq_f32(acc, v, v);
+    }
+    float s = vaddvq_f32(acc);
+    for (; i < e; ++i) s += x[i] * x[i];
+    return s;
+}
+
+static inline double sumsq_f64_chunk_neon(const double* x, int64_t b, int64_t e) {
+    float64x2_t a0 = vdupq_n_f64(0.0), a1 = a0, a2 = a0, a3 = a0;
+    float64x2_t a4 = a0, a5 = a0, a6 = a0, a7 = a0;
+    int64_t i = b;
+    for (; i + 16 <= e; i += 16) {
+        const float64x2_t v0 = vld1q_f64(x + i +  0);
+        const float64x2_t v1 = vld1q_f64(x + i +  2);
+        const float64x2_t v2 = vld1q_f64(x + i +  4);
+        const float64x2_t v3 = vld1q_f64(x + i +  6);
+        const float64x2_t v4 = vld1q_f64(x + i +  8);
+        const float64x2_t v5 = vld1q_f64(x + i + 10);
+        const float64x2_t v6 = vld1q_f64(x + i + 12);
+        const float64x2_t v7 = vld1q_f64(x + i + 14);
+        a0 = vfmaq_f64(a0, v0, v0);
+        a1 = vfmaq_f64(a1, v1, v1);
+        a2 = vfmaq_f64(a2, v2, v2);
+        a3 = vfmaq_f64(a3, v3, v3);
+        a4 = vfmaq_f64(a4, v4, v4);
+        a5 = vfmaq_f64(a5, v5, v5);
+        a6 = vfmaq_f64(a6, v6, v6);
+        a7 = vfmaq_f64(a7, v7, v7);
+    }
+    float64x2_t acc = vaddq_f64(vaddq_f64(vaddq_f64(a0, a1), vaddq_f64(a2, a3)),
+                                vaddq_f64(vaddq_f64(a4, a5), vaddq_f64(a6, a7)));
+    for (; i + 2 <= e; i += 2) {
+        const float64x2_t v = vld1q_f64(x + i);
+        acc = vfmaq_f64(acc, v, v);
+    }
+    double s = vgetq_lane_f64(acc, 0) + vgetq_lane_f64(acc, 1);
+    for (; i < e; ++i) s += x[i] * x[i];
+    return s;
+}
+#endif
+
 // Streams the raw sum of squares over a contiguous buffer; returns false when
 // the caller should fall back to the iterator path (short inputs or a dtype
 // without a streaming path).  The caller applies the square root in the
 // element dtype.
 static bool try_normsq_real(const void* xv, int64_t n, DType dt, double* out) {
-    if (n < 4096) return false;
+    if (n < 512) return false;
     constexpr int64_t kGrain = 32768;
     // One slot per worker, indexed by the worker id: a chunk boundary is the
     // team's even split, not a multiple of the grain, so the chunk start is
@@ -420,9 +488,29 @@ static bool try_normsq_real(const void* xv, int64_t n, DType dt, double* out) {
     const int64_t nslots = std::max<int64_t>(get_num_threads(), 1);
     if (dt == DType::Float32) {
         const float* x = static_cast<const float*>(xv);
-        std::vector<float> part(nslots, 0.f);
+        if (n <= kGrain || nslots <= 1 || in_parallel_region()) {
+#if defined(__aarch64__)
+            *out = static_cast<double>(sumsq_f32_chunk_neon(x, 0, n));
+#else
+            *out = static_cast<double>(vec::sum_of_squares(x, 0, n));
+#endif
+            return true;
+        }
+        float part_stack[64];
+        std::vector<float> part_heap;
+        float* part = part_stack;
+        if (nslots > 64) {
+            part_heap.assign(static_cast<size_t>(nslots), 0.f);
+            part = part_heap.data();
+        } else {
+            for (int64_t k = 0; k < nslots; ++k) part[k] = 0.f;
+        }
         tensorplay::parallel::parallel_for(0, n, kGrain, [&](int64_t b, int64_t e) {
+#if defined(__aarch64__)
+            part[get_thread_num()] += sumsq_f32_chunk_neon(x, b, e);
+#else
             part[get_thread_num()] += vec::sum_of_squares(x, b, e);
+#endif
         });
         float s = 0.f;
         for (int64_t k = 0; k < nslots; ++k) s += part[k];
@@ -431,9 +519,29 @@ static bool try_normsq_real(const void* xv, int64_t n, DType dt, double* out) {
     }
     if (dt == DType::Float64) {
         const double* x = static_cast<const double*>(xv);
-        std::vector<double> part(nslots, 0.0);
+        if (n <= kGrain || nslots <= 1 || in_parallel_region()) {
+#if defined(__aarch64__)
+            *out = sumsq_f64_chunk_neon(x, 0, n);
+#else
+            *out = vec::sum_of_squares(x, 0, n);
+#endif
+            return true;
+        }
+        double part_stack[64];
+        std::vector<double> part_heap;
+        double* part = part_stack;
+        if (nslots > 64) {
+            part_heap.assign(static_cast<size_t>(nslots), 0.0);
+            part = part_heap.data();
+        } else {
+            for (int64_t k = 0; k < nslots; ++k) part[k] = 0.0;
+        }
         tensorplay::parallel::parallel_for(0, n, kGrain, [&](int64_t b, int64_t e) {
+#if defined(__aarch64__)
+            part[get_thread_num()] += sumsq_f64_chunk_neon(x, b, e);
+#else
             part[get_thread_num()] += vec::sum_of_squares(x, b, e);
+#endif
         });
         double s = 0.0;
         for (int64_t k = 0; k < nslots; ++k) s += part[k];
@@ -1517,9 +1625,14 @@ Tensor norm_kernel_impl(const Tensor& self, double p) {
         double r = 0.0;
         if (try_normsq_real(self.data_ptr(), self.numel(), self.dtype(), &r)) {
             Tensor out = Tensor::empty({}, out_dtype, self.device());
-            if (self.dtype() == DType::Float32 ||
-                isReducedFloatingType(self.dtype())) {
-                out.fill_(Scalar(std::sqrt(static_cast<float>(r))));
+            if (out_dtype == DType::Float32) {
+                *out.data_ptr<float>() = std::sqrt(static_cast<float>(r));
+            } else if (out_dtype == DType::Float64) {
+                *out.data_ptr<double>() = std::sqrt(r);
+            } else if (out_dtype == DType::Float16) {
+                *out.data_ptr<Half>() = static_cast<Half>(std::sqrt(static_cast<float>(r)));
+            } else if (out_dtype == DType::BFloat16) {
+                *out.data_ptr<BFloat16>() = static_cast<BFloat16>(std::sqrt(static_cast<float>(r)));
             } else {
                 out.fill_(Scalar(std::sqrt(r)));
             }
@@ -4538,25 +4651,98 @@ static bool try_extremum_integral_dim_avx512(
 }  // namespace
 #endif  // __x86_64__
 
+#if defined(__aarch64__)
+static inline float sum_f32_chunk_neon(const float* x, int64_t b, int64_t e) {
+    float32x4_t a0 = vdupq_n_f32(0.f), a1 = a0, a2 = a0, a3 = a0;
+    float32x4_t a4 = a0, a5 = a0, a6 = a0, a7 = a0;
+    float32x4_t a8 = a0, a9 = a0, a10 = a0, a11 = a0;
+    float32x4_t a12 = a0, a13 = a0, a14 = a0, a15 = a0;
+    int64_t i = b;
+    for (; i + 64 <= e; i += 64) {
+        a0  = vaddq_f32(a0,  vld1q_f32(x + i +  0));
+        a1  = vaddq_f32(a1,  vld1q_f32(x + i +  4));
+        a2  = vaddq_f32(a2,  vld1q_f32(x + i +  8));
+        a3  = vaddq_f32(a3,  vld1q_f32(x + i + 12));
+        a4  = vaddq_f32(a4,  vld1q_f32(x + i + 16));
+        a5  = vaddq_f32(a5,  vld1q_f32(x + i + 20));
+        a6  = vaddq_f32(a6,  vld1q_f32(x + i + 24));
+        a7  = vaddq_f32(a7,  vld1q_f32(x + i + 28));
+        a8  = vaddq_f32(a8,  vld1q_f32(x + i + 32));
+        a9  = vaddq_f32(a9,  vld1q_f32(x + i + 36));
+        a10 = vaddq_f32(a10, vld1q_f32(x + i + 40));
+        a11 = vaddq_f32(a11, vld1q_f32(x + i + 44));
+        a12 = vaddq_f32(a12, vld1q_f32(x + i + 48));
+        a13 = vaddq_f32(a13, vld1q_f32(x + i + 52));
+        a14 = vaddq_f32(a14, vld1q_f32(x + i + 56));
+        a15 = vaddq_f32(a15, vld1q_f32(x + i + 60));
+    }
+    float32x4_t acc = vaddq_f32(
+        vaddq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)),
+                  vaddq_f32(vaddq_f32(a4, a5), vaddq_f32(a6, a7))),
+        vaddq_f32(vaddq_f32(vaddq_f32(a8, a9), vaddq_f32(a10, a11)),
+                  vaddq_f32(vaddq_f32(a12, a13), vaddq_f32(a14, a15))));
+    for (; i + 4 <= e; i += 4) acc = vaddq_f32(acc, vld1q_f32(x + i));
+    float s = vaddvq_f32(acc);
+    for (; i < e; ++i) s += x[i];
+    return s;
+}
+
+static inline double sum_f64_chunk_neon(const double* x, int64_t b, int64_t e) {
+    float64x2_t a0 = vdupq_n_f64(0.0), a1 = a0, a2 = a0, a3 = a0;
+    float64x2_t a4 = a0, a5 = a0, a6 = a0, a7 = a0;
+    int64_t i = b;
+    for (; i + 16 <= e; i += 16) {
+        a0 = vaddq_f64(a0, vld1q_f64(x + i +  0));
+        a1 = vaddq_f64(a1, vld1q_f64(x + i +  2));
+        a2 = vaddq_f64(a2, vld1q_f64(x + i +  4));
+        a3 = vaddq_f64(a3, vld1q_f64(x + i +  6));
+        a4 = vaddq_f64(a4, vld1q_f64(x + i +  8));
+        a5 = vaddq_f64(a5, vld1q_f64(x + i + 10));
+        a6 = vaddq_f64(a6, vld1q_f64(x + i + 12));
+        a7 = vaddq_f64(a7, vld1q_f64(x + i + 14));
+    }
+    float64x2_t acc = vaddq_f64(vaddq_f64(vaddq_f64(a0, a1), vaddq_f64(a2, a3)),
+                                vaddq_f64(vaddq_f64(a4, a5), vaddq_f64(a6, a7)));
+    for (; i + 2 <= e; i += 2) acc = vaddq_f64(acc, vld1q_f64(x + i));
+    double s = vgetq_lane_f64(acc, 0) + vgetq_lane_f64(acc, 1);
+    for (; i < e; ++i) s += x[i];
+    return s;
+}
+#endif
+
 // Full-tensor contiguous sum; returns false -> caller uses the iterator path.
-// The body is written against the tier's Vectorized<T> and the portable
-// parallel_for, so it is compiled on MSVC as well; the x86 guard above only
-// exists for the per-function target attributes the rest of that section needs.
+// The body is written against the tier's Vectorized<T> (and 16-way NEON on
+// aarch64) with stack-allocated per-thread partials and zero TensorIterator
+// overhead.
 static bool try_sum_real(const void* xv, int64_t n, DType dt, double* out) {
-    if (n < 4096) return false;
+    if (n < 512) return false;
     constexpr int64_t kGrain = 32768;
-    // One slot per worker, indexed by the worker id: a chunk boundary is the
-    // team's even split, not a multiple of the grain, so the chunk start is
-    // not a slot number.
     const int64_t nslots = std::max<int64_t>(get_num_threads(), 1);
     if (dt == DType::Float32) {
         const float* x = static_cast<const float*>(xv);
-        // The chunk sums are float, but the cross-worker merge is double: it
-        // keeps the wide reduction from paying for its parallelism in
-        // rounding.
-        std::vector<double> part(nslots, 0.0);
+        if (n <= kGrain || nslots <= 1 || in_parallel_region()) {
+#if defined(__aarch64__)
+            *out = static_cast<double>(sum_f32_chunk_neon(x, 0, n));
+#else
+            *out = static_cast<double>(vec::sum(x, 0, n));
+#endif
+            return true;
+        }
+        double part_stack[64];
+        std::vector<double> part_heap;
+        double* part = part_stack;
+        if (nslots > 64) {
+            part_heap.assign(static_cast<size_t>(nslots), 0.0);
+            part = part_heap.data();
+        } else {
+            for (int64_t k = 0; k < nslots; ++k) part[k] = 0.0;
+        }
         tensorplay::parallel::parallel_for(0, n, kGrain, [&](int64_t b, int64_t e) {
+#if defined(__aarch64__)
+            part[get_thread_num()] += static_cast<double>(sum_f32_chunk_neon(x, b, e));
+#else
             part[get_thread_num()] += vec::sum(x, b, e);
+#endif
         });
         double s = 0.0;
         for (int64_t k = 0; k < nslots; ++k) s += part[k];
@@ -4565,9 +4751,29 @@ static bool try_sum_real(const void* xv, int64_t n, DType dt, double* out) {
     }
     if (dt == DType::Float64) {
         const double* x = static_cast<const double*>(xv);
-        std::vector<double> part(nslots, 0.0);
+        if (n <= kGrain || nslots <= 1 || in_parallel_region()) {
+#if defined(__aarch64__)
+            *out = sum_f64_chunk_neon(x, 0, n);
+#else
+            *out = vec::sum(x, 0, n);
+#endif
+            return true;
+        }
+        double part_stack[64];
+        std::vector<double> part_heap;
+        double* part = part_stack;
+        if (nslots > 64) {
+            part_heap.assign(static_cast<size_t>(nslots), 0.0);
+            part = part_heap.data();
+        } else {
+            for (int64_t k = 0; k < nslots; ++k) part[k] = 0.0;
+        }
         tensorplay::parallel::parallel_for(0, n, kGrain, [&](int64_t b, int64_t e) {
+#if defined(__aarch64__)
+            part[get_thread_num()] += sum_f64_chunk_neon(x, b, e);
+#else
             part[get_thread_num()] += vec::sum(x, b, e);
+#endif
         });
         double s = 0.0;
         for (int64_t k = 0; k < nslots; ++k) s += part[k];
@@ -4842,59 +5048,60 @@ double extrema_f64_chunk_avx2(const double* x, int64_t b, int64_t e,
     return best;
 }
 #elif defined(__aarch64__)
+// ARMv8 fmax/fmin (vmaxq/vminq/vmaxvq/vminvq) propagate NaN natively in one
+// instruction, so 8 independent accumulators (32 floats / 16 doubles per iter)
+// saturate load bandwidth with zero extra NaN-check instructions.
 template <bool IsMax>
 float extrema_f32_chunk_neon(const float* x, int64_t b, int64_t e,
                              bool* has_nan) {
     const float init = IsMax ? -std::numeric_limits<float>::infinity()
                              : std::numeric_limits<float>::infinity();
-    float32x4_t a0 = vdupq_n_f32(init);
-    float32x4_t a1 = a0;
-    float32x4_t a2 = a0;
-    float32x4_t a3 = a0;
-    uint32x4_t ord0 = vdupq_n_u32(0xFFFFFFFFu);
-    uint32x4_t ord1 = ord0;
+    const float32x4_t seed = vdupq_n_f32(init);
+    float32x4_t a0 = seed, a1 = seed, a2 = seed, a3 = seed;
+    float32x4_t a4 = seed, a5 = seed, a6 = seed, a7 = seed;
     int64_t i = b;
-    for (; i + 16 <= e; i += 16) {
-        const float32x4_t v0 = vld1q_f32(x + i);
-        const float32x4_t v1 = vld1q_f32(x + i + 4);
-        const float32x4_t v2 = vld1q_f32(x + i + 8);
+    for (; i + 32 <= e; i += 32) {
+        const float32x4_t v0 = vld1q_f32(x + i +  0);
+        const float32x4_t v1 = vld1q_f32(x + i +  4);
+        const float32x4_t v2 = vld1q_f32(x + i +  8);
         const float32x4_t v3 = vld1q_f32(x + i + 12);
-        ord0 = vandq_u32(ord0, vceqq_f32(v0, v0));
-        ord1 = vandq_u32(ord1, vceqq_f32(v1, v1));
-        ord0 = vandq_u32(ord0, vceqq_f32(v2, v2));
-        ord1 = vandq_u32(ord1, vceqq_f32(v3, v3));
+        const float32x4_t v4 = vld1q_f32(x + i + 16);
+        const float32x4_t v5 = vld1q_f32(x + i + 20);
+        const float32x4_t v6 = vld1q_f32(x + i + 24);
+        const float32x4_t v7 = vld1q_f32(x + i + 28);
         if constexpr (IsMax) {
-            a0 = vmaxnmq_f32(a0, v0);
-            a1 = vmaxnmq_f32(a1, v1);
-            a2 = vmaxnmq_f32(a2, v2);
-            a3 = vmaxnmq_f32(a3, v3);
+            a0 = vmaxq_f32(a0, v0); a1 = vmaxq_f32(a1, v1);
+            a2 = vmaxq_f32(a2, v2); a3 = vmaxq_f32(a3, v3);
+            a4 = vmaxq_f32(a4, v4); a5 = vmaxq_f32(a5, v5);
+            a6 = vmaxq_f32(a6, v6); a7 = vmaxq_f32(a7, v7);
         } else {
-            a0 = vminnmq_f32(a0, v0);
-            a1 = vminnmq_f32(a1, v1);
-            a2 = vminnmq_f32(a2, v2);
-            a3 = vminnmq_f32(a3, v3);
+            a0 = vminq_f32(a0, v0); a1 = vminq_f32(a1, v1);
+            a2 = vminq_f32(a2, v2); a3 = vminq_f32(a3, v3);
+            a4 = vminq_f32(a4, v4); a5 = vminq_f32(a5, v5);
+            a6 = vminq_f32(a6, v6); a7 = vminq_f32(a7, v7);
         }
     }
     for (; i + 4 <= e; i += 4) {
         const float32x4_t v = vld1q_f32(x + i);
-        ord0 = vandq_u32(ord0, vceqq_f32(v, v));
-        a0 = IsMax ? vmaxnmq_f32(a0, v) : vminnmq_f32(a0, v);
+        a0 = IsMax ? vmaxq_f32(a0, v) : vminq_f32(a0, v);
     }
-    bool any_nan = vminvq_u32(vandq_u32(ord0, ord1)) == 0;
-    const float32x4_t m01 = IsMax ? vmaxnmq_f32(a0, a1) : vminnmq_f32(a0, a1);
-    const float32x4_t m23 = IsMax ? vmaxnmq_f32(a2, a3) : vminnmq_f32(a2, a3);
-    const float32x4_t m = IsMax ? vmaxnmq_f32(m01, m23) : vminnmq_f32(m01, m23);
-    float best = IsMax ? vmaxnmvq_f32(m) : vminnmvq_f32(m);
-    for (; i < e; ++i) {
-        if (std::isnan(x[i])) {
-            any_nan = true;
-        } else if constexpr (IsMax) {
-            if (x[i] > best) best = x[i];
-        } else {
-            if (x[i] < best) best = x[i];
+    float best;
+    if constexpr (IsMax) {
+        a0 = vmaxq_f32(vmaxq_f32(a0, a1), vmaxq_f32(a2, a3));
+        a4 = vmaxq_f32(vmaxq_f32(a4, a5), vmaxq_f32(a6, a7));
+        best = vmaxvq_f32(vmaxq_f32(a0, a4));
+        for (; i < e; ++i) {
+            if (std::isnan(x[i]) || x[i] > best) best = x[i];
+        }
+    } else {
+        a0 = vminq_f32(vminq_f32(a0, a1), vminq_f32(a2, a3));
+        a4 = vminq_f32(vminq_f32(a4, a5), vminq_f32(a6, a7));
+        best = vminvq_f32(vminq_f32(a0, a4));
+        for (; i < e; ++i) {
+            if (std::isnan(x[i]) || x[i] < best) best = x[i];
         }
     }
-    *has_nan = any_nan;
+    *has_nan = std::isnan(best);
     return best;
 }
 
@@ -4903,35 +5110,52 @@ double extrema_f64_chunk_neon(const double* x, int64_t b, int64_t e,
                               bool* has_nan) {
     const double init = IsMax ? -std::numeric_limits<double>::infinity()
                               : std::numeric_limits<double>::infinity();
-    float64x2_t a0 = vdupq_n_f64(init);
-    float64x2_t a1 = a0;
-    uint64x2_t ord0 = vdupq_n_u64(0xFFFFFFFFFFFFFFFFULL);
+    const float64x2_t seed = vdupq_n_f64(init);
+    float64x2_t a0 = seed, a1 = seed, a2 = seed, a3 = seed;
+    float64x2_t a4 = seed, a5 = seed, a6 = seed, a7 = seed;
     int64_t i = b;
-    for (; i + 4 <= e; i += 4) {
-        const float64x2_t v0 = vld1q_f64(x + i);
-        const float64x2_t v1 = vld1q_f64(x + i + 2);
-        ord0 = vandq_u64(ord0, vandq_u64(vceqq_f64(v0, v0), vceqq_f64(v1, v1)));
+    for (; i + 16 <= e; i += 16) {
+        const float64x2_t v0 = vld1q_f64(x + i +  0);
+        const float64x2_t v1 = vld1q_f64(x + i +  2);
+        const float64x2_t v2 = vld1q_f64(x + i +  4);
+        const float64x2_t v3 = vld1q_f64(x + i +  6);
+        const float64x2_t v4 = vld1q_f64(x + i +  8);
+        const float64x2_t v5 = vld1q_f64(x + i + 10);
+        const float64x2_t v6 = vld1q_f64(x + i + 12);
+        const float64x2_t v7 = vld1q_f64(x + i + 14);
         if constexpr (IsMax) {
-            a0 = vmaxnmq_f64(a0, v0);
-            a1 = vmaxnmq_f64(a1, v1);
+            a0 = vmaxq_f64(a0, v0); a1 = vmaxq_f64(a1, v1);
+            a2 = vmaxq_f64(a2, v2); a3 = vmaxq_f64(a3, v3);
+            a4 = vmaxq_f64(a4, v4); a5 = vmaxq_f64(a5, v5);
+            a6 = vmaxq_f64(a6, v6); a7 = vmaxq_f64(a7, v7);
         } else {
-            a0 = vminnmq_f64(a0, v0);
-            a1 = vminnmq_f64(a1, v1);
+            a0 = vminq_f64(a0, v0); a1 = vminq_f64(a1, v1);
+            a2 = vminq_f64(a2, v2); a3 = vminq_f64(a3, v3);
+            a4 = vminq_f64(a4, v4); a5 = vminq_f64(a5, v5);
+            a6 = vminq_f64(a6, v6); a7 = vminq_f64(a7, v7);
         }
     }
-    bool any_nan = (vgetq_lane_u64(ord0, 0) == 0) || (vgetq_lane_u64(ord0, 1) == 0);
-    const float64x2_t m = IsMax ? vmaxnmq_f64(a0, a1) : vminnmq_f64(a0, a1);
-    double best = IsMax ? vmaxnmvq_f64(m) : vminnmvq_f64(m);
-    for (; i < e; ++i) {
-        if (std::isnan(x[i])) {
-            any_nan = true;
-        } else if constexpr (IsMax) {
-            if (x[i] > best) best = x[i];
-        } else {
-            if (x[i] < best) best = x[i];
+    for (; i + 2 <= e; i += 2) {
+        const float64x2_t v = vld1q_f64(x + i);
+        a0 = IsMax ? vmaxq_f64(a0, v) : vminq_f64(a0, v);
+    }
+    double best;
+    if constexpr (IsMax) {
+        a0 = vmaxq_f64(vmaxq_f64(a0, a1), vmaxq_f64(a2, a3));
+        a4 = vmaxq_f64(vmaxq_f64(a4, a5), vmaxq_f64(a6, a7));
+        best = vmaxvq_f64(vmaxq_f64(a0, a4));
+        for (; i < e; ++i) {
+            if (std::isnan(x[i]) || x[i] > best) best = x[i];
+        }
+    } else {
+        a0 = vminq_f64(vminq_f64(a0, a1), vminq_f64(a2, a3));
+        a4 = vminq_f64(vminq_f64(a4, a5), vminq_f64(a6, a7));
+        best = vminvq_f64(vminq_f64(a0, a4));
+        for (; i < e; ++i) {
+            if (std::isnan(x[i]) || x[i] < best) best = x[i];
         }
     }
-    *has_nan = any_nan;
+    *has_nan = std::isnan(best);
     return best;
 }
 #endif
@@ -4951,8 +5175,17 @@ static T extrema_real_parallel(const T* x, int64_t n, int64_t grain,
         T value;
         bool has_nan = false;
     };
-    std::vector<ThreadPartial> partials(static_cast<size_t>(nthreads));
-    for (auto& p : partials) p.value = init;
+    ThreadPartial partials_stack[64];
+    std::vector<ThreadPartial> partials_heap;
+    ThreadPartial* partials = partials_stack;
+    if (nthreads > 64) {
+        partials_heap.resize(static_cast<size_t>(nthreads));
+        partials = partials_heap.data();
+    }
+    for (int64_t t = 0; t < nthreads; ++t) {
+        partials[t].value = init;
+        partials[t].has_nan = false;
+    }
     tensorplay::parallel::parallel_for(0, n, grain, [&](int64_t b, int64_t e) {
         bool local_nan = false;
         const T local_val = chunk_fn(x, b, e, &local_nan);
@@ -4967,12 +5200,12 @@ static T extrema_real_parallel(const T* x, int64_t n, int64_t grain,
     });
     T best = init;
     bool any_nan = false;
-    for (const auto& p : partials) {
-        any_nan = any_nan || p.has_nan;
+    for (int64_t t = 0; t < nthreads; ++t) {
+        any_nan = any_nan || partials[t].has_nan;
         if constexpr (IsMax) {
-            if (p.value > best) best = p.value;
+            if (partials[t].value > best) best = partials[t].value;
         } else {
-            if (p.value < best) best = p.value;
+            if (partials[t].value < best) best = partials[t].value;
         }
     }
     *has_nan = any_nan;
@@ -5141,8 +5374,6 @@ Tensor sum_kernel_impl(const Tensor& self, DType dtype) {
         acc_dtype = DType::ComplexFloat;
     }
 
-    Tensor out = Tensor::zeros({}, out_dtype, self.device());
-
     Tensor input = self;
     if (self.dtype() != out_dtype) {
         input = self.to(out_dtype);
@@ -5150,12 +5381,13 @@ Tensor sum_kernel_impl(const Tensor& self, DType dtype) {
 
     // try_sum_real is defined above for every tier TU; the iterator below is
     // the fallback for the non-contiguous and non-real cases.
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__)
     if ((acc_dtype == DType::Float32 || acc_dtype == DType::Float64) &&
         input.dtype() == acc_dtype && input.is_contiguous() &&
         input.numel() > 0) {
         double s = 0.0;
         if (try_sum_real(input.data_ptr(), input.numel(), acc_dtype, &s)) {
+            Tensor out = Tensor::empty({}, out_dtype, self.device());
             if (acc_dtype == DType::Float32) {
                 *out.data_ptr<float>() = static_cast<float>(s);
             } else {
@@ -5165,6 +5397,8 @@ Tensor sum_kernel_impl(const Tensor& self, DType dtype) {
         }
     }
 #endif
+
+    Tensor out = Tensor::zeros({}, out_dtype, self.device());
 
     if (acc_dtype == DType::Float32 || acc_dtype == DType::Float64) {
         TensorIterator iter = TensorIterator::reduce_op(out, input);
@@ -6443,24 +6677,112 @@ static std::optional<Tensor> try_sum_leading_rows_neon(
     return out;
 }
 
+static std::optional<Tensor> try_sum_lastdim_neon(
+    const Tensor& input, const std::vector<int64_t>& out_shape) {
+    if (!input.is_contiguous() || input.dim() < 1 || input.numel() == 0) {
+        return std::nullopt;
+    }
+    const DType dt = input.dtype();
+    if (dt != DType::Float32 && dt != DType::Float64) {
+        return std::nullopt;
+    }
+    const int64_t cols = input.size(-1);
+    if (cols < 16) return std::nullopt;
+    const int64_t rows = input.numel() / cols;
+    Tensor out = Tensor::empty(out_shape, dt, input.device());
+    const int64_t row_grain = std::max<int64_t>(1, GRAIN_SIZE / cols);
+    const bool use_parallel =
+        (input.numel() > GRAIN_SIZE) && (rows > 1) &&
+        (get_num_threads() > 1) && !in_parallel_region();
+
+    if (dt == DType::Float32) {
+        const float* src = input.data_ptr<float>();
+        float* dst = out.data_ptr<float>();
+        auto run = [&](int64_t rb, int64_t re) {
+            for (int64_t r = rb; r < re; ++r) {
+                const float* rowp = src + r * cols;
+                float32x4_t a0 = vdupq_n_f32(0.f), a1 = a0, a2 = a0, a3 = a0;
+                float32x4_t a4 = a0, a5 = a0, a6 = a0, a7 = a0;
+                int64_t c = 0;
+                for (; c + 32 <= cols; c += 32) {
+                    a0 = vaddq_f32(a0, vld1q_f32(rowp + c +  0));
+                    a1 = vaddq_f32(a1, vld1q_f32(rowp + c +  4));
+                    a2 = vaddq_f32(a2, vld1q_f32(rowp + c +  8));
+                    a3 = vaddq_f32(a3, vld1q_f32(rowp + c + 12));
+                    a4 = vaddq_f32(a4, vld1q_f32(rowp + c + 16));
+                    a5 = vaddq_f32(a5, vld1q_f32(rowp + c + 20));
+                    a6 = vaddq_f32(a6, vld1q_f32(rowp + c + 24));
+                    a7 = vaddq_f32(a7, vld1q_f32(rowp + c + 28));
+                }
+                float32x4_t acc = vaddq_f32(
+                    vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)),
+                    vaddq_f32(vaddq_f32(a4, a5), vaddq_f32(a6, a7)));
+                for (; c + 4 <= cols; c += 4) acc = vaddq_f32(acc, vld1q_f32(rowp + c));
+                float s = vaddvq_f32(acc);
+                for (; c < cols; ++c) s += rowp[c];
+                dst[r] = s;
+            }
+        };
+        if (use_parallel) parallel_for(0, rows, row_grain, run);
+        else run(0, rows);
+        return out;
+    }
+
+    const double* src = input.data_ptr<double>();
+    double* dst = out.data_ptr<double>();
+    auto run = [&](int64_t rb, int64_t re) {
+        for (int64_t r = rb; r < re; ++r) {
+            const double* rowp = src + r * cols;
+            float64x2_t a0 = vdupq_n_f64(0.0), a1 = a0, a2 = a0, a3 = a0;
+            float64x2_t a4 = a0, a5 = a0, a6 = a0, a7 = a0;
+            int64_t c = 0;
+            for (; c + 16 <= cols; c += 16) {
+                a0 = vaddq_f64(a0, vld1q_f64(rowp + c +  0));
+                a1 = vaddq_f64(a1, vld1q_f64(rowp + c +  2));
+                a2 = vaddq_f64(a2, vld1q_f64(rowp + c +  4));
+                a3 = vaddq_f64(a3, vld1q_f64(rowp + c +  6));
+                a4 = vaddq_f64(a4, vld1q_f64(rowp + c +  8));
+                a5 = vaddq_f64(a5, vld1q_f64(rowp + c + 10));
+                a6 = vaddq_f64(a6, vld1q_f64(rowp + c + 12));
+                a7 = vaddq_f64(a7, vld1q_f64(rowp + c + 14));
+            }
+            float64x2_t acc = vaddq_f64(
+                vaddq_f64(vaddq_f64(a0, a1), vaddq_f64(a2, a3)),
+                vaddq_f64(vaddq_f64(a4, a5), vaddq_f64(a6, a7)));
+            for (; c + 2 <= cols; c += 2) acc = vaddq_f64(acc, vld1q_f64(rowp + c));
+            double s = vgetq_lane_f64(acc, 0) + vgetq_lane_f64(acc, 1);
+            for (; c < cols; ++c) s += rowp[c];
+            dst[r] = s;
+        }
+    };
+    if (use_parallel) parallel_for(0, rows, row_grain, run);
+    else run(0, rows);
+    return out;
+}
+
 static bool try_product_real_neon(const void* xv, int64_t n, DType dt,
                                   double* out_val) {
     if (n <= 0 || (dt != DType::Float32 && dt != DType::Float64)) return false;
     if (dt == DType::Float32) {
         const float* x = static_cast<const float*>(xv);
         auto chunk_prod = [x](int64_t b, int64_t e) -> float {
-            float32x4_t p0 = vdupq_n_f32(1.0f);
-            float32x4_t p1 = vdupq_n_f32(1.0f);
-            float32x4_t p2 = vdupq_n_f32(1.0f);
-            float32x4_t p3 = vdupq_n_f32(1.0f);
+            const float32x4_t one = vdupq_n_f32(1.0f);
+            float32x4_t p0 = one, p1 = one, p2 = one, p3 = one;
+            float32x4_t p4 = one, p5 = one, p6 = one, p7 = one;
             int64_t i = b;
-            for (; i + 16 <= e; i += 16) {
-                p0 = vmulq_f32(p0, vld1q_f32(x + i));
-                p1 = vmulq_f32(p1, vld1q_f32(x + i + 4));
-                p2 = vmulq_f32(p2, vld1q_f32(x + i + 8));
+            for (; i + 32 <= e; i += 32) {
+                p0 = vmulq_f32(p0, vld1q_f32(x + i +  0));
+                p1 = vmulq_f32(p1, vld1q_f32(x + i +  4));
+                p2 = vmulq_f32(p2, vld1q_f32(x + i +  8));
                 p3 = vmulq_f32(p3, vld1q_f32(x + i + 12));
+                p4 = vmulq_f32(p4, vld1q_f32(x + i + 16));
+                p5 = vmulq_f32(p5, vld1q_f32(x + i + 20));
+                p6 = vmulq_f32(p6, vld1q_f32(x + i + 24));
+                p7 = vmulq_f32(p7, vld1q_f32(x + i + 28));
             }
-            float32x4_t acc = vmulq_f32(vmulq_f32(p0, p1), vmulq_f32(p2, p3));
+            float32x4_t acc = vmulq_f32(
+                vmulq_f32(vmulq_f32(p0, p1), vmulq_f32(p2, p3)),
+                vmulq_f32(vmulq_f32(p4, p5), vmulq_f32(p6, p7)));
             for (; i + 4 <= e; i += 4) acc = vmulq_f32(acc, vld1q_f32(x + i));
             alignas(16) float lanes[4];
             vst1q_f32(lanes, acc);
@@ -6468,62 +6790,77 @@ static bool try_product_real_neon(const void* xv, int64_t n, DType dt,
             for (; i < e; ++i) prod *= x[i];
             return prod;
         };
-        if (n <= 65536) {
+        if (n <= 65536 || get_num_threads() <= 1 || in_parallel_region()) {
             *out_val = static_cast<double>(chunk_prod(0, n));
             return true;
         }
         const int64_t nthreads = std::max<int64_t>(1, get_num_threads());
         const int64_t parts = std::min<int64_t>(nthreads, (n + 32767) / 32768);
-        std::vector<float> partials(static_cast<size_t>(parts), 1.0f);
+        float partials_stack[64];
+        std::vector<float> partials_heap;
+        float* partials = partials_stack;
+        if (parts > 64) {
+            partials_heap.assign(static_cast<size_t>(parts), 1.0f);
+            partials = partials_heap.data();
+        }
         parallel_for(0, parts, 1, [&](int64_t p0, int64_t p1) {
             for (int64_t p = p0; p < p1; ++p) {
                 const int64_t b = (n * p) / parts;
                 const int64_t e = (n * (p + 1)) / parts;
-                partials[static_cast<size_t>(p)] = chunk_prod(b, e);
+                partials[p] = chunk_prod(b, e);
             }
         });
         float total = 1.0f;
-        for (float v : partials) total *= v;
+        for (int64_t p = 0; p < parts; ++p) total *= partials[p];
         *out_val = static_cast<double>(total);
         return true;
     }
     const double* x = static_cast<const double*>(xv);
     auto chunk_prod = [x](int64_t b, int64_t e) -> double {
-        float64x2_t p0 = vdupq_n_f64(1.0);
-        float64x2_t p1 = vdupq_n_f64(1.0);
-        float64x2_t p2 = vdupq_n_f64(1.0);
-        float64x2_t p3 = vdupq_n_f64(1.0);
+        const float64x2_t one = vdupq_n_f64(1.0);
+        float64x2_t p0 = one, p1 = one, p2 = one, p3 = one;
+        float64x2_t p4 = one, p5 = one, p6 = one, p7 = one;
         int64_t i = b;
-        for (; i + 8 <= e; i += 8) {
-            p0 = vmulq_f64(p0, vld1q_f64(x + i));
-            p1 = vmulq_f64(p1, vld1q_f64(x + i + 2));
-            p2 = vmulq_f64(p2, vld1q_f64(x + i + 4));
-            p3 = vmulq_f64(p3, vld1q_f64(x + i + 6));
+        for (; i + 16 <= e; i += 16) {
+            p0 = vmulq_f64(p0, vld1q_f64(x + i +  0));
+            p1 = vmulq_f64(p1, vld1q_f64(x + i +  2));
+            p2 = vmulq_f64(p2, vld1q_f64(x + i +  4));
+            p3 = vmulq_f64(p3, vld1q_f64(x + i +  6));
+            p4 = vmulq_f64(p4, vld1q_f64(x + i +  8));
+            p5 = vmulq_f64(p5, vld1q_f64(x + i + 10));
+            p6 = vmulq_f64(p6, vld1q_f64(x + i + 12));
+            p7 = vmulq_f64(p7, vld1q_f64(x + i + 14));
         }
-        float64x2_t acc = vmulq_f64(vmulq_f64(p0, p1), vmulq_f64(p2, p3));
+        float64x2_t acc = vmulq_f64(
+            vmulq_f64(vmulq_f64(p0, p1), vmulq_f64(p2, p3)),
+            vmulq_f64(vmulq_f64(p4, p5), vmulq_f64(p6, p7)));
         for (; i + 2 <= e; i += 2) acc = vmulq_f64(acc, vld1q_f64(x + i));
-        alignas(16) double lanes[2];
-        vst1q_f64(lanes, acc);
-        double prod = lanes[0] * lanes[1];
+        double prod = vgetq_lane_f64(acc, 0) * vgetq_lane_f64(acc, 1);
         for (; i < e; ++i) prod *= x[i];
         return prod;
     };
-    if (n <= 32768) {
+    if (n <= 32768 || get_num_threads() <= 1 || in_parallel_region()) {
         *out_val = chunk_prod(0, n);
         return true;
     }
     const int64_t nthreads = std::max<int64_t>(1, get_num_threads());
     const int64_t parts = std::min<int64_t>(nthreads, (n + 16383) / 16384);
-    std::vector<double> partials(static_cast<size_t>(parts), 1.0);
+    double partials_stack[64];
+    std::vector<double> partials_heap;
+    double* partials = partials_stack;
+    if (parts > 64) {
+        partials_heap.assign(static_cast<size_t>(parts), 1.0);
+        partials = partials_heap.data();
+    }
     parallel_for(0, parts, 1, [&](int64_t p0, int64_t p1) {
         for (int64_t p = p0; p < p1; ++p) {
             const int64_t b = (n * p) / parts;
             const int64_t e = (n * (p + 1)) / parts;
-            partials[static_cast<size_t>(p)] = chunk_prod(b, e);
+            partials[p] = chunk_prod(b, e);
         }
     });
     double total = 1.0;
-    for (double v : partials) total *= v;
+    for (int64_t p = 0; p < parts; ++p) total *= partials[p];
     *out_val = total;
     return true;
 }
@@ -6679,6 +7016,11 @@ Tensor sum_dim_kernel_impl(const Tensor& self, const std::vector<int64_t>& dims,
                 if (std::optional<Tensor> leading =
                         try_sum_leading_rows_neon(input, out_shape)) {
                     return std::move(*leading);
+                }
+            } else if (dim == ndim - 1) {
+                if (std::optional<Tensor> last =
+                        try_sum_lastdim_neon(input, out_shape)) {
+                    return std::move(*last);
                 }
             }
         }
@@ -9714,12 +10056,12 @@ Tensor extrema_dim_kernel_impl(const Tensor& self, const std::vector<int64_t>& d
         } \
         if constexpr (std::is_same_v<ctype, float> || \
                       std::is_same_v<ctype, double>) { \
-            if (fold_trailing_extrema<ctype>(result, self, ndim, resolved, \
-                                             maximum_value)) { \
-                return result; \
-            } \
             if (fold_whole_extrema<ctype>(result, self, ndim, resolved, \
                                           maximum_value)) { \
+                return result; \
+            } \
+            if (fold_trailing_extrema<ctype>(result, self, ndim, resolved, \
+                                             maximum_value)) { \
                 return result; \
             } \
             if (fold_leading_extrema<ctype>(result, self, ndim, resolved, \
@@ -9733,12 +10075,12 @@ Tensor extrema_dim_kernel_impl(const Tensor& self, const std::vector<int64_t>& d
         } \
         if constexpr (std::is_integral_v<ctype> && \
                       !std::is_same_v<ctype, bool>) { \
-            if (fold_trailing_extrema<ctype>(result, self, ndim, resolved, \
-                                             maximum_value)) { \
-                return result; \
-            } \
             if (fold_whole_extrema<ctype>(result, self, ndim, resolved, \
                                           maximum_value)) { \
+                return result; \
+            } \
+            if (fold_trailing_extrema<ctype>(result, self, ndim, resolved, \
+                                             maximum_value)) { \
                 return result; \
             } \
             if (fold_leading_extrema<ctype>(result, self, ndim, resolved, \
@@ -9933,14 +10275,14 @@ Tensor max_kernel_impl(const Tensor& self) {
         bool has_nan = false;
         if (try_extrema_real_fast<true>(input.data_ptr(), input.numel(),
                                         input.dtype(), &value, &has_nan)) {
-            if (has_nan) {
-                out.fill_(input.dtype() == DType::Float32
-                    ? Scalar(std::numeric_limits<float>::quiet_NaN())
-                    : Scalar(std::numeric_limits<double>::quiet_NaN()));
-            } else if (input.dtype() == DType::Float32) {
-                out.fill_(Scalar(static_cast<float>(value)));
+            if (input.dtype() == DType::Float32) {
+                *out.data_ptr<float>() = has_nan
+                    ? std::numeric_limits<float>::quiet_NaN()
+                    : static_cast<float>(value);
             } else {
-                out.fill_(Scalar(value));
+                *out.data_ptr<double>() = has_nan
+                    ? std::numeric_limits<double>::quiet_NaN()
+                    : value;
             }
             return out;
         }
@@ -10182,14 +10524,14 @@ Tensor min_kernel_impl(const Tensor& self) {
         bool has_nan = false;
         if (try_extrema_real_fast<false>(input.data_ptr(), input.numel(),
                                          input.dtype(), &value, &has_nan)) {
-            if (has_nan) {
-                out.fill_(input.dtype() == DType::Float32
-                    ? Scalar(std::numeric_limits<float>::quiet_NaN())
-                    : Scalar(std::numeric_limits<double>::quiet_NaN()));
-            } else if (input.dtype() == DType::Float32) {
-                out.fill_(Scalar(static_cast<float>(value)));
+            if (input.dtype() == DType::Float32) {
+                *out.data_ptr<float>() = has_nan
+                    ? std::numeric_limits<float>::quiet_NaN()
+                    : static_cast<float>(value);
             } else {
-                out.fill_(Scalar(value));
+                *out.data_ptr<double>() = has_nan
+                    ? std::numeric_limits<double>::quiet_NaN()
+                    : value;
             }
             return out;
         }
@@ -10366,18 +10708,18 @@ Tensor prod_kernel_impl(const Tensor& self, DType dtype) {
         if (try_product_real_avx512(self_contig.data_ptr(), self_contig.numel(),
                                     self_contig.dtype(), &product)) {
             if (self_contig.dtype() == DType::Float32) {
-                out.fill_(Scalar(static_cast<float>(product)));
+                *out.data_ptr<float>() = static_cast<float>(product);
             } else {
-                out.fill_(Scalar(product));
+                *out.data_ptr<double>() = product;
             }
             return out;
         }
         if (try_product_real_avx2(self_contig.data_ptr(), self_contig.numel(),
                                   self_contig.dtype(), &product)) {
             if (self_contig.dtype() == DType::Float32) {
-                out.fill_(Scalar(static_cast<float>(product)));
+                *out.data_ptr<float>() = static_cast<float>(product);
             } else {
-                out.fill_(Scalar(product));
+                *out.data_ptr<double>() = product;
             }
             return out;
         }
@@ -10388,9 +10730,9 @@ Tensor prod_kernel_impl(const Tensor& self, DType dtype) {
         if (try_product_real_neon(self_contig.data_ptr(), self_contig.numel(),
                                   self_contig.dtype(), &product)) {
             if (self_contig.dtype() == DType::Float32) {
-                out.fill_(Scalar(static_cast<float>(product)));
+                *out.data_ptr<float>() = static_cast<float>(product);
             } else {
-                out.fill_(Scalar(product));
+                *out.data_ptr<double>() = product;
             }
             return out;
         }

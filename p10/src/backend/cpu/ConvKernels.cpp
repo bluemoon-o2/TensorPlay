@@ -39,6 +39,8 @@
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #define TP_CONV_CPU_X86_AVX2 1
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 #ifdef USE_ONEDNN
@@ -949,7 +951,7 @@ void col2im3d(const T* data_col, int64_t channels, int64_t depth, int64_t height
 #endif
 using namespace dnnl;
 
-static dnnl::algorithm get_onednn_algo(int64_t kh, int64_t kw) {
+static dnnl::algorithm get_onednn_algo(int64_t /*kh*/, int64_t /*kw*/) {
     const char* env_p = std::getenv("TP_ONEDNN_ALGO");
     if (env_p) {
         std::string algo(env_p);
@@ -957,12 +959,49 @@ static dnnl::algorithm get_onednn_algo(int64_t kh, int64_t kw) {
         if (algo == "winograd") return algorithm::convolution_winograd;
         if (algo == "auto") return algorithm::convolution_auto;
     }
-    // Heuristic: Prefer Winograd for 3x3 convolutions
-    if (kh == 3 && kw == 3) {
-        return algorithm::convolution_winograd;
-    }
-    // Heuristic: Prefer MatMul for 1x1 convolutions (Projection)
+    // oneDNN v3.12 CPU paths choose the optimal kernel (jit:avx512/avx2 or
+    // brgemm) via convolution_auto without throwing on unsupported winograd.
     return algorithm::convolution_auto;
+}
+
+// Reusable 64-byte-aligned thread-local workspace for oneDNN temporary
+// activation reorders and user-mode scratchpads.  Eliminates multi-MB
+// mmap/munmap page-fault churn per conv/deconv call while capping retained
+// memory at 16 MiB per slot (with exact reserve to avoid 2x vector growth).
+struct ConvTlsWorkspace {
+    std::vector<uint8_t> buf;
+    static constexpr size_t kMaxRetain = 16ull << 20;
+
+    void* acquire(size_t bytes, Storage& fallback_storage, DeviceType dev) {
+        if (bytes == 0) return nullptr;
+        if (bytes > kMaxRetain) {
+            fallback_storage = Storage(bytes, getAllocator(dev));
+            return fallback_storage.data();
+        }
+        const size_t need = bytes + 64;
+        if (buf.size() < need) {
+            buf.clear();
+            buf.reserve(need);
+            buf.resize(need);
+        }
+        uintptr_t p = reinterpret_cast<uintptr_t>(buf.data());
+        return reinterpret_cast<void*>((p + 63u) & ~uintptr_t(63u));
+    }
+};
+
+static inline void* conv_tl_src_buf(size_t bytes, Storage& fallback, DeviceType dev) {
+    thread_local ConvTlsWorkspace ws;
+    return ws.acquire(bytes, fallback, dev);
+}
+
+static inline void* conv_tl_dst_buf(size_t bytes, Storage& fallback, DeviceType dev) {
+    thread_local ConvTlsWorkspace ws;
+    return ws.acquire(bytes, fallback, dev);
+}
+
+static inline void* conv_tl_scratch_buf(size_t bytes, Storage& fallback, DeviceType dev) {
+    thread_local ConvTlsWorkspace ws;
+    return ws.acquire(bytes, fallback, dev);
 }
 
 // Activation/weight element types the convolution primitives accept. Full
@@ -981,7 +1020,8 @@ static bool conv2d_onednn(const Tensor& input, const Tensor& weight, const Tenso
                          const std::vector<int64_t>& stride, 
                          int64_t pH_top, int64_t pH_bottom, int64_t pW_left, int64_t pW_right,
                          const std::vector<int64_t>& dilation, int64_t groups,
-                         Tensor& output, bool fused_relu = false) {
+                         Tensor& output, bool fused_relu = false,
+                         const intrusive_ptr<TensorImpl>& weight_owner_override = {}) {
     
     if (!OneDNNContext::is_enabled()) {
         return false;
@@ -1024,24 +1064,26 @@ static bool conv2d_onednn(const Tensor& input, const Tensor& weight, const Tenso
         struct CachedConv {
             convolution_forward::primitive_desc pd;
             convolution_forward prim;
+            memory::desc expected_src_md;
+            memory::desc expected_weights_md;
+            memory::desc expected_dst_md;
+            memory::desc expected_bias_md;
+            memory::desc scratchpad_md;
+            size_t scratchpad_bytes = 0;
+            std::mutex reorder_mtx;
             std::vector<std::pair<memory::desc, reorder>> reorder_input_cache;
-            std::vector<std::pair<memory::desc, reorder>> reorder_weights_cache;
-            dnnl::memory scratchpad;
-            bool has_scratchpad = false;
+            std::vector<std::pair<memory::desc, reorder>> reorder_output_cache;
         };
 
-        static std::unordered_map<ConvKey, CachedConv> cache;
+        static std::unordered_map<ConvKey, std::shared_ptr<CachedConv>> cache;
         static std::mutex mtx;
         
-        bool found = false;
-        CachedConv cached_entry; 
-        
+        std::shared_ptr<CachedConv> cached_entry;
         {
             std::lock_guard<std::mutex> lock(mtx);
             auto it = cache.find(key);
             if (it != cache.end()) {
                 cached_entry = it->second;
-                found = true;
             }
         }
         
@@ -1055,92 +1097,92 @@ static bool conv2d_onednn(const Tensor& input, const Tensor& weight, const Tenso
             weights_dims = {weight.size(0), weight.size(1), weight.size(2), weight.size(3)};
         }
         
-            // Use ANY format to allow OneDNN to choose the best blocked layout
-            // For 1x1 convolutions, we used to force NHWC, but this causes reorders if previous layer is blocked.
-            // Let OneDNN decide globally.
-            bool is_1x1 = (key.kh == 1 && key.kw == 1 && key.sh == 1 && key.sw == 1 && key.ph_t == 0 && key.ph_b == 0 && key.pw_l == 0 && key.pw_r == 0);
+        if (!cached_entry) {
             auto src_tag = nhwc_act ? memory::format_tag::nhwc : memory::format_tag::any;
             auto dst_tag = nhwc_act ? memory::format_tag::nhwc : memory::format_tag::any;
             
             auto src_md = memory::desc(src_dims, dt, src_tag);
             auto dst_md = memory::desc(dst_dims, dt, dst_tag);
-            
-            // Let oneDNN choose a blocked format; the inference path retains
-            // a read-only reordered copy, while training still leaves the
-            // user-visible parameter storage untouched.
             auto weights_md = memory::desc(weights_dims, dt, memory::format_tag::any);
             
             memory::desc bias_md;
-            if (bias.defined() && bias.numel() > 0) {
+            if (key.has_bias) {
                  int64_t b_sz = (bias.dim() == 0) ? 1 : bias.size(0);
                  bias_md = memory::desc({b_sz}, memory::data_type::f32, memory::format_tag::any); 
             } else {
                  bias_md = memory::desc();
             }
+
+            memory::dims strides_dims = {stride[0], stride[1]};
+            memory::dims padding_l_dims = {pH_top, pW_left};
+            memory::dims padding_r_dims = {pH_bottom, pW_right};
+            memory::dims dilates_dims = {dilation[0] - 1, dilation[1] - 1};
             
-            if (!found) {
-                memory::dims strides_dims = {stride[0], stride[1]};
-                memory::dims padding_l_dims = {pH_top, pW_left};
-                memory::dims padding_r_dims = {pH_bottom, pW_right};
-                memory::dims dilates_dims = {dilation[0] - 1, dilation[1] - 1};
-                
-                dnnl::algorithm algo = get_onednn_algo(key.kh, key.kw);
-                convolution_forward::primitive_desc conv_pd;
-                primitive_attr conv_attr;
-                if (fused_relu) {
-                    post_ops conv_ops;
-                    conv_ops.append_eltwise(algorithm::eltwise_relu, 0.0f, 0.0f);
-                    conv_attr.set_post_ops(conv_ops);
-                }
-                
-                // Try selected algorithm first, fallback to auto if it fails
-                try {
+            dnnl::algorithm algo = get_onednn_algo(key.kh, key.kw);
+            primitive_attr conv_attr;
+            conv_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+            if (fused_relu) {
+                post_ops conv_ops;
+                conv_ops.append_eltwise(algorithm::eltwise_relu, 0.0f, 0.0f);
+                conv_attr.set_post_ops(conv_ops);
+            }
+
+            // On x86_64 plain NCHW Float32, oneDNN's forward_inference with
+            // format_tag::any routes to NHWC brg_conv_fwd (~25-30% slower and
+            // requires NCHW<->NHWC reorders even for ic=3 7x7). Using
+            // forward_training matches PyTorch's blocked jit:avx512/avx2
+            // selection (with zero input reorder on ic=3 7x7) and produces
+            // identical forward outputs.
+            const prop_kind pk =
+#if defined(__x86_64__)
+                (!nhwc_act && dt == memory::data_type::f32)
+                    ? prop_kind::forward_training
+                    : prop_kind::forward_inference;
+#else
+                prop_kind::forward_inference;
+#endif
+            convolution_forward::primitive_desc conv_pd;
+            try {
+                conv_pd = convolution_forward::primitive_desc(
+                    eng, pk, algo,
+                    src_md, weights_md, bias_md, dst_md,
+                    strides_dims, dilates_dims, padding_l_dims, padding_r_dims,
+                    conv_attr);
+            } catch (dnnl::error&) {
+                if (algo != algorithm::convolution_auto) {
                     conv_pd = convolution_forward::primitive_desc(
-                        eng,
-                        prop_kind::forward_inference, algo,
+                        eng, pk, algorithm::convolution_auto,
                         src_md, weights_md, bias_md, dst_md,
                         strides_dims, dilates_dims, padding_l_dims, padding_r_dims,
                         conv_attr);
-                } catch (dnnl::error& e) {
-                    if (algo != algorithm::convolution_auto) {
-                        conv_pd = convolution_forward::primitive_desc(
-                            eng,
-                            prop_kind::forward_inference, algorithm::convolution_auto,
-                            src_md, weights_md, bias_md, dst_md,
-                            strides_dims, dilates_dims, padding_l_dims, padding_r_dims,
-                            conv_attr);
-                    } else {
-                        throw;
-                    }
+                } else {
+                    throw;
                 }
-            
-            auto conv = convolution_forward(conv_pd);
-            
-            cached_entry = {conv_pd, conv, {}, {}, memory(), false};
-            if (conv_pd.scratchpad_desc().get_size() > 0) {
-                cached_entry.scratchpad = memory(conv_pd.scratchpad_desc(), eng);
-                cached_entry.has_scratchpad = true;
             }
+            
+            auto entry = std::make_shared<CachedConv>();
+            entry->pd = std::move(conv_pd);
+            entry->prim = convolution_forward(entry->pd);
+            entry->expected_src_md = entry->pd.src_desc();
+            entry->expected_weights_md = entry->pd.weights_desc();
+            entry->expected_dst_md = entry->pd.dst_desc();
+            if (key.has_bias) entry->expected_bias_md = entry->pd.bias_desc();
+            entry->scratchpad_md = entry->pd.scratchpad_desc();
+            entry->scratchpad_bytes = entry->scratchpad_md.get_size();
 
             {
                 std::lock_guard<std::mutex> lock(mtx);
-                cache.insert({key, cached_entry});
+                auto [it, inserted] = cache.emplace(key, entry);
+                cached_entry = it->second;
             }
         }
         
-        auto& conv = cached_entry.prim;
-        auto& pd = cached_entry.pd;
-        auto expected_src_md = pd.src_desc();
-        auto expected_weights_md = pd.weights_desc();
-        auto expected_dst_md = pd.dst_desc();
+        auto& conv = cached_entry->prim;
+        const auto& expected_src_md = cached_entry->expected_src_md;
+        const auto& expected_weights_md = cached_entry->expected_weights_md;
+        const auto& expected_dst_md = cached_entry->expected_dst_md;
 
         struct CachedWeight {
-            // The map is keyed by a raw TensorImpl pointer, which the heap
-            // can hand out again after the owning tensor dies.  Holding a
-            // weak_ptr per entry lets lookups detect that the key was
-            // recycled; without it a recycled impl/data address and a zeroed
-            // version counter falsely match and the conv silently runs with
-            // a dead tensor's reordered weights.
             weak_intrusive_ptr<TensorImpl> owner;
             const void* data;
             uint32_t version;
@@ -1161,19 +1203,22 @@ static bool conv2d_onednn(const Tensor& input, const Tensor& weight, const Tenso
         };
         static std::unordered_map<const TensorImpl*, std::vector<CachedWeight>> weight_cache;
         static std::mutex weight_cache_mutex;
-        const TensorImpl* weight_impl = weight.unsafeGetTensorImpl().get();
+        // conv1d_cpu passes a transient unsqueeze(2) view of weight; key the
+        // weight reorder cache on the persistent caller TensorImpl when it
+        // backs the same contiguous data buffer so conv1d hits the cache.
+        const intrusive_ptr<TensorImpl>& weight_owner =
+            (weight_owner_override &&
+             weight.unsafeGetTensorImpl()->raw_data_ptr() == weight_owner_override->raw_data_ptr())
+                ? weight_owner_override
+                : weight.unsafeGetTensorImpl();
+        const TensorImpl* weight_impl = weight_owner.get();
         const void* weight_data = weight.data_ptr();
         const uint32_t weight_version = weight_impl->version();
-        // Keep the user-visible parameter in its plain layout for autograd,
-        // but cache the oneDNN-layout copy across training calls as well.
-        // The TensorImpl version is bumped by every in-place optimizer update,
-        // so a new parameter value naturally invalidates the cached reorder.
-        // convolution parameters inside its compiled training graph.
         const bool cache_weight = true;
         
-        // 1. Input Reorder
+        // 1. Input Reorder (cached primitive + thread-local aligned workspace)
         memory src_mem;
-        Storage reordered_input_storage;
+        Storage reordered_input_fallback;
         memory::desc user_src_md;
         
         if (input.unsafeGetTensorImpl()->has_onednn_md()) {
@@ -1187,32 +1232,26 @@ static bool conv2d_onednn(const Tensor& input, const Tensor& weight, const Tenso
 
         auto user_src_mem = memory(user_src_md, eng, input.data_ptr());
         
-        if (expected_src_md != user_src_md) {             
-             size_t req_size = expected_src_md.get_size();
-             Allocator* allocator = getAllocator(input.device().type());
-             reordered_input_storage = Storage(req_size, allocator);
-
-             src_mem = memory(expected_src_md, eng, reordered_input_storage.data());
+        if (expected_src_md != user_src_md) {
+             void* src_buf = conv_tl_src_buf(expected_src_md.get_size(),
+                                             reordered_input_fallback,
+                                             input.device().type());
+             src_mem = memory(expected_src_md, eng, src_buf);
              
              reorder r_prim;
              bool r_found = false;
-             for (const auto& item : cached_entry.reorder_input_cache) {
-                 if (item.first == user_src_md) {
-                     r_prim = item.second;
-                     r_found = true;
-                     break;
-                 }
-             }
-             
-             if (!r_found) {
-                 r_prim = reorder(user_src_mem, src_mem);
-                 cached_entry.reorder_input_cache.push_back({user_src_md, r_prim});
-                 {
-                     std::lock_guard<std::mutex> lock(mtx);
-                     auto it = cache.find(key);
-                     if (it != cache.end()) {
-                         it->second.reorder_input_cache.push_back({user_src_md, r_prim});
+             {
+                 std::lock_guard<std::mutex> rlock(cached_entry->reorder_mtx);
+                 for (const auto& item : cached_entry->reorder_input_cache) {
+                     if (item.first == user_src_md) {
+                         r_prim = item.second;
+                         r_found = true;
+                         break;
                      }
+                 }
+                 if (!r_found) {
+                     r_prim = reorder(user_src_mem, src_mem);
+                     cached_entry->reorder_input_cache.push_back({user_src_md, r_prim});
                  }
              }
              r_prim.execute(s, user_src_mem, src_mem);
@@ -1220,11 +1259,7 @@ static bool conv2d_onednn(const Tensor& input, const Tensor& weight, const Tenso
              src_mem = user_src_mem;
         }
 
-        // 2. Weights.  A trainable Tensor must remain in its user-visible
-        // layout: autograd produces gradients in that layout and optimizers
-        // update the same storage.  Reordering a parameter in place here
-        // silently makes SGD apply an NCHW gradient to blocked data.  Keep
-        // the reordered copy local to this invocation instead.
+        // 2. Weights (cached per TensorImpl + version + layout)
         memory weights_mem;
         Storage reordered_weight_storage;
 
@@ -1234,8 +1269,6 @@ static bool conv2d_onednn(const Tensor& input, const Tensor& weight, const Tenso
             auto it = weight_cache.find(weight_impl);
             if (it == weight_cache.end()) return false;
             auto& entries = it->second;
-            // A cached entry whose owning TensorImpl died must never be
-            // reused: the raw key may now belong to an unrelated tensor.
             entries.erase(
                 std::remove_if(entries.begin(), entries.end(),
                                [](const CachedWeight& cached) {
@@ -1264,8 +1297,6 @@ static bool conv2d_onednn(const Tensor& input, const Tensor& weight, const Tenso
             if (!cache_weight) return;
             std::lock_guard<std::mutex> lock(weight_cache_mutex);
             auto& entries = weight_cache[weight_impl];
-            // Expired entries under this key belong to a dead tensor whose
-            // address was recycled; drop them before inserting the live one.
             entries.erase(
                 std::remove_if(
                     entries.begin(), entries.end(),
@@ -1276,7 +1307,7 @@ static bool conv2d_onednn(const Tensor& input, const Tensor& weight, const Tenso
                     }),
                 entries.end());
             entries.emplace_back(
-                weight.unsafeGetTensorImpl(), weight_data, weight_version,
+                weight_owner, weight_data, weight_version,
                 source_md, expected_weights_md, reordered_weight_storage);
         };
         
@@ -1285,14 +1316,13 @@ static bool conv2d_onednn(const Tensor& input, const Tensor& weight, const Tenso
              if (*stored_md == expected_weights_md) {
                  weights_mem = memory(*stored_md, eng, weight.data_ptr());
              } else if (!load_cached_weight(*stored_md)) {
-                 // Reorder from stored to expected
-                 auto src_mem = memory(*stored_md, eng, weight.data_ptr());
+                 auto w_src_mem = memory(*stored_md, eng, weight.data_ptr());
                  size_t required_size = expected_weights_md.get_size();
                  Allocator* allocator = getAllocator(weight.device().type());
                  reordered_weight_storage = Storage(required_size, allocator);
                  weights_mem = memory(
                      expected_weights_md, eng, reordered_weight_storage.data());
-                 reorder(src_mem, weights_mem).execute(s, src_mem, weights_mem);
+                 reorder(w_src_mem, weights_mem).execute(s, w_src_mem, weights_mem);
                  save_cached_weight(*stored_md);
              }
         } else {
@@ -1318,10 +1348,8 @@ static bool conv2d_onednn(const Tensor& input, const Tensor& weight, const Tenso
              }
         }
         
-        // 3. Output
+        // 3. Output (cached output reorder + thread-local aligned workspace)
         memory dst_mem;
-        // A pre-allocated blocked output (from the mkldnn_convolution path)
-        // keeps its descriptor so the result stays in the engine layout.
         const bool output_was_blocked = output.unsafeGetTensorImpl()->has_onednn_md();
         memory::desc user_dst_md;
         if (output_was_blocked) {
@@ -1334,30 +1362,25 @@ static bool conv2d_onednn(const Tensor& input, const Tensor& weight, const Tenso
             user_dst_md = memory::desc(dst_dims, dt, memory::format_tag::nchw);
         }
 
-        // If expected layout is different from NCHW, we need a temporary buffer
-        bool need_reorder_dst = (expected_dst_md != user_dst_md);
-        Storage blocked_storage_handle; // Keep alive
-
+        const bool need_reorder_dst = (expected_dst_md != user_dst_md);
+        Storage blocked_storage_fallback;
         if (need_reorder_dst) {
-             size_t required_size = expected_dst_md.get_size();
-             Allocator* allocator = getAllocator(output.device().type());
-             blocked_storage_handle = Storage(required_size, allocator);
-             dst_mem = memory(expected_dst_md, eng, blocked_storage_handle.data());
+             void* dst_buf = conv_tl_dst_buf(expected_dst_md.get_size(),
+                                             blocked_storage_fallback,
+                                             output.device().type());
+             dst_mem = memory(expected_dst_md, eng, dst_buf);
         } else {
              dst_mem = memory(expected_dst_md, eng, output.data_ptr());
         }
         
         std::unordered_map<int, memory> args;
-        args.insert({DNNL_ARG_SRC, src_mem});
-        args.insert({DNNL_ARG_WEIGHTS, weights_mem});
-        args.insert({DNNL_ARG_DST, dst_mem});
+        args.emplace(DNNL_ARG_SRC, src_mem);
+        args.emplace(DNNL_ARG_WEIGHTS, weights_mem);
+        args.emplace(DNNL_ARG_DST, dst_mem);
 
-        if (bias.defined() && bias.numel() > 0) {
-            // The primitive is built with an f32 bias (supported for every
-            // activation dtype above); a reduced-precision bias buffer is
-            // described in its own type and widened by the reorder.
+        if (key.has_bias) {
             auto user_bias_md = memory::desc({bias.size(0)}, onednn_conv_dt(bias.dtype()), memory::format_tag::x);
-            auto expected_bias_md = pd.bias_desc();
+            const auto& expected_bias_md = cached_entry->expected_bias_md;
             memory bias_mem;
 
             if (expected_bias_md != user_bias_md) {
@@ -1367,24 +1390,43 @@ static bool conv2d_onednn(const Tensor& input, const Tensor& weight, const Tenso
             } else {
                  bias_mem = memory(user_bias_md, eng, bias.data_ptr());
             }
-            args.insert({DNNL_ARG_BIAS, bias_mem});
+            args.emplace(DNNL_ARG_BIAS, bias_mem);
         }
 
-        if (cached_entry.has_scratchpad) {
-            args.insert({DNNL_ARG_SCRATCHPAD, cached_entry.scratchpad});
+        Storage scratch_fallback;
+        if (cached_entry->scratchpad_bytes > 0) {
+            void* sp_buf = conv_tl_scratch_buf(cached_entry->scratchpad_bytes,
+                                               scratch_fallback,
+                                               output.device().type());
+            args.emplace(DNNL_ARG_SCRATCHPAD,
+                         memory(cached_entry->scratchpad_md, eng, sp_buf));
         }
 
         conv.execute(s, args);
         
         if (need_reorder_dst) {
              auto user_dst_mem = memory(user_dst_md, eng, output.data_ptr());
-             reorder(dst_mem, user_dst_mem).execute(s, dst_mem, user_dst_mem);
+             reorder r_dst;
+             bool r_found = false;
+             {
+                 std::lock_guard<std::mutex> rlock(cached_entry->reorder_mtx);
+                 for (const auto& item : cached_entry->reorder_output_cache) {
+                     if (item.first == user_dst_md) {
+                         r_dst = item.second;
+                         r_found = true;
+                         break;
+                     }
+                 }
+                 if (!r_found) {
+                     r_dst = reorder(dst_mem, user_dst_mem);
+                     cached_entry->reorder_output_cache.push_back({user_dst_md, r_dst});
+                 }
+             }
+             r_dst.execute(s, dst_mem, user_dst_mem);
         }
         
         s.wait();
 
-        // Clear OneDNN MD when the output is in a user layout (NCHW/NHWC);
-        // a pre-allocated blocked output keeps its descriptor.
         if (output.unsafeGetTensorImpl()->has_onednn_md() && !output_was_blocked) {
             output.unsafeGetTensorImpl()->set_onednn_md(nullptr);
         }
@@ -1652,114 +1694,103 @@ static bool conv3d_onednn(const Tensor& input, const Tensor& weight, const Tenso
             weights_dims = {weight.size(0), weight.size(1), weight.size(2), weight.size(3), weight.size(4)};
         }
 
-        // Cached primitive: steady-state inference/training hits the same
-        // shape every step, so the primitive descriptor and its scratchpad
-        // are built once.
         ConvKey key;
         key.n = input.size(0); key.ic = input.size(1);
-        key.ih = input.size(2); key.iw = input.size(3); key.id = input.size(4);
+        key.id = input.size(2); key.ih = input.size(3); key.iw = input.size(4);
         key.oc = output.size(1);
-        key.oh = output.size(2); key.ow = output.size(3); key.od = output.size(4);
-        key.kh = weight.size(2); key.kw = weight.size(3); key.kd = weight.size(4);
-        key.sh = stride[0]; key.sw = stride[1]; key.sd = stride[2];
-        key.ph_t = pD_front; key.ph_b = pD_back; key.pw_l = pH_top; key.pw_r = pH_bottom;
-        key.pd_f = pW_left; key.pd_k = pW_right;
-        key.dh = dilation[0]; key.dw = dilation[1]; key.dd = dilation[2];
+        key.od = output.size(2); key.oh = output.size(3); key.ow = output.size(4);
+        key.kd = weight.size(2); key.kh = weight.size(3); key.kw = weight.size(4);
+        key.sd = stride[0]; key.sh = stride[1]; key.sw = stride[2];
+        key.pd_f = pD_front; key.pd_k = pD_back;
+        key.ph_t = pH_top; key.ph_b = pH_bottom;
+        key.pw_l = pW_left; key.pw_r = pW_right;
+        key.dd = dilation[0]; key.dh = dilation[1]; key.dw = dilation[2];
         key.groups = groups;
         key.has_bias = (bias.defined() && bias.numel() > 0);
+        key.nhwc = (src_cl || dst_cl);
         key.dt = static_cast<int>(dt);
         key.type = 10; // conv3d forward
 
         struct CachedConv3d {
             convolution_forward::primitive_desc pd;
             convolution_forward prim;
-            dnnl::memory scratchpad;
-            bool has_scratchpad = false;
+            memory::desc expected_src_md;
+            memory::desc expected_weights_md;
+            memory::desc expected_dst_md;
+            memory::desc expected_bias_md;
+            memory::desc scratchpad_md;
+            size_t scratchpad_bytes = 0;
+            std::mutex reorder_mtx;
+            std::vector<std::pair<memory::desc, reorder>> reorder_src_cache;
+            std::vector<std::pair<memory::desc, reorder>> reorder_dst_cache;
         };
-        static std::unordered_map<ConvKey, CachedConv3d> cache;
+        static std::unordered_map<ConvKey, std::shared_ptr<CachedConv3d>> cache;
         static std::mutex mtx;
 
-        convolution_forward::primitive_desc conv_pd;
-        convolution_forward conv;
+        std::shared_ptr<CachedConv3d> cached_entry;
         {
             std::lock_guard<std::mutex> lock(mtx);
             auto it = cache.find(key);
-            if (it != cache.end()) {
-                conv_pd = it->second.pd;
-                conv = it->second.prim;
-            } else {
-                memory::dims src_dims_l = {key.n, key.ic, key.ih, key.iw, key.id};
-                memory::dims dst_dims_l = {key.n, key.oc, key.oh, key.ow, key.od};
-                memory::dims weights_dims_l;
-                if (groups > 1) {
-                    weights_dims_l = {groups, key.oc / groups, key.ic / groups, key.kd, key.kh, key.kw};
-                } else {
-                    weights_dims_l = {key.oc, key.ic, key.kd, key.kh, key.kw};
-                }
-                memory::dims strides_dims = {key.sd, key.sh, key.sw};
-                memory::dims padding_l_dims = {key.ph_t, key.pw_l, key.pd_f};
-                memory::dims padding_r_dims = {key.ph_b, key.pw_r, key.pd_k};
-                memory::dims dilates_dims = {key.dd - 1, key.dh - 1, key.dw - 1};
+            if (it != cache.end()) cached_entry = it->second;
+        }
+        if (!cached_entry) {
+            memory::dims strides_dims = {stride[0], stride[1], stride[2]};
+            memory::dims padding_l_dims = {pD_front, pH_top, pW_left};
+            memory::dims padding_r_dims = {pD_back, pH_bottom, pW_right};
+            memory::dims dilates_dims = {dilation[0] - 1, dilation[1] - 1, dilation[2] - 1};
 
-                auto user_src_md = memory::desc(src_dims_l, dt,
-                                                src_cl ? memory::format_tag::ndhwc
-                                                       : memory::format_tag::ncdhw);
-                auto user_dst_md = memory::desc(dst_dims_l, dt,
-                                                dst_cl ? memory::format_tag::ndhwc
-                                                       : memory::format_tag::ncdhw);
-                // Grouped convolutions require the weights in grouped
-                // channels-last order for an ndhwc primitive to exist; any
-                // other combination is rejected by the engine.
-                memory::desc weights_any = memory::desc(weights_dims_l, dt, memory::format_tag::any);
-                if (groups > 1 && (src_cl || dst_cl)) {
-                    weights_any = memory::desc(weights_dims_l, dt, memory::format_tag::godhwi);
-                }
-                auto bias_md = key.has_bias
-                    ? memory::desc({key.oc}, memory::data_type::f32, memory::format_tag::x)
-                    : memory::desc();
+            auto user_src_md = memory::desc(src_dims, dt,
+                                            src_cl ? memory::format_tag::ndhwc
+                                                   : memory::format_tag::ncdhw);
+            auto user_dst_md = memory::desc(dst_dims, dt,
+                                            dst_cl ? memory::format_tag::ndhwc
+                                                   : memory::format_tag::ncdhw);
+            memory::desc weights_any = memory::desc(weights_dims, dt, memory::format_tag::any);
+            if (groups > 1 && (src_cl || dst_cl)) {
+                weights_any = memory::desc(weights_dims, dt, memory::format_tag::godhwi);
+            }
+            auto bias_md = key.has_bias
+                ? memory::desc({key.oc}, memory::data_type::f32, memory::format_tag::x)
+                : memory::desc();
 
-                // Library-managed scratchpads are freshly mmapped on every
-                // execution; user mode lets the cached buffer below actually
-                // serve, keeping multi-hundred-MB im2col regions resident.
-                dnnl::primitive_attr sp_attr;
-                sp_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
-                // Stage 1: let the engine choose its blocked weights layout.
-                auto probe_pd = convolution_forward::primitive_desc(
-                    eng, prop_kind::forward_inference, algorithm::convolution_auto,
-                    memory::desc(src_dims_l, dt, memory::format_tag::any),
-                    weights_any, bias_md,
-                    memory::desc(dst_dims_l, dt, memory::format_tag::any),
-                    strides_dims, dilates_dims, padding_l_dims, padding_r_dims, sp_attr);
-                // Stage 2 (channels-last only): plain ndhwc activations +
-                // the chosen blocked weights run the fast brg kernel directly
-                // on the user's buffers with no per-call reorders.  A
-                // row-major request keeps the all-any primitive instead: on
-                // plain tags the engine drops to its reference kernel.
-                if (src_cl || dst_cl) {
-                    try {
-                        conv_pd = convolution_forward::primitive_desc(
-                            eng, prop_kind::forward_inference, algorithm::convolution_auto,
-                            user_src_md, probe_pd.weights_desc(), bias_md, user_dst_md,
-                            strides_dims, dilates_dims, padding_l_dims, padding_r_dims, sp_attr);
-                    } catch (const dnnl::error&) {
-                        conv_pd = probe_pd;
-                    }
-                } else {
+            dnnl::primitive_attr sp_attr;
+            sp_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+            auto probe_pd = convolution_forward::primitive_desc(
+                eng, prop_kind::forward_inference, algorithm::convolution_auto,
+                memory::desc(src_dims, dt, memory::format_tag::any),
+                weights_any, bias_md,
+                memory::desc(dst_dims, dt, memory::format_tag::any),
+                strides_dims, dilates_dims, padding_l_dims, padding_r_dims, sp_attr);
+            convolution_forward::primitive_desc conv_pd;
+            if (src_cl || dst_cl) {
+                try {
+                    conv_pd = convolution_forward::primitive_desc(
+                        eng, prop_kind::forward_inference, algorithm::convolution_auto,
+                        user_src_md, probe_pd.weights_desc(), bias_md, user_dst_md,
+                        strides_dims, dilates_dims, padding_l_dims, padding_r_dims, sp_attr);
+                } catch (const dnnl::error&) {
                     conv_pd = probe_pd;
                 }
-                conv = convolution_forward(conv_pd);
-
-                CachedConv3d entry{conv_pd, conv, dnnl::memory(), false};
-                if (conv_pd.scratchpad_desc().get_size() > 0) {
-                    entry.scratchpad = dnnl::memory(conv_pd.scratchpad_desc(), eng);
-                    entry.has_scratchpad = true;
-                }
-                cache.insert({key, entry});
+            } else {
+                conv_pd = probe_pd;
+            }
+            auto entry = std::make_shared<CachedConv3d>();
+            entry->pd = std::move(conv_pd);
+            entry->prim = convolution_forward(entry->pd);
+            entry->expected_src_md = entry->pd.src_desc();
+            entry->expected_weights_md = entry->pd.weights_desc();
+            entry->expected_dst_md = entry->pd.dst_desc();
+            if (key.has_bias) entry->expected_bias_md = entry->pd.bias_desc();
+            entry->scratchpad_md = entry->pd.scratchpad_desc();
+            entry->scratchpad_bytes = entry->scratchpad_md.get_size();
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                auto [it, inserted] = cache.emplace(key, entry);
+                cached_entry = it->second;
             }
         }
 
-        auto expected_dst_md = conv_pd.dst_desc();
-        // A pre-allocated blocked output keeps its descriptor.
+        const auto& expected_dst_md = cached_entry->expected_dst_md;
         const bool output_was_blocked = output.unsafeGetTensorImpl()->has_onednn_md();
         memory::desc user_dst_md;
         if (output_was_blocked) {
@@ -1772,44 +1803,57 @@ static bool conv3d_onednn(const Tensor& input, const Tensor& weight, const Tenso
                 dst_cl ? memory::format_tag::ndhwc
                        : memory::format_tag::ncdhw);
         }
-        bool need_reorder_dst = (expected_dst_md != user_dst_md);
+        const bool need_reorder_dst = (expected_dst_md != user_dst_md);
 
         memory dst_mem;
-        Storage blocked_storage_handle;
-
+        Storage blocked_storage_fallback;
         if (need_reorder_dst) {
-             size_t required_size = expected_dst_md.get_size();
-             Allocator* allocator = getAllocator(output.device().type());
-             blocked_storage_handle = Storage(required_size, allocator);
-             dst_mem = memory(expected_dst_md, eng, blocked_storage_handle.data());
+             void* dst_buf = conv_tl_dst_buf(expected_dst_md.get_size(),
+                                             blocked_storage_fallback,
+                                             output.device().type());
+             dst_mem = memory(expected_dst_md, eng, dst_buf);
         } else {
              dst_mem = memory(expected_dst_md, eng, output.data_ptr());
         }
 
-        auto expected_src_md = conv_pd.src_desc();
-        auto expected_weights_md = conv_pd.weights_desc();
+        const auto& expected_src_md = cached_entry->expected_src_md;
+        const auto& expected_weights_md = cached_entry->expected_weights_md;
 
-        // 1. Input: with the ndhwc tag above the primitive accepts the
-        //    user's buffer directly; otherwise bridge the blocked layout.
+        // 1. Input (cached reorder + thread-local aligned workspace)
         memory src_mem;
-        Storage src_storage_handle;
+        Storage src_storage_fallback;
         auto user_src_md = memory::desc(
             src_dims, dt,
             src_cl ? memory::format_tag::ndhwc
                    : memory::format_tag::ncdhw);
         if (expected_src_md != user_src_md) {
-             size_t req_size = expected_src_md.get_size();
-             Allocator* allocator = getAllocator(input.device().type());
-             src_storage_handle = Storage(req_size, allocator);
-             src_mem = memory(expected_src_md, eng, src_storage_handle.data());
+             void* src_buf = conv_tl_src_buf(expected_src_md.get_size(),
+                                             src_storage_fallback,
+                                             input.device().type());
+             src_mem = memory(expected_src_md, eng, src_buf);
              auto user_src_mem = memory(user_src_md, eng, input.data_ptr());
-             reorder(user_src_mem, src_mem).execute(s, user_src_mem, src_mem);
+             reorder r_src;
+             bool r_found = false;
+             {
+                 std::lock_guard<std::mutex> rlock(cached_entry->reorder_mtx);
+                 for (const auto& item : cached_entry->reorder_src_cache) {
+                     if (item.first == user_src_md) {
+                         r_src = item.second;
+                         r_found = true;
+                         break;
+                     }
+                 }
+                 if (!r_found) {
+                     r_src = reorder(user_src_mem, src_mem);
+                     cached_entry->reorder_src_cache.push_back({user_src_md, r_src});
+                 }
+             }
+             r_src.execute(s, user_src_mem, src_mem);
         } else {
              src_mem = memory(user_src_md, eng, input.data_ptr());
         }
 
-        // 2. Weights reorder: the blocked copy is cached per parameter
-        //    (buffer, version, layout) so steady state pays it once.
+        // 2. Weights reorder (cached per live TensorImpl + version + layout)
         memory weights_mem;
         Storage weights_storage_handle;
         {
@@ -1820,12 +1864,11 @@ static bool conv3d_onednn(const Tensor& input, const Tensor& weight, const Tenso
                                groups > 1 ? memory::format_tag::goidhw : memory::format_tag::oidhw);
             if (expected_weights_md != user_weights_md) {
                 struct CachedReorder {
+                    weak_intrusive_ptr<TensorImpl> owner;
                     const void* data;
                     uint32_t version;
                     memory::desc user_md;
                     memory mem;
-                    // The memory is a view of the buffer below; keep the
-                    // buffer alive for as long as the entry is cached.
                     Storage storage;
                 };
                 static std::mutex wr_mtx;
@@ -1840,13 +1883,24 @@ static bool conv3d_onednn(const Tensor& input, const Tensor& weight, const Tenso
                     std::lock_guard<std::mutex> lock(wr_mtx);
                     auto wit = wr_cache.find(w_impl);
                     if (wit != wr_cache.end()) {
-                        for (const auto& c : wit->second) {
-                            if (c.data == w_data && c.version == w_version &&
-                                c.user_md == user_weights_md &&
-                                c.mem.get_desc() == expected_weights_md) {
-                                weights_mem = c.mem;
-                                hit = true;
-                                break;
+                        auto& entries = wit->second;
+                        entries.erase(
+                            std::remove_if(entries.begin(), entries.end(),
+                                           [](const CachedReorder& c) { return c.owner.expired(); }),
+                            entries.end());
+                        if (entries.empty()) {
+                            wr_cache.erase(wit);
+                        } else {
+                            for (const auto& c : entries) {
+                                if (c.owner.lock().get() == w_impl &&
+                                    c.data == w_data && c.version == w_version &&
+                                    c.user_md == user_weights_md &&
+                                    c.mem.get_desc() == expected_weights_md) {
+                                    weights_storage_handle = c.storage;
+                                    weights_mem = memory(expected_weights_md, eng, weights_storage_handle.data());
+                                    hit = true;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1862,12 +1916,13 @@ static bool conv3d_onednn(const Tensor& input, const Tensor& weight, const Tenso
                     auto& entries = wr_cache[w_impl];
                     entries.erase(std::remove_if(entries.begin(), entries.end(),
                                                  [&](const CachedReorder& c) {
-                                                     return c.user_md == user_weights_md &&
-                                                            c.mem.get_desc() == expected_weights_md;
+                                                     return c.owner.expired() ||
+                                                            (c.user_md == user_weights_md &&
+                                                             c.mem.get_desc() == expected_weights_md);
                                                  }),
                                   entries.end());
-                    entries.push_back({w_data, w_version, user_weights_md, weights_mem,
-                                       std::move(weights_storage_handle)});
+                    entries.push_back({weight.unsafeGetTensorImpl(), w_data, w_version,
+                                       user_weights_md, weights_mem, weights_storage_handle});
                 }
             } else {
                 weights_mem = memory(user_weights_md, eng, weight.data_ptr());
@@ -1875,12 +1930,12 @@ static bool conv3d_onednn(const Tensor& input, const Tensor& weight, const Tenso
         }
 
         std::unordered_map<int, memory> args;
-        args.insert({DNNL_ARG_SRC, src_mem});
-        args.insert({DNNL_ARG_WEIGHTS, weights_mem});
-        args.insert({DNNL_ARG_DST, dst_mem});
+        args.emplace(DNNL_ARG_SRC, src_mem);
+        args.emplace(DNNL_ARG_WEIGHTS, weights_mem);
+        args.emplace(DNNL_ARG_DST, dst_mem);
         
-        if (bias.defined() && bias.numel() > 0) {
-            auto expected_bias_md = conv_pd.bias_desc();
+        if (key.has_bias) {
+            const auto& expected_bias_md = cached_entry->expected_bias_md;
             auto user_bias_md = memory::desc({bias.size(0)}, onednn_conv_dt(bias.dtype()), memory::format_tag::x);
             memory bias_mem;
             Storage bias_storage_handle;
@@ -1894,24 +1949,39 @@ static bool conv3d_onednn(const Tensor& input, const Tensor& weight, const Tenso
             } else {
                  bias_mem = memory(user_bias_md, eng, bias.data_ptr());
             }
-            args.insert({DNNL_ARG_BIAS, bias_mem});
+            args.emplace(DNNL_ARG_BIAS, bias_mem);
         }
 
-        // The cached scratchpad is written by the primitive during execute();
-        // it is private to this primitive entry so reuse across calls is safe.
-        {
-            std::lock_guard<std::mutex> lock(mtx);
-            auto it = cache.find(key);
-            if (it != cache.end() && it->second.has_scratchpad) {
-                args.insert({DNNL_ARG_SCRATCHPAD, it->second.scratchpad});
-            }
+        Storage scratch_fallback;
+        if (cached_entry->scratchpad_bytes > 0) {
+            void* sp_buf = conv_tl_scratch_buf(cached_entry->scratchpad_bytes,
+                                               scratch_fallback,
+                                               output.device().type());
+            args.emplace(DNNL_ARG_SCRATCHPAD,
+                         memory(cached_entry->scratchpad_md, eng, sp_buf));
         }
 
-        conv.execute(s, args);
+        cached_entry->prim.execute(s, args);
         
         if (need_reorder_dst) {
              auto user_dst_mem = memory(user_dst_md, eng, output.data_ptr());
-             reorder(dst_mem, user_dst_mem).execute(s, dst_mem, user_dst_mem);
+             reorder r_dst;
+             bool r_found = false;
+             {
+                 std::lock_guard<std::mutex> rlock(cached_entry->reorder_mtx);
+                 for (const auto& item : cached_entry->reorder_dst_cache) {
+                     if (item.first == user_dst_md) {
+                         r_dst = item.second;
+                         r_found = true;
+                         break;
+                     }
+                 }
+                 if (!r_found) {
+                     r_dst = reorder(dst_mem, user_dst_mem);
+                     cached_entry->reorder_dst_cache.push_back({user_dst_md, r_dst});
+                 }
+             }
+             r_dst.execute(s, dst_mem, user_dst_mem);
         }
         
         s.wait();
@@ -3588,7 +3658,7 @@ static void depthwise_conv2d_grad_weight_f32(
     });
 }
 
-static Tensor conv2d_cpu_impl(const Tensor& input_arg, const Tensor& weight_arg, const Tensor& bias_arg, const std::vector<int64_t>& stride_arg, const std::vector<int64_t>& padding_arg, const std::vector<int64_t>& dilation_arg, int64_t groups, bool fused_relu) {
+static Tensor conv2d_cpu_impl(const Tensor& input_arg, const Tensor& weight_arg, const Tensor& bias_arg, const std::vector<int64_t>& stride_arg, const std::vector<int64_t>& padding_arg, const std::vector<int64_t>& dilation_arg, int64_t groups, bool fused_relu, const intrusive_ptr<TensorImpl>& weight_owner_override = {}) {
     const bool use_cl = conv2d_use_channels_last(input_arg, weight_arg);
     Tensor input = contiguous_in(input_arg, use_cl);
     Tensor weight = weight_arg.contiguous();
@@ -3674,8 +3744,10 @@ static Tensor conv2d_cpu_impl(const Tensor& input_arg, const Tensor& weight_arg,
     // otherwise the call falls through to NNPACK or the native kernels.
     if (onednn_claims_conv2d(input, weight, sH, sW, dH, dW, groups,
                              pH_top + pH_bottom + pW_left + pW_right, use_cl)) {
-        handled = conv2d_onednn(input, weight, bias, stride, pH_top, pH_bottom, pW_left, pW_right, dilation, groups, out, fused_relu);
+        handled = conv2d_onednn(input, weight, bias, stride, pH_top, pH_bottom, pW_left, pW_right, dilation, groups, out, fused_relu, weight_owner_override);
     }
+#else
+    (void)weight_owner_override;
 #endif
     if (handled) {
         return out;
@@ -3935,7 +4007,9 @@ Tensor conv1d_cpu(const Tensor& input, const Tensor& weight, const Tensor& bias,
     std::vector<int64_t> p_2d = {0, padding.empty() ? 0 : padding[0]};
     std::vector<int64_t> d_2d = {1, dilation.empty() ? 1 : dilation[0]};
     
-    Tensor out_2d = conv2d_cpu(in_2d, w_2d, bias, s_2d, p_2d, d_2d, groups);
+    Tensor out_2d = conv2d_cpu_impl(
+        in_2d, w_2d, bias, s_2d, p_2d, d_2d, groups, false,
+        weight.is_contiguous() ? weight.unsafeGetTensorImpl() : intrusive_ptr<TensorImpl>{});
     
     return out_2d.squeeze(2);
 }
@@ -4129,9 +4203,470 @@ Tensor conv3d_cpu(const Tensor& input_arg, const Tensor& weight_arg, const Tenso
 // osize = (isize-1)*s - pad_l - pad_r + d*(k-1) + 1, hence
 // pad_l = padding, pad_r = padding - output_padding.
 namespace {
+#if defined(TP_CONV_CPU_X86_AVX2)
+__attribute__((target("avx512f"), noinline))
+static void deconv_vec_add_f32_avx512(float* __restrict__ dst,
+                                      const float* __restrict__ src, int64_t n) {
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        _mm512_storeu_ps(dst + i,      _mm512_add_ps(_mm512_loadu_ps(dst + i),      _mm512_loadu_ps(src + i)));
+        _mm512_storeu_ps(dst + i + 16, _mm512_add_ps(_mm512_loadu_ps(dst + i + 16), _mm512_loadu_ps(src + i + 16)));
+    }
+    for (; i + 16 <= n; i += 16) {
+        _mm512_storeu_ps(dst + i, _mm512_add_ps(_mm512_loadu_ps(dst + i), _mm512_loadu_ps(src + i)));
+    }
+    for (; i < n; ++i) dst[i] += src[i];
+}
+
+__attribute__((target("avx2"), noinline))
+static void deconv_vec_add_f32_avx2(float* __restrict__ dst,
+                                    const float* __restrict__ src, int64_t n) {
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        _mm256_storeu_ps(dst + i,     _mm256_add_ps(_mm256_loadu_ps(dst + i),     _mm256_loadu_ps(src + i)));
+        _mm256_storeu_ps(dst + i + 8, _mm256_add_ps(_mm256_loadu_ps(dst + i + 8), _mm256_loadu_ps(src + i + 8)));
+    }
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_add_ps(_mm256_loadu_ps(dst + i), _mm256_loadu_ps(src + i)));
+    }
+    for (; i < n; ++i) dst[i] += src[i];
+}
+#endif
+
+static inline void deconv_vec_add_f32(float* __restrict__ dst,
+                                      const float* __restrict__ src, int64_t n) {
+#if defined(TP_CONV_CPU_X86_AVX2)
+    static const int isa = __builtin_cpu_supports("avx512f") ? 2 : (__builtin_cpu_supports("avx2") ? 1 : 0);
+    if (isa == 2) { deconv_vec_add_f32_avx512(dst, src, n); return; }
+    if (isa == 1) { deconv_vec_add_f32_avx2(dst, src, n); return; }
+#elif defined(__aarch64__)
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        vst1q_f32(dst + i,      vaddq_f32(vld1q_f32(dst + i),      vld1q_f32(src + i)));
+        vst1q_f32(dst + i + 4,  vaddq_f32(vld1q_f32(dst + i + 4),  vld1q_f32(src + i + 4)));
+        vst1q_f32(dst + i + 8,  vaddq_f32(vld1q_f32(dst + i + 8),  vld1q_f32(src + i + 8)));
+        vst1q_f32(dst + i + 12, vaddq_f32(vld1q_f32(dst + i + 12), vld1q_f32(src + i + 12)));
+    }
+    for (; i + 4 <= n; i += 4) {
+        vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vld1q_f32(src + i)));
+    }
+    for (; i < n; ++i) dst[i] += src[i];
+    return;
+#endif
+    for (int64_t i = 0; i < n; ++i) dst[i] += src[i];
+}
+
+// Vectorized stride-2 scatter-add: dst_row[2 * wi + off] += src_row[wi] for
+// wi in [w_beg, w_end), preserving odd/even neighbor lanes untouched.
+static inline void deconv_vec_add_stride2_f32(float* __restrict__ dst_row,
+                                              int64_t W_out,
+                                              const float* __restrict__ src_row,
+                                              int64_t w_beg, int64_t w_end,
+                                              int64_t off) {
+    int64_t wi = w_beg;
+#if defined(__aarch64__)
+    // vld2q_f32 / vst2q_f32 touches 8 consecutive floats starting at
+    // dst_row + 2 * wi + off; guard (2 * wi + off + 8 <= W_out) so it never
+    // reads or writes past the row boundary.
+    for (; wi + 4 <= w_end && (2 * wi + off + 8) <= W_out; wi += 4) {
+        float* dp = dst_row + 2 * wi + off;
+        float32x4x2_t d = vld2q_f32(dp);
+        d.val[0] = vaddq_f32(d.val[0], vld1q_f32(src_row + wi));
+        vst2q_f32(dp, d);
+    }
+#else
+    (void)W_out;
+#endif
+    for (; wi < w_end; ++wi) {
+        dst_row[2 * wi + off] += src_row[wi];
+    }
+}
+
+#if defined(USE_MKL) || defined(USE_BLAS)
+// Acquire a float scratch buffer from thread-local storage up to 16 MiB
+// (4M floats) using exact capacity (no 2x vector growth slack); larger
+// transient requests fall back to a caller-scoped vector freed on return.
+static inline float* acquire_deconv_tls_f32(std::vector<float>& tl,
+                                            std::vector<float>& fallback,
+                                            size_t count) {
+    constexpr size_t kMaxRetainFloats = 4ull << 20; // 16 MiB
+    if (count > kMaxRetainFloats) {
+        fallback.resize(count);
+        return fallback.data();
+    }
+    if (tl.size() < count) {
+        tl.clear();
+        tl.reserve(count);
+        tl.resize(count);
+    }
+    return tl.data();
+}
+#endif
+
+// Fast BLAS GEMM + SIMD col2im for Float32 conv_transpose2d.
+// On ARM64 (where oneDNN has no USE_CBLAS/ACL and SVE128 brgemm pads small
+// C_out < 16 or rejects stride > 1), OpenBLAS cblas_sgemm + parallel NEON
+// col2im with L1-resident output planes beats oneDNN by ~1.5-3x.
+static bool conv_transpose2d_blas_f32(
+        const Tensor& input, const Tensor& weight, const Tensor& bias,
+        int64_t sH, int64_t sW, int64_t pH, int64_t pW,
+        int64_t dH, int64_t dW, int64_t groups, Tensor& out) {
+#if !defined(USE_MKL) && !defined(USE_BLAS)
+    (void)input; (void)weight; (void)bias; (void)sH; (void)sW;
+    (void)pH; (void)pW; (void)dH; (void)dW; (void)groups; (void)out;
+    return false;
+#else
+    const int64_t N = input.size(0);
+    const int64_t C_in = input.size(1);
+    const int64_t H_in = input.size(2);
+    const int64_t W_in = input.size(3);
+    const int64_t C_out_g = weight.size(1);
+    const int64_t kH = weight.size(2);
+    const int64_t kW = weight.size(3);
+    const int64_t C_out = out.size(1);
+    const int64_t H_out = out.size(2);
+    const int64_t W_out = out.size(3);
+    const int64_t C_in_g = C_in / groups;
+    const int64_t in_spatial = H_in * W_in;
+    const int64_t out_spatial = H_out * W_out;
+    const int64_t k_spatial = kH * kW;
+    const int64_t col_rows = C_out_g * k_spatial;
+    if (N <= 0 || C_in_g <= 0 || C_out_g <= 0 || in_spatial <= 0 || out_spatial <= 0) {
+        return false;
+    }
+    if (col_rows > (16LL << 20) / std::max<int64_t>(in_spatial, 1)) {
+        return false;
+    }
+#ifndef USE_MKL
+    if (col_rows > INT32_MAX || C_in_g > INT32_MAX || in_spatial > INT32_MAX) return false;
+#endif
+
+    const float* in_ptr = input.data_ptr<float>();
+    const float* w_ptr = weight.data_ptr<float>();
+    const float* b_ptr = (bias.defined() && bias.numel() > 0) ? bias.data_ptr<float>() : nullptr;
+    float* out_ptr = out.data_ptr<float>();
+
+    auto scatter_plane_2d = [&](const float* col_c, int64_t col_row_stride,
+                                float* out_c, float bval) {
+        if (bval == 0.0f) {
+            std::memset(out_c, 0, static_cast<size_t>(out_spatial) * sizeof(float));
+        } else {
+            std::fill(out_c, out_c + out_spatial, bval);
+        }
+        const bool unit_w = (sW == 1 && dW == 1);
+        for (int64_t kh = 0; kh < kH; ++kh) {
+            const int64_t h_lo = pH - kh * dH;
+            const int64_t h_beg = (h_lo <= 0) ? 0 : (h_lo + sH - 1) / sH;
+            const int64_t h_hi = H_out + pH - kh * dH;
+            const int64_t h_end = (h_hi <= 0) ? 0 : std::min<int64_t>(H_in, (h_hi + sH - 1) / sH);
+            if (h_beg >= h_end) continue;
+            for (int64_t kw = 0; kw < kW; ++kw) {
+                const int64_t w_lo = pW - kw * dW;
+                const int64_t w_beg = (w_lo <= 0) ? 0 : (w_lo + sW - 1) / sW;
+                const int64_t w_hi = W_out + pW - kw * dW;
+                const int64_t w_end = (w_hi <= 0) ? 0 : std::min<int64_t>(W_in, (w_hi + sW - 1) / sW);
+                if (w_beg >= w_end) continue;
+                const float* col_k = col_c + (kh * kW + kw) * col_row_stride;
+                if (unit_w) {
+                    const int64_t w_out_beg = w_beg + kw - pW;
+                    const int64_t w_len = w_end - w_beg;
+                    for (int64_t hi = h_beg; hi < h_end; ++hi) {
+                        const int64_t ho = hi * sH + kh * dH - pH;
+                        deconv_vec_add_f32(out_c + ho * W_out + w_out_beg,
+                                           col_k + hi * W_in + w_beg, w_len);
+                    }
+                } else if (sW == 2) {
+                    const int64_t w_off = kw * dW - pW;
+                    for (int64_t hi = h_beg; hi < h_end; ++hi) {
+                        const int64_t ho = hi * sH + kh * dH - pH;
+                        deconv_vec_add_stride2_f32(out_c + ho * W_out, W_out,
+                                                   col_k + hi * W_in, w_beg, w_end, w_off);
+                    }
+                } else {
+                    for (int64_t hi = h_beg; hi < h_end; ++hi) {
+                        const int64_t ho = hi * sH + kh * dH - pH;
+                        float* dst_row = out_c + ho * W_out;
+                        const float* src_row = col_k + hi * W_in;
+                        for (int64_t wi = w_beg; wi < w_end; ++wi) {
+                            dst_row[wi * sW + kw * dW - pW] += src_row[wi];
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    thread_local std::vector<float> tl_col;
+    thread_local std::vector<float> tl_in_pack;
+
+    // For small per-image GEMMs with groups == 1 and N > 1 (e.g. [8,16,28,28]),
+    // pack [N, C_in, H*W] -> [C_in, N*H*W] and run ONE multi-threaded GEMM,
+    // then scatter all N * C_out output planes in parallel with L1-hot writes.
+    const int64_t per_img_macs = col_rows * in_spatial * C_in_g;
+    const bool batch_pack =
+        (groups == 1 && N > 1 && per_img_macs < 4000000 &&
+         N <= INT32_MAX / std::max<int64_t>(in_spatial, 1) &&
+         col_rows <= (4LL << 20) / std::max<int64_t>(N * in_spatial, 1) &&
+         C_in <= (4LL << 20) / std::max<int64_t>(N * in_spatial, 1));
+    if (batch_pack) {
+        const int64_t total_spatial = N * in_spatial;
+        std::vector<float> in_pack_fallback;
+        std::vector<float> col_fallback;
+        float* in_packed = acquire_deconv_tls_f32(
+            tl_in_pack, in_pack_fallback, static_cast<size_t>(C_in * total_spatial));
+        float* col_buf = acquire_deconv_tls_f32(
+            tl_col, col_fallback, static_cast<size_t>(col_rows * total_spatial));
+        const int64_t pack_total = C_in * N;
+        const int64_t pack_grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(in_spatial, 1));
+        parallel_for(0, pack_total, pack_grain, [&](int64_t b, int64_t e) {
+            for (int64_t cn = b; cn < e; ++cn) {
+                const int64_t c = cn / N;
+                const int64_t n = cn % N;
+                std::memcpy(in_packed + (c * N + n) * in_spatial,
+                            in_ptr + (n * C_in + c) * in_spatial,
+                            static_cast<size_t>(in_spatial) * sizeof(float));
+            }
+        });
+        gemm_direct(true, false, col_rows, total_spatial, C_in,
+                    1.0f, w_ptr, col_rows,
+                    in_packed, total_spatial,
+                    0.0f, col_buf, total_spatial);
+        const int64_t total_planes = N * C_out;
+        const int64_t scatter_grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(out_spatial * k_spatial, 1));
+        parallel_for(0, total_planes, scatter_grain, [&](int64_t b, int64_t e) {
+            for (int64_t nc = b; nc < e; ++nc) {
+                const int64_t n = nc / C_out;
+                const int64_t c = nc % C_out;
+                const float bval = b_ptr ? b_ptr[c] : 0.0f;
+                const float* col_nc = col_buf + c * k_spatial * total_spatial + n * in_spatial;
+                float* out_nc = out_ptr + nc * out_spatial;
+                scatter_plane_2d(col_nc, total_spatial, out_nc, bval);
+            }
+        });
+        return true;
+    }
+
+    std::vector<float> col_fallback;
+    float* col_buf = acquire_deconv_tls_f32(
+        tl_col, col_fallback, static_cast<size_t>(col_rows * in_spatial));
+    const int64_t scatter_grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(out_spatial * k_spatial, 1));
+    for (int64_t n = 0; n < N; ++n) {
+        for (int64_t g = 0; g < groups; ++g) {
+            const float* in_n_g = in_ptr + (n * C_in + g * C_in_g) * in_spatial;
+            const float* w_g = w_ptr + g * C_in_g * col_rows;
+            gemm_direct(true, false, col_rows, in_spatial, C_in_g,
+                        1.0f, w_g, col_rows,
+                        in_n_g, in_spatial,
+                        0.0f, col_buf, in_spatial);
+            parallel_for(0, C_out_g, scatter_grain, [&](int64_t cb, int64_t ce) {
+                for (int64_t co = cb; co < ce; ++co) {
+                    const int64_t c = g * C_out_g + co;
+                    const float bval = b_ptr ? b_ptr[c] : 0.0f;
+                    scatter_plane_2d(col_buf + co * k_spatial * in_spatial, in_spatial,
+                                     out_ptr + (n * C_out + c) * out_spatial, bval);
+                }
+            });
+        }
+    }
+    return true;
+#endif
+}
+
+// Fast BLAS GEMM + SIMD col2vol for Float32 conv_transpose3d.
+static bool conv_transpose3d_blas_f32(
+        const Tensor& input, const Tensor& weight, const Tensor& bias,
+        int64_t sD, int64_t sH, int64_t sW,
+        int64_t pD, int64_t pH, int64_t pW,
+        int64_t dD, int64_t dH, int64_t dW,
+        int64_t groups, Tensor& out) {
+#if !defined(USE_MKL) && !defined(USE_BLAS)
+    (void)input; (void)weight; (void)bias; (void)sD; (void)sH; (void)sW;
+    (void)pD; (void)pH; (void)pW; (void)dD; (void)dH; (void)dW; (void)groups; (void)out;
+    return false;
+#else
+    const int64_t N = input.size(0);
+    const int64_t C_in = input.size(1);
+    const int64_t D_in = input.size(2);
+    const int64_t H_in = input.size(3);
+    const int64_t W_in = input.size(4);
+    const int64_t C_out_g = weight.size(1);
+    const int64_t kD = weight.size(2);
+    const int64_t kH = weight.size(3);
+    const int64_t kW = weight.size(4);
+    const int64_t C_out = out.size(1);
+    const int64_t D_out = out.size(2);
+    const int64_t H_out = out.size(3);
+    const int64_t W_out = out.size(4);
+    const int64_t C_in_g = C_in / groups;
+    const int64_t in_vol = D_in * H_in * W_in;
+    const int64_t out_vol = D_out * H_out * W_out;
+    const int64_t k_vol = kD * kH * kW;
+    const int64_t col_rows = C_out_g * k_vol;
+    if (N <= 0 || C_in_g <= 0 || C_out_g <= 0 || in_vol <= 0 || out_vol <= 0) {
+        return false;
+    }
+    if (col_rows > (16LL << 20) / std::max<int64_t>(in_vol, 1)) {
+        return false;
+    }
+#ifndef USE_MKL
+    if (col_rows > INT32_MAX || C_in_g > INT32_MAX || in_vol > INT32_MAX) return false;
+#endif
+
+    const float* in_ptr = input.data_ptr<float>();
+    const float* w_ptr = weight.data_ptr<float>();
+    const float* b_ptr = (bias.defined() && bias.numel() > 0) ? bias.data_ptr<float>() : nullptr;
+    float* out_ptr = out.data_ptr<float>();
+
+    auto scatter_vol_3d = [&](const float* col_c, int64_t col_row_stride,
+                              float* out_c, float bval) {
+        if (bval == 0.0f) {
+            std::memset(out_c, 0, static_cast<size_t>(out_vol) * sizeof(float));
+        } else {
+            std::fill(out_c, out_c + out_vol, bval);
+        }
+        const bool unit_w = (sW == 1 && dW == 1);
+        const int64_t in_hw = H_in * W_in;
+        const int64_t out_hw = H_out * W_out;
+        for (int64_t kd = 0; kd < kD; ++kd) {
+            const int64_t d_lo = pD - kd * dD;
+            const int64_t d_beg = (d_lo <= 0) ? 0 : (d_lo + sD - 1) / sD;
+            const int64_t d_hi = D_out + pD - kd * dD;
+            const int64_t d_end = (d_hi <= 0) ? 0 : std::min<int64_t>(D_in, (d_hi + sD - 1) / sD);
+            if (d_beg >= d_end) continue;
+            for (int64_t kh = 0; kh < kH; ++kh) {
+                const int64_t h_lo = pH - kh * dH;
+                const int64_t h_beg = (h_lo <= 0) ? 0 : (h_lo + sH - 1) / sH;
+                const int64_t h_hi = H_out + pH - kh * dH;
+                const int64_t h_end = (h_hi <= 0) ? 0 : std::min<int64_t>(H_in, (h_hi + sH - 1) / sH);
+                if (h_beg >= h_end) continue;
+                for (int64_t kw = 0; kw < kW; ++kw) {
+                    const int64_t w_lo = pW - kw * dW;
+                    const int64_t w_beg = (w_lo <= 0) ? 0 : (w_lo + sW - 1) / sW;
+                    const int64_t w_hi = W_out + pW - kw * dW;
+                    const int64_t w_end = (w_hi <= 0) ? 0 : std::min<int64_t>(W_in, (w_hi + sW - 1) / sW);
+                    if (w_beg >= w_end) continue;
+                    const float* col_k = col_c + ((kd * kH + kh) * kW + kw) * col_row_stride;
+                    if (unit_w) {
+                        const int64_t w_out_beg = w_beg + kw - pW;
+                        const int64_t w_len = w_end - w_beg;
+                        for (int64_t di = d_beg; di < d_end; ++di) {
+                            const int64_t d_out_off = (di * sD + kd * dD - pD) * out_hw;
+                            const int64_t d_in_off = di * in_hw;
+                            for (int64_t hi = h_beg; hi < h_end; ++hi) {
+                                const int64_t ho = hi * sH + kh * dH - pH;
+                                deconv_vec_add_f32(out_c + d_out_off + ho * W_out + w_out_beg,
+                                                   col_k + d_in_off + hi * W_in + w_beg, w_len);
+                            }
+                        }
+                    } else if (sW == 2) {
+                        const int64_t w_off = kw * dW - pW;
+                        for (int64_t di = d_beg; di < d_end; ++di) {
+                            const int64_t d_out_off = (di * sD + kd * dD - pD) * out_hw;
+                            const int64_t d_in_off = di * in_hw;
+                            for (int64_t hi = h_beg; hi < h_end; ++hi) {
+                                const int64_t ho = hi * sH + kh * dH - pH;
+                                deconv_vec_add_stride2_f32(out_c + d_out_off + ho * W_out, W_out,
+                                                           col_k + d_in_off + hi * W_in,
+                                                           w_beg, w_end, w_off);
+                            }
+                        }
+                    } else {
+                        for (int64_t di = d_beg; di < d_end; ++di) {
+                            const int64_t d_out_off = (di * sD + kd * dD - pD) * out_hw;
+                            const int64_t d_in_off = di * in_hw;
+                            for (int64_t hi = h_beg; hi < h_end; ++hi) {
+                                const int64_t ho = hi * sH + kh * dH - pH;
+                                float* dst_row = out_c + d_out_off + ho * W_out;
+                                const float* src_row = col_k + d_in_off + hi * W_in;
+                                for (int64_t wi = w_beg; wi < w_end; ++wi) {
+                                    dst_row[wi * sW + kw * dW - pW] += src_row[wi];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    thread_local std::vector<float> tl_col3d;
+    thread_local std::vector<float> tl_in3d_pack;
+
+    // Batch-pack [N, C_in, D*H*W] -> [C_in, N*D*H*W] when groups == 1 and
+    // N > 1 (e.g. [2,16,16,16,16]) so OpenBLAS runs ONE wide GEMM and
+    // col2vol scatters all N * C_out volumes in a single parallel_for.
+    const bool batch_pack =
+        (groups == 1 && N > 1 &&
+         N <= INT32_MAX / std::max<int64_t>(in_vol, 1) &&
+         col_rows <= (8LL << 20) / std::max<int64_t>(N * in_vol, 1) &&
+         C_in <= (4LL << 20) / std::max<int64_t>(N * in_vol, 1));
+    if (batch_pack) {
+        const int64_t total_vol = N * in_vol;
+        std::vector<float> in_pack_fallback;
+        std::vector<float> col_fallback;
+        float* in_packed = acquire_deconv_tls_f32(
+            tl_in3d_pack, in_pack_fallback, static_cast<size_t>(C_in * total_vol));
+        float* col_buf = acquire_deconv_tls_f32(
+            tl_col3d, col_fallback, static_cast<size_t>(col_rows * total_vol));
+        const int64_t pack_total = C_in * N;
+        const int64_t pack_grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(in_vol, 1));
+        parallel_for(0, pack_total, pack_grain, [&](int64_t b, int64_t e) {
+            for (int64_t cn = b; cn < e; ++cn) {
+                const int64_t c = cn / N;
+                const int64_t n = cn % N;
+                std::memcpy(in_packed + (c * N + n) * in_vol,
+                            in_ptr + (n * C_in + c) * in_vol,
+                            static_cast<size_t>(in_vol) * sizeof(float));
+            }
+        });
+        gemm_direct(true, false, col_rows, total_vol, C_in,
+                    1.0f, w_ptr, col_rows,
+                    in_packed, total_vol,
+                    0.0f, col_buf, total_vol);
+        const int64_t total_vols = N * C_out;
+        const int64_t scatter_grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(out_vol * k_vol, 1));
+        parallel_for(0, total_vols, scatter_grain, [&](int64_t b, int64_t e) {
+            for (int64_t nc = b; nc < e; ++nc) {
+                const int64_t n = nc / C_out;
+                const int64_t c = nc % C_out;
+                const float bval = b_ptr ? b_ptr[c] : 0.0f;
+                const float* col_nc = col_buf + c * k_vol * total_vol + n * in_vol;
+                scatter_vol_3d(col_nc, total_vol, out_ptr + nc * out_vol, bval);
+            }
+        });
+        return true;
+    }
+
+    std::vector<float> col_fallback;
+    float* col_buf = acquire_deconv_tls_f32(
+        tl_col3d, col_fallback, static_cast<size_t>(col_rows * in_vol));
+    const int64_t scatter_grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(out_vol * k_vol, 1));
+    for (int64_t n = 0; n < N; ++n) {
+        for (int64_t g = 0; g < groups; ++g) {
+            const float* in_n_g = in_ptr + (n * C_in + g * C_in_g) * in_vol;
+            const float* w_g = w_ptr + g * C_in_g * col_rows;
+            gemm_direct(true, false, col_rows, in_vol, C_in_g,
+                        1.0f, w_g, col_rows,
+                        in_n_g, in_vol,
+                        0.0f, col_buf, in_vol);
+            parallel_for(0, C_out_g, scatter_grain, [&](int64_t cb, int64_t ce) {
+                for (int64_t co = cb; co < ce; ++co) {
+                    const int64_t c = g * C_out_g + co;
+                    const float bval = b_ptr ? b_ptr[c] : 0.0f;
+                    scatter_vol_3d(col_buf + co * k_vol * in_vol, in_vol,
+                                   out_ptr + (n * C_out + c) * out_vol, bval);
+                }
+            });
+        }
+    }
+    return true;
+#endif
+}
+
 #ifdef USE_ONEDNN
 
 struct CachedDeconvWeight {
+    weak_intrusive_ptr<TensorImpl> owner;
     const void* data;
     uint32_t version;
     memory::desc source_md;
@@ -4154,9 +4689,6 @@ static bool conv_transpose2d_onednn(const Tensor& input, const Tensor& weight, c
         auto& eng = OneDNNContext::get_engine();
         auto& s = OneDNNContext::get_stream();
 
-        // The strides-only weight view below assumes contiguous storage; a
-        // channels-last activation passes through untouched so its nhwc user
-        // descriptor can be bound zero-copy.
         Tensor input_c = (input.unsafeGetTensorImpl()->has_onednn_md() ||
                           input.is_contiguous(MemoryFormat::ChannelsLast))
                              ? input : input.contiguous();
@@ -4186,22 +4718,29 @@ static bool conv_transpose2d_onednn(const Tensor& input, const Tensor& weight, c
         struct CachedDeconv {
             deconvolution_forward::primitive_desc pd;
             deconvolution_forward prim;
+            memory::desc expected_src_md;
+            memory::desc expected_weights_md;
+            memory::desc expected_dst_md;
+            memory::desc expected_bias_md;
+            memory::desc scratchpad_md;
+            size_t scratchpad_bytes = 0;
+            bool reject_slow = false;
+            std::mutex reorder_mtx;
+            std::vector<std::pair<memory::desc, reorder>> reorder_src_cache;
+            std::vector<std::pair<memory::desc, reorder>> reorder_dst_cache;
         };
-        static std::unordered_map<ConvKey, CachedDeconv> cache;
+        static std::unordered_map<ConvKey, std::shared_ptr<CachedDeconv>> cache;
         static std::mutex mtx;
 
-        CachedDeconv cached_entry;
-        bool found = false;
+        std::shared_ptr<CachedDeconv> cached_entry;
         {
             std::lock_guard<std::mutex> lock(mtx);
             auto it = cache.find(key);
-            if (it != cache.end()) { cached_entry = it->second; found = true; }
+            if (it != cache.end()) cached_entry = it->second;
         }
 
         memory::dims src_dims = {N, C_in, H_in, W_in};
         memory::dims dst_dims = {N, C_out, H_out, W_out};
-        // oneDNN deconv weights: [g, C_out/g, C_in/g, kH, kW]; the strides
-        // realize the transpose of the user's [C_in, C_out/g, kH, kW] buffer.
         memory::dims weights_dims, weight_strides;
         if (groups > 1) {
             weights_dims = {groups, C_out_g, C_in_g, kH, kW};
@@ -4212,14 +4751,9 @@ static bool conv_transpose2d_onednn(const Tensor& input, const Tensor& weight, c
             weight_strides = {kH * kW, C_out * kH * kW, kW, 1};
         }
 
-        if (!found) {
+        if (!cached_entry) {
             auto src_md = memory::desc(src_dims, memory::data_type::f32, memory::format_tag::any);
             auto dst_md = memory::desc(dst_dims, memory::data_type::f32, memory::format_tag::any);
-            // Weights must be queried as any: the fast brgemm deconv kernel
-            // (brgconv_strided) rejects the transposed-stride user view and
-            // would fall back to the gemm-based reference deconvolution.  The
-            // reorder from the transposed view into the blocked layout the
-            // primitive picks is cached below.
             auto weights_md = memory::desc(weights_dims, memory::data_type::f32, memory::format_tag::any);
             memory::desc bias_md;
             if (key.has_bias) {
@@ -4232,28 +4766,49 @@ static bool conv_transpose2d_onednn(const Tensor& input, const Tensor& weight, c
             memory::dims strides_dims = {stride[0], stride[1]};
             memory::dims dilates_dims = {dilation[0] - 1, dilation[1] - 1};
             memory::dims padding_l_dims = {padding[0], padding[1]};
-            // oneDNN deconv: osize = (isize-1)*s - pad_l - pad_r + d*(k-1) + 1,
             memory::dims padding_r_dims = {padding[0] - output_padding[0],
                                            padding[1] - output_padding[1]};
 
+            primitive_attr attr;
+            attr.set_scratchpad_mode(scratchpad_mode::user);
             auto deconv_pd = deconvolution_forward::primitive_desc(
                 eng, prop_kind::forward_inference, algorithm::deconvolution_direct,
                 src_md, weights_md, bias_md, dst_md,
-                strides_dims, dilates_dims, padding_l_dims, padding_r_dims);
-            cached_entry = {deconv_pd, deconvolution_forward(deconv_pd)};
-            std::lock_guard<std::mutex> lock(mtx);
-            cache.insert({key, cached_entry});
-        }
+                strides_dims, dilates_dims, padding_l_dims, padding_r_dims, attr);
 
-        auto& prim = cached_entry.prim;
-        auto& pd = cached_entry.pd;
-        auto expected_src_md = pd.src_desc();
-        auto expected_weights_md = pd.weights_desc();
-        auto expected_dst_md = pd.dst_desc();
+            auto entry = std::make_shared<CachedDeconv>();
+            entry->pd = std::move(deconv_pd);
+#if defined(__aarch64__) && defined(USE_BLAS)
+            const char* info = entry->pd.impl_info_str();
+            if (info != nullptr &&
+                (std::strstr(info, "ref") != nullptr || std::strstr(info, "gemm") != nullptr)) {
+                entry->reject_slow = true;
+            }
+#endif
+            if (!entry->reject_slow) {
+                entry->prim = deconvolution_forward(entry->pd);
+                entry->expected_src_md = entry->pd.src_desc();
+                entry->expected_weights_md = entry->pd.weights_desc();
+                entry->expected_dst_md = entry->pd.dst_desc();
+                if (key.has_bias) entry->expected_bias_md = entry->pd.bias_desc();
+                entry->scratchpad_md = entry->pd.scratchpad_desc();
+                entry->scratchpad_bytes = entry->scratchpad_md.get_size();
+            }
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                auto [it, inserted] = cache.emplace(key, entry);
+                cached_entry = it->second;
+            }
+        }
+        if (cached_entry->reject_slow) return false;
+
+        const auto& expected_src_md = cached_entry->expected_src_md;
+        const auto& expected_weights_md = cached_entry->expected_weights_md;
+        const auto& expected_dst_md = cached_entry->expected_dst_md;
 
         // 1. Input
         memory src_mem;
-        Storage reordered_input_storage;
+        Storage reordered_input_fallback;
         memory::desc user_src_md;
         if (input_c.unsafeGetTensorImpl()->has_onednn_md()) {
             user_src_md = *std::static_pointer_cast<memory::desc>(
@@ -4265,15 +4820,28 @@ static bool conv_transpose2d_onednn(const Tensor& input, const Tensor& weight, c
         }
         auto user_src_mem = memory(user_src_md, eng, input_c.data_ptr<float>());
         if (expected_src_md != user_src_md) {
-            reordered_input_storage = Storage(expected_src_md.get_size(),
-                                              getAllocator(input_c.device().type()));
-            src_mem = memory(expected_src_md, eng, reordered_input_storage.data());
-            reorder(user_src_mem, src_mem).execute(s, user_src_mem, src_mem);
+            void* src_buf = conv_tl_src_buf(expected_src_md.get_size(),
+                                            reordered_input_fallback,
+                                            input_c.device().type());
+            src_mem = memory(expected_src_md, eng, src_buf);
+            reorder r_src;
+            bool r_found = false;
+            {
+                std::lock_guard<std::mutex> rlock(cached_entry->reorder_mtx);
+                for (const auto& item : cached_entry->reorder_src_cache) {
+                    if (item.first == user_src_md) { r_src = item.second; r_found = true; break; }
+                }
+                if (!r_found) {
+                    r_src = reorder(user_src_mem, src_mem);
+                    cached_entry->reorder_src_cache.push_back({user_src_md, r_src});
+                }
+            }
+            r_src.execute(s, user_src_mem, src_mem);
         } else {
             src_mem = user_src_mem;
         }
 
-        // 2. Weights (transposed view -> blocked, cached across calls)
+        // 2. Weights (transposed view -> blocked, cached per live TensorImpl)
         memory weights_mem;
         Storage reordered_weight_storage;
         auto user_weights_md = memory::desc(weights_dims, memory::data_type::f32, weight_strides);
@@ -4292,15 +4860,24 @@ static bool conv_transpose2d_onednn(const Tensor& input, const Tensor& weight, c
             std::lock_guard<std::mutex> lock(weight_cache_mutex);
             auto it = weight_cache.find(weight_impl);
             if (it != weight_cache.end()) {
-                for (const auto& cached : it->second) {
-                    if (cached.data == weight_data && cached.version == weight_version &&
-                        cached.source_md == user_weights_md &&
-                        cached.expected_md == expected_weights_md) {
-                        reordered_weight_storage = cached.storage;
-                        weights_mem = memory(expected_weights_md, eng,
-                                             reordered_weight_storage.data());
-                        weight_hit = true;
-                        break;
+                auto& entries = it->second;
+                entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                             [](const CachedDeconvWeight& c) { return c.owner.expired(); }),
+                              entries.end());
+                if (entries.empty()) {
+                    weight_cache.erase(it);
+                } else {
+                    for (const auto& cached : entries) {
+                        if (cached.owner.lock().get() == weight_impl &&
+                            cached.data == weight_data && cached.version == weight_version &&
+                            cached.source_md == user_weights_md &&
+                            cached.expected_md == expected_weights_md) {
+                            reordered_weight_storage = cached.storage;
+                            weights_mem = memory(expected_weights_md, eng,
+                                                 reordered_weight_storage.data());
+                            weight_hit = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -4315,12 +4892,13 @@ static bool conv_transpose2d_onednn(const Tensor& input, const Tensor& weight, c
             auto& entries = weight_cache[weight_impl];
             entries.erase(std::remove_if(entries.begin(), entries.end(),
                                          [&](const CachedDeconvWeight& cached) {
-                                             return cached.source_md == user_weights_md &&
-                                                    cached.expected_md == expected_weights_md;
+                                             return cached.owner.expired() ||
+                                                    (cached.source_md == user_weights_md &&
+                                                     cached.expected_md == expected_weights_md);
                                          }),
                           entries.end());
-            entries.push_back({weight_data, weight_version, user_weights_md,
-                               expected_weights_md, reordered_weight_storage});
+            entries.push_back({weight.unsafeGetTensorImpl(), weight_data, weight_version,
+                               user_weights_md, expected_weights_md, reordered_weight_storage});
         }
 
         // 3. Output
@@ -4330,24 +4908,25 @@ static bool conv_transpose2d_onednn(const Tensor& input, const Tensor& weight, c
             output.is_contiguous(MemoryFormat::ChannelsLast)
                 ? memory::format_tag::nhwc
                 : memory::format_tag::nchw);
-        bool need_reorder_dst = (expected_dst_md != user_dst_md);
-        Storage blocked_storage_handle;
+        const bool need_reorder_dst = (expected_dst_md != user_dst_md);
+        Storage blocked_storage_fallback;
         if (need_reorder_dst) {
-            blocked_storage_handle = Storage(expected_dst_md.get_size(),
-                                             getAllocator(output.device().type()));
-            dst_mem = memory(expected_dst_md, eng, blocked_storage_handle.data());
+            void* dst_buf = conv_tl_dst_buf(expected_dst_md.get_size(),
+                                            blocked_storage_fallback,
+                                            output.device().type());
+            dst_mem = memory(expected_dst_md, eng, dst_buf);
         } else {
             dst_mem = memory(expected_dst_md, eng, output.data_ptr<float>());
         }
 
         std::unordered_map<int, memory> args;
-        args.insert({DNNL_ARG_SRC, src_mem});
-        args.insert({DNNL_ARG_WEIGHTS, weights_mem});
-        args.insert({DNNL_ARG_DST, dst_mem});
+        args.emplace(DNNL_ARG_SRC, src_mem);
+        args.emplace(DNNL_ARG_WEIGHTS, weights_mem);
+        args.emplace(DNNL_ARG_DST, dst_mem);
 
         if (key.has_bias) {
             auto user_bias_md = memory::desc({bias_c.size(0)}, memory::data_type::f32, memory::format_tag::x);
-            auto expected_bias_md = pd.bias_desc();
+            const auto& expected_bias_md = cached_entry->expected_bias_md;
             memory bias_mem;
             if (expected_bias_md != user_bias_md) {
                 auto user_bias_mem = memory(user_bias_md, eng, bias_c.data_ptr<float>());
@@ -4356,22 +4935,35 @@ static bool conv_transpose2d_onednn(const Tensor& input, const Tensor& weight, c
             } else {
                 bias_mem = memory(user_bias_md, eng, bias_c.data_ptr<float>());
             }
-            args.insert({DNNL_ARG_BIAS, bias_mem});
+            args.emplace(DNNL_ARG_BIAS, bias_mem);
         }
 
-        Storage scratch_storage_handle;
-        if (pd.scratchpad_desc().get_size() > 0) {
-            scratch_storage_handle = Storage(pd.scratchpad_desc().get_size(),
-                                             getAllocator(output.device().type()));
-            args.insert({DNNL_ARG_SCRATCHPAD,
-                         memory(pd.scratchpad_desc(), eng, scratch_storage_handle.data())});
+        Storage scratch_fallback;
+        if (cached_entry->scratchpad_bytes > 0) {
+            void* sp_buf = conv_tl_scratch_buf(cached_entry->scratchpad_bytes,
+                                               scratch_fallback,
+                                               output.device().type());
+            args.emplace(DNNL_ARG_SCRATCHPAD,
+                         memory(cached_entry->scratchpad_md, eng, sp_buf));
         }
 
-        prim.execute(s, args);
+        cached_entry->prim.execute(s, args);
 
         if (need_reorder_dst) {
             auto user_dst_mem = memory(user_dst_md, eng, output.data_ptr<float>());
-            reorder(dst_mem, user_dst_mem).execute(s, dst_mem, user_dst_mem);
+            reorder r_dst;
+            bool r_found = false;
+            {
+                std::lock_guard<std::mutex> rlock(cached_entry->reorder_mtx);
+                for (const auto& item : cached_entry->reorder_dst_cache) {
+                    if (item.first == user_dst_md) { r_dst = item.second; r_found = true; break; }
+                }
+                if (!r_found) {
+                    r_dst = reorder(dst_mem, user_dst_mem);
+                    cached_entry->reorder_dst_cache.push_back({user_dst_md, r_dst});
+                }
+            }
+            r_dst.execute(s, dst_mem, user_dst_mem);
         }
 
         s.wait();
@@ -4404,7 +4996,6 @@ static bool conv_transpose3d_onednn(const Tensor& input, const Tensor& weight, c
         auto& eng = OneDNNContext::get_engine();
         auto& s = OneDNNContext::get_stream();
 
-        // The ncdhw / strides-only weight views below assume contiguous storage.
         Tensor input_c = input.unsafeGetTensorImpl()->has_onednn_md()
                              ? input : input.contiguous();
         Tensor weight_c = weight.contiguous();
@@ -4436,22 +5027,29 @@ static bool conv_transpose3d_onednn(const Tensor& input, const Tensor& weight, c
         struct CachedDeconv3d {
             deconvolution_forward::primitive_desc pd;
             deconvolution_forward prim;
+            memory::desc expected_src_md;
+            memory::desc expected_weights_md;
+            memory::desc expected_dst_md;
+            memory::desc expected_bias_md;
+            memory::desc scratchpad_md;
+            size_t scratchpad_bytes = 0;
+            bool reject_slow = false;
+            std::mutex reorder_mtx;
+            std::vector<std::pair<memory::desc, reorder>> reorder_src_cache;
+            std::vector<std::pair<memory::desc, reorder>> reorder_dst_cache;
         };
-        static std::unordered_map<ConvKey, CachedDeconv3d> cache;
+        static std::unordered_map<ConvKey, std::shared_ptr<CachedDeconv3d>> cache;
         static std::mutex mtx;
 
-        CachedDeconv3d cached_entry;
-        bool found = false;
+        std::shared_ptr<CachedDeconv3d> cached_entry;
         {
             std::lock_guard<std::mutex> lock(mtx);
             auto it = cache.find(key);
-            if (it != cache.end()) { cached_entry = it->second; found = true; }
+            if (it != cache.end()) cached_entry = it->second;
         }
 
         memory::dims src_dims = {N, C_in, D_in, H_in, W_in};
         memory::dims dst_dims = {N, C_out, D_out, H_out, W_out};
-        // oneDNN deconv weights: [g, C_out/g, C_in/g, kD, kH, kW]; strides
-        // realize the transpose of [C_in, C_out/g, kD, kH, kW].
         memory::dims weights_dims, weight_strides;
         if (groups > 1) {
             weights_dims = {groups, C_out_g, C_in_g, kD, kH, kW};
@@ -4462,11 +5060,9 @@ static bool conv_transpose3d_onednn(const Tensor& input, const Tensor& weight, c
             weight_strides = {kD * kH * kW, C_out * kD * kH * kW, kH * kW, kW, 1};
         }
 
-        if (!found) {
+        if (!cached_entry) {
             auto src_md = memory::desc(src_dims, memory::data_type::f32, memory::format_tag::any);
             auto dst_md = memory::desc(dst_dims, memory::data_type::f32, memory::format_tag::any);
-            // Weights queried as any so the brgemm deconv kernel is selected;
-            // the transposed-stride user view is reordered below (cached).
             auto weights_md = memory::desc(weights_dims, memory::data_type::f32, memory::format_tag::any);
             memory::desc bias_md;
             if (key.has_bias) {
@@ -4483,24 +5079,46 @@ static bool conv_transpose3d_onednn(const Tensor& input, const Tensor& weight, c
                                            padding[1] - output_padding[1],
                                            padding[2] - output_padding[2]};
 
+            primitive_attr attr;
+            attr.set_scratchpad_mode(scratchpad_mode::user);
             auto deconv_pd = deconvolution_forward::primitive_desc(
                 eng, prop_kind::forward_inference, algorithm::deconvolution_direct,
                 src_md, weights_md, bias_md, dst_md,
-                strides_dims, dilates_dims, padding_l_dims, padding_r_dims);
-            cached_entry = {deconv_pd, deconvolution_forward(deconv_pd)};
-            std::lock_guard<std::mutex> lock(mtx);
-            cache.insert({key, cached_entry});
-        }
+                strides_dims, dilates_dims, padding_l_dims, padding_r_dims, attr);
 
-        auto& prim = cached_entry.prim;
-        auto& pd = cached_entry.pd;
-        auto expected_src_md = pd.src_desc();
-        auto expected_weights_md = pd.weights_desc();
-        auto expected_dst_md = pd.dst_desc();
+            auto entry = std::make_shared<CachedDeconv3d>();
+            entry->pd = std::move(deconv_pd);
+#if defined(__aarch64__) && defined(USE_BLAS)
+            const char* info = entry->pd.impl_info_str();
+            if (info != nullptr &&
+                (std::strstr(info, "ref") != nullptr || std::strstr(info, "gemm") != nullptr)) {
+                entry->reject_slow = true;
+            }
+#endif
+            if (!entry->reject_slow) {
+                entry->prim = deconvolution_forward(entry->pd);
+                entry->expected_src_md = entry->pd.src_desc();
+                entry->expected_weights_md = entry->pd.weights_desc();
+                entry->expected_dst_md = entry->pd.dst_desc();
+                if (key.has_bias) entry->expected_bias_md = entry->pd.bias_desc();
+                entry->scratchpad_md = entry->pd.scratchpad_desc();
+                entry->scratchpad_bytes = entry->scratchpad_md.get_size();
+            }
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                auto [it, inserted] = cache.emplace(key, entry);
+                cached_entry = it->second;
+            }
+        }
+        if (cached_entry->reject_slow) return false;
+
+        const auto& expected_src_md = cached_entry->expected_src_md;
+        const auto& expected_weights_md = cached_entry->expected_weights_md;
+        const auto& expected_dst_md = cached_entry->expected_dst_md;
 
         // 1. Input
         memory src_mem;
-        Storage reordered_input_storage;
+        Storage reordered_input_fallback;
         memory::desc user_src_md;
         if (input_c.unsafeGetTensorImpl()->has_onednn_md()) {
             user_src_md = *std::static_pointer_cast<memory::desc>(
@@ -4510,15 +5128,28 @@ static bool conv_transpose3d_onednn(const Tensor& input, const Tensor& weight, c
         }
         auto user_src_mem = memory(user_src_md, eng, input_c.data_ptr<float>());
         if (expected_src_md != user_src_md) {
-            reordered_input_storage = Storage(expected_src_md.get_size(),
-                                              getAllocator(input_c.device().type()));
-            src_mem = memory(expected_src_md, eng, reordered_input_storage.data());
-            reorder(user_src_mem, src_mem).execute(s, user_src_mem, src_mem);
+            void* src_buf = conv_tl_src_buf(expected_src_md.get_size(),
+                                            reordered_input_fallback,
+                                            input_c.device().type());
+            src_mem = memory(expected_src_md, eng, src_buf);
+            reorder r_src;
+            bool r_found = false;
+            {
+                std::lock_guard<std::mutex> rlock(cached_entry->reorder_mtx);
+                for (const auto& item : cached_entry->reorder_src_cache) {
+                    if (item.first == user_src_md) { r_src = item.second; r_found = true; break; }
+                }
+                if (!r_found) {
+                    r_src = reorder(user_src_mem, src_mem);
+                    cached_entry->reorder_src_cache.push_back({user_src_md, r_src});
+                }
+            }
+            r_src.execute(s, user_src_mem, src_mem);
         } else {
             src_mem = user_src_mem;
         }
 
-        // 2. Weights (transposed view -> blocked, cached across calls)
+        // 2. Weights (transposed view -> blocked, cached per live TensorImpl)
         memory weights_mem;
         Storage reordered_weight_storage;
         auto user_weights_md = memory::desc(weights_dims, memory::data_type::f32, weight_strides);
@@ -4537,15 +5168,24 @@ static bool conv_transpose3d_onednn(const Tensor& input, const Tensor& weight, c
             std::lock_guard<std::mutex> lock(weight_cache_mutex);
             auto it = weight_cache.find(weight_impl);
             if (it != weight_cache.end()) {
-                for (const auto& cached : it->second) {
-                    if (cached.data == weight_data && cached.version == weight_version &&
-                        cached.source_md == user_weights_md &&
-                        cached.expected_md == expected_weights_md) {
-                        reordered_weight_storage = cached.storage;
-                        weights_mem = memory(expected_weights_md, eng,
-                                             reordered_weight_storage.data());
-                        weight_hit = true;
-                        break;
+                auto& entries = it->second;
+                entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                             [](const CachedDeconvWeight& c) { return c.owner.expired(); }),
+                              entries.end());
+                if (entries.empty()) {
+                    weight_cache.erase(it);
+                } else {
+                    for (const auto& cached : entries) {
+                        if (cached.owner.lock().get() == weight_impl &&
+                            cached.data == weight_data && cached.version == weight_version &&
+                            cached.source_md == user_weights_md &&
+                            cached.expected_md == expected_weights_md) {
+                            reordered_weight_storage = cached.storage;
+                            weights_mem = memory(expected_weights_md, eng,
+                                                 reordered_weight_storage.data());
+                            weight_hit = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -4560,35 +5200,37 @@ static bool conv_transpose3d_onednn(const Tensor& input, const Tensor& weight, c
             auto& entries = weight_cache[weight_impl];
             entries.erase(std::remove_if(entries.begin(), entries.end(),
                                          [&](const CachedDeconvWeight& cached) {
-                                             return cached.source_md == user_weights_md &&
-                                                    cached.expected_md == expected_weights_md;
+                                             return cached.owner.expired() ||
+                                                    (cached.source_md == user_weights_md &&
+                                                     cached.expected_md == expected_weights_md);
                                          }),
                           entries.end());
-            entries.push_back({weight_data, weight_version, user_weights_md,
-                               expected_weights_md, reordered_weight_storage});
+            entries.push_back({weight.unsafeGetTensorImpl(), weight_data, weight_version,
+                               user_weights_md, expected_weights_md, reordered_weight_storage});
         }
 
         // 3. Output
         memory dst_mem;
         auto user_dst_md = memory::desc(dst_dims, memory::data_type::f32, memory::format_tag::ncdhw);
-        bool need_reorder_dst = (expected_dst_md != user_dst_md);
-        Storage blocked_storage_handle;
+        const bool need_reorder_dst = (expected_dst_md != user_dst_md);
+        Storage blocked_storage_fallback;
         if (need_reorder_dst) {
-            blocked_storage_handle = Storage(expected_dst_md.get_size(),
-                                             getAllocator(output.device().type()));
-            dst_mem = memory(expected_dst_md, eng, blocked_storage_handle.data());
+            void* dst_buf = conv_tl_dst_buf(expected_dst_md.get_size(),
+                                            blocked_storage_fallback,
+                                            output.device().type());
+            dst_mem = memory(expected_dst_md, eng, dst_buf);
         } else {
             dst_mem = memory(expected_dst_md, eng, output.data_ptr<float>());
         }
 
         std::unordered_map<int, memory> args;
-        args.insert({DNNL_ARG_SRC, src_mem});
-        args.insert({DNNL_ARG_WEIGHTS, weights_mem});
-        args.insert({DNNL_ARG_DST, dst_mem});
+        args.emplace(DNNL_ARG_SRC, src_mem);
+        args.emplace(DNNL_ARG_WEIGHTS, weights_mem);
+        args.emplace(DNNL_ARG_DST, dst_mem);
 
-        if (bias_c.defined() && bias_c.numel() > 0) {
+        if (key.has_bias) {
             auto user_bias_md = memory::desc({bias_c.size(0)}, memory::data_type::f32, memory::format_tag::x);
-            auto expected_bias_md = pd.bias_desc();
+            const auto& expected_bias_md = cached_entry->expected_bias_md;
             memory bias_mem;
             if (expected_bias_md != user_bias_md) {
                 auto user_bias_mem = memory(user_bias_md, eng, bias_c.data_ptr<float>());
@@ -4597,22 +5239,35 @@ static bool conv_transpose3d_onednn(const Tensor& input, const Tensor& weight, c
             } else {
                 bias_mem = memory(user_bias_md, eng, bias_c.data_ptr<float>());
             }
-            args.insert({DNNL_ARG_BIAS, bias_mem});
+            args.emplace(DNNL_ARG_BIAS, bias_mem);
         }
 
-        Storage scratch_storage_handle;
-        if (pd.scratchpad_desc().get_size() > 0) {
-            scratch_storage_handle = Storage(pd.scratchpad_desc().get_size(),
-                                             getAllocator(output.device().type()));
-            args.insert({DNNL_ARG_SCRATCHPAD,
-                         memory(pd.scratchpad_desc(), eng, scratch_storage_handle.data())});
+        Storage scratch_fallback;
+        if (cached_entry->scratchpad_bytes > 0) {
+            void* sp_buf = conv_tl_scratch_buf(cached_entry->scratchpad_bytes,
+                                               scratch_fallback,
+                                               output.device().type());
+            args.emplace(DNNL_ARG_SCRATCHPAD,
+                         memory(cached_entry->scratchpad_md, eng, sp_buf));
         }
 
-        prim.execute(s, args);
+        cached_entry->prim.execute(s, args);
 
         if (need_reorder_dst) {
             auto user_dst_mem = memory(user_dst_md, eng, output.data_ptr<float>());
-            reorder(dst_mem, user_dst_mem).execute(s, dst_mem, user_dst_mem);
+            reorder r_dst;
+            bool r_found = false;
+            {
+                std::lock_guard<std::mutex> rlock(cached_entry->reorder_mtx);
+                for (const auto& item : cached_entry->reorder_dst_cache) {
+                    if (item.first == user_dst_md) { r_dst = item.second; r_found = true; break; }
+                }
+                if (!r_found) {
+                    r_dst = reorder(dst_mem, user_dst_mem);
+                    cached_entry->reorder_dst_cache.push_back({user_dst_md, r_dst});
+                }
+            }
+            r_dst.execute(s, dst_mem, user_dst_mem);
         }
 
         s.wait();
@@ -4688,6 +5343,20 @@ Tensor conv_transpose2d_cpu(const Tensor& input_arg, const Tensor& weight_arg, c
     
     int64_t H_out = (H_in - 1) * sH - 2 * pH + dH * (kH - 1) + opH + 1;
     int64_t W_out = (W_in - 1) * sW - 2 * pW + dW * (kW - 1) + opW + 1;
+#if defined(__aarch64__) && defined(USE_BLAS)
+    // On ARM64, OpenBLAS GEMM + parallel NEON col2im avoids oneDNN's
+    // small-channel (C_out < 16) padding, NCHW<->NHWC reorders, and scalar
+    // ref_gemm fallback on strided/dilated deconvolutions.
+    if (input.dtype() == DType::Float32 && !use_cl &&
+        !input.unsafeGetTensorImpl()->has_onednn_md() &&
+        N > 0 && C_out > 0 && H_out > 0 && W_out > 0 &&
+        (C_out_group < 16 || sH != 1 || sW != 1 || dH != 1 || dW != 1)) {
+        Tensor out_blas = Tensor::empty({N, C_out, H_out, W_out}, input.dtype(), input.device());
+        if (conv_transpose2d_blas_f32(input, weight, bias, sH, sW, pH, pW, dH, dW, groups, out_blas)) {
+            return out_blas;
+        }
+    }
+#endif
 #ifdef USE_ONEDNN
 
     if (input.dtype() == DType::Float32) {
@@ -4705,6 +5374,13 @@ Tensor conv_transpose2d_cpu(const Tensor& input_arg, const Tensor& weight_arg, c
     // canonical layout for them.
     if (!input.is_contiguous()) {
         input = input.contiguous();
+    }
+
+    if (input.dtype() == DType::Float32 && N > 0 && C_out > 0 && H_out > 0 && W_out > 0) {
+        Tensor out_blas = Tensor::empty({N, C_out, H_out, W_out}, input.dtype(), input.device());
+        if (conv_transpose2d_blas_f32(input, weight, bias, sH, sW, pH, pW, dH, dW, groups, out_blas)) {
+            return out_blas;
+        }
     }
 
     Tensor out = Tensor::zeros({N, C_out, H_out, W_out}, input.dtype(), input.device()); // Initialize with zeros for accumulation
@@ -4829,6 +5505,18 @@ Tensor conv_transpose3d_cpu(const Tensor& input_arg, const Tensor& weight_arg, c
     int64_t D_out = (D_in - 1) * sD - 2 * pD + dD * (kD - 1) + opD + 1;
     int64_t H_out = (H_in - 1) * sH - 2 * pH + dH * (kH - 1) + opH + 1;
     int64_t W_out = (W_in - 1) * sW - 2 * pW + dW * (kW - 1) + opW + 1;
+#if defined(__aarch64__) && defined(USE_BLAS)
+    // On ARM64, OpenBLAS GEMM + parallel NEON col2vol outperforms oneDNN's
+    // 3D deconvolution (which lacks USE_CBLAS/ACL and pays NCDHW<->NDHWC
+    // reorders or scalar ref_gemm fallback).
+    if (input.dtype() == DType::Float32 && !input.unsafeGetTensorImpl()->has_onednn_md() &&
+        N > 0 && C_out > 0 && D_out > 0 && H_out > 0 && W_out > 0) {
+        Tensor out_blas = Tensor::empty({N, C_out, D_out, H_out, W_out}, input.dtype(), input.device());
+        if (conv_transpose3d_blas_f32(input, weight, bias, sD, sH, sW, pD, pH, pW, dD, dH, dW, groups, out_blas)) {
+            return out_blas;
+        }
+    }
+#endif
 #ifdef USE_ONEDNN
     if (input.dtype() == DType::Float32) {
         Tensor out_dnn = Tensor::empty({N, C_out, D_out, H_out, W_out}, input.dtype(), input.device());
@@ -4838,6 +5526,13 @@ Tensor conv_transpose3d_cpu(const Tensor& input_arg, const Tensor& weight_arg, c
         }
     }
 #endif // USE_ONEDNN
+
+    if (input.dtype() == DType::Float32 && N > 0 && C_out > 0 && D_out > 0 && H_out > 0 && W_out > 0) {
+        Tensor out_blas = Tensor::empty({N, C_out, D_out, H_out, W_out}, input.dtype(), input.device());
+        if (conv_transpose3d_blas_f32(input, weight, bias, sD, sH, sW, pD, pH, pW, dD, dH, dW, groups, out_blas)) {
+            return out_blas;
+        }
+    }
 
     Tensor out = Tensor::zeros({N, C_out, D_out, H_out, W_out}, input.dtype(), input.device());
 

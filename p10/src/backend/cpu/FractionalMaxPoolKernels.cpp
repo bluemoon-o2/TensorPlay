@@ -23,63 +23,106 @@ using namespace tensorplay::parallel;
 namespace {
 
 template <typename compute_t>
-static std::vector<int64_t> generate_intervals(compute_t sample, int64_t inputSize,
-                                               int64_t outputSize, int64_t poolSize) {
-    std::vector<int64_t> sequence(outputSize, 0);
+static inline void fill_intervals(compute_t sample, int64_t inputSize,
+                                  int64_t outputSize, int64_t poolSize,
+                                  int64_t* out) {
     if (outputSize > 1) {
-        compute_t alpha = static_cast<compute_t>(inputSize - poolSize) /
-                          static_cast<compute_t>(outputSize - 1);
+        const compute_t alpha = static_cast<compute_t>(inputSize - poolSize) /
+                                static_cast<compute_t>(outputSize - 1);
+        const int base = static_cast<int>(sample * alpha);
         for (int64_t i = 0; i < outputSize - 1; ++i) {
-            sequence[i] = static_cast<int64_t>(
-                static_cast<int>((i + sample) * alpha) - static_cast<int>(sample * alpha));
+            out[i] = static_cast<int64_t>(
+                static_cast<int>((i + sample) * alpha) - base);
         }
     }
     if (outputSize > 0) {
-        sequence[outputSize - 1] = inputSize - poolSize;
+        out[outputSize - 1] = inputSize - poolSize;
     }
-    return sequence;
 }
 
 template <typename storage_t, typename compute_t>
-static void fractional_max_pool2d_single_batch(
+static void fractional_max_pool2d_planes(
         const storage_t* input, storage_t* output, int64_t* indices,
         const storage_t* randomSamples,
-        int64_t numPlanes, int64_t inputW, int64_t inputH,
+        int64_t totalPlanes, int64_t inputW, int64_t inputH,
         int64_t outputW, int64_t outputH, int64_t poolSizeW, int64_t poolSizeH) {
-    parallel_for(0, numPlanes, 1, [&](int64_t begin, int64_t end) {
+    const int64_t inPlane = inputH * inputW;
+    const int64_t outPlane = outputH * outputW;
+    auto run_range = [&](int64_t begin, int64_t end) {
+        int64_t stackW[64], stackH[64];
+        std::vector<int64_t> heapW, heapH;
+        int64_t* seqW = outputW <= 64 ? stackW : (heapW.resize(static_cast<size_t>(outputW)), heapW.data());
+        int64_t* seqH = outputH <= 64 ? stackH : (heapH.resize(static_cast<size_t>(outputH)), heapH.data());
+        const compute_t neg_inf = -std::numeric_limits<compute_t>::infinity();
+        const bool k2x2 = (poolSizeH == 2 && poolSizeW == 2);
         for (int64_t plane = begin; plane < end; ++plane) {
             const storage_t* samplesForPlane = randomSamples + plane * 2;
-            auto sequenceW = generate_intervals<compute_t>(
-                static_cast<compute_t>(samplesForPlane[0]), inputW, outputW, poolSizeW);
-            auto sequenceH = generate_intervals<compute_t>(
-                static_cast<compute_t>(samplesForPlane[1]), inputH, outputH, poolSizeH);
+            fill_intervals<compute_t>(
+                static_cast<compute_t>(samplesForPlane[0]), inputW, outputW, poolSizeW, seqW);
+            fill_intervals<compute_t>(
+                static_cast<compute_t>(samplesForPlane[1]), inputH, outputH, poolSizeH, seqH);
 
-            const storage_t* inputForPlane = input + plane * inputW * inputH;
-            storage_t* outputForPlane = output + plane * outputW * outputH;
-            int64_t* indicesForPlane = indices + plane * outputW * outputH;
+            const storage_t* inputForPlane = input + plane * inPlane;
+            storage_t* outputForPlane = output + plane * outPlane;
+            int64_t* indicesForPlane = indices + plane * outPlane;
 
-            for (int64_t h = 0; h < outputH; ++h) {
-                const int64_t inputHStart = sequenceH[h];
-                for (int64_t w = 0; w < outputW; ++w) {
-                    const int64_t inputWStart = sequenceW[w];
-                    compute_t maxVal = -std::numeric_limits<compute_t>::infinity();
-                    int64_t maxIndex = inputHStart * inputW + inputWStart;
-                    for (int64_t h2 = inputHStart; h2 < inputHStart + poolSizeH; ++h2) {
-                        for (int64_t w2 = inputWStart; w2 < inputWStart + poolSizeW; ++w2) {
-                            const int64_t planeIndex = h2 * inputW + w2;
-                            const compute_t val = static_cast<compute_t>(inputForPlane[planeIndex]);
-                            if (val > maxVal || std::isnan(val)) {
-                                maxVal = val;
-                                maxIndex = planeIndex;
+            if (k2x2) {
+                for (int64_t h = 0; h < outputH; ++h) {
+                    const int64_t h0 = seqH[h];
+                    const int64_t off0 = h0 * inputW;
+                    const int64_t off1 = off0 + inputW;
+                    const storage_t* row0 = inputForPlane + off0;
+                    const storage_t* row1 = inputForPlane + off1;
+                    storage_t* outRow = outputForPlane + h * outputW;
+                    int64_t* idxRow = indicesForPlane + h * outputW;
+                    for (int64_t w = 0; w < outputW; ++w) {
+                        const int64_t w0 = seqW[w];
+                        compute_t maxVal = static_cast<compute_t>(row0[w0]);
+                        int64_t maxIndex = off0 + w0;
+                        const compute_t v01 = static_cast<compute_t>(row0[w0 + 1]);
+                        if (v01 > maxVal || std::isnan(v01)) { maxVal = v01; maxIndex = off0 + w0 + 1; }
+                        const compute_t v10 = static_cast<compute_t>(row1[w0]);
+                        if (v10 > maxVal || std::isnan(v10)) { maxVal = v10; maxIndex = off1 + w0; }
+                        const compute_t v11 = static_cast<compute_t>(row1[w0 + 1]);
+                        if (v11 > maxVal || std::isnan(v11)) { maxVal = v11; maxIndex = off1 + w0 + 1; }
+                        outRow[w] = static_cast<storage_t>(maxVal);
+                        idxRow[w] = maxIndex;
+                    }
+                }
+            } else {
+                for (int64_t h = 0; h < outputH; ++h) {
+                    const int64_t inputHStart = seqH[h];
+                    storage_t* outRow = outputForPlane + h * outputW;
+                    int64_t* idxRow = indicesForPlane + h * outputW;
+                    for (int64_t w = 0; w < outputW; ++w) {
+                        const int64_t inputWStart = seqW[w];
+                        compute_t maxVal = neg_inf;
+                        int64_t maxIndex = inputHStart * inputW + inputWStart;
+                        for (int64_t h2 = inputHStart; h2 < inputHStart + poolSizeH; ++h2) {
+                            const int64_t rowOff = h2 * inputW;
+                            const storage_t* row = inputForPlane + rowOff;
+                            for (int64_t w2 = inputWStart; w2 < inputWStart + poolSizeW; ++w2) {
+                                const compute_t val = static_cast<compute_t>(row[w2]);
+                                if (val > maxVal || std::isnan(val)) {
+                                    maxVal = val;
+                                    maxIndex = rowOff + w2;
+                                }
                             }
                         }
+                        outRow[w] = static_cast<storage_t>(maxVal);
+                        idxRow[w] = maxIndex;
                     }
-                    outputForPlane[h * outputW + w] = static_cast<storage_t>(maxVal);
-                    indicesForPlane[h * outputW + w] = maxIndex;
                 }
             }
         }
-    });
+    };
+    const int64_t workPerPlane = std::max<int64_t>(1, outPlane * poolSizeH * poolSizeW);
+    if (totalPlanes * workPerPlane <= 65536) {
+        run_range(0, totalPlanes);
+    } else {
+        const int64_t grain = std::max<int64_t>(1, 32768 / workPerPlane);
+        parallel_for(0, totalPlanes, grain, run_range);
+    }
 }
 
 template <typename storage_t, typename compute_t>
@@ -103,16 +146,14 @@ static std::tuple<Tensor, Tensor> fractional_max_pool2d_cpu_impl(
     Tensor indices = Tensor::empty(out_shape, DType::Int64, input.device());
     if (output.numel() == 0) return {output, indices};
 
-    const Tensor ic = input.contiguous();
-    const Tensor sc = random_samples.contiguous();
-    for (int64_t batch = 0; batch < numBatch; ++batch) {
-        fractional_max_pool2d_single_batch<storage_t, compute_t>(
-            ic.data_ptr<storage_t>() + batch * numPlanes * inputH * inputW,
-            output.data_ptr<storage_t>() + batch * numPlanes * outputH * outputW,
-            indices.data_ptr<int64_t>() + batch * numPlanes * outputH * outputW,
-            sc.data_ptr<storage_t>() + batch * numPlanes * 2,
-            numPlanes, inputW, inputH, outputW, outputH, poolSizeW, poolSizeH);
-    }
+    const Tensor ic = input.is_contiguous() ? input : input.contiguous();
+    const Tensor sc = random_samples.is_contiguous() ? random_samples : random_samples.contiguous();
+    fractional_max_pool2d_planes<storage_t, compute_t>(
+        ic.data_ptr<storage_t>(),
+        output.data_ptr<storage_t>(),
+        indices.data_ptr<int64_t>(),
+        sc.data_ptr<storage_t>(),
+        numBatch * numPlanes, inputW, inputH, outputW, outputH, poolSizeW, poolSizeH);
     return {output, indices};
 }
 
@@ -170,53 +211,111 @@ static Tensor fractional_max_pool2d_backward_cpu_impl(
 }
 
 template <typename storage_t, typename compute_t>
-static void fractional_max_pool3d_single_batch(
+static void fractional_max_pool3d_planes(
         const storage_t* input, storage_t* output, int64_t* indices,
         const storage_t* randomSamples,
-        int64_t numPlanes, int64_t inputW, int64_t inputH, int64_t inputT,
+        int64_t totalPlanes, int64_t inputW, int64_t inputH, int64_t inputT,
         int64_t outputW, int64_t outputH, int64_t outputT,
         int64_t poolSizeW, int64_t poolSizeH, int64_t poolSizeT) {
-    parallel_for(0, numPlanes, 1, [&](int64_t begin, int64_t end) {
+    const int64_t inSlice = inputH * inputW;
+    const int64_t inVol = inputT * inSlice;
+    const int64_t outVol = outputT * outputH * outputW;
+    auto run_range = [&](int64_t begin, int64_t end) {
+        int64_t stackT[64], stackH[64], stackW[64];
+        std::vector<int64_t> heapT, heapH, heapW;
+        int64_t* seqT = outputT <= 64 ? stackT : (heapT.resize(static_cast<size_t>(outputT)), heapT.data());
+        int64_t* seqH = outputH <= 64 ? stackH : (heapH.resize(static_cast<size_t>(outputH)), heapH.data());
+        int64_t* seqW = outputW <= 64 ? stackW : (heapW.resize(static_cast<size_t>(outputW)), heapW.data());
+        const compute_t neg_inf = -std::numeric_limits<compute_t>::infinity();
+        const bool k2x2x2 = (poolSizeT == 2 && poolSizeH == 2 && poolSizeW == 2);
         for (int64_t plane = begin; plane < end; ++plane) {
             const storage_t* samplesForPlane = randomSamples + plane * 3;
-            auto sequenceT = generate_intervals<compute_t>(
-                static_cast<compute_t>(samplesForPlane[0]), inputT, outputT, poolSizeT);
-            auto sequenceH = generate_intervals<compute_t>(
-                static_cast<compute_t>(samplesForPlane[1]), inputH, outputH, poolSizeH);
-            auto sequenceW = generate_intervals<compute_t>(
-                static_cast<compute_t>(samplesForPlane[2]), inputW, outputW, poolSizeW);
+            fill_intervals<compute_t>(
+                static_cast<compute_t>(samplesForPlane[0]), inputT, outputT, poolSizeT, seqT);
+            fill_intervals<compute_t>(
+                static_cast<compute_t>(samplesForPlane[1]), inputH, outputH, poolSizeH, seqH);
+            fill_intervals<compute_t>(
+                static_cast<compute_t>(samplesForPlane[2]), inputW, outputW, poolSizeW, seqW);
 
-            const storage_t* inputForPlane = input + plane * inputT * inputH * inputW;
-            storage_t* outputForPlane = output + plane * outputT * outputH * outputW;
-            int64_t* indicesForPlane = indices + plane * outputT * outputH * outputW;
+            const storage_t* inputForPlane = input + plane * inVol;
+            storage_t* outputForPlane = output + plane * outVol;
+            int64_t* indicesForPlane = indices + plane * outVol;
 
-            for (int64_t t = 0; t < outputT; ++t) {
-                const int64_t inputTStart = sequenceT[t];
-                for (int64_t h = 0; h < outputH; ++h) {
-                    const int64_t inputHStart = sequenceH[h];
-                    for (int64_t w = 0; w < outputW; ++w) {
-                        const int64_t inputWStart = sequenceW[w];
-                        compute_t maxVal = -std::numeric_limits<compute_t>::infinity();
-                        int64_t maxIndex = (inputTStart * inputH + inputHStart) * inputW + inputWStart;
-                        for (int64_t t2 = inputTStart; t2 < inputTStart + poolSizeT; ++t2) {
-                            for (int64_t h2 = inputHStart; h2 < inputHStart + poolSizeH; ++h2) {
-                                for (int64_t w2 = inputWStart; w2 < inputWStart + poolSizeW; ++w2) {
-                                    const int64_t planeIndex = (t2 * inputH + h2) * inputW + w2;
-                                    const compute_t val = static_cast<compute_t>(inputForPlane[planeIndex]);
-                                    if (val > maxVal || std::isnan(val)) {
-                                        maxVal = val;
-                                        maxIndex = planeIndex;
+            if (k2x2x2) {
+                for (int64_t t = 0; t < outputT; ++t) {
+                    const int64_t t0Off = seqT[t] * inSlice;
+                    const int64_t t1Off = t0Off + inSlice;
+                    for (int64_t h = 0; h < outputH; ++h) {
+                        const int64_t h0Off = seqH[h] * inputW;
+                        const int64_t off00 = t0Off + h0Off;
+                        const int64_t off01 = off00 + inputW;
+                        const int64_t off10 = t1Off + h0Off;
+                        const int64_t off11 = off10 + inputW;
+                        const storage_t* r00 = inputForPlane + off00;
+                        const storage_t* r01 = inputForPlane + off01;
+                        const storage_t* r10 = inputForPlane + off10;
+                        const storage_t* r11 = inputForPlane + off11;
+                        storage_t* outRow = outputForPlane + (t * outputH + h) * outputW;
+                        int64_t* idxRow = indicesForPlane + (t * outputH + h) * outputW;
+                        for (int64_t w = 0; w < outputW; ++w) {
+                            const int64_t w0 = seqW[w];
+                            compute_t maxVal = static_cast<compute_t>(r00[w0]);
+                            int64_t maxIndex = off00 + w0;
+                            auto chk = [&](compute_t v, int64_t idx) {
+                                if (v > maxVal || std::isnan(v)) { maxVal = v; maxIndex = idx; }
+                            };
+                            chk(static_cast<compute_t>(r00[w0 + 1]), off00 + w0 + 1);
+                            chk(static_cast<compute_t>(r01[w0]),     off01 + w0);
+                            chk(static_cast<compute_t>(r01[w0 + 1]), off01 + w0 + 1);
+                            chk(static_cast<compute_t>(r10[w0]),     off10 + w0);
+                            chk(static_cast<compute_t>(r10[w0 + 1]), off10 + w0 + 1);
+                            chk(static_cast<compute_t>(r11[w0]),     off11 + w0);
+                            chk(static_cast<compute_t>(r11[w0 + 1]), off11 + w0 + 1);
+                            outRow[w] = static_cast<storage_t>(maxVal);
+                            idxRow[w] = maxIndex;
+                        }
+                    }
+                }
+            } else {
+                for (int64_t t = 0; t < outputT; ++t) {
+                    const int64_t inputTStart = seqT[t];
+                    for (int64_t h = 0; h < outputH; ++h) {
+                        const int64_t inputHStart = seqH[h];
+                        storage_t* outRow = outputForPlane + (t * outputH + h) * outputW;
+                        int64_t* idxRow = indicesForPlane + (t * outputH + h) * outputW;
+                        for (int64_t w = 0; w < outputW; ++w) {
+                            const int64_t inputWStart = seqW[w];
+                            compute_t maxVal = neg_inf;
+                            int64_t maxIndex = (inputTStart * inputH + inputHStart) * inputW + inputWStart;
+                            for (int64_t t2 = inputTStart; t2 < inputTStart + poolSizeT; ++t2) {
+                                const int64_t sliceOff = t2 * inSlice;
+                                for (int64_t h2 = inputHStart; h2 < inputHStart + poolSizeH; ++h2) {
+                                    const int64_t rowOff = sliceOff + h2 * inputW;
+                                    const storage_t* row = inputForPlane + rowOff;
+                                    for (int64_t w2 = inputWStart; w2 < inputWStart + poolSizeW; ++w2) {
+                                        const compute_t val = static_cast<compute_t>(row[w2]);
+                                        if (val > maxVal || std::isnan(val)) {
+                                            maxVal = val;
+                                            maxIndex = rowOff + w2;
+                                        }
                                     }
                                 }
                             }
+                            outRow[w] = static_cast<storage_t>(maxVal);
+                            idxRow[w] = maxIndex;
                         }
-                        outputForPlane[(t * outputH + h) * outputW + w] = static_cast<storage_t>(maxVal);
-                        indicesForPlane[(t * outputH + h) * outputW + w] = maxIndex;
                     }
                 }
             }
         }
-    });
+    };
+    const int64_t workPerPlane = std::max<int64_t>(1, outVol * poolSizeT * poolSizeH * poolSizeW);
+    if (totalPlanes * workPerPlane <= 65536) {
+        run_range(0, totalPlanes);
+    } else {
+        const int64_t grain = std::max<int64_t>(1, 32768 / workPerPlane);
+        parallel_for(0, totalPlanes, grain, run_range);
+    }
 }
 
 template <typename storage_t, typename compute_t>
@@ -243,19 +342,15 @@ static std::tuple<Tensor, Tensor> fractional_max_pool3d_cpu_impl(
     Tensor indices = Tensor::empty(out_shape, DType::Int64, input.device());
     if (output.numel() == 0) return {output, indices};
 
-    const Tensor ic = input.contiguous();
-    const Tensor sc = random_samples.contiguous();
-    const int64_t in_vol = inputT * inputH * inputW;
-    const int64_t out_vol = outputT * outputH * outputW;
-    for (int64_t batch = 0; batch < numBatch; ++batch) {
-        fractional_max_pool3d_single_batch<storage_t, compute_t>(
-            ic.data_ptr<storage_t>() + batch * numPlanes * in_vol,
-            output.data_ptr<storage_t>() + batch * numPlanes * out_vol,
-            indices.data_ptr<int64_t>() + batch * numPlanes * out_vol,
-            sc.data_ptr<storage_t>() + batch * numPlanes * 3,
-            numPlanes, inputW, inputH, inputT, outputW, outputH, outputT,
-            poolSizeW, poolSizeH, poolSizeT);
-    }
+    const Tensor ic = input.is_contiguous() ? input : input.contiguous();
+    const Tensor sc = random_samples.is_contiguous() ? random_samples : random_samples.contiguous();
+    fractional_max_pool3d_planes<storage_t, compute_t>(
+        ic.data_ptr<storage_t>(),
+        output.data_ptr<storage_t>(),
+        indices.data_ptr<int64_t>(),
+        sc.data_ptr<storage_t>(),
+        numBatch * numPlanes, inputW, inputH, inputT, outputW, outputH, outputT,
+        poolSizeW, poolSizeH, poolSizeT);
     return {output, indices};
 }
 

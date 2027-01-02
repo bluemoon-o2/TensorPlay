@@ -232,15 +232,29 @@ Tensor permute_kernel(const Tensor& self, const std::vector<int64_t>& dims) {
                  "i.e. input.dim() = ", ndim,
                  " is not equal to len(dims) = ", dims.size());
     }
-    std::vector<int64_t> new_sizes(ndim);
-    std::vector<int64_t> new_strides(ndim);
-    std::vector<bool> seen(ndim, false);
-    for (int64_t i = 0; i < ndim; ++i) {
-        const int64_t d = join_detail::wrap_dim_scalar(dims[i], ndim);
-        if (seen[d]) TP_THROW(RuntimeError, "permute(): duplicate dims are not allowed.");
-        seen[d] = true;
-        new_sizes[i] = self.size(d);
-        new_strides[i] = self.stride(d);
+    const IntArrayRef in_sizes = self.sizes();
+    const IntArrayRef in_strides = self.unsafeGetTensorImpl()->strides();
+    std::vector<int64_t> new_sizes(static_cast<size_t>(ndim));
+    std::vector<int64_t> new_strides(static_cast<size_t>(ndim));
+    if (ndim <= 64) {
+        uint64_t seen_mask = 0;
+        for (int64_t i = 0; i < ndim; ++i) {
+            const int64_t d = join_detail::wrap_dim_scalar(dims[static_cast<size_t>(i)], ndim);
+            const uint64_t bit = uint64_t(1) << d;
+            if (seen_mask & bit) TP_THROW(RuntimeError, "permute(): duplicate dims are not allowed.");
+            seen_mask |= bit;
+            new_sizes[static_cast<size_t>(i)] = in_sizes[static_cast<size_t>(d)];
+            new_strides[static_cast<size_t>(i)] = in_strides[static_cast<size_t>(d)];
+        }
+    } else {
+        std::vector<bool> seen(static_cast<size_t>(ndim), false);
+        for (int64_t i = 0; i < ndim; ++i) {
+            const int64_t d = join_detail::wrap_dim_scalar(dims[static_cast<size_t>(i)], ndim);
+            if (seen[static_cast<size_t>(d)]) TP_THROW(RuntimeError, "permute(): duplicate dims are not allowed.");
+            seen[static_cast<size_t>(d)] = true;
+            new_sizes[static_cast<size_t>(i)] = in_sizes[static_cast<size_t>(d)];
+            new_strides[static_cast<size_t>(i)] = in_strides[static_cast<size_t>(d)];
+        }
     }
     return self.as_strided(new_sizes, new_strides);
 }
@@ -367,10 +381,9 @@ namespace {
 
 // Concatenation along a dimension whose slices are contiguous byte runs. Each
 // input contributes `sizes[k] * inner_bytes` consecutive bytes per outer index.
-// Small total copies run serially to avoid thread wake-up overhead; few large
-// runs (e.g. cat along dim 0) split individual runs into parallel stripes so
-// all cores saturate memory bandwidth using cached memcpy (no NT streaming
-// stores that evict L2/L3-resident benchmark or model tensors).
+// Small total copies run serially with stack metadata (zero heap allocations);
+// few large runs (e.g. cat/stack along dim 0) partition total bytes directly
+// across threads so each thread runs one large contiguous memcpy per run.
 void cat_runs_bytes(char* dst, const char* const* srcs, const int64_t* sizes,
                     int64_t nsrc, int64_t outer, int64_t inner_bytes,
                     int64_t out_at_dim) {
@@ -379,25 +392,55 @@ void cat_runs_bytes(char* dst, const char* const* srcs, const int64_t* sizes,
     const int64_t out_row_bytes = out_at_dim * inner_bytes;
     const int64_t total_bytes = outer * out_row_bytes;
 
-    // Precompute per-input byte offsets within an outer slice and byte lengths.
-    std::vector<int64_t> dst_offs(static_cast<size_t>(nsrc));
-    std::vector<int64_t> run_bytes(static_cast<size_t>(nsrc));
+    int64_t dst_offs_stack[16];
+    int64_t run_bytes_stack[16];
+    std::vector<int64_t> dst_offs_heap;
+    std::vector<int64_t> run_bytes_heap;
+    int64_t* dst_offs = dst_offs_stack;
+    int64_t* run_bytes = run_bytes_stack;
+    if (nsrc > 16) {
+        dst_offs_heap.resize(static_cast<size_t>(nsrc));
+        run_bytes_heap.resize(static_cast<size_t>(nsrc));
+        dst_offs = dst_offs_heap.data();
+        run_bytes = run_bytes_heap.data();
+    }
     int64_t acc_bytes = 0;
     for (int64_t k = 0; k < nsrc; ++k) {
-        dst_offs[static_cast<size_t>(k)] = acc_bytes;
+        dst_offs[k] = acc_bytes;
         const int64_t rb = sizes[k] * inner_bytes;
-        run_bytes[static_cast<size_t>(k)] = rb;
+        run_bytes[k] = rb;
         acc_bytes += rb;
     }
 
     constexpr int64_t kSerialBytes = 131072;  // 128 KiB
-    if (total_bytes <= kSerialBytes) {
+    const int64_t nthreads = std::max<int64_t>(1, parallel::get_num_threads());
+    if (total_bytes <= kSerialBytes || nthreads <= 1 || parallel::in_parallel_region()) {
+        if (nsrc == 2) {
+            const int64_t rb0 = run_bytes[0];
+            const int64_t rb1 = run_bytes[1];
+            const char* s0 = srcs[0];
+            const char* s1 = srcs[1];
+            char* d = dst;
+            if (outer == 1) {
+                if (rb0 > 0) std::memcpy(d, s0, static_cast<size_t>(rb0));
+                if (rb1 > 0) std::memcpy(d + rb0, s1, static_cast<size_t>(rb1));
+                return;
+            }
+            for (int64_t o = 0; o < outer; ++o) {
+                if (rb0 > 0) std::memcpy(d, s0, static_cast<size_t>(rb0));
+                if (rb1 > 0) std::memcpy(d + rb0, s1, static_cast<size_t>(rb1));
+                s0 += rb0;
+                s1 += rb1;
+                d += out_row_bytes;
+            }
+            return;
+        }
         for (int64_t o = 0; o < outer; ++o) {
             char* row_dst = dst + o * out_row_bytes;
             for (int64_t k = 0; k < nsrc; ++k) {
-                const int64_t rb = run_bytes[static_cast<size_t>(k)];
+                const int64_t rb = run_bytes[k];
                 if (rb > 0) {
-                    std::memcpy(row_dst + dst_offs[static_cast<size_t>(k)],
+                    std::memcpy(row_dst + dst_offs[k],
                                 srcs[k] + o * rb,
                                 static_cast<size_t>(rb));
                 }
@@ -406,39 +449,42 @@ void cat_runs_bytes(char* dst, const char* const* srcs, const int64_t* sizes,
         return;
     }
 
-    const int64_t nthreads = std::max<int64_t>(1, parallel::get_num_threads());
-    // When outer is tiny (e.g., cat along dim 0 where outer == 1), split large
-    // runs into chunks so every thread copies a disjoint stripe in parallel.
+    // Few outer slices (e.g. cat/stack along dim 0 where outer == 1):
+    // partition [0, total_bytes) directly into nchunks 64-byte-aligned byte
+    // spans so each thread executes one contiguous memcpy per overlapping run
+    // with zero CopyJob vector allocation.
     if (outer < nthreads * 2) {
-        constexpr int64_t kChunkBytes = 131072;  // 128 KiB stripes
-        struct CopyJob {
-            char* d;
-            const char* s;
-            size_t len;
-        };
-        std::vector<CopyJob> jobs;
-        jobs.reserve(static_cast<size_t>(outer * nsrc + total_bytes / kChunkBytes));
-        for (int64_t o = 0; o < outer; ++o) {
-            char* row_dst = dst + o * out_row_bytes;
-            for (int64_t k = 0; k < nsrc; ++k) {
-                const int64_t rb = run_bytes[static_cast<size_t>(k)];
-                if (rb <= 0) continue;
-                char* d0 = row_dst + dst_offs[static_cast<size_t>(k)];
-                const char* s0 = srcs[k] + o * rb;
-                for (int64_t off = 0; off < rb; off += kChunkBytes) {
-                    const int64_t chunk = std::min(kChunkBytes, rb - off);
-                    jobs.push_back({d0 + off, s0 + off, static_cast<size_t>(chunk)});
+        const int64_t nchunks = std::max<int64_t>(
+            1, std::min<int64_t>(nthreads, total_bytes / 65536));
+        const int64_t raw_chunk = (total_bytes + nchunks - 1) / nchunks;
+        const int64_t chunk = (raw_chunk + 63) & ~int64_t(63);
+        parallel::parallel_for(0, nchunks, 1, [&](int64_t cb, int64_t ce) {
+            const int64_t byte_b = cb * chunk;
+            if (byte_b >= total_bytes) return;
+            const int64_t byte_e = std::min(total_bytes, ce * chunk);
+            int64_t pos = byte_b;
+            int64_t o = pos / out_row_bytes;
+            int64_t in_row = pos - o * out_row_bytes;
+            int64_t k = 0;
+            while (k + 1 < nsrc && dst_offs[k + 1] <= in_row) ++k;
+            while (pos < byte_e) {
+                const int64_t rb = run_bytes[k];
+                if (rb > 0) {
+                    const int64_t off_in_run = in_row - dst_offs[k];
+                    const int64_t avail = rb - off_in_run;
+                    const int64_t take = std::min(avail, byte_e - pos);
+                    std::memcpy(dst + pos, srcs[k] + o * rb + off_in_run,
+                                static_cast<size_t>(take));
+                    pos += take;
+                    in_row += take;
+                }
+                if (++k == nsrc) {
+                    k = 0;
+                    ++o;
+                    in_row = 0;
                 }
             }
-        }
-        parallel::parallel_for(0, static_cast<int64_t>(jobs.size()), 1,
-            [&](int64_t b, int64_t e) {
-                for (int64_t j = b; j < e; ++j) {
-                    std::memcpy(jobs[static_cast<size_t>(j)].d,
-                                jobs[static_cast<size_t>(j)].s,
-                                jobs[static_cast<size_t>(j)].len);
-                }
-            });
+        });
         return;
     }
 
@@ -446,18 +492,92 @@ void cat_runs_bytes(char* dst, const char* const* srcs, const int64_t* sizes,
     // contiguous destination rows with zero false sharing and minimal overhead.
     const int64_t outer_grain = std::max<int64_t>(
         1, kSerialBytes / std::max<int64_t>(out_row_bytes, 1));
+    if (nsrc == 2) {
+        const int64_t rb0 = run_bytes[0];
+        const int64_t rb1 = run_bytes[1];
+        const char* base0 = srcs[0];
+        const char* base1 = srcs[1];
+        parallel::parallel_for(0, outer, outer_grain, [&](int64_t b, int64_t e) {
+            const char* s0 = base0 + b * rb0;
+            const char* s1 = base1 + b * rb1;
+            char* d = dst + b * out_row_bytes;
+            for (int64_t o = b; o < e; ++o) {
+                if (rb0 > 0) std::memcpy(d, s0, static_cast<size_t>(rb0));
+                if (rb1 > 0) std::memcpy(d + rb0, s1, static_cast<size_t>(rb1));
+                s0 += rb0;
+                s1 += rb1;
+                d += out_row_bytes;
+            }
+        });
+        return;
+    }
     parallel::parallel_for(0, outer, outer_grain, [&](int64_t b, int64_t e) {
         for (int64_t o = b; o < e; ++o) {
             char* row_dst = dst + o * out_row_bytes;
             for (int64_t k = 0; k < nsrc; ++k) {
-                const int64_t rb = run_bytes[static_cast<size_t>(k)];
+                const int64_t rb = run_bytes[k];
                 if (rb > 0) {
-                    std::memcpy(row_dst + dst_offs[static_cast<size_t>(k)],
+                    std::memcpy(row_dst + dst_offs[k],
                                 srcs[k] + o * rb,
                                 static_cast<size_t>(rb));
                 }
             }
         }
+    });
+}
+
+inline bool is_row_major_contiguous_view(const Tensor& t) {
+    const IntArrayRef sz = t.sizes();
+    const IntArrayRef st = t.unsafeGetTensorImpl()->strides();
+    const int64_t nd = static_cast<int64_t>(sz.size());
+    if (nd == 0) return true;
+    if (nd == 1) return st[0] == 1 || sz[0] <= 1;
+    int64_t expected = 1;
+    for (int64_t i = nd - 1; i >= 0; --i) {
+        if (sz[i] != 1) {
+            if (st[i] != expected) return false;
+            expected *= sz[i];
+        }
+    }
+    return true;
+}
+
+inline bool has_canonical_contiguous_strides(const Tensor& t) {
+    const IntArrayRef sz = t.sizes();
+    const IntArrayRef st = t.unsafeGetTensorImpl()->strides();
+    const int64_t nd = static_cast<int64_t>(sz.size());
+    int64_t expected = 1;
+    for (int64_t i = nd - 1; i >= 0; --i) {
+        if (st[i] != expected) return false;
+        expected *= std::max<int64_t>(sz[i], int64_t{1});
+    }
+    return true;
+}
+
+inline void fast_clone_copy_bytes(void* dst, const void* src, size_t nbytes) {
+    if (nbytes == 0) return;
+    constexpr size_t kParallelBytes = 131072;  // 128 KiB
+    const int64_t nthreads = parallel::get_num_threads();
+    if (nbytes < kParallelBytes || nthreads <= 1 || parallel::in_parallel_region()) {
+        std::memcpy(dst, src, nbytes);
+        return;
+    }
+    const int64_t nchunks = std::max<int64_t>(
+        1, std::min<int64_t>(nthreads, static_cast<int64_t>(nbytes / 65536u)));
+    if (nchunks <= 1) {
+        std::memcpy(dst, src, nbytes);
+        return;
+    }
+    const size_t raw_chunk =
+        (nbytes + static_cast<size_t>(nchunks) - 1u) / static_cast<size_t>(nchunks);
+    const size_t chunk = (raw_chunk + 63u) & ~size_t(63u);
+    auto* d = static_cast<char*>(dst);
+    const auto* s = static_cast<const char*>(src);
+    parallel::parallel_for(0, nchunks, 1, [&](int64_t b, int64_t e) {
+        const size_t off = static_cast<size_t>(b) * chunk;
+        if (off >= nbytes) return;
+        const size_t end_off = std::min(nbytes, static_cast<size_t>(e) * chunk);
+        std::memcpy(d + off, s + off, end_off - off);
     });
 }
 
@@ -482,14 +602,12 @@ Tensor cat_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
     if (tensors.empty()) {
         TP_THROW(ValueError, "cat(): expected a non-empty list of Tensors");
     }
-    for (const auto& t : tensors) {
-        if (t.device() != tensors[0].device()) {
-            TP_THROW(DeviceMismatchError, "cat(): all tensors must be on the same device");
-        }
-    }
-
+    const Device first_dev = tensors[0].device();
     DType out_dtype = tensors[0].dtype();
     for (size_t i = 1; i < tensors.size(); ++i) {
+        if (tensors[i].device() != first_dev) {
+            TP_THROW(DeviceMismatchError, "cat(): all tensors must be on the same device");
+        }
         out_dtype = promoteTypes(out_dtype, tensors[i].dtype());
     }
 
@@ -500,8 +618,10 @@ Tensor cat_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
 
     std::vector<int64_t> out_shape{0};
     if (valid >= 0) {
-        const Tensor& first = tensors[valid];
-        if (dim > first.dim()) {
+        const Tensor& first = tensors[static_cast<size_t>(valid)];
+        const IntArrayRef first_sizes = first.sizes();
+        const int64_t first_ndim = static_cast<int64_t>(first_sizes.size());
+        if (dim > first_ndim) {
             TP_THROW(IndexError, "cat(): dimension ", dim, " out of range");
         }
         int64_t size_at_dim = 0;
@@ -509,59 +629,72 @@ Tensor cat_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
             const Tensor& t = tensors[i];
             if (join_detail::should_skip(t)) continue;
             // check_cat_shape_except_dim
-            if (t.dim() != first.dim()) {
+            const IntArrayRef t_sizes = t.sizes();
+            if (static_cast<int64_t>(t_sizes.size()) != first_ndim) {
                 TP_THROW(RuntimeError, "Tensors must have same number of dimensions: got ",
-                         first.dim(), " and ", t.dim());
+                         first_ndim, " and ", t_sizes.size());
             }
-            for (int64_t d = 0; d < first.dim(); ++d) {
+            for (int64_t d = 0; d < first_ndim; ++d) {
                 if (d == dim) continue;
-                if (t.size(d) != first.size(d)) {
+                if (t_sizes[static_cast<size_t>(d)] != first_sizes[static_cast<size_t>(d)]) {
                     TP_THROW(RuntimeError, "Sizes of tensors must match except in dimension ",
-                             dim, ". Expected size ", first.size(d), " but got size ",
-                             t.size(d), " for tensor number ", i, " in the list.");
+                             dim, ". Expected size ", first_sizes[static_cast<size_t>(d)],
+                             " but got size ", t_sizes[static_cast<size_t>(d)],
+                             " for tensor number ", i, " in the list.");
                 }
             }
-            size_at_dim = checked_shape_add(size_at_dim, t.size(dim), "cat");
+            size_at_dim = checked_shape_add(size_at_dim, t_sizes[static_cast<size_t>(dim)], "cat");
         }
-        out_shape = static_cast<std::vector<int64_t>>(first.shape());
-        out_shape[dim] = size_at_dim;
+        out_shape.assign(first_sizes.begin(), first_sizes.end());
+        out_shape[static_cast<size_t>(dim)] = size_at_dim;
     }
 
-    Tensor out = Tensor::empty(out_shape, out_dtype, tensors[0].device());
+    Tensor out = Tensor::empty(out_shape, out_dtype, first_dev);
 
     // Dense same-dtype contiguous inputs (any byte-addressed dtype) can be
     // filled directly run-by-run without per-input slice/copy_ overhead.
     const size_t elem_bytes = out.itemsize();
     if (valid >= 0 && out.numel() > 0 && elem_bytes > 0 &&
-        !isQuantizedType(out_dtype) &&
-        static_cast<int64_t>(subByteStorageSize(out_shape, out_dtype)) ==
-            out.numel() * static_cast<int64_t>(elem_bytes)) {
+        !isQuantizedType(out_dtype) && subByteElementPerByte(out_dtype) == 1) {
         bool dense = true;
+        int64_t nvalid = 0;
         for (const auto& t : tensors) {
             if (join_detail::should_skip(t)) continue;
+            ++nvalid;
             if (t.dtype() != out_dtype || !t.is_contiguous()) {
                 dense = false;
                 break;
             }
         }
         if (dense) {
-            std::vector<const char*> srcs;
-            std::vector<int64_t> sizes;
-            srcs.reserve(tensors.size());
-            sizes.reserve(tensors.size());
+            const char* srcs_stack[16];
+            int64_t sizes_stack[16];
+            std::vector<const char*> srcs_heap;
+            std::vector<int64_t> sizes_heap;
+            const char** srcs = srcs_stack;
+            int64_t* sizes = sizes_stack;
+            if (nvalid > 16) {
+                srcs_heap.resize(static_cast<size_t>(nvalid));
+                sizes_heap.resize(static_cast<size_t>(nvalid));
+                srcs = srcs_heap.data();
+                sizes = sizes_heap.data();
+            }
+            int64_t idx = 0;
             for (const auto& t : tensors) {
                 if (join_detail::should_skip(t)) continue;
-                srcs.push_back(static_cast<const char*>(t.data_ptr()));
-                sizes.push_back(t.size(dim));
+                srcs[idx] = static_cast<const char*>(t.data_ptr());
+                sizes[idx] = t.size(dim);
+                ++idx;
             }
             int64_t outer = 1;
-            for (int64_t d = 0; d < dim; ++d) outer *= out.size(d);
+            for (int64_t d = 0; d < dim; ++d) outer *= out_shape[static_cast<size_t>(d)];
             int64_t inner = 1;
-            for (int64_t d = dim + 1; d < out.dim(); ++d) inner *= out.size(d);
-            cat_runs_bytes(static_cast<char*>(out.data_ptr()), srcs.data(),
-                           sizes.data(), static_cast<int64_t>(sizes.size()),
-                           outer, inner * static_cast<int64_t>(elem_bytes),
-                           out.size(dim));
+            for (int64_t d = dim + 1; d < static_cast<int64_t>(out_shape.size()); ++d) {
+                inner *= out_shape[static_cast<size_t>(d)];
+            }
+            cat_runs_bytes(static_cast<char*>(out.data_ptr()), srcs, sizes,
+                           nvalid, outer, inner * static_cast<int64_t>(elem_bytes),
+                           out_shape[static_cast<size_t>(dim)]);
             return out;
         }
     }
@@ -585,19 +718,23 @@ Tensor stack_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
     if (tensors.empty()) {
         TP_THROW(RuntimeError, "stack expects a non-empty TensorList");
     }
-    const int64_t ndim = tensors[0].dim();
+    const IntArrayRef entry_shape = tensors[0].sizes();
+    const int64_t ndim = static_cast<int64_t>(entry_shape.size());
     dim = join_detail::wrap_dim(dim, ndim + 1);
 
-    const std::vector<int64_t> entry_shape = static_cast<std::vector<int64_t>>(tensors[0].shape());
     const DType first_dtype = tensors[0].dtype();
     const Device first_dev = tensors[0].device();
-    bool fast_dense = !isQuantizedType(first_dtype) && tensors[0].is_contiguous();
+    bool fast_dense = !isQuantizedType(first_dtype) &&
+                      subByteElementPerByte(first_dtype) == 1 &&
+                      tensors[0].is_contiguous();
     for (size_t i = 1; i < tensors.size(); ++i) {
-        const std::vector<int64_t> sh = static_cast<std::vector<int64_t>>(tensors[i].shape());
+        const IntArrayRef sh = tensors[i].sizes();
         if (sh != entry_shape) {
             TP_THROW(RuntimeError, "stack expects each tensor to be equal size, but got ",
-                     join_detail::fmt_sizes(entry_shape), " at entry 0 and ",
-                     join_detail::fmt_sizes(sh), " at entry ", i);
+                     join_detail::fmt_sizes(std::vector<int64_t>(entry_shape.begin(), entry_shape.end())),
+                     " at entry 0 and ",
+                     join_detail::fmt_sizes(std::vector<int64_t>(sh.begin(), sh.end())),
+                     " at entry ", i);
         }
         if (tensors[i].device() != first_dev) {
             TP_THROW(DeviceMismatchError, "stack(): all tensors must be on the same device");
@@ -608,29 +745,40 @@ Tensor stack_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
     }
 
     if (fast_dense) {
-        std::vector<int64_t> out_shape = entry_shape;
-        out_shape.insert(out_shape.begin() + dim, static_cast<int64_t>(tensors.size()));
+        std::vector<int64_t> out_shape;
+        out_shape.reserve(static_cast<size_t>(ndim + 1));
+        out_shape.insert(out_shape.end(), entry_shape.begin(), entry_shape.begin() + dim);
+        out_shape.push_back(static_cast<int64_t>(tensors.size()));
+        out_shape.insert(out_shape.end(), entry_shape.begin() + dim, entry_shape.end());
         Tensor out = Tensor::empty(out_shape, first_dtype, first_dev);
         const size_t elem_bytes = out.itemsize();
-        if (out.numel() > 0 && elem_bytes > 0 &&
-            static_cast<int64_t>(subByteStorageSize(out_shape, first_dtype)) ==
-                out.numel() * static_cast<int64_t>(elem_bytes)) {
+        if (out.numel() > 0 && elem_bytes > 0) {
             int64_t outer = 1;
             for (int64_t d = 0; d < dim; ++d) outer *= entry_shape[static_cast<size_t>(d)];
             int64_t inner = 1;
             for (int64_t d = dim; d < ndim; ++d) inner *= entry_shape[static_cast<size_t>(d)];
             const int64_t nsrc = static_cast<int64_t>(tensors.size());
-            std::vector<const char*> srcs(static_cast<size_t>(nsrc));
-            std::vector<int64_t> sizes(static_cast<size_t>(nsrc), 1);
-            for (int64_t i = 0; i < nsrc; ++i) {
-                srcs[static_cast<size_t>(i)] =
-                    static_cast<const char*>(tensors[static_cast<size_t>(i)].data_ptr());
+            const char* srcs_stack[16];
+            int64_t sizes_stack[16];
+            std::vector<const char*> srcs_heap;
+            std::vector<int64_t> sizes_heap;
+            const char** srcs = srcs_stack;
+            int64_t* sizes = sizes_stack;
+            if (nsrc > 16) {
+                srcs_heap.resize(static_cast<size_t>(nsrc));
+                sizes_heap.resize(static_cast<size_t>(nsrc));
+                srcs = srcs_heap.data();
+                sizes = sizes_heap.data();
             }
-            cat_runs_bytes(static_cast<char*>(out.data_ptr()), srcs.data(),
-                           sizes.data(), nsrc, outer,
-                           inner * static_cast<int64_t>(elem_bytes), nsrc);
+            for (int64_t i = 0; i < nsrc; ++i) {
+                srcs[i] = static_cast<const char*>(tensors[static_cast<size_t>(i)].data_ptr());
+                sizes[i] = 1;
+            }
+            cat_runs_bytes(static_cast<char*>(out.data_ptr()), srcs, sizes,
+                           nsrc, outer, inner * static_cast<int64_t>(elem_bytes), nsrc);
             return out;
         }
+        return out;
     }
 
     std::vector<Tensor> unsqueezed;
@@ -878,6 +1026,33 @@ Tensor movedim_kernel(const Tensor& self, const std::vector<int64_t>& source,
                  " dims) should contain the same number of dims as destination (",
                  join_detail::fmt_sizes(destination), " dims)");
     }
+    // Common single-axis movedim fast path (e.g. movedim(a, 1, -1)).
+    if (source.size() == 1) {
+        const int64_t s = join_detail::wrap_dim_scalar(source[0], ndim);
+        const int64_t d = join_detail::wrap_dim_scalar(destination[0], ndim);
+        if (ndim == 0) {
+            return self.as_strided(static_cast<std::vector<int64_t>>(self.shape()),
+                                   self.strides());
+        }
+        const IntArrayRef in_sizes = self.sizes();
+        const IntArrayRef in_strides = self.unsafeGetTensorImpl()->strides();
+        std::vector<int64_t> new_sizes(static_cast<size_t>(ndim));
+        std::vector<int64_t> new_strides(static_cast<size_t>(ndim));
+        int64_t cursor = 0;
+        for (int64_t i = 0; i < ndim; ++i) {
+            int64_t from;
+            if (i == d) {
+                from = s;
+            } else {
+                if (cursor == s) ++cursor;
+                from = cursor++;
+            }
+            new_sizes[static_cast<size_t>(i)] = in_sizes[static_cast<size_t>(from)];
+            new_strides[static_cast<size_t>(i)] = in_strides[static_cast<size_t>(from)];
+        }
+        return self.as_strided(new_sizes, new_strides);
+    }
+
     std::vector<int64_t> src(source), dst(destination);
     for (auto& d : src) d = join_detail::wrap_dim_scalar(d, ndim);
     for (auto& d : dst) d = join_detail::wrap_dim_scalar(d, ndim);
@@ -924,6 +1099,30 @@ Tensor movedim_kernel(const Tensor& self, const std::vector<int64_t>& source,
 // *_backward kernels.  Sparse layouts are rejected explicitly where the
 // stride math would silently corrupt sparse storage.
 Tensor clone_kernel(const Tensor& self, std::optional<int64_t> memory_format) {
+    if (self.defined() && !self.is_sparse() && !self.is_nested() && !self.is_conj() &&
+        self.device().is_cpu() && !self.unsafeGetTensorImpl()->has_quantizer() &&
+        subByteElementPerByte(self.dtype()) == 1) {
+        const MemoryFormat fmt = memory_format.has_value()
+            ? static_cast<MemoryFormat>(*memory_format)
+            : MemoryFormat::Preserve;
+        const bool can_fast_clone =
+            (fmt == MemoryFormat::Preserve && has_canonical_contiguous_strides(self)) ||
+            (fmt == MemoryFormat::Contiguous && is_row_major_contiguous_view(self));
+        if (can_fast_clone) {
+            const IntArrayRef sz = self.sizes();
+            const size_t nbytes = static_cast<size_t>(self.numel()) * self.itemsize();
+            Storage storage(nbytes, getAllocator(DeviceType::CPU), Device(DeviceType::CPU));
+            auto out_impl = make_intrusive<TensorImpl>(
+                std::move(storage),
+                std::vector<int64_t>(sz.begin(), sz.end()),
+                self.dtype());
+            Tensor out(std::move(out_impl));
+            if (nbytes > 0) {
+                fast_clone_copy_bytes(out.data_ptr(), self.data_ptr(), nbytes);
+            }
+            return out;
+        }
+    }
     std::optional<MemoryFormat> format;
     if (memory_format.has_value()) {
         format = static_cast<MemoryFormat>(*memory_format);

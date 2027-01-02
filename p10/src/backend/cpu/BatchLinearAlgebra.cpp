@@ -14,6 +14,9 @@
 #include "TypePromotion.h"
 #include "cpu/Lapack.h"
 #include "tensorplay/ops/TPXOpsGenerated.h"
+#ifdef USE_MKL
+#include <mkl.h>
+#endif
 
 #include <vector>
 #include <algorithm>
@@ -102,8 +105,15 @@ Tensor clone_batched_col_major(const Tensor& src) {
     return src.transpose(-2, -1).contiguous().transpose(-2, -1);
 }
 
-bool cholesky_lapack(const Tensor& self, Tensor& out, int64_t n, int64_t batch,
-                     bool upper) {
+#ifdef USE_MKL
+struct BatchLaMklOneThreadGuard {
+    int prev;
+    explicit BatchLaMklOneThreadGuard() : prev(MKL_Set_Num_Threads_Local(1)) {}
+    ~BatchLaMklOneThreadGuard() { MKL_Set_Num_Threads_Local(prev); }
+};
+#endif
+
+Tensor cholesky_lapack(const Tensor& self, int64_t n, int64_t batch, bool upper) {
     const char uplo = upper ? 'U' : 'L';
     const int64_t n2 = n * n;
     std::atomic<int64_t> first_err{-1};
@@ -115,48 +125,94 @@ bool cholesky_lapack(const Tensor& self, Tensor& out, int64_t n, int64_t batch,
     // Zero the triangle opposite to `uplo` in column-major coordinates.
     auto zero_opposite_cm = [&](auto* a, auto tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
-        for (int64_t j = 0; j < n; ++j) {
-            for (int64_t i = 0; i < n; ++i) {
-                const bool strictly_opposite = upper ? (i > j) : (i < j);
-                if (strictly_opposite) a[i + j * n] = T(0);
+        if (upper) {
+            for (int64_t j = 0; j < n - 1; ++j) {
+                std::memset(a + j * n + (j + 1), 0, static_cast<size_t>(n - 1 - j) * sizeof(T));
+            }
+        } else {
+            for (int64_t j = 1; j < n; ++j) {
+                std::memset(a + j * n, 0, static_cast<size_t>(j) * sizeof(T));
             }
         }
     };
-    if (self.dtype() == DType::Float32 || self.dtype() == DType::Float64) {
-        Tensor work = clone_batched_col_major(out);
-        parallel_for(0, batch, 1, [&](int64_t begin, int64_t end) {
+    Tensor work;
+    if (self.dtype() == DType::Float32) {
+        work = clone_batched_col_major(self);
+        float* work_ptr = work.data_ptr<float>();
+        auto run_range = [&](int64_t begin, int64_t end) {
             for (int64_t bi = begin; bi < end; ++bi) {
-                if (self.dtype() == DType::Float32) {
-                    float* block = work.data_ptr<float>() + bi * n2;
-                    if (record(lapack_spotrf(uplo, n, block, n))) {
-                        zero_opposite_cm(block, static_cast<float*>(nullptr));
-                    }
-                } else {
-                    double* block = work.data_ptr<double>() + bi * n2;
-                    if (record(lapack_dpotrf(uplo, n, block, n))) {
-                        zero_opposite_cm(block, static_cast<double*>(nullptr));
-                    }
+                float* block = work_ptr + bi * n2;
+                if (record(lapack_spotrf(uplo, n, block, n))) {
+                    zero_opposite_cm(block, static_cast<float*>(nullptr));
                 }
             }
-        });
-        out.copy_(work.contiguous());
-    } else {
-        // Half/BFloat16: factor in float64 and write back in storage dtype.
-        Tensor work = clone_batched_col_major(out.to(DType::Float64));
-        parallel_for(0, batch, 1, [&](int64_t begin, int64_t end) {
+        };
+        if (batch > 1) {
+            parallel_for(0, batch, 1, [&](int64_t b0, int64_t b1) {
+#ifdef USE_MKL
+                BatchLaMklOneThreadGuard guard;
+#endif
+                run_range(b0, b1);
+            });
+        } else if (batch == 1) {
+            run_range(0, 1);
+        }
+        if (first_err.load() >= 0) {
+            TP_THROW(RuntimeError, "cholesky: matrix is not positive definite");
+        }
+        return work.contiguous();
+    } else if (self.dtype() == DType::Float64) {
+        work = clone_batched_col_major(self);
+        double* work_ptr = work.data_ptr<double>();
+        auto run_range = [&](int64_t begin, int64_t end) {
             for (int64_t bi = begin; bi < end; ++bi) {
-                double* block = work.data_ptr<double>() + bi * n2;
+                double* block = work_ptr + bi * n2;
                 if (record(lapack_dpotrf(uplo, n, block, n))) {
                     zero_opposite_cm(block, static_cast<double*>(nullptr));
                 }
             }
-        });
-        out.copy_(work.contiguous().to(out.dtype()));
+        };
+        if (batch > 1) {
+            parallel_for(0, batch, 1, [&](int64_t b0, int64_t b1) {
+#ifdef USE_MKL
+                BatchLaMklOneThreadGuard guard;
+#endif
+                run_range(b0, b1);
+            });
+        } else if (batch == 1) {
+            run_range(0, 1);
+        }
+        if (first_err.load() >= 0) {
+            TP_THROW(RuntimeError, "cholesky: matrix is not positive definite");
+        }
+        return work.contiguous();
+    } else {
+        // Half/BFloat16: factor in float64 and write back in storage dtype.
+        work = clone_batched_col_major(self.to(DType::Float64));
+        double* work_ptr = work.data_ptr<double>();
+        auto run_range = [&](int64_t begin, int64_t end) {
+            for (int64_t bi = begin; bi < end; ++bi) {
+                double* block = work_ptr + bi * n2;
+                if (record(lapack_dpotrf(uplo, n, block, n))) {
+                    zero_opposite_cm(block, static_cast<double*>(nullptr));
+                }
+            }
+        };
+        if (batch > 1) {
+            parallel_for(0, batch, 1, [&](int64_t b0, int64_t b1) {
+#ifdef USE_MKL
+                BatchLaMklOneThreadGuard guard;
+#endif
+                run_range(b0, b1);
+            });
+        } else if (batch == 1) {
+            run_range(0, 1);
+        }
+        if (first_err.load() >= 0) {
+            TP_THROW(RuntimeError, "cholesky: matrix is not positive definite");
+        }
+        return work.contiguous().to(self.dtype());
     }
-    if (first_err.load() >= 0) {
-        TP_THROW(RuntimeError, "cholesky: matrix is not positive definite");
-    }
-    return true;
 }
 
 Tensor cholesky_inverse_lapack(const Tensor& self, int64_t n, int64_t batch, bool upper) {
@@ -166,45 +222,70 @@ Tensor cholesky_inverse_lapack(const Tensor& self, int64_t n, int64_t batch, boo
     const int64_t side = 141;   // CblasLeft
     const int64_t uplo = upper ? 121 : 122;  // CblasUpper : CblasLower
     const int64_t diag = 131;                // CblasNonUnit
-    Tensor fac = detail::contiguous_clone(self);
-    Tensor out = Tensor::zeros(shape_of(self), self.dtype(), self.device());
+    Tensor fac = self.is_contiguous() ? self : self.contiguous();
     const int64_t n2 = n * n;
     auto run_f32 = [&](const Tensor& f32, Tensor& work) {
-        // One identity column per rhs pass; trsm sweeps the whole batch of
-        // columns at once, so seed B with I (row-major blocks) and solve.
-        for (int64_t bi = 0; bi < batch; ++bi) {
-            float* x = work.data_ptr<float>() + bi * n2;
-            for (int64_t d = 0; d < n; ++d) x[d * n + d] = 1.0f;
-            const float* f = f32.data_ptr<float>() + bi * n2;
-            if (upper) {
-                lapack_strsm(order, side, uplo, 112, diag, n, n, 1.0f, f, n, x, n);
-                lapack_strsm(order, side, uplo, 111, diag, n, n, 1.0f, f, n, x, n);
-            } else {
-                lapack_strsm(order, side, uplo, 111, diag, n, n, 1.0f, f, n, x, n);
-                lapack_strsm(order, side, uplo, 112, diag, n, n, 1.0f, f, n, x, n);
+        const float* f_base = f32.data_ptr<float>();
+        float* x_base = work.data_ptr<float>();
+        auto body = [&](int64_t b0, int64_t b1) {
+            for (int64_t bi = b0; bi < b1; ++bi) {
+                float* x = x_base + bi * n2;
+                for (int64_t d = 0; d < n; ++d) x[d * n + d] = 1.0f;
+                const float* f = f_base + bi * n2;
+                if (upper) {
+                    lapack_strsm(order, side, uplo, 112, diag, n, n, 1.0f, f, n, x, n);
+                    lapack_strsm(order, side, uplo, 111, diag, n, n, 1.0f, f, n, x, n);
+                } else {
+                    lapack_strsm(order, side, uplo, 111, diag, n, n, 1.0f, f, n, x, n);
+                    lapack_strsm(order, side, uplo, 112, diag, n, n, 1.0f, f, n, x, n);
+                }
             }
+        };
+        if (batch > 1) {
+            parallel_for(0, batch, 1, [&](int64_t b0, int64_t b1) {
+#ifdef USE_MKL
+                BatchLaMklOneThreadGuard guard;
+#endif
+                body(b0, b1);
+            });
+        } else if (batch == 1) {
+            body(0, 1);
         }
     };
     if (self.dtype() == DType::Float32) {
+        Tensor out = Tensor::zeros(shape_of(self), self.dtype(), self.device());
         run_f32(fac, out);
         return out;
     }
     if (self.dtype() == DType::Float64) {
-        Tensor fac64 = fac.to(DType::Float64);
         Tensor work = Tensor::zeros(shape_of(self), DType::Float64, self.device());
-        for (int64_t bi = 0; bi < batch; ++bi) {
-            double* x = work.data_ptr<double>() + bi * n2;
-            for (int64_t d = 0; d < n; ++d) x[d * n + d] = 1.0;
-            const double* f = fac64.data_ptr<double>() + bi * n2;
-            if (upper) {
-                lapack_dtrsm(order, side, uplo, 112, diag, n, n, 1.0, f, n, x, n);
-                lapack_dtrsm(order, side, uplo, 111, diag, n, n, 1.0, f, n, x, n);
-            } else {
-                lapack_dtrsm(order, side, uplo, 111, diag, n, n, 1.0, f, n, x, n);
-                lapack_dtrsm(order, side, uplo, 112, diag, n, n, 1.0, f, n, x, n);
+        const double* f_base = fac.data_ptr<double>();
+        double* x_base = work.data_ptr<double>();
+        auto body = [&](int64_t b0, int64_t b1) {
+            for (int64_t bi = b0; bi < b1; ++bi) {
+                double* x = x_base + bi * n2;
+                for (int64_t d = 0; d < n; ++d) x[d * n + d] = 1.0;
+                const double* f = f_base + bi * n2;
+                if (upper) {
+                    lapack_dtrsm(order, side, uplo, 112, diag, n, n, 1.0, f, n, x, n);
+                    lapack_dtrsm(order, side, uplo, 111, diag, n, n, 1.0, f, n, x, n);
+                } else {
+                    lapack_dtrsm(order, side, uplo, 111, diag, n, n, 1.0, f, n, x, n);
+                    lapack_dtrsm(order, side, uplo, 112, diag, n, n, 1.0, f, n, x, n);
+                }
             }
+        };
+        if (batch > 1) {
+            parallel_for(0, batch, 1, [&](int64_t b0, int64_t b1) {
+#ifdef USE_MKL
+                BatchLaMklOneThreadGuard guard;
+#endif
+                body(b0, b1);
+            });
+        } else if (batch == 1) {
+            body(0, 1);
         }
-        return work.to(self.dtype());
+        return work;
     }
     // Half/BFloat16: invert in float32 and cast back.
     Tensor fac32 = fac.to(DType::Float32);
@@ -224,49 +305,76 @@ Tensor cholesky_solve_lapack(const Tensor& self, const Tensor& factor,
     const int64_t side = 141;   // CblasLeft
     const int64_t uplo = upper ? 121 : 122;  // CblasUpper : CblasLower
     const int64_t diag = 131;                // CblasNonUnit
-    Tensor fac = detail::contiguous_clone(factor);
-    Tensor out = detail::contiguous_clone(self);
+    Tensor fac = factor.is_contiguous() ? factor : factor.contiguous();
     const int64_t n2 = n * n;
     const int64_t nb = n * rhs;
     auto run_f32 = [&](const Tensor& f32, Tensor& work) {
-        for (int64_t bi = 0; bi < batchB; ++bi) {
-            const int64_t li = batchL == 1 ? 0 : bi;
-            const float* f = f32.data_ptr<float>() + li * n2;
-            float* x = work.data_ptr<float>() + bi * nb;
-            if (upper) {
-                // A = U^T U: U^T Z = B (trans), then U X = Z (notrans).
-                lapack_strsm(order, side, uplo, 112, diag, n, rhs, 1.0f, f, n, x, rhs);
-                lapack_strsm(order, side, uplo, 111, diag, n, rhs, 1.0f, f, n, x, rhs);
-            } else {
-                // A = L L^T: L Y = B (notrans), then L^T X = Y (trans).
-                lapack_strsm(order, side, uplo, 111, diag, n, rhs, 1.0f, f, n, x, rhs);
-                lapack_strsm(order, side, uplo, 112, diag, n, rhs, 1.0f, f, n, x, rhs);
+        const float* f_base = f32.data_ptr<float>();
+        float* x_base = work.data_ptr<float>();
+        auto body = [&](int64_t b0, int64_t b1) {
+            for (int64_t bi = b0; bi < b1; ++bi) {
+                const int64_t li = batchL == 1 ? 0 : bi;
+                const float* f = f_base + li * n2;
+                float* x = x_base + bi * nb;
+                if (upper) {
+                    lapack_strsm(order, side, uplo, 112, diag, n, rhs, 1.0f, f, n, x, rhs);
+                    lapack_strsm(order, side, uplo, 111, diag, n, rhs, 1.0f, f, n, x, rhs);
+                } else {
+                    lapack_strsm(order, side, uplo, 111, diag, n, rhs, 1.0f, f, n, x, rhs);
+                    lapack_strsm(order, side, uplo, 112, diag, n, rhs, 1.0f, f, n, x, rhs);
+                }
             }
+        };
+        if (batchB > 1) {
+            parallel_for(0, batchB, 1, [&](int64_t b0, int64_t b1) {
+#ifdef USE_MKL
+                BatchLaMklOneThreadGuard guard;
+#endif
+                body(b0, b1);
+            });
+        } else if (batchB == 1) {
+            body(0, 1);
         }
     };
     if (self.dtype() == DType::Float32) {
-        run_f32(fac, out);
+        Tensor fac32 = (fac.dtype() == DType::Float32) ? fac : fac.to(DType::Float32);
+        Tensor out = detail::contiguous_clone(self);
+        run_f32(fac32, out);
         return out;
     }
     if (self.dtype() == DType::Float64) {
-        Tensor fac64 = fac.to(DType::Float64);
-        Tensor work = detail::contiguous_clone(self.to(DType::Float64));
-        for (int64_t bi = 0; bi < batchB; ++bi) {
-            const int64_t li = batchL == 1 ? 0 : bi;
-            const double* f = fac64.data_ptr<double>() + li * n2;
-            double* x = work.data_ptr<double>() + bi * nb;
-            if (upper) {
-                lapack_dtrsm(order, side, uplo, 112, diag, n, rhs, 1.0, f, n, x, rhs);
-                lapack_dtrsm(order, side, uplo, 111, diag, n, rhs, 1.0, f, n, x, rhs);
-            } else {
-                lapack_dtrsm(order, side, uplo, 111, diag, n, rhs, 1.0, f, n, x, rhs);
-                lapack_dtrsm(order, side, uplo, 112, diag, n, rhs, 1.0, f, n, x, rhs);
+        Tensor fac64 = (fac.dtype() == DType::Float64) ? fac : fac.to(DType::Float64);
+        Tensor work = detail::contiguous_clone(self);
+        const double* f_base = fac64.data_ptr<double>();
+        double* x_base = work.data_ptr<double>();
+        auto body = [&](int64_t b0, int64_t b1) {
+            for (int64_t bi = b0; bi < b1; ++bi) {
+                const int64_t li = batchL == 1 ? 0 : bi;
+                const double* f = f_base + li * n2;
+                double* x = x_base + bi * nb;
+                if (upper) {
+                    lapack_dtrsm(order, side, uplo, 112, diag, n, rhs, 1.0, f, n, x, rhs);
+                    lapack_dtrsm(order, side, uplo, 111, diag, n, rhs, 1.0, f, n, x, rhs);
+                } else {
+                    lapack_dtrsm(order, side, uplo, 111, diag, n, rhs, 1.0, f, n, x, rhs);
+                    lapack_dtrsm(order, side, uplo, 112, diag, n, rhs, 1.0, f, n, x, rhs);
+                }
             }
+        };
+        if (batchB > 1) {
+            parallel_for(0, batchB, 1, [&](int64_t b0, int64_t b1) {
+#ifdef USE_MKL
+                BatchLaMklOneThreadGuard guard;
+#endif
+                body(b0, b1);
+            });
+        } else if (batchB == 1) {
+            body(0, 1);
         }
-        return work.to(self.dtype());
+        return work;
     }
     // Half/BFloat16: solve in float32 and cast back.
-    Tensor fac32 = fac.to(DType::Float32);
+    Tensor fac32 = (fac.dtype() == DType::Float32) ? fac : fac.to(DType::Float32);
     Tensor work = detail::contiguous_clone(self.to(DType::Float32));
     run_f32(fac32, work);
     return work.to(self.dtype());
@@ -283,38 +391,79 @@ Tensor triangular_solve_lapack(const Tensor& self, const Tensor& A,
     const int64_t uplo = upper ? 121 : 122;       // CblasUpper : CblasLower
     const int64_t trans = transpose ? 112 : 111;  // CblasTrans : CblasNoTrans
     const int64_t diag = unitriangular ? 132 : 131; // CblasUnit : CblasNonUnit
-    Tensor a = detail::contiguous_clone(A);
-    Tensor out = detail::contiguous_clone(self);
+    Tensor a = A.is_contiguous() ? A : A.contiguous();
     const int64_t n2 = n * n;
     const int64_t nb = n * rhs;
-    if (self.dtype() == DType::Float32 || self.dtype() == DType::Float64) {
-        parallel_for(0, batchB, 1, [&](int64_t begin, int64_t end) {
+    if (self.dtype() == DType::Float32) {
+        Tensor a_f32 = (a.dtype() == DType::Float32) ? a : a.to(DType::Float32);
+        Tensor out = detail::contiguous_clone(self);
+        const float* a_base = a_f32.data_ptr<float>();
+        float* out_base = out.data_ptr<float>();
+        auto body = [&](int64_t begin, int64_t end) {
             for (int64_t bi = begin; bi < end; ++bi) {
                 const int64_t ai = batchA == 1 ? 0 : bi;
-                if (self.dtype() == DType::Float32) {
-                    lapack_strsm(order, side, uplo, trans, diag, n, rhs, 1.0f,
-                                 a.data_ptr<float>() + ai * n2, n,
-                                 out.data_ptr<float>() + bi * nb, rhs);
-                } else {
-                    lapack_dtrsm(order, side, uplo, trans, diag, n, rhs, 1.0,
-                                 a.data_ptr<double>() + ai * n2, n,
-                                 out.data_ptr<double>() + bi * nb, rhs);
-                }
+                lapack_strsm(order, side, uplo, trans, diag, n, rhs, 1.0f,
+                             a_base + ai * n2, n, out_base + bi * nb, rhs);
             }
-        });
+        };
+        if (batchB > 1) {
+            parallel_for(0, batchB, 1, [&](int64_t b0, int64_t b1) {
+#ifdef USE_MKL
+                BatchLaMklOneThreadGuard guard;
+#endif
+                body(b0, b1);
+            });
+        } else if (batchB == 1) {
+            body(0, 1);
+        }
+        return out;
+    }
+    if (self.dtype() == DType::Float64) {
+        Tensor a_f64 = (a.dtype() == DType::Float64) ? a : a.to(DType::Float64);
+        Tensor out = detail::contiguous_clone(self);
+        const double* a_base = a_f64.data_ptr<double>();
+        double* out_base = out.data_ptr<double>();
+        auto body = [&](int64_t begin, int64_t end) {
+            for (int64_t bi = begin; bi < end; ++bi) {
+                const int64_t ai = batchA == 1 ? 0 : bi;
+                lapack_dtrsm(order, side, uplo, trans, diag, n, rhs, 1.0,
+                             a_base + ai * n2, n, out_base + bi * nb, rhs);
+            }
+        };
+        if (batchB > 1) {
+            parallel_for(0, batchB, 1, [&](int64_t b0, int64_t b1) {
+#ifdef USE_MKL
+                BatchLaMklOneThreadGuard guard;
+#endif
+                body(b0, b1);
+            });
+        } else if (batchB == 1) {
+            body(0, 1);
+        }
         return out;
     }
     // Half/BFloat16: solve in float32 and cast back.
-    Tensor a32 = a.to(DType::Float32);
+    Tensor a32 = (a.dtype() == DType::Float32) ? a : a.to(DType::Float32);
     Tensor work = detail::contiguous_clone(self.to(DType::Float32));
-    parallel_for(0, batchB, 1, [&](int64_t begin, int64_t end) {
+    const float* a_base = a32.data_ptr<float>();
+    float* work_base = work.data_ptr<float>();
+    auto body = [&](int64_t begin, int64_t end) {
         for (int64_t bi = begin; bi < end; ++bi) {
             const int64_t ai = batchA == 1 ? 0 : bi;
             lapack_strsm(order, side, uplo, trans, diag, n, rhs, 1.0f,
-                         a32.data_ptr<float>() + ai * n2, n,
-                         work.data_ptr<float>() + bi * nb, rhs);
+                         a_base + ai * n2, n, work_base + bi * nb, rhs);
         }
-    });
+    };
+    if (batchB > 1) {
+        parallel_for(0, batchB, 1, [&](int64_t b0, int64_t b1) {
+#ifdef USE_MKL
+            BatchLaMklOneThreadGuard guard;
+#endif
+            body(b0, b1);
+        });
+    } else if (batchB == 1) {
+        body(0, 1);
+    }
     return work.to(self.dtype());
 }
 
@@ -550,9 +699,7 @@ Tensor cholesky_cpu(const Tensor& self, bool upper) {
     const int64_t n = self.size(-1);
     const int64_t batch = self.numel() / (n * n);
     if (lapack_available()) {
-        Tensor out = detail::contiguous_clone(self);
-        cholesky_lapack(self, out, n, batch, upper);
-        return out;
+        return cholesky_lapack(self, n, batch, upper);
     }
     return cholesky_scalar(self, n, batch, upper);
 }

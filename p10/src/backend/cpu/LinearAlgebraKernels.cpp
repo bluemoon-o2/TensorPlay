@@ -11,7 +11,9 @@
 #include "DTypeNames.h"
 #include "Complex.h"
 #include "cpu/VecUnary.h"
-#if defined(__aarch64__)
+#if defined(__x86_64__)
+#include <immintrin.h>
+#elif defined(__aarch64__)
 #include <arm_neon.h>
 #endif
 #include <vector>
@@ -310,81 +312,860 @@ void low_precision_gemm_epilogue(Tensor& result, const Tensor& seed,
     });
 }
 
+// ---------------------------------------------------------------------------
+// Fast vectorized GEMM epilogue and low-precision conversion helpers.
+// All target-attributed x86_64 helpers are standalone static functions (never
+// lambdas) and gated on runtime CPUID checks.
+// ---------------------------------------------------------------------------
+namespace {
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+inline bool la_has_avx512f() {
+    static const bool ok = __builtin_cpu_supports("avx512f");
+    return ok;
+}
+
+inline bool la_has_avx2() {
+    static const bool ok = __builtin_cpu_supports("avx2");
+    return ok;
+}
+
+inline bool la_has_avx2_fma() {
+    static const bool ok =
+        __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    return ok;
+}
+
+inline bool la_has_avx2_fma_f16c() {
+    static const bool ok = __builtin_cpu_supports("avx2") &&
+                           __builtin_cpu_supports("fma") &&
+                           __builtin_cpu_supports("f16c");
+    return ok;
+}
+
+__attribute__((target("avx512f"), noinline))
+static void la_add_contig_f32_avx512(float* __restrict__ out,
+                                     const float* __restrict__ src,
+                                     int64_t n, float beta) {
+    int64_t i = 0;
+    if (beta == 1.0f) {
+        for (; i + 64 <= n; i += 64) {
+            _mm512_storeu_ps(out + i,      _mm512_add_ps(_mm512_loadu_ps(out + i),      _mm512_loadu_ps(src + i)));
+            _mm512_storeu_ps(out + i + 16, _mm512_add_ps(_mm512_loadu_ps(out + i + 16), _mm512_loadu_ps(src + i + 16)));
+            _mm512_storeu_ps(out + i + 32, _mm512_add_ps(_mm512_loadu_ps(out + i + 32), _mm512_loadu_ps(src + i + 32)));
+            _mm512_storeu_ps(out + i + 48, _mm512_add_ps(_mm512_loadu_ps(out + i + 48), _mm512_loadu_ps(src + i + 48)));
+        }
+        for (; i + 16 <= n; i += 16) {
+            _mm512_storeu_ps(out + i, _mm512_add_ps(_mm512_loadu_ps(out + i), _mm512_loadu_ps(src + i)));
+        }
+        for (; i < n; ++i) out[i] += src[i];
+    } else {
+        const __m512 vb = _mm512_set1_ps(beta);
+        for (; i + 64 <= n; i += 64) {
+            _mm512_storeu_ps(out + i,      _mm512_fmadd_ps(vb, _mm512_loadu_ps(src + i),      _mm512_loadu_ps(out + i)));
+            _mm512_storeu_ps(out + i + 16, _mm512_fmadd_ps(vb, _mm512_loadu_ps(src + i + 16), _mm512_loadu_ps(out + i + 16)));
+            _mm512_storeu_ps(out + i + 32, _mm512_fmadd_ps(vb, _mm512_loadu_ps(src + i + 32), _mm512_loadu_ps(out + i + 32)));
+            _mm512_storeu_ps(out + i + 48, _mm512_fmadd_ps(vb, _mm512_loadu_ps(src + i + 48), _mm512_loadu_ps(out + i + 48)));
+        }
+        for (; i + 16 <= n; i += 16) {
+            _mm512_storeu_ps(out + i, _mm512_fmadd_ps(vb, _mm512_loadu_ps(src + i), _mm512_loadu_ps(out + i)));
+        }
+        for (; i < n; ++i) out[i] += beta * src[i];
+    }
+}
+
+__attribute__((target("avx2,fma"), noinline))
+static void la_add_contig_f32_avx2(float* __restrict__ out,
+                                   const float* __restrict__ src,
+                                   int64_t n, float beta) {
+    int64_t i = 0;
+    if (beta == 1.0f) {
+        for (; i + 32 <= n; i += 32) {
+            _mm256_storeu_ps(out + i,      _mm256_add_ps(_mm256_loadu_ps(out + i),      _mm256_loadu_ps(src + i)));
+            _mm256_storeu_ps(out + i + 8,  _mm256_add_ps(_mm256_loadu_ps(out + i + 8),  _mm256_loadu_ps(src + i + 8)));
+            _mm256_storeu_ps(out + i + 16, _mm256_add_ps(_mm256_loadu_ps(out + i + 16), _mm256_loadu_ps(src + i + 16)));
+            _mm256_storeu_ps(out + i + 24, _mm256_add_ps(_mm256_loadu_ps(out + i + 24), _mm256_loadu_ps(src + i + 24)));
+        }
+        for (; i + 8 <= n; i += 8) {
+            _mm256_storeu_ps(out + i, _mm256_add_ps(_mm256_loadu_ps(out + i), _mm256_loadu_ps(src + i)));
+        }
+        for (; i < n; ++i) out[i] += src[i];
+    } else {
+        const __m256 vb = _mm256_set1_ps(beta);
+        for (; i + 32 <= n; i += 32) {
+            _mm256_storeu_ps(out + i,      _mm256_fmadd_ps(vb, _mm256_loadu_ps(src + i),      _mm256_loadu_ps(out + i)));
+            _mm256_storeu_ps(out + i + 8,  _mm256_fmadd_ps(vb, _mm256_loadu_ps(src + i + 8),  _mm256_loadu_ps(out + i + 8)));
+            _mm256_storeu_ps(out + i + 16, _mm256_fmadd_ps(vb, _mm256_loadu_ps(src + i + 16), _mm256_loadu_ps(out + i + 16)));
+            _mm256_storeu_ps(out + i + 24, _mm256_fmadd_ps(vb, _mm256_loadu_ps(src + i + 24), _mm256_loadu_ps(out + i + 24)));
+        }
+        for (; i + 8 <= n; i += 8) {
+            _mm256_storeu_ps(out + i, _mm256_fmadd_ps(vb, _mm256_loadu_ps(src + i), _mm256_loadu_ps(out + i)));
+        }
+        for (; i < n; ++i) out[i] += beta * src[i];
+    }
+}
+
+__attribute__((target("avx512f"), noinline))
+static void la_add_scalar_f32_avx512(float* __restrict__ out, int64_t n, float val) {
+    const __m512 vv = _mm512_set1_ps(val);
+    int64_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        _mm512_storeu_ps(out + i,      _mm512_add_ps(_mm512_loadu_ps(out + i),      vv));
+        _mm512_storeu_ps(out + i + 16, _mm512_add_ps(_mm512_loadu_ps(out + i + 16), vv));
+        _mm512_storeu_ps(out + i + 32, _mm512_add_ps(_mm512_loadu_ps(out + i + 32), vv));
+        _mm512_storeu_ps(out + i + 48, _mm512_add_ps(_mm512_loadu_ps(out + i + 48), vv));
+    }
+    for (; i + 16 <= n; i += 16) {
+        _mm512_storeu_ps(out + i, _mm512_add_ps(_mm512_loadu_ps(out + i), vv));
+    }
+    for (; i < n; ++i) out[i] += val;
+}
+
+__attribute__((target("avx2,fma"), noinline))
+static void la_add_scalar_f32_avx2(float* __restrict__ out, int64_t n, float val) {
+    const __m256 vv = _mm256_set1_ps(val);
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        _mm256_storeu_ps(out + i,      _mm256_add_ps(_mm256_loadu_ps(out + i),      vv));
+        _mm256_storeu_ps(out + i + 8,  _mm256_add_ps(_mm256_loadu_ps(out + i + 8),  vv));
+        _mm256_storeu_ps(out + i + 16, _mm256_add_ps(_mm256_loadu_ps(out + i + 16), vv));
+        _mm256_storeu_ps(out + i + 24, _mm256_add_ps(_mm256_loadu_ps(out + i + 24), vv));
+    }
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(out + i, _mm256_add_ps(_mm256_loadu_ps(out + i), vv));
+    }
+    for (; i < n; ++i) out[i] += val;
+}
+
+__attribute__((target("avx512f"), noinline))
+static void la_add_contig_f64_avx512(double* __restrict__ out,
+                                     const double* __restrict__ src,
+                                     int64_t n, double beta) {
+    int64_t i = 0;
+    if (beta == 1.0) {
+        for (; i + 32 <= n; i += 32) {
+            _mm512_storeu_pd(out + i,      _mm512_add_pd(_mm512_loadu_pd(out + i),      _mm512_loadu_pd(src + i)));
+            _mm512_storeu_pd(out + i + 8,  _mm512_add_pd(_mm512_loadu_pd(out + i + 8),  _mm512_loadu_pd(src + i + 8)));
+            _mm512_storeu_pd(out + i + 16, _mm512_add_pd(_mm512_loadu_pd(out + i + 16), _mm512_loadu_pd(src + i + 16)));
+            _mm512_storeu_pd(out + i + 24, _mm512_add_pd(_mm512_loadu_pd(out + i + 24), _mm512_loadu_pd(src + i + 24)));
+        }
+        for (; i + 8 <= n; i += 8) {
+            _mm512_storeu_pd(out + i, _mm512_add_pd(_mm512_loadu_pd(out + i), _mm512_loadu_pd(src + i)));
+        }
+        for (; i < n; ++i) out[i] += src[i];
+    } else {
+        const __m512d vb = _mm512_set1_pd(beta);
+        for (; i + 32 <= n; i += 32) {
+            _mm512_storeu_pd(out + i,      _mm512_fmadd_pd(vb, _mm512_loadu_pd(src + i),      _mm512_loadu_pd(out + i)));
+            _mm512_storeu_pd(out + i + 8,  _mm512_fmadd_pd(vb, _mm512_loadu_pd(src + i + 8),  _mm512_loadu_pd(out + i + 8)));
+            _mm512_storeu_pd(out + i + 16, _mm512_fmadd_pd(vb, _mm512_loadu_pd(src + i + 16), _mm512_loadu_pd(out + i + 16)));
+            _mm512_storeu_pd(out + i + 24, _mm512_fmadd_pd(vb, _mm512_loadu_pd(src + i + 24), _mm512_loadu_pd(out + i + 24)));
+        }
+        for (; i + 8 <= n; i += 8) {
+            _mm512_storeu_pd(out + i, _mm512_fmadd_pd(vb, _mm512_loadu_pd(src + i), _mm512_loadu_pd(out + i)));
+        }
+        for (; i < n; ++i) out[i] += beta * src[i];
+    }
+}
+
+__attribute__((target("avx2,fma"), noinline))
+static void la_add_contig_f64_avx2(double* __restrict__ out,
+                                   const double* __restrict__ src,
+                                   int64_t n, double beta) {
+    int64_t i = 0;
+    if (beta == 1.0) {
+        for (; i + 16 <= n; i += 16) {
+            _mm256_storeu_pd(out + i,      _mm256_add_pd(_mm256_loadu_pd(out + i),      _mm256_loadu_pd(src + i)));
+            _mm256_storeu_pd(out + i + 4,  _mm256_add_pd(_mm256_loadu_pd(out + i + 4),  _mm256_loadu_pd(src + i + 4)));
+            _mm256_storeu_pd(out + i + 8,  _mm256_add_pd(_mm256_loadu_pd(out + i + 8),  _mm256_loadu_pd(src + i + 8)));
+            _mm256_storeu_pd(out + i + 12, _mm256_add_pd(_mm256_loadu_pd(out + i + 12), _mm256_loadu_pd(src + i + 12)));
+        }
+        for (; i + 4 <= n; i += 4) {
+            _mm256_storeu_pd(out + i, _mm256_add_pd(_mm256_loadu_pd(out + i), _mm256_loadu_pd(src + i)));
+        }
+        for (; i < n; ++i) out[i] += src[i];
+    } else {
+        const __m256d vb = _mm256_set1_pd(beta);
+        for (; i + 16 <= n; i += 16) {
+            _mm256_storeu_pd(out + i,      _mm256_fmadd_pd(vb, _mm256_loadu_pd(src + i),      _mm256_loadu_pd(out + i)));
+            _mm256_storeu_pd(out + i + 4,  _mm256_fmadd_pd(vb, _mm256_loadu_pd(src + i + 4),  _mm256_loadu_pd(out + i + 4)));
+            _mm256_storeu_pd(out + i + 8,  _mm256_fmadd_pd(vb, _mm256_loadu_pd(src + i + 8),  _mm256_loadu_pd(out + i + 8)));
+            _mm256_storeu_pd(out + i + 12, _mm256_fmadd_pd(vb, _mm256_loadu_pd(src + i + 12), _mm256_loadu_pd(out + i + 12)));
+        }
+        for (; i + 4 <= n; i += 4) {
+            _mm256_storeu_pd(out + i, _mm256_fmadd_pd(vb, _mm256_loadu_pd(src + i), _mm256_loadu_pd(out + i)));
+        }
+        for (; i < n; ++i) out[i] += beta * src[i];
+    }
+}
+
+__attribute__((target("avx512f"), noinline))
+static void la_f16_to_f32_avx512(const uint16_t* __restrict__ src, float* __restrict__ dst, int64_t n) {
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        _mm512_storeu_ps(dst + i,      _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i))));
+        _mm512_storeu_ps(dst + i + 16, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 16))));
+    }
+    for (; i + 16 <= n; i += 16) {
+        _mm512_storeu_ps(dst + i, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i))));
+    }
+    const auto* hs = reinterpret_cast<const Half*>(src);
+    for (; i < n; ++i) dst[i] = static_cast<float>(hs[i]);
+}
+
+__attribute__((target("avx512f"), noinline))
+static void la_f32_to_f16_avx512(const float* __restrict__ src, uint16_t* __restrict__ dst, int64_t n) {
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
+                            _mm512_cvtps_ph(_mm512_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 16),
+                            _mm512_cvtps_ph(_mm512_loadu_ps(src + i + 16), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    }
+    for (; i + 16 <= n; i += 16) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
+                            _mm512_cvtps_ph(_mm512_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    }
+    auto* hd = reinterpret_cast<Half*>(dst);
+    for (; i < n; ++i) hd[i] = static_cast<Half>(src[i]);
+}
+
+__attribute__((target("avx2,fma,f16c"), noinline))
+static void la_f16_to_f32_avx2(const uint16_t* __restrict__ src, float* __restrict__ dst, int64_t n) {
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        _mm256_storeu_ps(dst + i,     _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i))));
+        _mm256_storeu_ps(dst + i + 8, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 8))));
+    }
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i))));
+    }
+    const auto* hs = reinterpret_cast<const Half*>(src);
+    for (; i < n; ++i) dst[i] = static_cast<float>(hs[i]);
+}
+
+__attribute__((target("avx2,fma,f16c"), noinline))
+static void la_f32_to_f16_avx2(const float* __restrict__ src, uint16_t* __restrict__ dst, int64_t n) {
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i),
+                         _mm256_cvtps_ph(_mm256_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 8),
+                         _mm256_cvtps_ph(_mm256_loadu_ps(src + i + 8), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    }
+    for (; i + 8 <= n; i += 8) {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i),
+                         _mm256_cvtps_ph(_mm256_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    }
+    auto* hd = reinterpret_cast<Half*>(dst);
+    for (; i < n; ++i) hd[i] = static_cast<Half>(src[i]);
+}
+
+__attribute__((target("avx512f"), noinline))
+static void la_bf16_to_f32_avx512(const uint16_t* __restrict__ src, float* __restrict__ dst, int64_t n) {
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        _mm512_storeu_ps(dst + i,      _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i))), 16)));
+        _mm512_storeu_ps(dst + i + 16, _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 16))), 16)));
+    }
+    for (; i + 16 <= n; i += 16) {
+        _mm512_storeu_ps(dst + i, _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i))), 16)));
+    }
+    const auto* bs = reinterpret_cast<const BFloat16*>(src);
+    for (; i < n; ++i) dst[i] = static_cast<float>(bs[i]);
+}
+
+__attribute__((target("avx512f"), noinline))
+static void la_f32_to_bf16_avx512(const float* __restrict__ src, uint16_t* __restrict__ dst, int64_t n) {
+    const __m512i v_one = _mm512_set1_epi32(1);
+    const __m512i v_7fff = _mm512_set1_epi32(0x7FFF);
+    const __m512i v_abs = _mm512_set1_epi32(0x7FFFFFFF);
+    const __m512i v_inf = _mm512_set1_epi32(0x7F800000);
+    const __m512i v_qnan = _mm512_set1_epi32(0x0040);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512i u = _mm512_castps_si512(_mm512_loadu_ps(src + i));
+        const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), v_one);
+        const __m512i bias = _mm512_add_epi32(v_7fff, lsb);
+        const __mmask16 is_nan = _mm512_cmpgt_epi32_mask(_mm512_and_si512(u, v_abs), v_inf);
+        const __m512i rounded = _mm512_srli_epi32(_mm512_add_epi32(u, bias), 16);
+        const __m512i nan_val = _mm512_or_si512(_mm512_srli_epi32(u, 16), v_qnan);
+        const __m512i res = _mm512_mask_blend_epi32(is_nan, rounded, nan_val);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm512_cvtepi32_epi16(res));
+    }
+    auto* bd = reinterpret_cast<BFloat16*>(dst);
+    for (; i < n; ++i) bd[i] = static_cast<BFloat16>(src[i]);
+}
+
+__attribute__((target("avx2,fma"), noinline))
+static void la_bf16_to_f32_avx2(const uint16_t* __restrict__ src, float* __restrict__ dst, int64_t n) {
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        _mm256_storeu_ps(dst + i,     _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i))), 16)));
+        _mm256_storeu_ps(dst + i + 8, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 8))), 16)));
+    }
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i))), 16)));
+    }
+    const auto* bs = reinterpret_cast<const BFloat16*>(src);
+    for (; i < n; ++i) dst[i] = static_cast<float>(bs[i]);
+}
+
+__attribute__((target("avx2,fma"), noinline))
+static void la_f32_to_bf16_avx2(const float* __restrict__ src, uint16_t* __restrict__ dst, int64_t n) {
+    const __m256i v_one = _mm256_set1_epi32(1);
+    const __m256i v_7fff = _mm256_set1_epi32(0x7FFF);
+    const __m256i v_abs = _mm256_set1_epi32(0x7FFFFFFF);
+    const __m256i v_inf = _mm256_set1_epi32(0x7F800000);
+    const __m256i v_qnan = _mm256_set1_epi32(0x0040);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256i u = _mm256_castps_si256(_mm256_loadu_ps(src + i));
+        const __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(u, 16), v_one);
+        const __m256i bias = _mm256_add_epi32(v_7fff, lsb);
+        const __m256i is_nan = _mm256_cmpgt_epi32(_mm256_and_si256(u, v_abs), v_inf);
+        const __m256i rounded = _mm256_srli_epi32(_mm256_add_epi32(u, bias), 16);
+        const __m256i nan_val = _mm256_or_si256(_mm256_srli_epi32(u, 16), v_qnan);
+        const __m256i res = _mm256_blendv_epi8(rounded, nan_val, is_nan);
+        const __m128i lo = _mm256_castsi256_si128(res);
+        const __m128i hi = _mm256_extracti128_si256(res, 1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_packus_epi32(lo, hi));
+    }
+    auto* bd = reinterpret_cast<BFloat16*>(dst);
+    for (; i < n; ++i) bd[i] = static_cast<BFloat16>(src[i]);
+}
+#elif defined(__aarch64__)
+static void la_add_contig_f32_neon(float* __restrict__ out,
+                                   const float* __restrict__ src,
+                                   int64_t n, float beta) {
+    int64_t i = 0;
+    if (beta == 1.0f) {
+        for (; i + 16 <= n; i += 16) {
+            vst1q_f32(out + i,      vaddq_f32(vld1q_f32(out + i),      vld1q_f32(src + i)));
+            vst1q_f32(out + i + 4,  vaddq_f32(vld1q_f32(out + i + 4),  vld1q_f32(src + i + 4)));
+            vst1q_f32(out + i + 8,  vaddq_f32(vld1q_f32(out + i + 8),  vld1q_f32(src + i + 8)));
+            vst1q_f32(out + i + 12, vaddq_f32(vld1q_f32(out + i + 12), vld1q_f32(src + i + 12)));
+        }
+        for (; i + 4 <= n; i += 4) {
+            vst1q_f32(out + i, vaddq_f32(vld1q_f32(out + i), vld1q_f32(src + i)));
+        }
+        for (; i < n; ++i) out[i] += src[i];
+    } else {
+        const float32x4_t vb = vdupq_n_f32(beta);
+        for (; i + 16 <= n; i += 16) {
+            vst1q_f32(out + i,      vfmaq_f32(vld1q_f32(out + i),      vb, vld1q_f32(src + i)));
+            vst1q_f32(out + i + 4,  vfmaq_f32(vld1q_f32(out + i + 4),  vb, vld1q_f32(src + i + 4)));
+            vst1q_f32(out + i + 8,  vfmaq_f32(vld1q_f32(out + i + 8),  vb, vld1q_f32(src + i + 8)));
+            vst1q_f32(out + i + 12, vfmaq_f32(vld1q_f32(out + i + 12), vb, vld1q_f32(src + i + 12)));
+        }
+        for (; i + 4 <= n; i += 4) {
+            vst1q_f32(out + i, vfmaq_f32(vld1q_f32(out + i), vb, vld1q_f32(src + i)));
+        }
+        for (; i < n; ++i) out[i] += beta * src[i];
+    }
+}
+
+static void la_add_scalar_f32_neon(float* __restrict__ out, int64_t n, float val) {
+    const float32x4_t vv = vdupq_n_f32(val);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        vst1q_f32(out + i,      vaddq_f32(vld1q_f32(out + i),      vv));
+        vst1q_f32(out + i + 4,  vaddq_f32(vld1q_f32(out + i + 4),  vv));
+        vst1q_f32(out + i + 8,  vaddq_f32(vld1q_f32(out + i + 8),  vv));
+        vst1q_f32(out + i + 12, vaddq_f32(vld1q_f32(out + i + 12), vv));
+    }
+    for (; i + 4 <= n; i += 4) {
+        vst1q_f32(out + i, vaddq_f32(vld1q_f32(out + i), vv));
+    }
+    for (; i < n; ++i) out[i] += val;
+}
+
+static void la_add_contig_f64_neon(double* __restrict__ out,
+                                   const double* __restrict__ src,
+                                   int64_t n, double beta) {
+    int64_t i = 0;
+    if (beta == 1.0) {
+        for (; i + 8 <= n; i += 8) {
+            vst1q_f64(out + i,     vaddq_f64(vld1q_f64(out + i),     vld1q_f64(src + i)));
+            vst1q_f64(out + i + 2, vaddq_f64(vld1q_f64(out + i + 2), vld1q_f64(src + i + 2)));
+            vst1q_f64(out + i + 4, vaddq_f64(vld1q_f64(out + i + 4), vld1q_f64(src + i + 4)));
+            vst1q_f64(out + i + 6, vaddq_f64(vld1q_f64(out + i + 6), vld1q_f64(src + i + 6)));
+        }
+        for (; i + 2 <= n; i += 2) {
+            vst1q_f64(out + i, vaddq_f64(vld1q_f64(out + i), vld1q_f64(src + i)));
+        }
+        for (; i < n; ++i) out[i] += src[i];
+    } else {
+        const float64x2_t vb = vdupq_n_f64(beta);
+        for (; i + 8 <= n; i += 8) {
+            vst1q_f64(out + i,     vfmaq_f64(vld1q_f64(out + i),     vb, vld1q_f64(src + i)));
+            vst1q_f64(out + i + 2, vfmaq_f64(vld1q_f64(out + i + 2), vb, vld1q_f64(src + i + 2)));
+            vst1q_f64(out + i + 4, vfmaq_f64(vld1q_f64(out + i + 4), vb, vld1q_f64(src + i + 4)));
+            vst1q_f64(out + i + 6, vfmaq_f64(vld1q_f64(out + i + 6), vb, vld1q_f64(src + i + 6)));
+        }
+        for (; i + 2 <= n; i += 2) {
+            vst1q_f64(out + i, vfmaq_f64(vld1q_f64(out + i), vb, vld1q_f64(src + i)));
+        }
+        for (; i < n; ++i) out[i] += beta * src[i];
+    }
+}
+
+static void la_f16_to_f32_neon(const uint16_t* __restrict__ src, float* __restrict__ dst, int64_t n) {
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        vst1q_f32(dst + i,      vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(src + i))));
+        vst1q_f32(dst + i + 4,  vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(src + i + 4))));
+        vst1q_f32(dst + i + 8,  vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(src + i + 8))));
+        vst1q_f32(dst + i + 12, vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(src + i + 12))));
+    }
+    for (; i + 4 <= n; i += 4) {
+        vst1q_f32(dst + i, vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(src + i))));
+    }
+    const auto* hs = reinterpret_cast<const Half*>(src);
+    for (; i < n; ++i) dst[i] = static_cast<float>(hs[i]);
+}
+
+static void la_f32_to_f16_neon(const float* __restrict__ src, uint16_t* __restrict__ dst, int64_t n) {
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        vst1_u16(dst + i,      vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(src + i))));
+        vst1_u16(dst + i + 4,  vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(src + i + 4))));
+        vst1_u16(dst + i + 8,  vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(src + i + 8))));
+        vst1_u16(dst + i + 12, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(src + i + 12))));
+    }
+    for (; i + 4 <= n; i += 4) {
+        vst1_u16(dst + i, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(src + i))));
+    }
+    auto* hd = reinterpret_cast<Half*>(dst);
+    for (; i < n; ++i) hd[i] = static_cast<Half>(src[i]);
+}
+
+static void la_bf16_to_f32_neon(const uint16_t* __restrict__ src, float* __restrict__ dst, int64_t n) {
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        vst1q_f32(dst + i,      vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vld1_u16(src + i)), 16)));
+        vst1q_f32(dst + i + 4,  vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vld1_u16(src + i + 4)), 16)));
+        vst1q_f32(dst + i + 8,  vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vld1_u16(src + i + 8)), 16)));
+        vst1q_f32(dst + i + 12, vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vld1_u16(src + i + 12)), 16)));
+    }
+    for (; i + 4 <= n; i += 4) {
+        vst1q_f32(dst + i, vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vld1_u16(src + i)), 16)));
+    }
+    const auto* bs = reinterpret_cast<const BFloat16*>(src);
+    for (; i < n; ++i) dst[i] = static_cast<float>(bs[i]);
+}
+
+static void la_f32_to_bf16_neon(const float* __restrict__ src, uint16_t* __restrict__ dst, int64_t n) {
+    const uint32x4_t v_one = vdupq_n_u32(1);
+    const uint32x4_t v_7fff = vdupq_n_u32(0x7FFF);
+    const uint32x4_t v_abs = vdupq_n_u32(0x7FFFFFFF);
+    const uint32x4_t v_inf = vdupq_n_u32(0x7F800000);
+    const uint32x4_t v_qnan = vdupq_n_u32(0x0040);
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const uint32x4_t u = vreinterpretq_u32_f32(vld1q_f32(src + i));
+        const uint32x4_t lsb = vandq_u32(vshrq_n_u32(u, 16), v_one);
+        const uint32x4_t bias = vaddq_u32(v_7fff, lsb);
+        const uint32x4_t is_nan = vcgtq_u32(vandq_u32(u, v_abs), v_inf);
+        const uint32x4_t rounded = vshrq_n_u32(vaddq_u32(u, bias), 16);
+        const uint32x4_t nan_val = vorrq_u32(vshrq_n_u32(u, 16), v_qnan);
+        vst1_u16(dst + i, vmovn_u32(vbslq_u32(is_nan, nan_val, rounded)));
+    }
+    auto* bd = reinterpret_cast<BFloat16*>(dst);
+    for (; i < n; ++i) bd[i] = static_cast<BFloat16>(src[i]);
+}
+#endif
+
+static void la_add_contig_f32_serial(float* __restrict__ out,
+                                     const float* __restrict__ src,
+                                     int64_t n, float beta) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (la_has_avx512f()) { la_add_contig_f32_avx512(out, src, n, beta); return; }
+    if (la_has_avx2_fma()) { la_add_contig_f32_avx2(out, src, n, beta); return; }
+#elif defined(__aarch64__)
+    la_add_contig_f32_neon(out, src, n, beta);
+    return;
+#endif
+    if (beta == 1.0f) {
+        for (int64_t i = 0; i < n; ++i) out[i] += src[i];
+    } else {
+        for (int64_t i = 0; i < n; ++i) out[i] += beta * src[i];
+    }
+}
+
+static void la_add_scalar_f32_serial(float* __restrict__ out, int64_t n, float val) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (la_has_avx512f()) { la_add_scalar_f32_avx512(out, n, val); return; }
+    if (la_has_avx2_fma()) { la_add_scalar_f32_avx2(out, n, val); return; }
+#elif defined(__aarch64__)
+    la_add_scalar_f32_neon(out, n, val);
+    return;
+#endif
+    for (int64_t i = 0; i < n; ++i) out[i] += val;
+}
+
+static void la_add_contig_f64_serial(double* __restrict__ out,
+                                     const double* __restrict__ src,
+                                     int64_t n, double beta) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (la_has_avx512f()) { la_add_contig_f64_avx512(out, src, n, beta); return; }
+    if (la_has_avx2_fma()) { la_add_contig_f64_avx2(out, src, n, beta); return; }
+#elif defined(__aarch64__)
+    la_add_contig_f64_neon(out, src, n, beta);
+    return;
+#endif
+    if (beta == 1.0) {
+        for (int64_t i = 0; i < n; ++i) out[i] += src[i];
+    } else {
+        for (int64_t i = 0; i < n; ++i) out[i] += beta * src[i];
+    }
+}
+
+static void epilogue_add_contig_f32(float* out, const float* src, int64_t n, float beta) {
+    if (n <= GRAIN_SIZE) {
+        la_add_contig_f32_serial(out, src, n, beta);
+        return;
+    }
+    parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) {
+        la_add_contig_f32_serial(out + b, src + b, e - b, beta);
+    });
+}
+
+static void epilogue_add_row_f32(float* out, const float* bias, int64_t M, int64_t N, float beta) {
+    if (M * N <= GRAIN_SIZE) {
+        for (int64_t m = 0; m < M; ++m) la_add_contig_f32_serial(out + m * N, bias, N, beta);
+        return;
+    }
+    const int64_t grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(N, 1));
+    parallel_for(0, M, grain, [&](int64_t mb, int64_t me) {
+        for (int64_t m = mb; m < me; ++m) la_add_contig_f32_serial(out + m * N, bias, N, beta);
+    });
+}
+
+static void epilogue_add_scalar_f32(float* out, int64_t n, float val) {
+    if (n <= GRAIN_SIZE) {
+        la_add_scalar_f32_serial(out, n, val);
+        return;
+    }
+    parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) {
+        la_add_scalar_f32_serial(out + b, e - b, val);
+    });
+}
+
+static void epilogue_add_col_f32(float* out, const float* col, int64_t M, int64_t N, float beta) {
+    if (M * N <= GRAIN_SIZE) {
+        for (int64_t m = 0; m < M; ++m) la_add_scalar_f32_serial(out + m * N, N, beta * col[m]);
+        return;
+    }
+    const int64_t grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(N, 1));
+    parallel_for(0, M, grain, [&](int64_t mb, int64_t me) {
+        for (int64_t m = mb; m < me; ++m) la_add_scalar_f32_serial(out + m * N, N, beta * col[m]);
+    });
+}
+
+static void epilogue_add_contig_f64(double* out, const double* src, int64_t n, double beta) {
+    if (n <= GRAIN_SIZE) {
+        la_add_contig_f64_serial(out, src, n, beta);
+        return;
+    }
+    parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) {
+        la_add_contig_f64_serial(out + b, src + b, e - b, beta);
+    });
+}
+
+static void epilogue_add_row_f64(double* out, const double* bias, int64_t M, int64_t N, double beta) {
+    if (M * N <= GRAIN_SIZE) {
+        for (int64_t m = 0; m < M; ++m) la_add_contig_f64_serial(out + m * N, bias, N, beta);
+        return;
+    }
+    const int64_t grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(N, 1));
+    parallel_for(0, M, grain, [&](int64_t mb, int64_t me) {
+        for (int64_t m = mb; m < me; ++m) la_add_contig_f64_serial(out + m * N, bias, N, beta);
+    });
+}
+
+static void epilogue_add_scalar_f64(double* out, int64_t n, double val) {
+    if (n <= GRAIN_SIZE) {
+        for (int64_t i = 0; i < n; ++i) out[i] += val;
+        return;
+    }
+    parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) {
+        for (int64_t i = b; i < e; ++i) out[i] += val;
+    });
+}
+
+static void epilogue_add_col_f64(double* out, const double* col, int64_t M, int64_t N, double beta) {
+    const int64_t grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(N, 1));
+    parallel_for(0, M, grain, [&](int64_t mb, int64_t me) {
+        for (int64_t m = mb; m < me; ++m) {
+            const double v = beta * col[m];
+            double* row = out + m * N;
+            for (int64_t j = 0; j < N; ++j) row[j] += v;
+        }
+    });
+}
+
+static void la_convert_lowp_to_f32(DType dt, const void* src, float* dst, int64_t n) {
+    auto run = [&](int64_t b, int64_t e) {
+        const int64_t cnt = e - b;
+        if (dt == DType::Float16) {
+            const auto* s = static_cast<const uint16_t*>(src) + b;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (la_has_avx512f()) { la_f16_to_f32_avx512(s, dst + b, cnt); return; }
+            if (la_has_avx2_fma_f16c()) { la_f16_to_f32_avx2(s, dst + b, cnt); return; }
+#elif defined(__aarch64__)
+            la_f16_to_f32_neon(s, dst + b, cnt);
+            return;
+#endif
+            const auto* hs = static_cast<const Half*>(src) + b;
+            for (int64_t i = 0; i < cnt; ++i) dst[b + i] = static_cast<float>(hs[i]);
+        } else {
+            const auto* s = static_cast<const uint16_t*>(src) + b;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (la_has_avx512f()) { la_bf16_to_f32_avx512(s, dst + b, cnt); return; }
+            if (la_has_avx2_fma()) { la_bf16_to_f32_avx2(s, dst + b, cnt); return; }
+#elif defined(__aarch64__)
+            la_bf16_to_f32_neon(s, dst + b, cnt);
+            return;
+#endif
+            const auto* bs = static_cast<const BFloat16*>(src) + b;
+            for (int64_t i = 0; i < cnt; ++i) dst[b + i] = static_cast<float>(bs[i]);
+        }
+    };
+    if (n <= GRAIN_SIZE) run(0, n);
+    else parallel_for(0, n, GRAIN_SIZE, run);
+}
+
+static void la_convert_f32_to_lowp(DType dt, const float* src, void* dst, int64_t n) {
+    auto run = [&](int64_t b, int64_t e) {
+        const int64_t cnt = e - b;
+        if (dt == DType::Float16) {
+            auto* d = static_cast<uint16_t*>(dst) + b;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (la_has_avx512f()) { la_f32_to_f16_avx512(src + b, d, cnt); return; }
+            if (la_has_avx2_fma_f16c()) { la_f32_to_f16_avx2(src + b, d, cnt); return; }
+#elif defined(__aarch64__)
+            la_f32_to_f16_neon(src + b, d, cnt);
+            return;
+#endif
+            auto* hd = static_cast<Half*>(dst) + b;
+            for (int64_t i = 0; i < cnt; ++i) hd[i] = static_cast<Half>(src[b + i]);
+        } else {
+            auto* d = static_cast<uint16_t*>(dst) + b;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (la_has_avx512f()) { la_f32_to_bf16_avx512(src + b, d, cnt); return; }
+            if (la_has_avx2_fma()) { la_f32_to_bf16_avx2(src + b, d, cnt); return; }
+#elif defined(__aarch64__)
+            la_f32_to_bf16_neon(src + b, d, cnt);
+            return;
+#endif
+            auto* bd = static_cast<BFloat16*>(dst) + b;
+            for (int64_t i = 0; i < cnt; ++i) bd[i] = static_cast<BFloat16>(src[b + i]);
+        }
+    };
+    if (n <= GRAIN_SIZE) run(0, n);
+    else parallel_for(0, n, GRAIN_SIZE, run);
+}
+
+#if defined(USE_MKL) || defined(USE_BLAS)
+// Fast low-precision GEMM fallback when native oneDNN matmul is absent or falls
+// back to ref_matmul_t: vector-widens dense (row- or col-major) operands into
+// reusable thread-local fp32 buffers, invokes cblas_sgemm directly preserving
+// transpose flags, and vector-narrows back into result.
+static bool mm_lowp_blas_fallback(const Tensor& self_p, const Tensor& mat2_p,
+                                  Tensor& result, int64_t M, int64_t N, int64_t K) {
+    const DType dt = self_p.dtype();
+    if ((dt != DType::Float16 && dt != DType::BFloat16) ||
+        mat2_p.dtype() != dt || result.dtype() != dt) return false;
+    if (!result.is_contiguous()) return false;
+    const bool a_rm = (self_p.stride(1) == 1 && self_p.stride(0) == K);
+    const bool a_cm = (!a_rm && self_p.stride(0) == 1 && self_p.stride(1) == M);
+    const bool b_rm = (mat2_p.stride(1) == 1 && mat2_p.stride(0) == N);
+    const bool b_cm = (!b_rm && mat2_p.stride(0) == 1 && mat2_p.stride(1) == K);
+    if ((!a_rm && !a_cm) || (!b_rm && !b_cm)) return false;
+#ifndef USE_MKL
+    if (M > INT32_MAX || N > INT32_MAX || K > INT32_MAX) return false;
+#endif
+    const int64_t a_elems = M * K;
+    const int64_t b_elems = K * N;
+    const int64_t c_elems = M * N;
+    if (a_elems > (16LL << 20) || b_elems > (16LL << 20) || c_elems > (16LL << 20)) {
+        return false;
+    }
+
+    constexpr size_t kMaxLowpTlsFloats = 4ull << 20; // 16 MiB retained cap per thread
+    thread_local std::vector<float> tl_buf;
+    std::vector<float> local_buf;
+    const size_t total = static_cast<size_t>(a_elems + b_elems + c_elems);
+    float* a32 = nullptr;
+    if (total <= kMaxLowpTlsFloats) {
+        if (tl_buf.size() < total) {
+            tl_buf.clear();
+            tl_buf.reserve(total);
+            tl_buf.resize(total);
+        }
+        a32 = tl_buf.data();
+    } else {
+        local_buf.resize(total);
+        a32 = local_buf.data();
+    }
+    float* b32 = a32 + a_elems;
+    float* c32 = b32 + b_elems;
+
+    la_convert_lowp_to_f32(dt, self_p.data_ptr(), a32, a_elems);
+    la_convert_lowp_to_f32(dt, mat2_p.data_ptr(), b32, b_elems);
+
+    const CBLAS_TRANSPOSE TA = a_cm ? CblasTrans : CblasNoTrans;
+    const CBLAS_TRANSPOSE TB = b_cm ? CblasTrans : CblasNoTrans;
+    const int64_t lda = a_cm ? M : K;
+    const int64_t ldb = b_cm ? K : N;
+#ifdef USE_MKL
+    cblas_sgemm(CblasRowMajor, TA, TB, M, N, K, 1.0f, a32, lda, b32, ldb, 0.0f, c32, N);
+#else
+    cblas_sgemm(CblasRowMajor, TA, TB, static_cast<int>(M), static_cast<int>(N),
+                static_cast<int>(K), 1.0f, a32, static_cast<int>(lda),
+                b32, static_cast<int>(ldb), 0.0f, c32, static_cast<int>(N));
+#endif
+    la_convert_f32_to_lowp(dt, c32, result.data_ptr(), c_elems);
+    return true;
+}
+#endif
+
+} // namespace
+
 #ifdef USE_ONEDNN
 // oneDNN primitive cache -- building a matmul::primitive_desc triggers JIT
-// kernel selection costing microseconds, which dominates tiny GEMMs (the
-// same reason the cache avoids repeated primitive construction.  Keyed by
-// dims+strides+dtype of
-// all three operands; bounded to keep pathological shape variety honest.
+// kernel selection costing microseconds, which dominates tiny GEMMs.
+// Uses a zero-allocation stack key for ranks <= 8, user scratchpad mode with
+// thread-local reusable scratchpad storage, and detects reference fallback
+// (`ref`) once at primitive creation so f16/bf16 on CPUs without native ISA
+// support immediately route to the vectorized BLAS path.
 using namespace dnnl;
 
 namespace {
 std::mutex g_mm_pd_cache_mutex;
-struct VecKeyHash {
-    size_t operator()(const std::vector<int64_t>& v) const {
+
+struct MatmulCacheKey {
+    uint8_t ndims = 0;
+    uint8_t dt = 0;
+    uint8_t has_sum = 0;
+    uint8_t has_alpha = 0;
+    uint32_t sum_bits = 0;
+    uint32_t alpha_bits = 0;
+    int64_t vals[48] = {}; // s_dims, s_strides, w_dims, w_strides, d_dims, d_strides (max 8D each)
+
+    bool operator==(const MatmulCacheKey& o) const {
+        if (ndims != o.ndims || dt != o.dt || has_sum != o.has_sum ||
+            has_alpha != o.has_alpha || sum_bits != o.sum_bits ||
+            alpha_bits != o.alpha_bits) return false;
+        const size_t n = static_cast<size_t>(ndims) * 6;
+        return std::memcmp(vals, o.vals, n * sizeof(int64_t)) == 0;
+    }
+};
+
+struct MatmulCacheKeyHash {
+    size_t operator()(const MatmulCacheKey& k) const {
         size_t h = 1469598103934665603ull;
-        for (const auto x : v) {
-            h ^= static_cast<size_t>(x) + 0x9e3779b97f4a7c15ull +
-                 (h << 6) + (h >> 2);
-        }
+        auto mix = [&](uint64_t x) {
+            h ^= static_cast<size_t>(x) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        };
+        mix((static_cast<uint64_t>(k.ndims) << 24) | (static_cast<uint64_t>(k.dt) << 16) |
+            (static_cast<uint64_t>(k.has_sum) << 8) | k.has_alpha);
+        mix((static_cast<uint64_t>(k.sum_bits) << 32) | k.alpha_bits);
+        const size_t n = static_cast<size_t>(k.ndims) * 6;
+        for (size_t i = 0; i < n; ++i) mix(static_cast<uint64_t>(k.vals[i]));
         return h;
     }
 };
 
-std::unordered_map<std::vector<int64_t>,
-    std::pair<std::unique_ptr<matmul::primitive_desc>,
-              std::shared_ptr<matmul>>, VecKeyHash>* g_mm_pd_cache =
-    nullptr;
+struct CachedMatmulEntry {
+    std::unique_ptr<matmul::primitive_desc> pd;
+    matmul prim;
+    memory::desc scratchpad_md;
+    size_t scratchpad_bytes = 0;
+    bool is_ref = false;
+};
 
-// Returns the shared, ready-to-execute primitive for the key.  Caching the
-// constructed primitive (not just its descriptor) removes the per-call
-// primitive re-wrap and refcount churn that dominated per-node dispatch
-// overhead once pd selection was already cached; primitives are immutable
-// after construction and safe to share under DNNL_ENABLE_CONCURRENT_EXEC.
-// `accum_sum_beta` bakes the addmm-style sum post-op into the primitive:
-// execution then computes prim_result + beta * dst_initial_contents.
-const matmul& cached_matmul_prim(
-        engine& eng, const memory::desc& s, const memory::desc& w,
-        const memory::desc& d, std::vector<int64_t> key,
-        std::optional<float> accum_sum_beta = std::nullopt,
-        std::optional<float> output_alpha = std::nullopt) {
-    std::lock_guard<std::mutex> lk(g_mm_pd_cache_mutex);
-    if (!g_mm_pd_cache) {
-        g_mm_pd_cache =
-            new std::unordered_map<std::vector<int64_t>,
-                std::pair<std::unique_ptr<matmul::primitive_desc>,
-                          std::shared_ptr<matmul>>, VecKeyHash>();
-    }
-    auto& cache = *g_mm_pd_cache;
+std::unordered_map<MatmulCacheKey, std::shared_ptr<CachedMatmulEntry>, MatmulCacheKeyHash>*
+    g_mm_pd_cache = nullptr;
+
+inline bool build_mm_cache_key(const memory::desc& s, const memory::desc& w,
+                               const memory::desc& d,
+                               std::optional<float> accum_sum_beta,
+                               std::optional<float> output_alpha,
+                               MatmulCacheKey& key) {
+    const auto sd = s.get_dims();
+    if (sd.size() > 8) return false;
+    const auto ss = s.get_strides();
+    const auto wd = w.get_dims();
+    const auto ws = w.get_strides();
+    const auto dd = d.get_dims();
+    const auto ds = d.get_strides();
+    if (wd.size() != sd.size() || dd.size() != sd.size()) return false;
+    const size_t nd = sd.size();
+    key.ndims = static_cast<uint8_t>(nd);
+    key.dt = static_cast<uint8_t>(s.get_data_type());
     if (accum_sum_beta) {
-        key.push_back(1);
+        key.has_sum = 1;
         float f = *accum_sum_beta;
-        uint32_t bits;
-        std::memcpy(&bits, &f, sizeof(bits));
-        key.push_back(static_cast<int64_t>(bits));
-    } else {
-        key.push_back(0);
-        key.push_back(0);
+        std::memcpy(&key.sum_bits, &f, sizeof(f));
     }
     if (output_alpha) {
-        key.push_back(1);
+        key.has_alpha = 1;
         float f = *output_alpha;
-        uint32_t bits;
-        std::memcpy(&bits, &f, sizeof(bits));
-        key.push_back(static_cast<int64_t>(bits));
-    } else {
-        key.push_back(0);
-        key.push_back(0);
+        std::memcpy(&key.alpha_bits, &f, sizeof(f));
     }
-    auto it = cache.find(key);
-    if (it != cache.end() && it->second.first) return *it->second.second;
-    if (cache.size() >= 1024) cache.clear();  // simple bound
+    size_t idx = 0;
+    for (size_t i = 0; i < nd; ++i) key.vals[idx++] = sd[i];
+    for (size_t i = 0; i < nd; ++i) key.vals[idx++] = ss[i];
+    for (size_t i = 0; i < nd; ++i) key.vals[idx++] = wd[i];
+    for (size_t i = 0; i < nd; ++i) key.vals[idx++] = ws[i];
+    for (size_t i = 0; i < nd; ++i) key.vals[idx++] = dd[i];
+    for (size_t i = 0; i < nd; ++i) key.vals[idx++] = ds[i];
+    return true;
+}
+
+inline void* mm_tl_scratchpad(size_t bytes, std::vector<uint8_t>& fallback) {
+    constexpr size_t kMaxRetain = 16ull << 20; // 16 MiB retained cap per thread
+    const size_t need = bytes + 64;
+    uint8_t* base = nullptr;
+    if (bytes <= kMaxRetain) {
+        thread_local std::vector<uint8_t> buf;
+        if (buf.size() < need) {
+            buf.clear();
+            buf.reserve(need);
+            buf.resize(need);
+        }
+        base = buf.data();
+    } else {
+        fallback.resize(need);
+        base = fallback.data();
+    }
+    uintptr_t p = reinterpret_cast<uintptr_t>(base);
+    uintptr_t aligned = (p + 63u) & ~uintptr_t(63u);
+    return reinterpret_cast<void*>(aligned);
+}
+
+std::shared_ptr<CachedMatmulEntry> cached_matmul_entry(
+        engine& eng, const memory::desc& s, const memory::desc& w,
+        const memory::desc& d,
+        std::optional<float> accum_sum_beta = std::nullopt,
+        std::optional<float> output_alpha = std::nullopt) {
+    MatmulCacheKey key;
+    const bool cacheable =
+        build_mm_cache_key(s, w, d, accum_sum_beta, output_alpha, key);
+    if (cacheable) {
+        std::lock_guard<std::mutex> lk(g_mm_pd_cache_mutex);
+        if (g_mm_pd_cache) {
+            auto it = g_mm_pd_cache->find(key);
+            if (it != g_mm_pd_cache->end() && it->second) return it->second;
+        }
+    }
     primitive_attr attr;
+    attr.set_scratchpad_mode(scratchpad_mode::user);
     post_ops po;
     bool has_post_ops = false;
     if (output_alpha && *output_alpha != 1.0f) {
-        // Linear is applied to the GEMM result before the sum post-op, giving
-        // alpha * (mat1 @ mat2) + beta * seed in one low-precision primitive.
         po.append_eltwise(algorithm::eltwise_linear, *output_alpha, 0.0f);
         has_post_ops = true;
     }
@@ -395,26 +1176,25 @@ const matmul& cached_matmul_prim(
     if (has_post_ops) {
         attr.set_post_ops(po);
     }
-    auto pd = std::make_unique<matmul::primitive_desc>(eng, s, w, d, attr);
-    auto prim = std::make_shared<matmul>(*pd);
-    auto entry = std::make_pair(std::move(pd), std::move(prim));
-    const matmul& ref = *entry.second;
-    cache.emplace(std::move(key), std::move(entry));
-    return ref;
-}
-
-std::vector<int64_t> pd_key(const memory::desc& s, const memory::desc& w,
-                            const memory::desc& d) {
-    std::vector<int64_t> key;
-    key.reserve(24);
-    for (const auto v : s.get_dims()) key.push_back(v);
-    for (const auto v : s.get_strides()) key.push_back(v);
-    for (const auto v : w.get_dims()) key.push_back(v);
-    for (const auto v : w.get_strides()) key.push_back(v);
-    for (const auto v : d.get_dims()) key.push_back(v);
-    for (const auto v : d.get_strides()) key.push_back(v);
-    key.push_back(static_cast<int64_t>(s.get_data_type()));
-    return key;
+    auto entry = std::make_shared<CachedMatmulEntry>();
+    entry->pd = std::make_unique<matmul::primitive_desc>(eng, s, w, d, attr);
+    const char* info = entry->pd->impl_info_str();
+    entry->is_ref = (info != nullptr && std::strstr(info, "ref") != nullptr);
+    entry->scratchpad_md = entry->pd->scratchpad_desc();
+    entry->scratchpad_bytes = entry->scratchpad_md.get_size();
+    if (!entry->is_ref) {
+        entry->prim = matmul(*entry->pd);
+    }
+    if (cacheable) {
+        std::lock_guard<std::mutex> lk(g_mm_pd_cache_mutex);
+        if (!g_mm_pd_cache) {
+            g_mm_pd_cache = new std::unordered_map<
+                MatmulCacheKey, std::shared_ptr<CachedMatmulEntry>, MatmulCacheKeyHash>();
+        }
+        if (g_mm_pd_cache->size() >= 1024) g_mm_pd_cache->clear();
+        g_mm_pd_cache->emplace(key, entry);
+    }
+    return entry;
 }
 } // namespace
 
@@ -494,13 +1274,12 @@ std::optional<Tensor> addmm_onednn(const Tensor& input, const Tensor& mat1,
         auto dst_md = onednn_2d_desc(dst_dims, dt,
                                      dst_strides[0], dst_strides[1]);
 
-        auto key = pd_key(src_md, weights_md, dst_md);
         std::optional<float> sum_scale;
         if (has_seed && beta != 0.0) sum_scale = static_cast<float>(beta);
         const std::optional<float> output_alpha = static_cast<float>(alpha);
-        const auto& prim = cached_matmul_prim(engine, src_md, weights_md,
-                                              dst_md, std::move(key),
-                                              sum_scale, output_alpha);
+        auto entry = cached_matmul_entry(engine, src_md, weights_md, dst_md,
+                                         sum_scale, output_alpha);
+        if (!entry || entry->is_ref) return std::nullopt;
 
         auto src_mem = memory(src_md, engine, src_contig.data_ptr());
         auto wei_mem = memory(weights_md, engine, mat2.data_ptr());
@@ -516,11 +1295,18 @@ std::optional<Tensor> addmm_onednn(const Tensor& input, const Tensor& mat1,
         }
         auto dst_mem = memory(dst_md, engine, dst_ptr);
 
-        prim.execute(stream, {
+        std::vector<uint8_t> sp_fallback;
+        std::unordered_map<int, memory> args = {
             {DNNL_ARG_SRC, src_mem},
             {DNNL_ARG_WEIGHTS, wei_mem},
             {DNNL_ARG_DST, dst_mem}
-        });
+        };
+        if (entry->scratchpad_bytes > 0) {
+            args.emplace(DNNL_ARG_SCRATCHPAD,
+                         memory(entry->scratchpad_md, engine,
+                                mm_tl_scratchpad(entry->scratchpad_bytes, sp_fallback)));
+        }
+        entry->prim.execute(stream, args);
         stream.wait();
         return dst_holder;
     } catch (dnnl::error& e) {
@@ -561,21 +1347,27 @@ bool mm_onednn(const Tensor& self, const Tensor& mat2, Tensor& result) {
         auto dst_md = onednn_2d_desc(dst_dims, dt,
                                      dst_strides[0], dst_strides[1]);
 
+        // Cached primitive (JIT selection happens once per shape)
+        auto entry = cached_matmul_entry(engine, src_md, weights_md, dst_md);
+        if (!entry || entry->is_ref) return false;
+
         // Create memories sharing data pointers
         auto src_mem = memory(src_md, engine, self.data_ptr());
         auto weights_mem = memory(weights_md, engine, mat2.data_ptr());
         auto dst_mem = memory(dst_md, engine, result.data_ptr());
 
-        // Cached primitive (JIT selection happens once per shape)
-        const auto& matmul_prim = cached_matmul_prim(
-            engine, src_md, weights_md, dst_md,
-            pd_key(src_md, weights_md, dst_md));
-
-        matmul_prim.execute(stream, {
+        std::vector<uint8_t> sp_fallback;
+        std::unordered_map<int, memory> args = {
             {DNNL_ARG_SRC, src_mem},
             {DNNL_ARG_WEIGHTS, weights_mem},
             {DNNL_ARG_DST, dst_mem}
-        });
+        };
+        if (entry->scratchpad_bytes > 0) {
+            args.emplace(DNNL_ARG_SCRATCHPAD,
+                         memory(entry->scratchpad_md, engine,
+                                mm_tl_scratchpad(entry->scratchpad_bytes, sp_fallback)));
+        }
+        entry->prim.execute(stream, args);
 
         stream.wait();
         return true;
@@ -631,21 +1423,27 @@ bool matmul_onednn(const Tensor& src, const Tensor& weights, Tensor& dst) {
         memory::dims dst_strides = static_cast<std::vector<int64_t>>(dst.strides());
         auto dst_md = memory::desc(dst_dims, mdt, dst_strides);
 
+        // Cached primitive (JIT selection happens once per shape)
+        auto entry = cached_matmul_entry(engine, src_md, weights_md, dst_md);
+        if (!entry || entry->is_ref) return false;
+
         // Create memories sharing data pointers
         auto src_mem = memory(src_md, engine, src_c.data_ptr());
         auto weights_mem = memory(weights_md, engine, weights_c.data_ptr());
         auto dst_mem = memory(dst_md, engine, dst.data_ptr());
 
-        // Cached primitive (JIT selection happens once per shape)
-        const auto& matmul_prim = cached_matmul_prim(
-            engine, src_md, weights_md, dst_md,
-            pd_key(src_md, weights_md, dst_md));
-
-        matmul_prim.execute(stream, {
+        std::vector<uint8_t> sp_fallback;
+        std::unordered_map<int, memory> args = {
             {DNNL_ARG_SRC, src_mem},
             {DNNL_ARG_WEIGHTS, weights_mem},
             {DNNL_ARG_DST, dst_mem}
-        });
+        };
+        if (entry->scratchpad_bytes > 0) {
+            args.emplace(DNNL_ARG_SCRATCHPAD,
+                         memory(entry->scratchpad_md, engine,
+                                mm_tl_scratchpad(entry->scratchpad_bytes, sp_fallback)));
+        }
+        entry->prim.execute(stream, args);
 
         stream.wait();
         return true;
@@ -668,31 +1466,38 @@ static void mm_blas_f32(const Tensor& self_p, const Tensor& mat2_p,
     int64_t ldb = 0;
 
     // Accept any non-overlapping row-major or col-major strided matrix view
-    // directly in CBLAS without materializing a contiguous copy.
-    Tensor a_input = self_p;
+    // directly in CBLAS without materializing a contiguous copy or bumping
+    // TensorImpl refcounts on the fast path.
+    Tensor a_tmp;
+    const float* A = nullptr;
     if (self_p.stride(1) == 1 && self_p.stride(0) >= std::max<int64_t>(1, K)) {
         lda = self_p.stride(0);
+        A = self_p.data_ptr<float>();
     } else if (self_p.stride(0) == 1 && self_p.stride(1) >= std::max<int64_t>(1, M)) {
         transA = true;
         lda = self_p.stride(1);
+        A = self_p.data_ptr<float>();
     } else {
-        a_input = detail::contiguous_clone(self_p);
+        a_tmp = detail::contiguous_clone(self_p);
         lda = K;
+        A = a_tmp.data_ptr<float>();
     }
 
-    Tensor b_input = mat2_p;
+    Tensor b_tmp;
+    const float* B = nullptr;
     if (mat2_p.stride(1) == 1 && mat2_p.stride(0) >= std::max<int64_t>(1, N)) {
         ldb = mat2_p.stride(0);
+        B = mat2_p.data_ptr<float>();
     } else if (mat2_p.stride(0) == 1 && mat2_p.stride(1) >= std::max<int64_t>(1, K)) {
         transB = true;
         ldb = mat2_p.stride(1);
+        B = mat2_p.data_ptr<float>();
     } else {
-        b_input = detail::contiguous_clone(mat2_p);
+        b_tmp = detail::contiguous_clone(mat2_p);
         ldb = N;
+        B = b_tmp.data_ptr<float>();
     }
 
-    const float* A = a_input.data_ptr<float>();
-    const float* B = b_input.data_ptr<float>();
     float* C = result.data_ptr<float>();
 
 #if defined(USE_MKL) || defined(USE_BLAS)
@@ -708,7 +1513,7 @@ static void mm_blas_f32(const Tensor& self_p, const Tensor& mat2_p,
 #endif
 #else
     // Fallback to naive (no transpose support in naive yet, force clone)
-    if (transA || transB) {
+    if (transA || transB || lda != K || ldb != N) {
         Tensor a_contig = self_p.contiguous();
         Tensor b_contig = mat2_p.contiguous();
         gemm_naive(M, N, K, 1.0f, a_contig.data_ptr<float>(), K, b_contig.data_ptr<float>(), N, 0.0f, C, N);
@@ -844,23 +1649,13 @@ static void mm_into_impl(const Tensor& self_p, const Tensor& mat2_p,
         }
     }
 
-    if (self_p.dtype() == DType::Float16) {
-        // fp16 matmul drops to a reference kernel (measured ~800x slower than
-        // (its shgemm fallback converts the same way); do the same.
-        Tensor a32 = self_p.to(DType::Float32);
-        Tensor b32 = mat2_p.to(DType::Float32);
-        Tensor r32 = Tensor::empty({M, N}, DType::Float32, result.device());
-        mm_into_impl(a32, b32, r32);
-        result.copy_(r32);
-        return;
-    }
-
     #ifdef USE_ONEDNN
-    // Low-precision products always take the blocked kernel (native bf16/f16
-    // kernels with f32 accumulate); the scalar gemm_strided fallback is never
-    // competitive. When MKL is linked, FP32 goes straight to cblas_sgemm to
-    // avoid per-shape JIT compilation and runtime route-probing overhead.
-    const bool mm_low_precision = self_p.dtype() != DType::Float32;
+    // Low-precision products try native oneDNN (hardware AMX/AVX512-FP16/BF16,
+    // AVX2-VNNI-2, or ARM64 SVE BF16). cached_matmul_entry rejects ref_matmul_t
+    // in O(1) so CPUs without native f16/bf16 ISA drop straight to our fast
+    // SIMD convert + BLAS path below.
+    const bool mm_low_precision =
+        (self_p.dtype() == DType::Float16 || self_p.dtype() == DType::BFloat16);
 #ifdef USE_MKL
     bool take_blocked = mm_low_precision;
 #else
@@ -887,6 +1682,20 @@ static void mm_into_impl(const Tensor& self_p, const Tensor& mat2_p,
         return;
     }
     #endif
+
+    if (self_p.dtype() == DType::Float16 || self_p.dtype() == DType::BFloat16) {
+#if defined(USE_MKL) || defined(USE_BLAS)
+        if (mm_lowp_blas_fallback(self_p, mat2_p, result, M, N, K)) {
+            return;
+        }
+#endif
+        Tensor a32 = self_p.to(DType::Float32);
+        Tensor b32 = mat2_p.to(DType::Float32);
+        Tensor r32 = Tensor::empty({M, N}, DType::Float32, result.device());
+        mm_into_impl(a32, b32, r32);
+        result.copy_(r32);
+        return;
+    }
 
     if (self_p.dtype() == DType::Float32 && mat2_p.dtype() == DType::Float32) {
         mm_blas_f32(self_p, mat2_p, result, M, N, K);
@@ -1187,54 +1996,170 @@ Tensor addmm_kernel(const Tensor& input, const Tensor& mat1, const Tensor& mat2,
 
     // out = beta * input + alpha * (mat1 @ mat2)
     //
-    // Fused-seed strategy: materialize the broadcast of `input` ONCE as the
-    // destination buffer, then run a single accumulating GEMM over it --
-    // BLAS carries alpha/beta natively; oneDNN bakes beta into the sum
-    // post-op.  This removes the standalone mm temporary allocation and the
-    // full-MxN pointwise add pass the previous mm_kernel()+add() composite
-    // paid on every call.
+    // For Float32/Float64 with BLAS (MKL or OpenBLAS): run write-only GEMM
+    // (beta = 0.0) directly into the fresh output buffer and apply a fused
+    // SIMD epilogue (out += beta * input) while the output stays hot in cache.
+    // This eliminates both the pre-GEMM seed allocation/broadcast-copy and
+    // MKL/OpenBLAS beta!=0 read-modify-write microkernel slowdown (~1.39x on
+    // addmm[256] and avoids ARM64 addmm_onednn overhead on linear[64x256x512]).
     const bool has_seed = beta_v != 0.0;
+
+#if defined(USE_MKL) || defined(USE_BLAS)
+    const bool blas_dims_ok =
+#ifdef USE_MKL
+        true;
+#else
+        (M <= INT32_MAX && N <= INT32_MAX && K <= INT32_MAX);
+#endif
+    if (blas_dims_ok &&
+        (mat1.dtype() == DType::Float32 || mat1.dtype() == DType::Float64)) {
+        enum class AddmmSeedKind : uint8_t { None, Contig2D, Row1D, Scalar, Col2D, General };
+        AddmmSeedKind seed_kind = AddmmSeedKind::None;
+        Tensor seed_general;
+        if (has_seed) {
+            const bool not_neg = !input.unsafeGetTensorImpl()->storage().is_negated();
+            if (not_neg && input.dim() == 2 && input.size(0) == M &&
+                input.size(1) == N && input.is_contiguous()) {
+                seed_kind = AddmmSeedKind::Contig2D;
+            } else if (not_neg && input.is_contiguous() &&
+                       ((input.dim() == 1 && input.size(0) == N) ||
+                        (input.dim() == 2 && input.size(0) == 1 && input.size(1) == N))) {
+                seed_kind = AddmmSeedKind::Row1D;
+            } else if (not_neg && input.numel() == 1 &&
+                       (input.dim() == 0 ||
+                        (input.dim() == 1 && input.size(0) == 1) ||
+                        (input.dim() == 2 && input.size(0) == 1 && input.size(1) == 1))) {
+                seed_kind = AddmmSeedKind::Scalar;
+            } else if (not_neg && input.dim() == 2 && input.size(0) == M &&
+                       input.size(1) == 1 && input.is_contiguous()) {
+                seed_kind = AddmmSeedKind::Col2D;
+            } else {
+                seed_general = detail::contiguous_clone(expand_gemm_input(input, {M, N}));
+                seed_kind = AddmmSeedKind::General;
+            }
+        }
+
+        bool transA = false, transB = false;
+        int64_t lda = 0, ldb = 0;
+        Tensor a_tmp, b_tmp;
+        const void* a_raw = nullptr;
+        const void* b_raw = nullptr;
+        if (mat1.stride(1) == 1 && mat1.stride(0) >= std::max<int64_t>(1, K)) {
+            lda = mat1.stride(0);
+            a_raw = mat1.data_ptr();
+        } else if (mat1.stride(0) == 1 && mat1.stride(1) >= std::max<int64_t>(1, M)) {
+            transA = true;
+            lda = mat1.stride(1);
+            a_raw = mat1.data_ptr();
+        } else {
+            a_tmp = detail::contiguous_clone(mat1);
+            lda = K;
+            a_raw = a_tmp.data_ptr();
+        }
+        if (mat2.stride(1) == 1 && mat2.stride(0) >= std::max<int64_t>(1, N)) {
+            ldb = mat2.stride(0);
+            b_raw = mat2.data_ptr();
+        } else if (mat2.stride(0) == 1 && mat2.stride(1) >= std::max<int64_t>(1, K)) {
+            transB = true;
+            ldb = mat2.stride(1);
+            b_raw = mat2.data_ptr();
+        } else {
+            b_tmp = detail::contiguous_clone(mat2);
+            ldb = N;
+            b_raw = b_tmp.data_ptr();
+        }
+
+        Tensor result = Tensor::empty({M, N}, mat1.dtype(), mat1.device());
+        const CBLAS_TRANSPOSE TA = transA ? CblasTrans : CblasNoTrans;
+        const CBLAS_TRANSPOSE TB = transB ? CblasTrans : CblasNoTrans;
+        if (mat1.dtype() == DType::Float32) {
+            float* C = result.data_ptr<float>();
+            const float fa = static_cast<float>(alpha_v);
+            const float fb = static_cast<float>(beta_v);
+#ifdef USE_MKL
+            cblas_sgemm(CblasRowMajor, TA, TB, M, N, K, fa,
+                        static_cast<const float*>(a_raw), lda,
+                        static_cast<const float*>(b_raw), ldb, 0.0f, C, N);
+#else
+            cblas_sgemm(CblasRowMajor, TA, TB, static_cast<int>(M),
+                        static_cast<int>(N), static_cast<int>(K), fa,
+                        static_cast<const float*>(a_raw), static_cast<int>(lda),
+                        static_cast<const float*>(b_raw), static_cast<int>(ldb),
+                        0.0f, C, static_cast<int>(N));
+#endif
+            switch (seed_kind) {
+                case AddmmSeedKind::None: break;
+                case AddmmSeedKind::Contig2D:
+                    epilogue_add_contig_f32(C, input.data_ptr<float>(), M * N, fb);
+                    break;
+                case AddmmSeedKind::Row1D:
+                    epilogue_add_row_f32(C, input.data_ptr<float>(), M, N, fb);
+                    break;
+                case AddmmSeedKind::Scalar:
+                    epilogue_add_scalar_f32(C, M * N, fb * input.data_ptr<float>()[0]);
+                    break;
+                case AddmmSeedKind::Col2D:
+                    epilogue_add_col_f32(C, input.data_ptr<float>(), M, N, fb);
+                    break;
+                case AddmmSeedKind::General:
+                    epilogue_add_contig_f32(C, seed_general.data_ptr<float>(), M * N, fb);
+                    break;
+            }
+            return result;
+        } else {
+            double* C = result.data_ptr<double>();
+#ifdef USE_MKL
+            cblas_dgemm(CblasRowMajor, TA, TB, M, N, K, alpha_v,
+                        static_cast<const double*>(a_raw), lda,
+                        static_cast<const double*>(b_raw), ldb, 0.0, C, N);
+#else
+            cblas_dgemm(CblasRowMajor, TA, TB, static_cast<int>(M),
+                        static_cast<int>(N), static_cast<int>(K), alpha_v,
+                        static_cast<const double*>(a_raw), static_cast<int>(lda),
+                        static_cast<const double*>(b_raw), static_cast<int>(ldb),
+                        0.0, C, static_cast<int>(N));
+#endif
+            switch (seed_kind) {
+                case AddmmSeedKind::None: break;
+                case AddmmSeedKind::Contig2D:
+                    epilogue_add_contig_f64(C, input.data_ptr<double>(), M * N, beta_v);
+                    break;
+                case AddmmSeedKind::Row1D:
+                    epilogue_add_row_f64(C, input.data_ptr<double>(), M, N, beta_v);
+                    break;
+                case AddmmSeedKind::Scalar:
+                    epilogue_add_scalar_f64(C, M * N, beta_v * input.data_ptr<double>()[0]);
+                    break;
+                case AddmmSeedKind::Col2D:
+                    epilogue_add_col_f64(C, input.data_ptr<double>(), M, N, beta_v);
+                    break;
+                case AddmmSeedKind::General:
+                    epilogue_add_contig_f64(C, seed_general.data_ptr<double>(), M * N, beta_v);
+                    break;
+            }
+            return result;
+        }
+    }
+#endif
+
     Tensor seed;
     if (has_seed) {
         // Left unscaled: beta is applied by the GEMM accumulate itself
-        // (BLAS beta param / oneDNN sum scale), saving a mul_ pass here.
+        // (oneDNN sum scale) or the fallback tail below.
         seed = detail::contiguous_clone(expand_gemm_input(input, {M, N}));
     }
 
 #ifdef USE_ONEDNN
     {
-        const bool low_precision = mat1.dtype() != DType::Float32;
-#ifdef USE_MKL
-        const bool try_onednn_addmm = low_precision;
-#else
-        const int64_t macs = M * N * mat1.size(1);
-        static const int64_t onednn_min_macs = [] {
-            if (const char* e = std::getenv("TP_MM_ONEDNN_MIN_MACS")) {
-                char* end = nullptr;
-                const long long v = std::strtoll(e, &end, 10);
-                if (end != e && *end == '\0' && v >= 0)
-                    return static_cast<int64_t>(v);
-            }
-            return static_cast<int64_t>(524288);
-        }();
-        const bool skinny_f32 = !low_precision && (M == 1 || N == 1);
-        const bool try_onednn_addmm = low_precision || (!skinny_f32 && macs >= onednn_min_macs);
-#endif
+        const bool low_precision =
+            (mat1.dtype() == DType::Float16 || mat1.dtype() == DType::BFloat16);
+        const bool try_onednn_addmm = low_precision || (mat1.dtype() == DType::Float32);
         if (try_onednn_addmm) {
-        if (low_precision) {
-                // Muon's Newton-Schulz update uses both alpha and beta.  Let
-                // oneDNN fuse the linear alpha post-op and the beta sum into
-                // the low-precision matmul; this avoids a scalar conversion
-                // pass over the full BF16/F16 result.
+            if (low_precision) {
                 if (auto fused = addmm_onednn(
                         input, mat1, mat2, beta_v, alpha_v, seed))
                     return *fused;
-            }
-            if (alpha_v == 1.0) {
-                // oneDNN's sum post-op is unexpectedly expensive for BF16/F16
-                // addmm on this CPU (several times the standalone GEMM).  The
-                // low-precision split above avoids it; retain the fused
-                // primitive for FP32 and unusual layouts as a fallback.
+            } else if (alpha_v == 1.0) {
                 if (auto fused = addmm_onednn(
                         input, mat1, mat2, beta_v, alpha_v, seed))
                     return *fused;
@@ -1242,95 +2167,6 @@ Tensor addmm_kernel(const Tensor& input, const Tensor& mat1, const Tensor& mat2,
         }
     }
 #endif
-
-    if (mat1.dtype() == DType::Float32 && mat2.dtype() == DType::Float32 &&
-        input.dtype() == DType::Float32) {
-#if defined(USE_MKL) || defined(USE_BLAS)
-        bool transA = false;
-        bool transB = false;
-        int64_t lda = 0;
-        int64_t ldb = 0;
-        Tensor a_input = mat1;
-        if (mat1.stride(1) == 1 && mat1.stride(0) >= std::max<int64_t>(1, K)) {
-            lda = mat1.stride(0);
-        } else if (mat1.stride(0) == 1 && mat1.stride(1) >= std::max<int64_t>(1, M)) {
-            transA = true;
-            lda = mat1.stride(1);
-        } else {
-            a_input = detail::contiguous_clone(mat1);
-            lda = K;
-        }
-        Tensor b_input = mat2;
-        if (mat2.stride(1) == 1 && mat2.stride(0) >= std::max<int64_t>(1, N)) {
-            ldb = mat2.stride(0);
-        } else if (mat2.stride(0) == 1 && mat2.stride(1) >= std::max<int64_t>(1, K)) {
-            transB = true;
-            ldb = mat2.stride(1);
-        } else {
-            b_input = detail::contiguous_clone(mat2);
-            ldb = N;
-        }
-
-        Tensor result = has_seed ? seed : Tensor::empty({M, N}, mat1.dtype(), mat1.device());
-        float* C = result.data_ptr<float>();
-        const float fa = static_cast<float>(alpha_v);
-        const float fb = static_cast<float>(beta_v);
-        #ifdef USE_MKL
-        cblas_sgemm(CblasRowMajor,
-                    transA ? CblasTrans : CblasNoTrans,
-                    transB ? CblasTrans : CblasNoTrans,
-                    M, N, mat1.size(1), fa, a_input.data_ptr<float>(), lda,
-                    b_input.data_ptr<float>(), ldb, fb, C, N);
-        #else
-        cblas_sgemm(CblasRowMajor,
-                    transA ? CblasTrans : CblasNoTrans,
-                    transB ? CblasTrans : CblasNoTrans,
-                    (int)M, (int)N, (int)mat1.size(1), fa,
-                    a_input.data_ptr<float>(), (int)lda,
-                    b_input.data_ptr<float>(), (int)ldb, fb, C, (int)N);
-        #endif
-        return result;
-#endif  // USE_MKL || USE_BLAS
-    }
-
-    if (mat1.dtype() == DType::Float64 && mat2.dtype() == DType::Float64 &&
-        input.dtype() == DType::Float64) {
-#ifdef USE_MKL
-        bool transA = false;
-        bool transB = false;
-        int64_t lda = 0;
-        int64_t ldb = 0;
-        Tensor a_input = mat1;
-        if (mat1.stride(1) == 1 && mat1.stride(0) >= std::max<int64_t>(1, K)) {
-            lda = mat1.stride(0);
-        } else if (mat1.stride(0) == 1 && mat1.stride(1) >= std::max<int64_t>(1, M)) {
-            transA = true;
-            lda = mat1.stride(1);
-        } else {
-            a_input = detail::contiguous_clone(mat1);
-            lda = K;
-        }
-        Tensor b_input = mat2;
-        if (mat2.stride(1) == 1 && mat2.stride(0) >= std::max<int64_t>(1, N)) {
-            ldb = mat2.stride(0);
-        } else if (mat2.stride(0) == 1 && mat2.stride(1) >= std::max<int64_t>(1, K)) {
-            transB = true;
-            ldb = mat2.stride(1);
-        } else {
-            b_input = detail::contiguous_clone(mat2);
-            ldb = N;
-        }
-
-        Tensor result = has_seed ? seed : Tensor::empty({M, N}, mat1.dtype(), mat1.device());
-        double* C = result.data_ptr<double>();
-        cblas_dgemm(CblasRowMajor,
-                    transA ? CblasTrans : CblasNoTrans,
-                    transB ? CblasTrans : CblasNoTrans,
-                    M, N, mat1.size(1), alpha_v, a_input.data_ptr<double>(), lda,
-                    b_input.data_ptr<double>(), ldb, beta_v, C, N);
-        return result;
-#endif
-    }
 
     // Generic tail for dtypes without an accelerated accumulator (int8 etc.)
     // and builds without BLAS: decompose exactly as before.  A fresh seed is
@@ -2217,15 +3053,23 @@ Tensor bmm_kernel(const Tensor& self, const Tensor& batch2) {
         mm_into_impl(lhs, rhs, lane);
         return result;
     }
-    // Thin slices -- a single row, a single column or a single contraction step
-    // -- keep the array library's batched call.  A fat stack is one primitive
-    // for the blocked engine, which spreads the whole batch across the thread
-    // pool instead of paying call setup slice by slice in sequence.
+    // Under MKL, route contiguous/transposed 3D float/complex bmm straight to
+    // bgemm_batch (bypassing matmul_batched_2d's N-D broadcast/vector setup).
+    // On non-MKL builds, thin slices keep bgemm_batch while fat stacks use
+    // matmul_batched_2d / oneDNN.
     if ((self.dtype() == DType::Float32 || self.dtype() == DType::Float64 ||
          self.dtype() == DType::ComplexFloat || self.dtype() == DType::ComplexDouble) &&
+#ifndef USE_MKL
         (M == 1 || N == 1 || K == 1) &&
+#endif
         batch_items_contiguous_or_transposed(self) &&
         batch_items_contiguous_or_transposed(batch2)) {
+        if (B == 0 || M == 0 || N == 0) {
+            return Tensor::empty({B, M, N}, self.dtype(), self.device());
+        }
+        if (K == 0) {
+            return Tensor::zeros({B, M, N}, self.dtype(), self.device());
+        }
         Tensor result = Tensor::empty({B, M, N}, self.dtype(), self.device());
         if (self.dtype() == DType::Float32) {
             bgemm_batch<float>(self, batch2, result, 1.0, 0.0);
@@ -2468,15 +3312,149 @@ Tensor baddbmm_kernel(const Tensor& input, const Tensor& batch1, const Tensor& b
             }
             return result;
         }
-        if (batch1.size(2) == 0) {
+        const int64_t K = batch1.size(2);
+        if (K == 0) {
             // Empty contraction: the product contributes nothing.
             result.copy_(detail::contiguous_clone(expand_gemm_input(input, target)));
             if (beta_v != 1.0) result.mul_(beta);
             return result;
         }
-        Tensor product = matmul_batched_2d(batch1, batch2, {B}, {B});
-        if (alpha_v != 1.0) product.mul_(alpha);
-        return beta_v != 0.0 ? product.add_(input, beta) : product;
+        // Fused per-slice alpha GEMM (beta=0) + L1-hot SIMD epilogue when
+        // input matches a common broadcast shape (eliminates separate mul_
+        // and add_ dispatches + extra full-buffer passes).
+        enum class BSeedKind : uint8_t { None, Full3D, Broadcast2D, Row1D, Scalar, Other };
+        BSeedKind bseed = BSeedKind::None;
+        if (beta_v != 0.0) {
+            const bool not_neg = !input.unsafeGetTensorImpl()->storage().is_negated();
+            if (not_neg && input.is_contiguous()) {
+                if (input.dim() == 3 && input.size(0) == B && input.size(1) == M && input.size(2) == N) {
+                    bseed = BSeedKind::Full3D;
+                } else if ((input.dim() == 3 && input.size(0) == 1 && input.size(1) == M && input.size(2) == N) ||
+                           (input.dim() == 2 && input.size(0) == M && input.size(1) == N)) {
+                    bseed = BSeedKind::Broadcast2D;
+                } else if ((input.dim() == 1 && input.size(0) == N) ||
+                           (input.dim() == 2 && input.size(0) == 1 && input.size(1) == N) ||
+                           (input.dim() == 3 && input.size(0) == 1 && input.size(1) == 1 && input.size(2) == N)) {
+                    bseed = BSeedKind::Row1D;
+                } else if (input.numel() == 1 &&
+                           (input.dim() == 0 ||
+                            (input.dim() == 1 && input.size(0) == 1) ||
+                            (input.dim() == 2 && input.size(0) == 1 && input.size(1) == 1) ||
+                            (input.dim() == 3 && input.size(0) == 1 && input.size(1) == 1 && input.size(2) == 1))) {
+                    bseed = BSeedKind::Scalar;
+                } else {
+                    bseed = BSeedKind::Other;
+                }
+            } else {
+                bseed = BSeedKind::Other;
+            }
+        }
+#ifdef USE_MKL
+        const auto s1 = batch1.strides();
+        const auto s2 = batch2.strides();
+        const bool trans_a = !(s1[2] == 1 && s1[1] >= K);
+        const int64_t lda = trans_a ? s1[2] : s1[1];
+        const bool trans_b = !(s2[2] == 1 && s2[1] >= N);
+        const int64_t ldb = trans_b ? s2[2] : s2[1];
+        const double slice_macs = static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
+        const int64_t nthreads = parallel::get_num_threads();
+        if (B >= 4 && slice_macs <= 1048576.0 && nthreads > 1 &&
+            !parallel::in_parallel_region() && bseed != BSeedKind::Other) {
+            const CBLAS_TRANSPOSE TA = trans_a ? CblasTrans : CblasNoTrans;
+            const CBLAS_TRANSPOSE TB = trans_b ? CblasTrans : CblasNoTrans;
+            const int64_t plane = M * N;
+            const int64_t grain = std::max<int64_t>(1, B / nthreads);
+            if (batch1.dtype() == DType::Float32) {
+                const float* A = batch1.data_ptr<float>();
+                const float* Bp = batch2.data_ptr<float>();
+                float* C = result.data_ptr<float>();
+                const float* in_ptr = (bseed != BSeedKind::None) ? input.data_ptr<float>() : nullptr;
+                const float fa = static_cast<float>(alpha_v);
+                const float fb = static_cast<float>(beta_v);
+                const float fscalar = (bseed == BSeedKind::Scalar) ? (fb * in_ptr[0]) : 0.0f;
+                parallel::parallel_for(0, B, grain, [&](int64_t begin, int64_t end) {
+                    MklLocalOneThreadGuard guard;
+                    for (int64_t bi = begin; bi < end; ++bi) {
+                        float* c_slice = C + bi * plane;
+                        cblas_sgemm(CblasRowMajor, TA, TB, M, N, K, fa,
+                                    A + bi * s1[0], lda, Bp + bi * s2[0], ldb,
+                                    0.0f, c_slice, N);
+                        if (bseed == BSeedKind::Full3D) {
+                            la_add_contig_f32_serial(c_slice, in_ptr + bi * plane, plane, fb);
+                        } else if (bseed == BSeedKind::Broadcast2D) {
+                            la_add_contig_f32_serial(c_slice, in_ptr, plane, fb);
+                        } else if (bseed == BSeedKind::Row1D) {
+                            for (int64_t m = 0; m < M; ++m) {
+                                la_add_contig_f32_serial(c_slice + m * N, in_ptr, N, fb);
+                            }
+                        } else if (bseed == BSeedKind::Scalar) {
+                            la_add_scalar_f32_serial(c_slice, plane, fscalar);
+                        }
+                    }
+                });
+                return result;
+            } else {
+                const double* A = batch1.data_ptr<double>();
+                const double* Bp = batch2.data_ptr<double>();
+                double* C = result.data_ptr<double>();
+                const double* in_ptr = (bseed != BSeedKind::None) ? input.data_ptr<double>() : nullptr;
+                const double dscalar = (bseed == BSeedKind::Scalar) ? (beta_v * in_ptr[0]) : 0.0;
+                parallel::parallel_for(0, B, grain, [&](int64_t begin, int64_t end) {
+                    MklLocalOneThreadGuard guard;
+                    for (int64_t bi = begin; bi < end; ++bi) {
+                        double* c_slice = C + bi * plane;
+                        cblas_dgemm(CblasRowMajor, TA, TB, M, N, K, alpha_v,
+                                    A + bi * s1[0], lda, Bp + bi * s2[0], ldb,
+                                    0.0, c_slice, N);
+                        if (bseed == BSeedKind::Full3D) {
+                            la_add_contig_f64_serial(c_slice, in_ptr + bi * plane, plane, beta_v);
+                        } else if (bseed == BSeedKind::Broadcast2D) {
+                            la_add_contig_f64_serial(c_slice, in_ptr, plane, beta_v);
+                        } else if (bseed == BSeedKind::Row1D) {
+                            for (int64_t m = 0; m < M; ++m) {
+                                la_add_contig_f64_serial(c_slice + m * N, in_ptr, N, beta_v);
+                            }
+                        } else if (bseed == BSeedKind::Scalar) {
+                            for (int64_t i = 0; i < plane; ++i) c_slice[i] += dscalar;
+                        }
+                    }
+                });
+                return result;
+            }
+        }
+#endif
+        if (batch1.dtype() == DType::Float32) {
+            bgemm_batch<float>(batch1, batch2, result, alpha_v, 0.0);
+            if (bseed == BSeedKind::Full3D) {
+                epilogue_add_contig_f32(result.data_ptr<float>(), input.data_ptr<float>(), B * M * N, static_cast<float>(beta_v));
+                return result;
+            } else if (bseed == BSeedKind::Broadcast2D) {
+                epilogue_add_row_f32(result.data_ptr<float>(), input.data_ptr<float>(), B, M * N, static_cast<float>(beta_v));
+                return result;
+            } else if (bseed == BSeedKind::Row1D) {
+                epilogue_add_row_f32(result.data_ptr<float>(), input.data_ptr<float>(), B * M, N, static_cast<float>(beta_v));
+                return result;
+            } else if (bseed == BSeedKind::Scalar) {
+                epilogue_add_scalar_f32(result.data_ptr<float>(), B * M * N, static_cast<float>(beta_v) * input.data_ptr<float>()[0]);
+                return result;
+            }
+        } else {
+            bgemm_batch<double>(batch1, batch2, result, alpha_v, 0.0);
+            if (bseed == BSeedKind::Full3D) {
+                epilogue_add_contig_f64(result.data_ptr<double>(), input.data_ptr<double>(), B * M * N, beta_v);
+                return result;
+            } else if (bseed == BSeedKind::Broadcast2D) {
+                epilogue_add_row_f64(result.data_ptr<double>(), input.data_ptr<double>(), B, M * N, beta_v);
+                return result;
+            } else if (bseed == BSeedKind::Row1D) {
+                epilogue_add_row_f64(result.data_ptr<double>(), input.data_ptr<double>(), B * M, N, beta_v);
+                return result;
+            } else if (bseed == BSeedKind::Scalar) {
+                epilogue_add_scalar_f64(result.data_ptr<double>(), B * M * N, beta_v * input.data_ptr<double>()[0]);
+                return result;
+            }
+        }
+        return beta_v != 0.0 ? result.add_(input, beta) : result;
     }
 #endif
 
@@ -2601,6 +3579,44 @@ Tensor mv_kernel(const Tensor& self, const Tensor& vec) {
             // a col-major KxM operand needing transposition; a transposed
             // view's buffer already is the col-major MxK matrix.
             Tensor result = Tensor::empty({M}, self.dtype(), self.device());
+#ifdef USE_MKL
+            // For mid-sized row-major matrices (e.g. 1024x1024), split M across
+            // TensorPlay's always-warm spin-waiting IntraopThreadPool with
+            // single-threaded MKL sgemv/dgemv per worker: keeps MKL's optimal
+            // AVX-512/AVX2 microkernel while avoiding libgomp wake jitter.
+            const int64_t nthreads = parallel::get_num_threads();
+            if (row_major && nthreads > 1 && !parallel::in_parallel_region() &&
+                M >= nthreads * 16 && mv_elems >= 32768 && mv_elems <= 16777216 &&
+                M <= INT32_MAX && K <= INT32_MAX) {
+                const int64_t grain = std::max<int64_t>(16, M / nthreads);
+                if (is_f32) {
+                    const float* A = self.data_ptr<float>();
+                    const float* x = vec.data_ptr<float>();
+                    float* y = result.data_ptr<float>();
+                    parallel::parallel_for(0, M, grain, [&](int64_t begin, int64_t end) {
+                        MklLocalOneThreadGuard guard;
+                        cblas_sgemv(CblasColMajor, CblasTrans,
+                                    static_cast<MKL_INT>(K),
+                                    static_cast<MKL_INT>(end - begin), 1.0f,
+                                    A + begin * K, static_cast<MKL_INT>(K),
+                                    x, 1, 0.0f, y + begin, 1);
+                    });
+                } else {
+                    const double* A = self.data_ptr<double>();
+                    const double* x = vec.data_ptr<double>();
+                    double* y = result.data_ptr<double>();
+                    parallel::parallel_for(0, M, grain, [&](int64_t begin, int64_t end) {
+                        MklLocalOneThreadGuard guard;
+                        cblas_dgemv(CblasColMajor, CblasTrans,
+                                    static_cast<MKL_INT>(K),
+                                    static_cast<MKL_INT>(end - begin), 1.0,
+                                    A + begin * K, static_cast<MKL_INT>(K),
+                                    x, 1, 0.0, y + begin, 1);
+                    });
+                }
+                return result;
+            }
+#endif
             const CBLAS_TRANSPOSE trans = row_major ? CblasTrans : CblasNoTrans;
             const int64_t cm_m = row_major ? K : M;   // col-major rows
             const int64_t cm_n = row_major ? M : K;   // col-major cols
@@ -2647,8 +3663,8 @@ static float dot_f32_avx512(const float* a, const float* b, int64_t n) {
     }
     for (; i + 16 <= n; i += 16)
         s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), s0);
-    float total = _mm512_reduce_add_ps(s0) + _mm512_reduce_add_ps(s1)
-                + _mm512_reduce_add_ps(s2) + _mm512_reduce_add_ps(s3);
+    const __m512 s = _mm512_add_ps(_mm512_add_ps(s0, s1), _mm512_add_ps(s2, s3));
+    float total = _mm512_reduce_add_ps(s);
     for (; i < n; ++i) total += a[i] * b[i];
     return total;
 }
@@ -2697,8 +3713,8 @@ static double dot_f64_avx512(const double* a, const double* b, int64_t n) {
     }
     for (; i + 8 <= n; i += 8)
         s0 = _mm512_fmadd_pd(_mm512_loadu_pd(a + i), _mm512_loadu_pd(b + i), s0);
-    double total = _mm512_reduce_add_pd(s0) + _mm512_reduce_add_pd(s1)
-                 + _mm512_reduce_add_pd(s2) + _mm512_reduce_add_pd(s3);
+    const __m512d s = _mm512_add_pd(_mm512_add_pd(s0, s1), _mm512_add_pd(s2, s3));
+    double total = _mm512_reduce_add_pd(s);
     for (; i < n; ++i) total += a[i] * b[i];
     return total;
 }
@@ -2730,7 +3746,41 @@ static double dot_f64_avx2(const double* a, const double* b, int64_t n) {
     for (; i < n; ++i) total += a[i] * b[i];
     return total;
 }
-#endif  // __x86_64__
+#elif defined(__aarch64__)
+static float dot_f32_neon(const float* __restrict__ a, const float* __restrict__ b, int64_t n) {
+    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        s0 = vfmaq_f32(s0, vld1q_f32(a + i),      vld1q_f32(b + i));
+        s1 = vfmaq_f32(s1, vld1q_f32(a + i + 4),  vld1q_f32(b + i + 4));
+        s2 = vfmaq_f32(s2, vld1q_f32(a + i + 8),  vld1q_f32(b + i + 8));
+        s3 = vfmaq_f32(s3, vld1q_f32(a + i + 12), vld1q_f32(b + i + 12));
+    }
+    for (; i + 4 <= n; i += 4) {
+        s0 = vfmaq_f32(s0, vld1q_f32(a + i), vld1q_f32(b + i));
+    }
+    float total = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+    for (; i < n; ++i) total += a[i] * b[i];
+    return total;
+}
+
+static double dot_f64_neon(const double* __restrict__ a, const double* __restrict__ b, int64_t n) {
+    float64x2_t s0 = vdupq_n_f64(0.0), s1 = s0, s2 = s0, s3 = s0;
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        s0 = vfmaq_f64(s0, vld1q_f64(a + i),     vld1q_f64(b + i));
+        s1 = vfmaq_f64(s1, vld1q_f64(a + i + 2), vld1q_f64(b + i + 2));
+        s2 = vfmaq_f64(s2, vld1q_f64(a + i + 4), vld1q_f64(b + i + 4));
+        s3 = vfmaq_f64(s3, vld1q_f64(a + i + 6), vld1q_f64(b + i + 6));
+    }
+    for (; i + 2 <= n; i += 2) {
+        s0 = vfmaq_f64(s0, vld1q_f64(a + i), vld1q_f64(b + i));
+    }
+    double total = vaddvq_f64(vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3)));
+    for (; i < n; ++i) total += a[i] * b[i];
+    return total;
+}
+#endif  // __x86_64__ / __aarch64__
 
 Tensor dot_kernel(const Tensor& self_in, const Tensor& other_in) {
     // The loops below walk dense memory; a strided view (a column, a
@@ -2760,35 +3810,96 @@ Tensor dot_kernel(const Tensor& self_in, const Tensor& other_in) {
 #if defined(__x86_64__)
     // Wide multiply-add reduction for the two contiguous float types; the
     // generic case below evaluates one element per loop iteration.
-    const bool has_vec = vecunary::avx512_available() || vecunary::avx2_available();
+    const bool has_avx512 = vecunary::avx512_available();
+    const bool has_vec = has_avx512 || vecunary::avx2_available();
     if (has_vec && self.is_contiguous() && other.is_contiguous()
         && (self.dtype() == DType::Float32 || self.dtype() == DType::Float64)) {
         if (self.dtype() == DType::Float32) {
             const float* a = self.data_ptr<float>();
             const float* b = other.data_ptr<float>();
-            std::vector<float> partials(static_cast<size_t>(nthreads), 0.0f);
+            float stack_buf[64];
+            std::vector<float> heap_buf;
+            float* partials = stack_buf;
+            if (nthreads <= 64) {
+                std::memset(stack_buf, 0, static_cast<size_t>(nthreads) * sizeof(float));
+            } else {
+                heap_buf.assign(static_cast<size_t>(nthreads), 0.0f);
+                partials = heap_buf.data();
+            }
             parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
                 partials[static_cast<size_t>(parallel::get_thread_num())]
-                    += vecunary::avx512_available()
+                    += has_avx512
                            ? dot_f32_avx512(a + begin, b + begin, end - begin)
                            : dot_f32_avx2(a + begin, b + begin, end - begin);
             });
             float total = 0.0f;
-            for (const float part : partials) total += part;
+            for (int t = 0; t < nthreads; ++t) total += partials[t];
             result.data_ptr<float>()[0] = total;
             return result;
         }
         const double* a = self.data_ptr<double>();
         const double* b = other.data_ptr<double>();
-        std::vector<double> partials(static_cast<size_t>(nthreads), 0.0);
+        double stack_buf[64];
+        std::vector<double> heap_buf;
+        double* partials = stack_buf;
+        if (nthreads <= 64) {
+            std::memset(stack_buf, 0, static_cast<size_t>(nthreads) * sizeof(double));
+        } else {
+            heap_buf.assign(static_cast<size_t>(nthreads), 0.0);
+            partials = heap_buf.data();
+        }
         parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
             partials[static_cast<size_t>(parallel::get_thread_num())]
-                += vecunary::avx512_available()
+                += has_avx512
                        ? dot_f64_avx512(a + begin, b + begin, end - begin)
                        : dot_f64_avx2(a + begin, b + begin, end - begin);
         });
         double total = 0.0;
-        for (const double part : partials) total += part;
+        for (int t = 0; t < nthreads; ++t) total += partials[t];
+        result.data_ptr<double>()[0] = total;
+        return result;
+    }
+#elif defined(__aarch64__)
+    if (self.is_contiguous() && other.is_contiguous()
+        && (self.dtype() == DType::Float32 || self.dtype() == DType::Float64)) {
+        if (self.dtype() == DType::Float32) {
+            const float* a = self.data_ptr<float>();
+            const float* b = other.data_ptr<float>();
+            float stack_buf[64];
+            std::vector<float> heap_buf;
+            float* partials = stack_buf;
+            if (nthreads <= 64) {
+                std::memset(stack_buf, 0, static_cast<size_t>(nthreads) * sizeof(float));
+            } else {
+                heap_buf.assign(static_cast<size_t>(nthreads), 0.0f);
+                partials = heap_buf.data();
+            }
+            parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+                partials[static_cast<size_t>(parallel::get_thread_num())]
+                    += dot_f32_neon(a + begin, b + begin, end - begin);
+            });
+            float total = 0.0f;
+            for (int t = 0; t < nthreads; ++t) total += partials[t];
+            result.data_ptr<float>()[0] = total;
+            return result;
+        }
+        const double* a = self.data_ptr<double>();
+        const double* b = other.data_ptr<double>();
+        double stack_buf[64];
+        std::vector<double> heap_buf;
+        double* partials = stack_buf;
+        if (nthreads <= 64) {
+            std::memset(stack_buf, 0, static_cast<size_t>(nthreads) * sizeof(double));
+        } else {
+            heap_buf.assign(static_cast<size_t>(nthreads), 0.0);
+            partials = heap_buf.data();
+        }
+        parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+            partials[static_cast<size_t>(parallel::get_thread_num())]
+                += dot_f64_neon(a + begin, b + begin, end - begin);
+        });
+        double total = 0.0;
+        for (int t = 0; t < nthreads; ++t) total += partials[t];
         result.data_ptr<double>()[0] = total;
         return result;
     }
@@ -2913,13 +4024,91 @@ Tensor inner_kernel(const Tensor& self, const Tensor& other) {
 
 #if defined(__x86_64__)
 // A column times a row writes the same row vector once per output row,
-// scaled by one entry of the column.  Laying the pass out that way keeps the
-// inner loop a unit-stride multiply by a broadcast factor, with no stride-0
-// dimension to re-address per element.  The row loops carry their own target
-// attribute so the TU keeps compiling without global ISA flags; the chunk
-// loops around them stay ISA-neutral and reach the wide code through these
-// calls.
-__attribute__((target("avx2,fma")))
+// scaled by one entry of the column.  For large outputs (>= 8 MiB, exceeding
+// LLC), non-temporal streaming stores avoid Read-For-Ownership traffic and
+// double effective write bandwidth.  Each row loop carries its own target
+// attribute so the TU compiles cleanly without global ISA flags.
+__attribute__((target("avx512f")))
+static void outer_scale_row_f32_avx512(const float* src, float* dst, int64_t n,
+                                       float s) {
+    const __m512 v = _mm512_set1_ps(s);
+    int64_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        _mm512_storeu_ps(dst + i,      _mm512_mul_ps(v, _mm512_loadu_ps(src + i)));
+        _mm512_storeu_ps(dst + i + 16, _mm512_mul_ps(v, _mm512_loadu_ps(src + i + 16)));
+        _mm512_storeu_ps(dst + i + 32, _mm512_mul_ps(v, _mm512_loadu_ps(src + i + 32)));
+        _mm512_storeu_ps(dst + i + 48, _mm512_mul_ps(v, _mm512_loadu_ps(src + i + 48)));
+    }
+    for (; i + 16 <= n; i += 16) {
+        _mm512_storeu_ps(dst + i, _mm512_mul_ps(v, _mm512_loadu_ps(src + i)));
+    }
+    for (; i < n; ++i) dst[i] = src[i] * s;
+}
+
+__attribute__((target("avx512f")))
+static void outer_scale_row_f32_avx512_nt(const float* src, float* dst, int64_t n,
+                                          float s) {
+    const __m512 v = _mm512_set1_ps(s);
+    int64_t i = 0;
+    while (i < n && (reinterpret_cast<uintptr_t>(dst + i) & 63u) != 0) {
+        dst[i] = src[i] * s;
+        ++i;
+    }
+    if ((reinterpret_cast<uintptr_t>(dst + i) & 63u) == 0) {
+        for (; i + 64 <= n; i += 64) {
+            _mm512_stream_ps(dst + i,      _mm512_mul_ps(v, _mm512_loadu_ps(src + i)));
+            _mm512_stream_ps(dst + i + 16, _mm512_mul_ps(v, _mm512_loadu_ps(src + i + 16)));
+            _mm512_stream_ps(dst + i + 32, _mm512_mul_ps(v, _mm512_loadu_ps(src + i + 32)));
+            _mm512_stream_ps(dst + i + 48, _mm512_mul_ps(v, _mm512_loadu_ps(src + i + 48)));
+        }
+        for (; i + 16 <= n; i += 16) {
+            _mm512_stream_ps(dst + i, _mm512_mul_ps(v, _mm512_loadu_ps(src + i)));
+        }
+    }
+    for (; i < n; ++i) dst[i] = src[i] * s;
+}
+
+__attribute__((target("avx512f")))
+static void outer_scale_row_f64_avx512(const double* src, double* dst, int64_t n,
+                                       double s) {
+    const __m512d v = _mm512_set1_pd(s);
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        _mm512_storeu_pd(dst + i,      _mm512_mul_pd(v, _mm512_loadu_pd(src + i)));
+        _mm512_storeu_pd(dst + i + 8,  _mm512_mul_pd(v, _mm512_loadu_pd(src + i + 8)));
+        _mm512_storeu_pd(dst + i + 16, _mm512_mul_pd(v, _mm512_loadu_pd(src + i + 16)));
+        _mm512_storeu_pd(dst + i + 24, _mm512_mul_pd(v, _mm512_loadu_pd(src + i + 24)));
+    }
+    for (; i + 8 <= n; i += 8) {
+        _mm512_storeu_pd(dst + i, _mm512_mul_pd(v, _mm512_loadu_pd(src + i)));
+    }
+    for (; i < n; ++i) dst[i] = src[i] * s;
+}
+
+__attribute__((target("avx512f")))
+static void outer_scale_row_f64_avx512_nt(const double* src, double* dst, int64_t n,
+                                          double s) {
+    const __m512d v = _mm512_set1_pd(s);
+    int64_t i = 0;
+    while (i < n && (reinterpret_cast<uintptr_t>(dst + i) & 63u) != 0) {
+        dst[i] = src[i] * s;
+        ++i;
+    }
+    if ((reinterpret_cast<uintptr_t>(dst + i) & 63u) == 0) {
+        for (; i + 32 <= n; i += 32) {
+            _mm512_stream_pd(dst + i,      _mm512_mul_pd(v, _mm512_loadu_pd(src + i)));
+            _mm512_stream_pd(dst + i + 8,  _mm512_mul_pd(v, _mm512_loadu_pd(src + i + 8)));
+            _mm512_stream_pd(dst + i + 16, _mm512_mul_pd(v, _mm512_loadu_pd(src + i + 16)));
+            _mm512_stream_pd(dst + i + 24, _mm512_mul_pd(v, _mm512_loadu_pd(src + i + 24)));
+        }
+        for (; i + 8 <= n; i += 8) {
+            _mm512_stream_pd(dst + i, _mm512_mul_pd(v, _mm512_loadu_pd(src + i)));
+        }
+    }
+    for (; i < n; ++i) dst[i] = src[i] * s;
+}
+
+__attribute__((target("avx2")))
 static void outer_scale_row_f32(const float* src, float* dst, int64_t n,
                                 float s) {
     const __m256 v = _mm256_set1_ps(s);
@@ -2936,7 +4125,37 @@ static void outer_scale_row_f32(const float* src, float* dst, int64_t n,
     for (; i < n; ++i) dst[i] = src[i] * s;
 }
 
-__attribute__((target("avx2,fma")))
+__attribute__((target("avx2")))
+static void outer_scale_row_f32_nt(const float* src, float* dst, int64_t n,
+                                   float s) {
+    const __m256 v = _mm256_set1_ps(s);
+    int64_t i = 0;
+    // Align to a full 64-byte cache line and stream in 64-byte pairs so no
+    // cache line is ever split between non-temporal and temporal stores across
+    // parallel worker boundaries.
+    while (i < n && (reinterpret_cast<uintptr_t>(dst + i) & 63u) != 0) {
+        dst[i] = src[i] * s;
+        ++i;
+    }
+    if ((reinterpret_cast<uintptr_t>(dst + i) & 63u) == 0) {
+        for (; i + 32 <= n; i += 32) {
+            _mm256_stream_ps(dst + i,      _mm256_mul_ps(v, _mm256_loadu_ps(src + i)));
+            _mm256_stream_ps(dst + i + 8,  _mm256_mul_ps(v, _mm256_loadu_ps(src + i + 8)));
+            _mm256_stream_ps(dst + i + 16, _mm256_mul_ps(v, _mm256_loadu_ps(src + i + 16)));
+            _mm256_stream_ps(dst + i + 24, _mm256_mul_ps(v, _mm256_loadu_ps(src + i + 24)));
+        }
+        for (; i + 16 <= n; i += 16) {
+            _mm256_stream_ps(dst + i,     _mm256_mul_ps(v, _mm256_loadu_ps(src + i)));
+            _mm256_stream_ps(dst + i + 8, _mm256_mul_ps(v, _mm256_loadu_ps(src + i + 8)));
+        }
+    }
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_mul_ps(v, _mm256_loadu_ps(src + i)));
+    }
+    for (; i < n; ++i) dst[i] = src[i] * s;
+}
+
+__attribute__((target("avx2")))
 static void outer_scale_row_f64(const double* src, double* dst, int64_t n,
                                 double s) {
     const __m256d v = _mm256_set1_pd(s);
@@ -2953,9 +4172,37 @@ static void outer_scale_row_f64(const double* src, double* dst, int64_t n,
     for (; i < n; ++i) dst[i] = src[i] * s;
 }
 
-template <typename T, void (*ScaleRow)(const T*, T*, int64_t, T)>
-static void outer_avx2(const T* col, const T* row, T* out, int64_t rows,
-                       int64_t cols) {
+__attribute__((target("avx2")))
+static void outer_scale_row_f64_nt(const double* src, double* dst, int64_t n,
+                                   double s) {
+    const __m256d v = _mm256_set1_pd(s);
+    int64_t i = 0;
+    // Align to a full 64-byte cache line and stream in 64-byte pairs.
+    while (i < n && (reinterpret_cast<uintptr_t>(dst + i) & 63u) != 0) {
+        dst[i] = src[i] * s;
+        ++i;
+    }
+    if ((reinterpret_cast<uintptr_t>(dst + i) & 63u) == 0) {
+        for (; i + 16 <= n; i += 16) {
+            _mm256_stream_pd(dst + i,      _mm256_mul_pd(v, _mm256_loadu_pd(src + i)));
+            _mm256_stream_pd(dst + i + 4,  _mm256_mul_pd(v, _mm256_loadu_pd(src + i + 4)));
+            _mm256_stream_pd(dst + i + 8,  _mm256_mul_pd(v, _mm256_loadu_pd(src + i + 8)));
+            _mm256_stream_pd(dst + i + 12, _mm256_mul_pd(v, _mm256_loadu_pd(src + i + 12)));
+        }
+        for (; i + 8 <= n; i += 8) {
+            _mm256_stream_pd(dst + i,     _mm256_mul_pd(v, _mm256_loadu_pd(src + i)));
+            _mm256_stream_pd(dst + i + 4, _mm256_mul_pd(v, _mm256_loadu_pd(src + i + 4)));
+        }
+    }
+    for (; i + 4 <= n; i += 4) {
+        _mm256_storeu_pd(dst + i, _mm256_mul_pd(v, _mm256_loadu_pd(src + i)));
+    }
+    for (; i < n; ++i) dst[i] = src[i] * s;
+}
+
+template <typename T, void (*ScaleRow)(const T*, T*, int64_t, T), bool UseSFence>
+static void outer_x86_run(const T* col, const T* row, T* out, int64_t rows,
+                          int64_t cols) {
     parallel_for(0, rows * cols, 4096, [&](int64_t begin, int64_t end) {
         int64_t r = begin / cols;
         int64_t pos = begin;
@@ -2970,6 +4217,9 @@ static void outer_avx2(const T* col, const T* row, T* out, int64_t rows,
                 ++r;
             }
         }
+        if constexpr (UseSFence) {
+            _mm_sfence();
+        }
     });
 }
 #endif
@@ -2983,112 +4233,164 @@ Tensor outer_kernel(const Tensor& self, const Tensor& vec2) {
     const int64_t rows = self.numel();
     const int64_t cols = vec2.numel();
     if (self.dtype() == vec2.dtype() && self.is_contiguous() &&
-        vec2.is_contiguous() && (rows == 0 || cols <= INT64_MAX / rows) &&
-        __builtin_cpu_supports("avx2")) {
+        vec2.is_contiguous() && (rows == 0 || cols <= INT64_MAX / rows)) {
+        const bool has_avx512 = la_has_avx512f();
+        const bool has_avx2 = has_avx512 || la_has_avx2();
+        if (has_avx2 && self.dtype() == DType::Float32) {
+            Tensor out = Tensor::empty({rows, cols}, DType::Float32, self.device());
+            if (rows > 0 && cols > 0) {
+                const bool use_nt =
+                    static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) * sizeof(float) >= (8ull << 20);
+                if (has_avx512) {
+                    if (use_nt) outer_x86_run<float, outer_scale_row_f32_avx512_nt, true>(
+                        self.data_ptr<float>(), vec2.data_ptr<float>(), out.data_ptr<float>(), rows, cols);
+                    else outer_x86_run<float, outer_scale_row_f32_avx512, false>(
+                        self.data_ptr<float>(), vec2.data_ptr<float>(), out.data_ptr<float>(), rows, cols);
+                } else {
+                    if (use_nt) outer_x86_run<float, outer_scale_row_f32_nt, true>(
+                        self.data_ptr<float>(), vec2.data_ptr<float>(), out.data_ptr<float>(), rows, cols);
+                    else outer_x86_run<float, outer_scale_row_f32, false>(
+                        self.data_ptr<float>(), vec2.data_ptr<float>(), out.data_ptr<float>(), rows, cols);
+                }
+            }
+            return out;
+        }
+        if (has_avx2 && self.dtype() == DType::Float64) {
+            Tensor out = Tensor::empty({rows, cols}, DType::Float64, self.device());
+            if (rows > 0 && cols > 0) {
+                const bool use_nt =
+                    static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) * sizeof(double) >= (8ull << 20);
+                if (has_avx512) {
+                    if (use_nt) outer_x86_run<double, outer_scale_row_f64_avx512_nt, true>(
+                        self.data_ptr<double>(), vec2.data_ptr<double>(), out.data_ptr<double>(), rows, cols);
+                    else outer_x86_run<double, outer_scale_row_f64_avx512, false>(
+                        self.data_ptr<double>(), vec2.data_ptr<double>(), out.data_ptr<double>(), rows, cols);
+                } else {
+                    if (use_nt) outer_x86_run<double, outer_scale_row_f64_nt, true>(
+                        self.data_ptr<double>(), vec2.data_ptr<double>(), out.data_ptr<double>(), rows, cols);
+                    else outer_x86_run<double, outer_scale_row_f64, false>(
+                        self.data_ptr<double>(), vec2.data_ptr<double>(), out.data_ptr<double>(), rows, cols);
+                }
+            }
+            return out;
+        }
+    }
+#elif defined(__aarch64__)
+    const int64_t rows = self.numel();
+    const int64_t cols = vec2.numel();
+    if (self.dtype() == vec2.dtype() && self.is_contiguous() &&
+        vec2.is_contiguous() && (rows == 0 || cols <= INT64_MAX / rows)) {
         if (self.dtype() == DType::Float32) {
             Tensor out = Tensor::empty({rows, cols}, DType::Float32, self.device());
             if (rows > 0 && cols > 0) {
-                outer_avx2<float, outer_scale_row_f32>(
-                    self.data_ptr<float>(), vec2.data_ptr<float>(),
-                    out.data_ptr<float>(), rows, cols);
+                const float* __restrict__ a = self.data_ptr<float>();
+                const float* __restrict__ b = vec2.data_ptr<float>();
+                float* __restrict__ o = out.data_ptr<float>();
+                const bool use_nt =
+                    (static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) * sizeof(float) >= (8ull << 20)) &&
+                    cols >= 16;
+                const int64_t row_grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(cols, 1));
+                parallel_for(0, rows, row_grain, [&](int64_t r0, int64_t r1) {
+                    if (use_nt) {
+                        for (int64_t r = r0; r < r1; ++r) {
+                            const float ar = a[r];
+                            const float32x4_t av = vdupq_n_f32(ar);
+                            float* dst = o + r * cols;
+                            int64_t c = 0;
+                            // Align to a 64-byte cache line and emit full 64-byte
+                            // stnp pairs so boundary lines shared with adjacent
+                            // workers only ever see coherent normal stores.
+                            while (c < cols && (reinterpret_cast<uintptr_t>(dst + c) & 63u) != 0) {
+                                dst[c] = ar * b[c];
+                                ++c;
+                            }
+                            if ((reinterpret_cast<uintptr_t>(dst + c) & 63u) == 0) {
+                                for (; c + 16 <= cols; c += 16) {
+                                    const float32x4_t r0v = vmulq_f32(av, vld1q_f32(b + c));
+                                    const float32x4_t r1v = vmulq_f32(av, vld1q_f32(b + c + 4));
+                                    const float32x4_t r2v = vmulq_f32(av, vld1q_f32(b + c + 8));
+                                    const float32x4_t r3v = vmulq_f32(av, vld1q_f32(b + c + 12));
+                                    asm volatile(
+                                        "stnp %q0, %q1, [%4]\n\t"
+                                        "stnp %q2, %q3, [%4, #32]\n\t"
+                                        :
+                                        : "w"(r0v), "w"(r1v), "w"(r2v), "w"(r3v), "r"(dst + c)
+                                        : "memory");
+                                }
+                            }
+                            for (; c + 4 <= cols; c += 4) {
+                                vst1q_f32(dst + c, vmulq_f32(av, vld1q_f32(b + c)));
+                            }
+                            for (; c < cols; ++c) dst[c] = ar * b[c];
+                        }
+                        asm volatile("dmb ishst" ::: "memory");
+                    } else {
+                        for (int64_t r = r0; r < r1; ++r) {
+                            const float ar = a[r];
+                            const float32x4_t av = vdupq_n_f32(ar);
+                            float* dst = o + r * cols;
+                            int64_t c = 0;
+                            for (; c + 16 <= cols; c += 16) {
+                                vst1q_f32(dst + c,      vmulq_f32(av, vld1q_f32(b + c)));
+                                vst1q_f32(dst + c + 4,  vmulq_f32(av, vld1q_f32(b + c + 4)));
+                                vst1q_f32(dst + c + 8,  vmulq_f32(av, vld1q_f32(b + c + 8)));
+                                vst1q_f32(dst + c + 12, vmulq_f32(av, vld1q_f32(b + c + 12)));
+                            }
+                            for (; c + 4 <= cols; c += 4) {
+                                vst1q_f32(dst + c, vmulq_f32(av, vld1q_f32(b + c)));
+                            }
+                            for (; c < cols; ++c) dst[c] = ar * b[c];
+                        }
+                    }
+                });
             }
             return out;
         }
         if (self.dtype() == DType::Float64) {
             Tensor out = Tensor::empty({rows, cols}, DType::Float64, self.device());
             if (rows > 0 && cols > 0) {
-                outer_avx2<double, outer_scale_row_f64>(
-                    self.data_ptr<double>(), vec2.data_ptr<double>(),
-                    out.data_ptr<double>(), rows, cols);
-            }
-            return out;
-        }
-    }
-#elif defined(__aarch64__)
-        const int64_t rows = self.numel();
-        const int64_t cols = vec2.numel();
-        if (self.dtype() == vec2.dtype() && self.is_contiguous() &&
-            vec2.is_contiguous() && (rows == 0 || cols <= INT64_MAX / rows)) {
-            if (self.dtype() == DType::Float32) {
-                Tensor out = Tensor::empty({rows, cols}, DType::Float32, self.device());
-                if (rows > 0 && cols > 0) {
-                    const float* a = self.data_ptr<float>();
-                    const float* b = vec2.data_ptr<float>();
-                    float* o = out.data_ptr<float>();
-                    const int64_t row_grain = std::max<int64_t>(4, 32768 / std::max<int64_t>(cols, 1));
-                    parallel_for(0, rows, row_grain, [&](int64_t r0, int64_t r1) {
-                        int64_t r = r0;
-                        // 4-row tiling reuses each vector load of b across 4 output rows.
-                        for (; r + 4 <= r1; r += 4) {
-                            const float32x4_t av0 = vdupq_n_f32(a[r]);
-                            const float32x4_t av1 = vdupq_n_f32(a[r + 1]);
-                            const float32x4_t av2 = vdupq_n_f32(a[r + 2]);
-                            const float32x4_t av3 = vdupq_n_f32(a[r + 3]);
-                            float* d0 = o + r * cols;
-                            float* d1 = d0 + cols;
-                            float* d2 = d1 + cols;
-                            float* d3 = d2 + cols;
-                            int64_t c = 0;
-                            for (; c + 8 <= cols; c += 8) {
-                                const float32x4_t b0 = vld1q_f32(b + c);
-                                const float32x4_t b1 = vld1q_f32(b + c + 4);
-                                vst1q_f32(d0 + c,     vmulq_f32(av0, b0));
-                                vst1q_f32(d0 + c + 4, vmulq_f32(av0, b1));
-                                vst1q_f32(d1 + c,     vmulq_f32(av1, b0));
-                                vst1q_f32(d1 + c + 4, vmulq_f32(av1, b1));
-                                vst1q_f32(d2 + c,     vmulq_f32(av2, b0));
-                                vst1q_f32(d2 + c + 4, vmulq_f32(av2, b1));
-                                vst1q_f32(d3 + c,     vmulq_f32(av3, b0));
-                                vst1q_f32(d3 + c + 4, vmulq_f32(av3, b1));
-                            }
-                            for (; c + 4 <= cols; c += 4) {
-                                const float32x4_t bv = vld1q_f32(b + c);
-                                vst1q_f32(d0 + c, vmulq_f32(av0, bv));
-                                vst1q_f32(d1 + c, vmulq_f32(av1, bv));
-                                vst1q_f32(d2 + c, vmulq_f32(av2, bv));
-                                vst1q_f32(d3 + c, vmulq_f32(av3, bv));
-                            }
-                            for (; c < cols; ++c) {
-                                const float bc = b[c];
-                                d0[c] = a[r] * bc;
-                                d1[c] = a[r + 1] * bc;
-                                d2[c] = a[r + 2] * bc;
-                                d3[c] = a[r + 3] * bc;
-                            }
-                        }
-                        for (; r < r1; ++r) {
-                            const float32x4_t av = vdupq_n_f32(a[r]);
-                            float* dst = o + r * cols;
-                            int64_t c = 0;
-                            for (; c + 16 <= cols; c += 16) {
-                                const float32x4_t b0 = vld1q_f32(b + c);
-                                const float32x4_t b1 = vld1q_f32(b + c + 4);
-                                const float32x4_t b2 = vld1q_f32(b + c + 8);
-                                const float32x4_t b3 = vld1q_f32(b + c + 12);
-                                vst1q_f32(dst + c,      vmulq_f32(av, b0));
-                                vst1q_f32(dst + c + 4,  vmulq_f32(av, b1));
-                                vst1q_f32(dst + c + 8,  vmulq_f32(av, b2));
-                                vst1q_f32(dst + c + 12, vmulq_f32(av, b3));
-                            }
-                            for (; c + 4 <= cols; c += 4) {
-                                vst1q_f32(dst + c, vmulq_f32(av, vld1q_f32(b + c)));
-                            }
-                            for (; c < cols; ++c) dst[c] = a[r] * b[c];
-                        }
-                    });
-                }
-                return out;
-            }
-            if (self.dtype() == DType::Float64) {
-                Tensor out = Tensor::empty({rows, cols}, DType::Float64, self.device());
-                if (rows > 0 && cols > 0) {
-                    const double* a = self.data_ptr<double>();
-                    const double* b = vec2.data_ptr<double>();
-                    double* o = out.data_ptr<double>();
-                    const int64_t row_grain = std::max<int64_t>(1, 16384 / std::max<int64_t>(cols, 1));
-                    parallel_for(0, rows, row_grain, [&](int64_t r0, int64_t r1) {
+                const double* __restrict__ a = self.data_ptr<double>();
+                const double* __restrict__ b = vec2.data_ptr<double>();
+                double* __restrict__ o = out.data_ptr<double>();
+                const bool use_nt =
+                    (static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) * sizeof(double) >= (8ull << 20)) &&
+                    cols >= 8;
+                const int64_t row_grain = std::max<int64_t>(1, 16384 / std::max<int64_t>(cols, 1));
+                parallel_for(0, rows, row_grain, [&](int64_t r0, int64_t r1) {
+                    if (use_nt) {
                         for (int64_t r = r0; r < r1; ++r) {
-                            const float64x2_t av = vdupq_n_f64(a[r]);
+                            const double ar = a[r];
+                            const float64x2_t av = vdupq_n_f64(ar);
+                            double* dst = o + r * cols;
+                            int64_t c = 0;
+                            while (c < cols && (reinterpret_cast<uintptr_t>(dst + c) & 63u) != 0) {
+                                dst[c] = ar * b[c];
+                                ++c;
+                            }
+                            if ((reinterpret_cast<uintptr_t>(dst + c) & 63u) == 0) {
+                                for (; c + 8 <= cols; c += 8) {
+                                    const float64x2_t r0v = vmulq_f64(av, vld1q_f64(b + c));
+                                    const float64x2_t r1v = vmulq_f64(av, vld1q_f64(b + c + 2));
+                                    const float64x2_t r2v = vmulq_f64(av, vld1q_f64(b + c + 4));
+                                    const float64x2_t r3v = vmulq_f64(av, vld1q_f64(b + c + 6));
+                                    asm volatile(
+                                        "stnp %q0, %q1, [%4]\n\t"
+                                        "stnp %q2, %q3, [%4, #32]\n\t"
+                                        :
+                                        : "w"(r0v), "w"(r1v), "w"(r2v), "w"(r3v), "r"(dst + c)
+                                        : "memory");
+                                }
+                            }
+                            for (; c + 2 <= cols; c += 2) {
+                                vst1q_f64(dst + c, vmulq_f64(av, vld1q_f64(b + c)));
+                            }
+                            for (; c < cols; ++c) dst[c] = ar * b[c];
+                        }
+                        asm volatile("dmb ishst" ::: "memory");
+                    } else {
+                        for (int64_t r = r0; r < r1; ++r) {
+                            const double ar = a[r];
+                            const float64x2_t av = vdupq_n_f64(ar);
                             double* dst = o + r * cols;
                             int64_t c = 0;
                             for (; c + 8 <= cols; c += 8) {
@@ -3100,13 +4402,14 @@ Tensor outer_kernel(const Tensor& self, const Tensor& vec2) {
                             for (; c + 2 <= cols; c += 2) {
                                 vst1q_f64(dst + c, vmulq_f64(av, vld1q_f64(b + c)));
                             }
-                            for (; c < cols; ++c) dst[c] = a[r] * b[c];
+                            for (; c < cols; ++c) dst[c] = ar * b[c];
                         }
-                    });
-                }
-                return out;
+                    }
+                });
             }
+            return out;
         }
+    }
 #endif
     // One entry of the product is one pair of readings, so the two vectors need
     // no shared element type; the broadcast product below decides the type its
@@ -3179,6 +4482,81 @@ Tensor linear_kernel(const Tensor& input, const Tensor& weight,
                  weight.dim(), "D");
     }
 
+#if defined(USE_MKL) || defined(USE_BLAS)
+    // Direct BLAS fast path for contiguous Float32/Float64 linear (2D+):
+    // skips flipped as_strided weight/input/output views, avoids pre-GEMM
+    // broadcast seed copies, and routes ARM64 directly to OpenBLAS + NEON
+    // bias add instead of oneDNN addmm.
+    const bool has_bias = bias_opt.has_value() && bias_opt->defined();
+    const int64_t out_features = weight.size(0);
+    const int64_t in_features = weight.size(1);
+    const bool bias_fast_ok = !has_bias ||
+        (bias_opt->dtype() == input.dtype() && bias_opt->dim() == 1 &&
+         bias_opt->size(0) == out_features && bias_opt->is_contiguous() &&
+         !bias_opt->unsafeGetTensorImpl()->storage().is_negated());
+    if (input_dim >= 2 &&
+        (input.dtype() == DType::Float32 || input.dtype() == DType::Float64) &&
+        weight.dtype() == input.dtype() && input.size(-1) == in_features &&
+        input.is_contiguous() && weight.is_contiguous() &&
+        !input.unsafeGetTensorImpl()->storage().is_negated() &&
+        !weight.unsafeGetTensorImpl()->storage().is_negated() &&
+        bias_fast_ok && in_features > 0 && out_features > 0) {
+        const int64_t M_total = input.numel() / in_features;
+#ifdef USE_MKL
+        const bool dims_ok = M_total > 0;
+#else
+        const bool dims_ok = M_total > 0 && M_total <= INT32_MAX &&
+                             out_features <= INT32_MAX && in_features <= INT32_MAX;
+#endif
+        if (dims_ok) {
+            std::vector<int64_t> out_sizes(static_cast<size_t>(input_dim));
+            for (int64_t d = 0; d < input_dim - 1; ++d) out_sizes[static_cast<size_t>(d)] = input.size(d);
+            out_sizes[static_cast<size_t>(input_dim - 1)] = out_features;
+            Tensor out = Tensor::empty(out_sizes, input.dtype(), input.device());
+            if (input.dtype() == DType::Float32) {
+                float* C = out.data_ptr<float>();
+#ifdef USE_MKL
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                            M_total, out_features, in_features, 1.0f,
+                            input.data_ptr<float>(), in_features,
+                            weight.data_ptr<float>(), in_features, 0.0f,
+                            C, out_features);
+#else
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                            static_cast<int>(M_total), static_cast<int>(out_features),
+                            static_cast<int>(in_features), 1.0f,
+                            input.data_ptr<float>(), static_cast<int>(in_features),
+                            weight.data_ptr<float>(), static_cast<int>(in_features), 0.0f,
+                            C, static_cast<int>(out_features));
+#endif
+                if (has_bias) {
+                    epilogue_add_row_f32(C, bias_opt->data_ptr<float>(), M_total, out_features, 1.0f);
+                }
+            } else {
+                double* C = out.data_ptr<double>();
+#ifdef USE_MKL
+                cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                            M_total, out_features, in_features, 1.0,
+                            input.data_ptr<double>(), in_features,
+                            weight.data_ptr<double>(), in_features, 0.0,
+                            C, out_features);
+#else
+                cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                            static_cast<int>(M_total), static_cast<int>(out_features),
+                            static_cast<int>(in_features), 1.0,
+                            input.data_ptr<double>(), static_cast<int>(in_features),
+                            weight.data_ptr<double>(), static_cast<int>(in_features), 0.0,
+                            C, static_cast<int>(out_features));
+#endif
+                if (has_bias) {
+                    epilogue_add_row_f64(C, bias_opt->data_ptr<double>(), M_total, out_features, 1.0);
+                }
+            }
+            return out;
+        }
+    }
+#endif
+
     auto flipped_weight_view = [&] {
         std::vector<int64_t> sizes =
             static_cast<std::vector<int64_t>>(weight.shape());
@@ -3192,7 +4570,7 @@ Tensor linear_kernel(const Tensor& input, const Tensor& weight,
     if (input_dim == 1) {
         Tensor row = input.as_strided({1, input.size(0)},
                                       {input.size(0), input.stride(0)});
-        Tensor out = bias_opt.has_value()
+        Tensor out = (bias_opt.has_value() && bias_opt->defined())
             ? addmm_kernel(*bias_opt, row, wt, Scalar(1), Scalar(1))
             : mm_kernel(row, wt);
         return out.as_strided({wt.size(1)}, {1});
@@ -3208,7 +4586,7 @@ Tensor linear_kernel(const Tensor& input, const Tensor& weight,
         in_flat = input.contiguous();
     }
 
-    Tensor out = bias_opt.has_value()
+    Tensor out = (bias_opt.has_value() && bias_opt->defined())
         ? addmm_kernel(*bias_opt, in_flat, wt, Scalar(1), Scalar(1))
         : mm_kernel(in_flat, wt);
 

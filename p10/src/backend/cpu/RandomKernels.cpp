@@ -4,6 +4,7 @@
 #include "Generator.h"
 #include "DistributionsHelper.h"
 #include "DistributionDispatch.h"
+#include "Parallel.h"
 #include "TensorIterator.h"
 #include "Exception.h"
 #include "Utils.h"
@@ -12,14 +13,752 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <vector>
 #include <utility>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace tensorplay {
 namespace cpu {
 
 namespace {
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+static inline bool rng_has_avx512f() {
+    static const bool ok = __builtin_cpu_supports("avx512f") != 0;
+    return ok;
+}
+static inline bool rng_has_avx2() {
+    static const bool ok = __builtin_cpu_supports("avx2") != 0;
+    return ok;
+}
+
+__attribute__((target("avx512f"), noinline))
+static void mt19937_twist_avx512(uint32_t* st) {
+    const __m512i umask = _mm512_set1_epi32(static_cast<int>(UMASK));
+    const __m512i lmask = _mm512_set1_epi32(static_cast<int>(LMASK));
+    const __m512i mat_a = _mm512_set1_epi32(static_cast<int>(MATRIX_A));
+    const __m512i one = _mm512_set1_epi32(1);
+    const __m512i zero = _mm512_setzero_si512();
+    int i = 0;
+    for (; i + 16 <= MERSENNE_STATE_N - MERSENNE_STATE_M; i += 16) {
+        const __m512i u = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(st + i));
+        const __m512i v = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(st + i + 1));
+        const __m512i m = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(st + i + MERSENNE_STATE_M));
+        const __m512i mix = _mm512_or_si512(_mm512_and_si512(u, umask), _mm512_and_si512(v, lmask));
+        const __m512i mag = _mm512_and_si512(_mm512_sub_epi32(zero, _mm512_and_si512(v, one)), mat_a);
+        const __m512i res = _mm512_xor_si512(m, _mm512_xor_si512(_mm512_srli_epi32(mix, 1), mag));
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(st + i), res);
+    }
+    for (; i < MERSENNE_STATE_N - MERSENNE_STATE_M; ++i) {
+        const uint32_t mix = (st[i] & UMASK) | (st[i + 1] & LMASK);
+        st[i] = st[i + MERSENNE_STATE_M] ^ (mix >> 1) ^ ((st[i + 1] & 1u) ? MATRIX_A : 0u);
+    }
+    for (; i + 16 <= MERSENNE_STATE_N - 1; i += 16) {
+        const __m512i u = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(st + i));
+        const __m512i v = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(st + i + 1));
+        const __m512i m = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(st + i + MERSENNE_STATE_M - MERSENNE_STATE_N));
+        const __m512i mix = _mm512_or_si512(_mm512_and_si512(u, umask), _mm512_and_si512(v, lmask));
+        const __m512i mag = _mm512_and_si512(_mm512_sub_epi32(zero, _mm512_and_si512(v, one)), mat_a);
+        const __m512i res = _mm512_xor_si512(m, _mm512_xor_si512(_mm512_srli_epi32(mix, 1), mag));
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(st + i), res);
+    }
+    for (; i < MERSENNE_STATE_N - 1; ++i) {
+        const uint32_t mix = (st[i] & UMASK) | (st[i + 1] & LMASK);
+        st[i] = st[i + MERSENNE_STATE_M - MERSENNE_STATE_N] ^ (mix >> 1) ^ ((st[i + 1] & 1u) ? MATRIX_A : 0u);
+    }
+    const uint32_t mix = (st[MERSENNE_STATE_N - 1] & UMASK) | (st[0] & LMASK);
+    st[MERSENNE_STATE_N - 1] = st[MERSENNE_STATE_M - 1] ^ (mix >> 1) ^ ((st[0] & 1u) ? MATRIX_A : 0u);
+}
+
+__attribute__((target("avx2"), noinline))
+static void mt19937_twist_avx2(uint32_t* st) {
+    const __m256i umask = _mm256_set1_epi32(static_cast<int>(UMASK));
+    const __m256i lmask = _mm256_set1_epi32(static_cast<int>(LMASK));
+    const __m256i mat_a = _mm256_set1_epi32(static_cast<int>(MATRIX_A));
+    const __m256i one = _mm256_set1_epi32(1);
+    const __m256i zero = _mm256_setzero_si256();
+    int i = 0;
+    for (; i + 8 <= MERSENNE_STATE_N - MERSENNE_STATE_M; i += 8) {
+        const __m256i u = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(st + i));
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(st + i + 1));
+        const __m256i m = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(st + i + MERSENNE_STATE_M));
+        const __m256i mix = _mm256_or_si256(_mm256_and_si256(u, umask), _mm256_and_si256(v, lmask));
+        const __m256i mag = _mm256_and_si256(_mm256_sub_epi32(zero, _mm256_and_si256(v, one)), mat_a);
+        const __m256i res = _mm256_xor_si256(m, _mm256_xor_si256(_mm256_srli_epi32(mix, 1), mag));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(st + i), res);
+    }
+    for (; i < MERSENNE_STATE_N - MERSENNE_STATE_M; ++i) {
+        const uint32_t mix = (st[i] & UMASK) | (st[i + 1] & LMASK);
+        st[i] = st[i + MERSENNE_STATE_M] ^ (mix >> 1) ^ ((st[i + 1] & 1u) ? MATRIX_A : 0u);
+    }
+    for (; i + 8 <= MERSENNE_STATE_N - 1; i += 8) {
+        const __m256i u = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(st + i));
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(st + i + 1));
+        const __m256i m = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(st + i + MERSENNE_STATE_M - MERSENNE_STATE_N));
+        const __m256i mix = _mm256_or_si256(_mm256_and_si256(u, umask), _mm256_and_si256(v, lmask));
+        const __m256i mag = _mm256_and_si256(_mm256_sub_epi32(zero, _mm256_and_si256(v, one)), mat_a);
+        const __m256i res = _mm256_xor_si256(m, _mm256_xor_si256(_mm256_srli_epi32(mix, 1), mag));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(st + i), res);
+    }
+    for (; i < MERSENNE_STATE_N - 1; ++i) {
+        const uint32_t mix = (st[i] & UMASK) | (st[i + 1] & LMASK);
+        st[i] = st[i + MERSENNE_STATE_M - MERSENNE_STATE_N] ^ (mix >> 1) ^ ((st[i + 1] & 1u) ? MATRIX_A : 0u);
+    }
+    const uint32_t mix = (st[MERSENNE_STATE_N - 1] & UMASK) | (st[0] & LMASK);
+    st[MERSENNE_STATE_N - 1] = st[MERSENNE_STATE_M - 1] ^ (mix >> 1) ^ ((st[0] & 1u) ? MATRIX_A : 0u);
+}
+
+__attribute__((target("avx512f"), always_inline))
+static inline __m512i temper_avx512(__m512i y) {
+    const __m512i c1 = _mm512_set1_epi32(static_cast<int>(0x9d2c5680u));
+    const __m512i c2 = _mm512_set1_epi32(static_cast<int>(0xefc60000u));
+    y = _mm512_xor_si512(y, _mm512_srli_epi32(y, 11));
+    y = _mm512_xor_si512(y, _mm512_and_si512(_mm512_slli_epi32(y, 7), c1));
+    y = _mm512_xor_si512(y, _mm512_and_si512(_mm512_slli_epi32(y, 15), c2));
+    y = _mm512_xor_si512(y, _mm512_srli_epi32(y, 18));
+    return y;
+}
+
+__attribute__((target("avx2"), always_inline))
+static inline __m256i temper_avx2(__m256i y) {
+    const __m256i c1 = _mm256_set1_epi32(static_cast<int>(0x9d2c5680u));
+    const __m256i c2 = _mm256_set1_epi32(static_cast<int>(0xefc60000u));
+    y = _mm256_xor_si256(y, _mm256_srli_epi32(y, 11));
+    y = _mm256_xor_si256(y, _mm256_and_si256(_mm256_slli_epi32(y, 7), c1));
+    y = _mm256_xor_si256(y, _mm256_and_si256(_mm256_slli_epi32(y, 15), c2));
+    y = _mm256_xor_si256(y, _mm256_srli_epi32(y, 18));
+    return y;
+}
+
+__attribute__((target("avx512f"), noinline))
+static void temper_u32_avx512(const uint32_t* src, uint32_t* dst, int64_t n) {
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512i y = temper_avx512(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + i)));
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst + i), y);
+    }
+    for (; i < n; ++i) {
+        uint32_t y = src[i];
+        y ^= (y >> 11);
+        y ^= (y << 7) & 0x9d2c5680u;
+        y ^= (y << 15) & 0xefc60000u;
+        y ^= (y >> 18);
+        dst[i] = y;
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+static void temper_u32_avx2(const uint32_t* src, uint32_t* dst, int64_t n) {
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256i y = temper_avx2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), y);
+    }
+    for (; i < n; ++i) {
+        uint32_t y = src[i];
+        y ^= (y >> 11);
+        y ^= (y << 7) & 0x9d2c5680u;
+        y ^= (y << 15) & 0xefc60000u;
+        y ^= (y >> 18);
+        dst[i] = y;
+    }
+}
+
+// Exact zero-division float32 random_() modulo (2^24 + 1 = 0x01000001):
+//   hi = y >> 24, lo = y & 0xFFFFFF, diff = lo - hi, rem = diff + ((diff >> 31) & 0x01000001).
+__attribute__((target("avx512f"), noinline))
+static void temper_random_f32_avx512(const uint32_t* src, float* dst, int64_t n) {
+    const __m512i mask24 = _mm512_set1_epi32(0x00FFFFFF);
+    const __m512i mod = _mm512_set1_epi32(0x01000001);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512i y = temper_avx512(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + i)));
+        const __m512i hi = _mm512_srli_epi32(y, 24);
+        const __m512i lo = _mm512_and_si512(y, mask24);
+        const __m512i diff = _mm512_sub_epi32(lo, hi);
+        const __m512i rem = _mm512_add_epi32(diff, _mm512_and_si512(_mm512_srai_epi32(diff, 31), mod));
+        _mm512_storeu_ps(dst + i, _mm512_cvtepi32_ps(rem));
+    }
+    for (; i < n; ++i) {
+        uint32_t y = src[i];
+        y ^= (y >> 11);
+        y ^= (y << 7) & 0x9d2c5680u;
+        y ^= (y << 15) & 0xefc60000u;
+        y ^= (y >> 18);
+        const int32_t diff = static_cast<int32_t>(y & 0x00FFFFFFu) - static_cast<int32_t>(y >> 24);
+        const int32_t rem = diff + ((diff >> 31) & 0x01000001);
+        dst[i] = static_cast<float>(rem);
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+static void temper_random_f32_avx2(const uint32_t* src, float* dst, int64_t n) {
+    const __m256i mask24 = _mm256_set1_epi32(0x00FFFFFF);
+    const __m256i mod = _mm256_set1_epi32(0x01000001);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256i y = temper_avx2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i)));
+        const __m256i hi = _mm256_srli_epi32(y, 24);
+        const __m256i lo = _mm256_and_si256(y, mask24);
+        const __m256i diff = _mm256_sub_epi32(lo, hi);
+        const __m256i rem = _mm256_add_epi32(diff, _mm256_and_si256(_mm256_srai_epi32(diff, 31), mod));
+        _mm256_storeu_ps(dst + i, _mm256_cvtepi32_ps(rem));
+    }
+    for (; i < n; ++i) {
+        uint32_t y = src[i];
+        y ^= (y >> 11);
+        y ^= (y << 7) & 0x9d2c5680u;
+        y ^= (y << 15) & 0xefc60000u;
+        y ^= (y >> 18);
+        const int32_t diff = static_cast<int32_t>(y & 0x00FFFFFFu) - static_cast<int32_t>(y >> 24);
+        const int32_t rem = diff + ((diff >> 31) & 0x01000001);
+        dst[i] = static_cast<float>(rem);
+    }
+}
+
+__attribute__((target("avx512f"), noinline))
+static void temper_uniform01_f32_avx512(const uint32_t* src, float* dst, int64_t n) {
+    const __m512i mask24 = _mm512_set1_epi32(0x00FFFFFF);
+    const __m512 scale = _mm512_set1_ps(1.0f / 16777216.0f);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512i y = temper_avx512(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + i)));
+        _mm512_storeu_ps(dst + i, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_and_si512(y, mask24)), scale));
+    }
+    for (; i < n; ++i) {
+        uint32_t y = src[i];
+        y ^= (y >> 11);
+        y ^= (y << 7) & 0x9d2c5680u;
+        y ^= (y << 15) & 0xefc60000u;
+        y ^= (y >> 18);
+        dst[i] = static_cast<float>(y & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+static void temper_uniform01_f32_avx2(const uint32_t* src, float* dst, int64_t n) {
+    const __m256i mask24 = _mm256_set1_epi32(0x00FFFFFF);
+    const __m256 scale = _mm256_set1_ps(1.0f / 16777216.0f);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256i y = temper_avx2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i)));
+        _mm256_storeu_ps(dst + i, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(y, mask24)), scale));
+    }
+    for (; i < n; ++i) {
+        uint32_t y = src[i];
+        y ^= (y >> 11);
+        y ^= (y << 7) & 0x9d2c5680u;
+        y ^= (y << 15) & 0xefc60000u;
+        y ^= (y >> 18);
+        dst[i] = static_cast<float>(y & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+    }
+}
+
+// Bernoulli(0.5) from paired MT19937 state words (2*n input words -> n float outputs):
+// u = (((r1 & 0x1FFFFF) << 32) | r2) * 2^-53 < 0.5  <=>  (r1 & (1u << 20)) == 0.
+__attribute__((target("avx512f"), noinline))
+static void temper_bernoulli_half_f32_avx512(const uint32_t* src_pairs, float* dst, int64_t n) {
+    const __m512i idx_even = _mm512_set_epi32(
+        30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i bit20 = _mm512_set1_epi32(1 << 20);
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512 v0 = _mm512_setzero_ps();
+    const __m512 v1 = _mm512_set1_ps(1.0f);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512i s0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src_pairs + 2 * i));
+        const __m512i s1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src_pairs + 2 * i + 16));
+        const __m512i r1 = temper_avx512(_mm512_permutex2var_epi32(s0, idx_even, s1));
+        const __mmask16 m = _mm512_cmpeq_epi32_mask(_mm512_and_si512(r1, bit20), zero);
+        _mm512_storeu_ps(dst + i, _mm512_mask_blend_ps(m, v0, v1));
+    }
+    for (; i < n; ++i) {
+        uint32_t y = src_pairs[2 * i];
+        y ^= (y >> 11);
+        y ^= (y << 7) & 0x9d2c5680u;
+        y ^= (y << 15) & 0xefc60000u;
+        y ^= (y >> 18);
+        dst[i] = ((y & (1u << 20)) == 0u) ? 1.0f : 0.0f;
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+static void temper_bernoulli_half_f32_avx2(const uint32_t* src_pairs, float* dst, int64_t n) {
+    const __m256i bit20 = _mm256_set1_epi32(1 << 20);
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256 v1 = _mm256_set1_ps(1.0f);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 s0 = _mm256_loadu_ps(reinterpret_cast<const float*>(src_pairs + 2 * i));
+        const __m256 s1 = _mm256_loadu_ps(reinterpret_cast<const float*>(src_pairs + 2 * i + 8));
+        const __m256 ev_shuf = _mm256_shuffle_ps(s0, s1, 0x88);
+        const __m256i ev = _mm256_permute4x64_epi64(_mm256_castps_si256(ev_shuf), 0xD8);
+        const __m256i r1 = temper_avx2(ev);
+        const __m256i eq = _mm256_cmpeq_epi32(_mm256_and_si256(r1, bit20), zero);
+        _mm256_storeu_ps(dst + i, _mm256_and_ps(_mm256_castsi256_ps(eq), v1));
+    }
+    for (; i < n; ++i) {
+        uint32_t y = src_pairs[2 * i];
+        y ^= (y >> 11);
+        y ^= (y << 7) & 0x9d2c5680u;
+        y ^= (y << 15) & 0xefc60000u;
+        y ^= (y >> 18);
+        dst[i] = ((y & (1u << 20)) == 0u) ? 1.0f : 0.0f;
+    }
+}
+
+// Convert paired MT19937 words (2*n uint32 -> n double in [0, 1)) bit-for-bit identical to
+// ((uint64_t(r1 & 0x1FFFFF) << 32) | r2) * 2^-53.
+__attribute__((target("avx512f"), noinline))
+static void temper_uniform01_f64_avx512(const uint32_t* src_pairs, double* dst, int64_t n) {
+    const __m512i idx_even = _mm512_set_epi32(
+        30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i idx_odd = _mm512_set_epi32(
+        31, 29, 27, 25, 23, 21, 19, 17, 15, 13, 11, 9, 7, 5, 3, 1);
+    const __m512i mask21 = _mm512_set1_epi32(0x001FFFFF);
+    const __m512i exp52_bits = _mm512_set1_epi64(static_cast<long long>(0x4330000000000000ULL));
+    const __m512d two52 = _mm512_set1_pd(4503599627370496.0);
+    const __m512d scale_hi = _mm512_set1_pd(1.0 / 2097152.0);
+    const __m512d scale_lo = _mm512_set1_pd(1.0 / 9007199254740992.0);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512i s0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src_pairs + 2 * i));
+        const __m512i s1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src_pairs + 2 * i + 16));
+        const __m512i r1 = _mm512_and_si512(temper_avx512(_mm512_permutex2var_epi32(s0, idx_even, s1)), mask21);
+        const __m512i r2 = temper_avx512(_mm512_permutex2var_epi32(s0, idx_odd, s1));
+
+        const __m256i r1_lo = _mm512_castsi512_si256(r1);
+        const __m256i r1_hi = _mm512_extracti64x4_epi64(r1, 1);
+        const __m256i r2_lo = _mm512_castsi512_si256(r2);
+        const __m256i r2_hi = _mm512_extracti64x4_epi64(r2, 1);
+
+        const __m512d d_hi0 = _mm512_mul_pd(_mm512_cvtepi32_pd(r1_lo), scale_hi);
+        const __m512d d_lo0 = _mm512_sub_pd(
+            _mm512_castsi512_pd(_mm512_or_si512(_mm512_cvtepu32_epi64(r2_lo), exp52_bits)), two52);
+        _mm512_storeu_pd(dst + i, _mm512_add_pd(_mm512_mul_pd(d_lo0, scale_lo), d_hi0));
+
+        const __m512d d_hi1 = _mm512_mul_pd(_mm512_cvtepi32_pd(r1_hi), scale_hi);
+        const __m512d d_lo1 = _mm512_sub_pd(
+            _mm512_castsi512_pd(_mm512_or_si512(_mm512_cvtepu32_epi64(r2_hi), exp52_bits)), two52);
+        _mm512_storeu_pd(dst + i + 8, _mm512_add_pd(_mm512_mul_pd(d_lo1, scale_lo), d_hi1));
+    }
+    for (; i < n; ++i) {
+        uint32_t y1 = src_pairs[2 * i];
+        y1 ^= (y1 >> 11); y1 ^= (y1 << 7) & 0x9d2c5680u; y1 ^= (y1 << 15) & 0xefc60000u; y1 ^= (y1 >> 18);
+        uint32_t y2 = src_pairs[2 * i + 1];
+        y2 ^= (y2 >> 11); y2 ^= (y2 << 7) & 0x9d2c5680u; y2 ^= (y2 << 15) & 0xefc60000u; y2 ^= (y2 >> 18);
+        const uint64_t k = (static_cast<uint64_t>(y1 & 0x001FFFFFu) << 32) | static_cast<uint64_t>(y2);
+        dst[i] = static_cast<double>(k) * (1.0 / 9007199254740992.0);
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+static void temper_uniform01_f64_avx2(const uint32_t* src_pairs, double* dst, int64_t n) {
+    const __m256i mask21 = _mm256_set1_epi32(0x001FFFFF);
+    const __m256i exp52_bits = _mm256_set1_epi64x(static_cast<long long>(0x4330000000000000ULL));
+    const __m256d two52 = _mm256_set1_pd(4503599627370496.0);
+    const __m256d scale_hi = _mm256_set1_pd(1.0 / 2097152.0);
+    const __m256d scale_lo = _mm256_set1_pd(1.0 / 9007199254740992.0);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 s0 = _mm256_loadu_ps(reinterpret_cast<const float*>(src_pairs + 2 * i));
+        const __m256 s1 = _mm256_loadu_ps(reinterpret_cast<const float*>(src_pairs + 2 * i + 8));
+        const __m256i ev = _mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(s0, s1, 0x88)), 0xD8);
+        const __m256i od = _mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(s0, s1, 0xDD)), 0xD8);
+        const __m256i r1 = _mm256_and_si256(temper_avx2(ev), mask21);
+        const __m256i r2 = temper_avx2(od);
+
+        const __m128i r1_lo = _mm256_castsi256_si128(r1);
+        const __m128i r1_hi = _mm256_extracti128_si256(r1, 1);
+        const __m128i r2_lo = _mm256_castsi256_si128(r2);
+        const __m128i r2_hi = _mm256_extracti128_si256(r2, 1);
+
+        const __m256d d_hi0 = _mm256_mul_pd(_mm256_cvtepi32_pd(r1_lo), scale_hi);
+        const __m256d d_lo0 = _mm256_sub_pd(
+            _mm256_castsi256_pd(_mm256_or_si256(_mm256_cvtepu32_epi64(r2_lo), exp52_bits)), two52);
+        _mm256_storeu_pd(dst + i, _mm256_add_pd(_mm256_mul_pd(d_lo0, scale_lo), d_hi0));
+
+        const __m256d d_hi1 = _mm256_mul_pd(_mm256_cvtepi32_pd(r1_hi), scale_hi);
+        const __m256d d_lo1 = _mm256_sub_pd(
+            _mm256_castsi256_pd(_mm256_or_si256(_mm256_cvtepu32_epi64(r2_hi), exp52_bits)), two52);
+        _mm256_storeu_pd(dst + i + 4, _mm256_add_pd(_mm256_mul_pd(d_lo1, scale_lo), d_hi1));
+    }
+    for (; i < n; ++i) {
+        uint32_t y1 = src_pairs[2 * i];
+        y1 ^= (y1 >> 11); y1 ^= (y1 << 7) & 0x9d2c5680u; y1 ^= (y1 << 15) & 0xefc60000u; y1 ^= (y1 >> 18);
+        uint32_t y2 = src_pairs[2 * i + 1];
+        y2 ^= (y2 >> 11); y2 ^= (y2 << 7) & 0x9d2c5680u; y2 ^= (y2 << 15) & 0xefc60000u; y2 ^= (y2 >> 18);
+        const uint64_t k = (static_cast<uint64_t>(y1 & 0x001FFFFFu) << 32) | static_cast<uint64_t>(y2);
+        dst[i] = static_cast<double>(k) * (1.0 / 9007199254740992.0);
+    }
+}
+
+#elif defined(__aarch64__)
+
+static inline void mt19937_twist_neon(uint32_t* st) {
+    const uint32x4_t umask = vdupq_n_u32(UMASK);
+    const uint32x4_t lmask = vdupq_n_u32(LMASK);
+    const uint32x4_t mat_a = vdupq_n_u32(MATRIX_A);
+    const uint32x4_t one = vdupq_n_u32(1u);
+    int i = 0;
+    for (; i + 4 <= MERSENNE_STATE_N - MERSENNE_STATE_M; i += 4) {
+        const uint32x4_t u = vld1q_u32(st + i);
+        const uint32x4_t v = vld1q_u32(st + i + 1);
+        const uint32x4_t m = vld1q_u32(st + i + MERSENNE_STATE_M);
+        const uint32x4_t mix = vorrq_u32(vandq_u32(u, umask), vandq_u32(v, lmask));
+        const uint32x4_t mag = vandq_u32(vtstq_u32(v, one), mat_a);
+        vst1q_u32(st + i, veorq_u32(m, veorq_u32(vshrq_n_u32(mix, 1), mag)));
+    }
+    for (; i < MERSENNE_STATE_N - MERSENNE_STATE_M; ++i) {
+        const uint32_t mix = (st[i] & UMASK) | (st[i + 1] & LMASK);
+        st[i] = st[i + MERSENNE_STATE_M] ^ (mix >> 1) ^ ((st[i + 1] & 1u) ? MATRIX_A : 0u);
+    }
+    for (; i + 4 <= MERSENNE_STATE_N - 1; i += 4) {
+        const uint32x4_t u = vld1q_u32(st + i);
+        const uint32x4_t v = vld1q_u32(st + i + 1);
+        const uint32x4_t m = vld1q_u32(st + i + MERSENNE_STATE_M - MERSENNE_STATE_N);
+        const uint32x4_t mix = vorrq_u32(vandq_u32(u, umask), vandq_u32(v, lmask));
+        const uint32x4_t mag = vandq_u32(vtstq_u32(v, one), mat_a);
+        vst1q_u32(st + i, veorq_u32(m, veorq_u32(vshrq_n_u32(mix, 1), mag)));
+    }
+    for (; i < MERSENNE_STATE_N - 1; ++i) {
+        const uint32_t mix = (st[i] & UMASK) | (st[i + 1] & LMASK);
+        st[i] = st[i + MERSENNE_STATE_M - MERSENNE_STATE_N] ^ (mix >> 1) ^ ((st[i + 1] & 1u) ? MATRIX_A : 0u);
+    }
+    const uint32_t mix = (st[MERSENNE_STATE_N - 1] & UMASK) | (st[0] & LMASK);
+    st[MERSENNE_STATE_N - 1] = st[MERSENNE_STATE_M - 1] ^ (mix >> 1) ^ ((st[0] & 1u) ? MATRIX_A : 0u);
+}
+
+static inline uint32x4_t temper_neon(uint32x4_t y) {
+    const uint32x4_t c1 = vdupq_n_u32(0x9d2c5680u);
+    const uint32x4_t c2 = vdupq_n_u32(0xefc60000u);
+    y = veorq_u32(y, vshrq_n_u32(y, 11));
+    y = veorq_u32(y, vandq_u32(vshlq_n_u32(y, 7), c1));
+    y = veorq_u32(y, vandq_u32(vshlq_n_u32(y, 15), c2));
+    y = veorq_u32(y, vshrq_n_u32(y, 18));
+    return y;
+}
+
+static inline void temper_u32_neon(const uint32_t* src, uint32_t* dst, int64_t n) {
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) vst1q_u32(dst + i, temper_neon(vld1q_u32(src + i)));
+    for (; i < n; ++i) {
+        uint32_t y = src[i];
+        y ^= (y >> 11); y ^= (y << 7) & 0x9d2c5680u; y ^= (y << 15) & 0xefc60000u; y ^= (y >> 18);
+        dst[i] = y;
+    }
+}
+
+static inline void temper_random_f32_neon(const uint32_t* src, float* dst, int64_t n) {
+    const uint32x4_t mask24 = vdupq_n_u32(0x00FFFFFFu);
+    const int32x4_t mod = vdupq_n_s32(0x01000001);
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const uint32x4_t y = temper_neon(vld1q_u32(src + i));
+        const int32x4_t hi = vreinterpretq_s32_u32(vshrq_n_u32(y, 24));
+        const int32x4_t lo = vreinterpretq_s32_u32(vandq_u32(y, mask24));
+        const int32x4_t diff = vsubq_s32(lo, hi);
+        const int32x4_t rem = vaddq_s32(diff, vandq_s32(vshrq_n_s32(diff, 31), mod));
+        vst1q_f32(dst + i, vcvtq_f32_s32(rem));
+    }
+    for (; i < n; ++i) {
+        uint32_t y = src[i];
+        y ^= (y >> 11); y ^= (y << 7) & 0x9d2c5680u; y ^= (y << 15) & 0xefc60000u; y ^= (y >> 18);
+        const int32_t diff = static_cast<int32_t>(y & 0x00FFFFFFu) - static_cast<int32_t>(y >> 24);
+        dst[i] = static_cast<float>(diff + ((diff >> 31) & 0x01000001));
+    }
+}
+
+static inline void temper_uniform01_f32_neon(const uint32_t* src, float* dst, int64_t n) {
+    const uint32x4_t mask24 = vdupq_n_u32(0x00FFFFFFu);
+    const float32x4_t scale = vdupq_n_f32(1.0f / 16777216.0f);
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const uint32x4_t y = temper_neon(vld1q_u32(src + i));
+        vst1q_f32(dst + i, vmulq_f32(vcvtq_f32_u32(vandq_u32(y, mask24)), scale));
+    }
+    for (; i < n; ++i) {
+        uint32_t y = src[i];
+        y ^= (y >> 11); y ^= (y << 7) & 0x9d2c5680u; y ^= (y << 15) & 0xefc60000u; y ^= (y >> 18);
+        dst[i] = static_cast<float>(y & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+    }
+}
+
+static inline void temper_bernoulli_half_f32_neon(const uint32_t* src_pairs, float* dst, int64_t n) {
+    const uint32x4_t bit20 = vdupq_n_u32(1u << 20);
+    const float32x4_t v0 = vdupq_n_f32(0.0f);
+    const float32x4_t v1 = vdupq_n_f32(1.0f);
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const uint32x4_t ev = vld2q_u32(src_pairs + 2 * i).val[0];
+        const uint32x4_t r1 = temper_neon(ev);
+        const uint32x4_t is_one = vtstq_u32(r1, bit20);
+        vst1q_f32(dst + i, vbslq_f32(is_one, v0, v1));
+    }
+    for (; i < n; ++i) {
+        uint32_t y = src_pairs[2 * i];
+        y ^= (y >> 11); y ^= (y << 7) & 0x9d2c5680u; y ^= (y << 15) & 0xefc60000u; y ^= (y >> 18);
+        dst[i] = ((y & (1u << 20)) == 0u) ? 1.0f : 0.0f;
+    }
+}
+
+static inline void temper_uniform01_f64_neon(const uint32_t* src_pairs, double* dst, int64_t n) {
+    const uint32x4_t mask21 = vdupq_n_u32(0x001FFFFFu);
+    const float64x2_t scale = vdupq_n_f64(1.0 / 9007199254740992.0);
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const uint32x4x2_t p = vld2q_u32(src_pairs + 2 * i);
+        const uint32x4_t r1 = vandq_u32(temper_neon(p.val[0]), mask21);
+        const uint32x4_t r2 = temper_neon(p.val[1]);
+        const uint64x2_t k0 = vorrq_u64(vshlq_n_u64(vmovl_u32(vget_low_u32(r1)), 32), vmovl_u32(vget_low_u32(r2)));
+        const uint64x2_t k1 = vorrq_u64(vshlq_n_u64(vmovl_u32(vget_high_u32(r1)), 32), vmovl_u32(vget_high_u32(r2)));
+        vst1q_f64(dst + i,     vmulq_f64(vcvtq_f64_u64(k0), scale));
+        vst1q_f64(dst + i + 2, vmulq_f64(vcvtq_f64_u64(k1), scale));
+    }
+    for (; i < n; ++i) {
+        uint32_t y1 = src_pairs[2 * i];
+        y1 ^= (y1 >> 11); y1 ^= (y1 << 7) & 0x9d2c5680u; y1 ^= (y1 << 15) & 0xefc60000u; y1 ^= (y1 >> 18);
+        uint32_t y2 = src_pairs[2 * i + 1];
+        y2 ^= (y2 >> 11); y2 ^= (y2 << 7) & 0x9d2c5680u; y2 ^= (y2 << 15) & 0xefc60000u; y2 ^= (y2 >> 18);
+        const uint64_t k = (static_cast<uint64_t>(y1 & 0x001FFFFFu) << 32) | static_cast<uint64_t>(y2);
+        dst[i] = static_cast<double>(k) * (1.0 / 9007199254740992.0);
+    }
+}
+#endif
+
+static inline uint32_t temper_u32_scalar(uint32_t y) {
+    y ^= (y >> 11);
+    y ^= (y << 7) & 0x9d2c5680u;
+    y ^= (y << 15) & 0xefc60000u;
+    y ^= (y >> 18);
+    return y;
+}
+
+static inline void mt19937_twist_scalar(uint32_t* st) {
+    int i = 0;
+    for (; i < MERSENNE_STATE_N - MERSENNE_STATE_M; ++i) {
+        const uint32_t mix = (st[i] & UMASK) | (st[i + 1] & LMASK);
+        st[i] = st[i + MERSENNE_STATE_M] ^ (mix >> 1) ^ ((st[i + 1] & 1u) ? MATRIX_A : 0u);
+    }
+    for (; i < MERSENNE_STATE_N - 1; ++i) {
+        const uint32_t mix = (st[i] & UMASK) | (st[i + 1] & LMASK);
+        st[i] = st[i + MERSENNE_STATE_M - MERSENNE_STATE_N] ^ (mix >> 1) ^ ((st[i + 1] & 1u) ? MATRIX_A : 0u);
+    }
+    const uint32_t mix = (st[MERSENNE_STATE_N - 1] & UMASK) | (st[0] & LMASK);
+    st[MERSENNE_STATE_N - 1] = st[MERSENNE_STATE_M - 1] ^ (mix >> 1) ^ ((st[0] & 1u) ? MATRIX_A : 0u);
+}
+
+// Bit-for-bit identical vectorized MT19937 batch engine that copies state out
+// of Generator on entry and commits the exact updated state back on destruction.
+class FastMT19937 {
+public:
+    explicit FastMT19937(Generator& gen)
+        : gen_(gen), pod_(gen.state().engine.data()) {}
+
+    ~FastMT19937() {
+        gen_.state().engine.set_data(pod_);
+    }
+
+    inline void twist() {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (rng_has_avx512f()) {
+            mt19937_twist_avx512(pod_.state_.data());
+        } else if (rng_has_avx2()) {
+            mt19937_twist_avx2(pod_.state_.data());
+        } else {
+            mt19937_twist_scalar(pod_.state_.data());
+        }
+#elif defined(__aarch64__)
+        mt19937_twist_neon(pod_.state_.data());
+#else
+        mt19937_twist_scalar(pod_.state_.data());
+#endif
+        pod_.left_ = MERSENNE_STATE_N + 1;
+        pod_.next_ = 0;
+    }
+
+    inline uint32_t next_u32() {
+        if (pod_.left_ <= 1) {
+            twist();
+        }
+        --pod_.left_;
+        return temper_u32_scalar(pod_.state_[pod_.next_++]);
+    }
+
+    inline uint64_t next_u64() {
+        const uint32_t hi = next_u32();
+        const uint32_t lo = next_u32();
+        return (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+    }
+
+    void fill_u32(uint32_t* dst, int64_t count) {
+        int64_t done = 0;
+        while (done < count) {
+            if (pod_.left_ <= 1) twist();
+            const int64_t avail = std::min<int64_t>(
+                pod_.left_ - 1, MERSENNE_STATE_N - static_cast<int64_t>(pod_.next_));
+            const int64_t take = std::min<int64_t>(avail, count - done);
+            const uint32_t* src = pod_.state_.data() + pod_.next_;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (rng_has_avx512f()) temper_u32_avx512(src, dst + done, take);
+            else if (rng_has_avx2()) temper_u32_avx2(src, dst + done, take);
+            else for (int64_t i = 0; i < take; ++i) dst[done + i] = temper_u32_scalar(src[i]);
+#elif defined(__aarch64__)
+            temper_u32_neon(src, dst + done, take);
+#else
+            for (int64_t i = 0; i < take; ++i) dst[done + i] = temper_u32_scalar(src[i]);
+#endif
+            pod_.next_ += static_cast<uint32_t>(take);
+            pod_.left_ -= static_cast<int>(take);
+            done += take;
+        }
+    }
+
+    void fill_random_f32(float* dst, int64_t count) {
+        int64_t done = 0;
+        while (done < count) {
+            if (pod_.left_ <= 1) twist();
+            const int64_t avail = std::min<int64_t>(
+                pod_.left_ - 1, MERSENNE_STATE_N - static_cast<int64_t>(pod_.next_));
+            const int64_t take = std::min<int64_t>(avail, count - done);
+            const uint32_t* src = pod_.state_.data() + pod_.next_;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (rng_has_avx512f()) temper_random_f32_avx512(src, dst + done, take);
+            else if (rng_has_avx2()) temper_random_f32_avx2(src, dst + done, take);
+            else {
+                for (int64_t i = 0; i < take; ++i) {
+                    const uint32_t y = temper_u32_scalar(src[i]);
+                    const int32_t diff = static_cast<int32_t>(y & 0x00FFFFFFu) - static_cast<int32_t>(y >> 24);
+                    dst[done + i] = static_cast<float>(diff + ((diff >> 31) & 0x01000001));
+                }
+            }
+#elif defined(__aarch64__)
+            temper_random_f32_neon(src, dst + done, take);
+#else
+            for (int64_t i = 0; i < take; ++i) {
+                const uint32_t y = temper_u32_scalar(src[i]);
+                const int32_t diff = static_cast<int32_t>(y & 0x00FFFFFFu) - static_cast<int32_t>(y >> 24);
+                dst[done + i] = static_cast<float>(diff + ((diff >> 31) & 0x01000001));
+            }
+#endif
+            pod_.next_ += static_cast<uint32_t>(take);
+            pod_.left_ -= static_cast<int>(take);
+            done += take;
+        }
+    }
+
+    void fill_uniform01_f32(float* dst, int64_t count) {
+        int64_t done = 0;
+        while (done < count) {
+            if (pod_.left_ <= 1) twist();
+            const int64_t avail = std::min<int64_t>(
+                pod_.left_ - 1, MERSENNE_STATE_N - static_cast<int64_t>(pod_.next_));
+            const int64_t take = std::min<int64_t>(avail, count - done);
+            const uint32_t* src = pod_.state_.data() + pod_.next_;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (rng_has_avx512f()) temper_uniform01_f32_avx512(src, dst + done, take);
+            else if (rng_has_avx2()) temper_uniform01_f32_avx2(src, dst + done, take);
+            else {
+                for (int64_t i = 0; i < take; ++i) {
+                    dst[done + i] = static_cast<float>(temper_u32_scalar(src[i]) & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+                }
+            }
+#elif defined(__aarch64__)
+            temper_uniform01_f32_neon(src, dst + done, take);
+#else
+            for (int64_t i = 0; i < take; ++i) {
+                dst[done + i] = static_cast<float>(temper_u32_scalar(src[i]) & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+            }
+#endif
+            pod_.next_ += static_cast<uint32_t>(take);
+            pod_.left_ -= static_cast<int>(take);
+            done += take;
+        }
+    }
+
+    void fill_bernoulli_half_f32(float* dst, int64_t count) {
+        int64_t done = 0;
+        while (done < count) {
+            if (pod_.left_ <= 1) twist();
+            const int64_t avail = std::min<int64_t>(
+                pod_.left_ - 1, MERSENNE_STATE_N - static_cast<int64_t>(pod_.next_));
+            const int64_t pairs = std::min<int64_t>(avail / 2, count - done);
+            if (pairs > 0) {
+                const uint32_t* src = pod_.state_.data() + pod_.next_;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (rng_has_avx512f()) temper_bernoulli_half_f32_avx512(src, dst + done, pairs);
+                else if (rng_has_avx2()) temper_bernoulli_half_f32_avx2(src, dst + done, pairs);
+                else {
+                    for (int64_t i = 0; i < pairs; ++i) {
+                        dst[done + i] = ((temper_u32_scalar(src[2 * i]) & (1u << 20)) == 0u) ? 1.0f : 0.0f;
+                    }
+                }
+#elif defined(__aarch64__)
+                temper_bernoulli_half_f32_neon(src, dst + done, pairs);
+#else
+                for (int64_t i = 0; i < pairs; ++i) {
+                    dst[done + i] = ((temper_u32_scalar(src[2 * i]) & (1u << 20)) == 0u) ? 1.0f : 0.0f;
+                }
+#endif
+                pod_.next_ += static_cast<uint32_t>(pairs * 2);
+                pod_.left_ -= static_cast<int>(pairs * 2);
+                done += pairs;
+            } else {
+                const uint32_t hi = next_u32();
+                (void)next_u32();
+                dst[done++] = ((hi & (1u << 20)) == 0u) ? 1.0f : 0.0f;
+            }
+        }
+    }
+
+    void fill_uniform01_f64(double* dst, int64_t count) {
+        int64_t done = 0;
+        while (done < count) {
+            if (pod_.left_ <= 1) twist();
+            const int64_t avail = std::min<int64_t>(
+                pod_.left_ - 1, MERSENNE_STATE_N - static_cast<int64_t>(pod_.next_));
+            const int64_t pairs = std::min<int64_t>(avail / 2, count - done);
+            if (pairs > 0) {
+                const uint32_t* src = pod_.state_.data() + pod_.next_;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (rng_has_avx512f()) temper_uniform01_f64_avx512(src, dst + done, pairs);
+                else if (rng_has_avx2()) temper_uniform01_f64_avx2(src, dst + done, pairs);
+                else {
+                    for (int64_t i = 0; i < pairs; ++i) {
+                        const uint64_t k = (static_cast<uint64_t>(temper_u32_scalar(src[2 * i]) & 0x001FFFFFu) << 32)
+                                         | static_cast<uint64_t>(temper_u32_scalar(src[2 * i + 1]));
+                        dst[done + i] = static_cast<double>(k) * (1.0 / 9007199254740992.0);
+                    }
+                }
+#elif defined(__aarch64__)
+                temper_uniform01_f64_neon(src, dst + done, pairs);
+#else
+                for (int64_t i = 0; i < pairs; ++i) {
+                    const uint64_t k = (static_cast<uint64_t>(temper_u32_scalar(src[2 * i]) & 0x001FFFFFu) << 32)
+                                     | static_cast<uint64_t>(temper_u32_scalar(src[2 * i + 1]));
+                    dst[done + i] = static_cast<double>(k) * (1.0 / 9007199254740992.0);
+                }
+#endif
+                pod_.next_ += static_cast<uint32_t>(pairs * 2);
+                pod_.left_ -= static_cast<int>(pairs * 2);
+                done += pairs;
+            } else {
+                const uint64_t k = next_u64() & ((1ULL << 53) - 1ULL);
+                dst[done++] = static_cast<double>(k) * (1.0 / 9007199254740992.0);
+            }
+        }
+    }
+
+private:
+    Generator& gen_;
+    mt19937_data_pod pod_;
+};
 
 // transformed rejection for lambda >= 10, multiplication (Knuth) otherwise.
 int64_t sample_poisson(double lambda, Generator* generator) {
@@ -362,6 +1101,52 @@ Tensor& bernoulli_scalar_inplace_kernel(
     if (self.numel() == 0) return self;
     check_writable_inplace(self);
     Generator& gen = generator.has_value() ? *generator : default_generator();
+    if (self.is_contiguous() && self.dtype() == DType::Float32) {
+        const int64_t n = self.numel();
+        float* dst = self.data_ptr<float>();
+        FastMT19937 rng(gen);
+        if (p == 0.5) {
+            rng.fill_bernoulli_half_f32(dst, n);
+            return self;
+        }
+        const uint64_t thresh = (p == 1.0)
+            ? (1ULL << 53)
+            : static_cast<uint64_t>(std::ceil(p * 9007199254740992.0));
+        uint32_t buf[1024];
+        int64_t i = 0;
+        while (i < n) {
+            const int64_t blk = std::min<int64_t>(512, n - i);
+            rng.fill_u32(buf, blk * 2);
+            for (int64_t k = 0; k < blk; ++k) {
+                const uint64_t u53 = (static_cast<uint64_t>(buf[2 * k] & 0x001FFFFFu) << 32)
+                                   | static_cast<uint64_t>(buf[2 * k + 1]);
+                dst[i + k] = (u53 < thresh) ? 1.0f : 0.0f;
+            }
+            i += blk;
+        }
+        return self;
+    }
+    if (self.is_contiguous() && self.dtype() == DType::Float64) {
+        const int64_t n = self.numel();
+        double* dst = self.data_ptr<double>();
+        FastMT19937 rng(gen);
+        const uint64_t thresh = (p == 1.0)
+            ? (1ULL << 53)
+            : static_cast<uint64_t>(std::ceil(p * 9007199254740992.0));
+        uint32_t buf[1024];
+        int64_t i = 0;
+        while (i < n) {
+            const int64_t blk = std::min<int64_t>(512, n - i);
+            rng.fill_u32(buf, blk * 2);
+            for (int64_t k = 0; k < blk; ++k) {
+                const uint64_t u53 = (static_cast<uint64_t>(buf[2 * k] & 0x001FFFFFu) << 32)
+                                   | static_cast<uint64_t>(buf[2 * k + 1]);
+                dst[i + k] = (u53 < thresh) ? 1.0 : 0.0;
+            }
+            i += blk;
+        }
+        return self;
+    }
     uniform_real_distribution<double> uniform(0.0, 1.0);
 #define TP_BERNOULLI_SCALAR_CASE(ctype, name) \
     case DType::name: \
@@ -1020,6 +1805,39 @@ Tensor& cauchy_kernel(Tensor& self, double median, double sigma,
     TP_THROW_IF(!(sigma > 0.0), RuntimeError, "cauchy_ expects sigma > 0.0, but found sigma=", sigma);
     if (self.numel() == 0) return self;
     check_writable_inplace(self);
+    if (self.is_contiguous() && (self.dtype() == DType::Float32 || self.dtype() == DType::Float64)) {
+        const int64_t n = self.numel();
+        constexpr int64_t kChunk = 32768;
+        std::vector<double> ubuf(static_cast<size_t>(std::min<int64_t>(n, kChunk)));
+        FastMT19937 rng(gen);
+        const bool is_f32 = (self.dtype() == DType::Float32);
+        float* f32_ptr = is_f32 ? self.data_ptr<float>() : nullptr;
+        double* f64_ptr = is_f32 ? nullptr : self.data_ptr<double>();
+        for (int64_t off = 0; off < n; off += kChunk) {
+            const int64_t cnt = std::min<int64_t>(kChunk, n - off);
+            rng.fill_uniform01_f64(ubuf.data(), cnt);
+            auto transform = [&](int64_t b, int64_t e) {
+                const double* u = ubuf.data();
+                if (is_f32) {
+                    float* dst = f32_ptr + off;
+                    for (int64_t i = b; i < e; ++i) {
+                        dst[i] = static_cast<float>(median + sigma * std::tan(pi_d * (u[i] - 0.5)));
+                    }
+                } else {
+                    double* dst = f64_ptr + off;
+                    for (int64_t i = b; i < e; ++i) {
+                        dst[i] = median + sigma * std::tan(pi_d * (u[i] - 0.5));
+                    }
+                }
+            };
+            if (cnt >= 8192) {
+                tensorplay::parallel::parallel_for(0, cnt, 4096, transform);
+            } else {
+                transform(0, cnt);
+            }
+        }
+        return self;
+    }
     cauchy_distribution<double> dist(median, sigma);
 
     dispatch_floating(self.dtype(), [&](auto tag) {
@@ -1037,6 +1855,40 @@ Tensor& exponential_kernel(Tensor& self, double lambd,
     TP_THROW_IF(!(lambd > 0.0), RuntimeError, "exponential_ expects lambda > 0.0, but found lambda=", lambd);
     if (self.numel() == 0) return self;
     check_writable_inplace(self);
+    if (self.is_contiguous() && (self.dtype() == DType::Float32 || self.dtype() == DType::Float64)) {
+        const int64_t n = self.numel();
+        const double neg_inv_lambda = static_cast<double>(-1.0) / lambd;
+        constexpr int64_t kChunk = 32768;
+        std::vector<double> ubuf(static_cast<size_t>(std::min<int64_t>(n, kChunk)));
+        FastMT19937 rng(gen);
+        const bool is_f32 = (self.dtype() == DType::Float32);
+        float* f32_ptr = is_f32 ? self.data_ptr<float>() : nullptr;
+        double* f64_ptr = is_f32 ? nullptr : self.data_ptr<double>();
+        for (int64_t off = 0; off < n; off += kChunk) {
+            const int64_t cnt = std::min<int64_t>(kChunk, n - off);
+            rng.fill_uniform01_f64(ubuf.data(), cnt);
+            auto transform = [&](int64_t b, int64_t e) {
+                const double* u = ubuf.data();
+                if (is_f32) {
+                    float* dst = f32_ptr + off;
+                    for (int64_t i = b; i < e; ++i) {
+                        dst[i] = static_cast<float>(neg_inv_lambda * std::log1p(-u[i]));
+                    }
+                } else {
+                    double* dst = f64_ptr + off;
+                    for (int64_t i = b; i < e; ++i) {
+                        dst[i] = neg_inv_lambda * std::log1p(-u[i]);
+                    }
+                }
+            };
+            if (cnt >= 8192) {
+                tensorplay::parallel::parallel_for(0, cnt, 4096, transform);
+            } else {
+                transform(0, cnt);
+            }
+        }
+        return self;
+    }
     exponential_distribution<double> dist(lambd);
 
     dispatch_floating(self.dtype(), [&](auto tag) {
@@ -1095,6 +1947,84 @@ Tensor& normal_inplace_kernel(Tensor& self, double mean, double std,
     check_writable_inplace(self);
     const int64_t size = self.numel();
 
+    if (size >= 16 && self.is_contiguous() && self.dtype() == DType::Float32) {
+        float* data = self.data_ptr<float>();
+        const float mean_f = static_cast<float>(mean);
+        const float std_f = static_cast<float>(std);
+        float tail_u[16];
+        {
+            FastMT19937 rng(gen);
+            rng.fill_uniform01_f32(data, size);
+            if (size % 16 != 0) {
+                rng.fill_uniform01_f32(tail_u, 16);
+            }
+        }
+        const int64_t n_blocks = size / 16;
+        auto run_blocks = [&](int64_t b0, int64_t b1) {
+#ifdef TENSORPLAY_X86_AVX2_DISPATCH
+            if (detail::cpu_supports_avx2()) {
+                detail::NormalFill16AVX2 fill16(mean_f, std_f);
+                for (int64_t b = b0; b < b1; ++b) {
+                    fill16(data + b * 16);
+                }
+                return;
+            }
+#endif
+            NormalFill16<float> fill16(mean_f, std_f);
+            for (int64_t b = b0; b < b1; ++b) {
+                fill16(data + b * 16);
+            }
+        };
+        if (size >= 32768) {
+            tensorplay::parallel::parallel_for(0, n_blocks, 512, run_blocks);
+        } else {
+            run_blocks(0, n_blocks);
+        }
+        if (size % 16 != 0) {
+            float* tail_dst = data + size - 16;
+            std::memcpy(tail_dst, tail_u, sizeof(tail_u));
+#ifdef TENSORPLAY_X86_AVX2_DISPATCH
+            if (detail::cpu_supports_avx2()) {
+                detail::NormalFill16AVX2(mean_f, std_f)(tail_dst);
+            } else
+#endif
+            {
+                NormalFill16<float>(mean_f, std_f)(tail_dst);
+            }
+        }
+        return self;
+    }
+
+    if (size >= 16 && self.is_contiguous() && self.dtype() == DType::Float64) {
+        double* data = self.data_ptr<double>();
+        double tail_u[16];
+        {
+            FastMT19937 rng(gen);
+            rng.fill_uniform01_f64(data, size);
+            if (size % 16 != 0) {
+                rng.fill_uniform01_f64(tail_u, 16);
+            }
+        }
+        const int64_t n_blocks = size / 16;
+        auto run_blocks = [&](int64_t b0, int64_t b1) {
+            NormalFill16<double> fill16(mean, std);
+            for (int64_t b = b0; b < b1; ++b) {
+                fill16(data + b * 16);
+            }
+        };
+        if (size >= 16384) {
+            tensorplay::parallel::parallel_for(0, n_blocks, 256, run_blocks);
+        } else {
+            run_blocks(0, n_blocks);
+        }
+        if (size % 16 != 0) {
+            double* tail_dst = data + size - 16;
+            std::memcpy(tail_dst, tail_u, sizeof(tail_u));
+            NormalFill16<double>(mean, std)(tail_dst);
+        }
+        return self;
+    }
+
     dispatch_floating(self.dtype(), [&](auto tag) {
         using scalar_t = decltype(tag);
         using math_t = opmath_t<scalar_t>;
@@ -1134,6 +2064,45 @@ Tensor& random_fill(Tensor& self, int64_t low, int64_t high, Generator& gen) {
     if (full_range) {
         if (self.numel() == 0) return self;
         check_writable_inplace(self);
+        if (self.is_contiguous() && self.dtype() == DType::Float32) {
+            FastMT19937 rng(gen);
+            rng.fill_random_f32(self.data_ptr<float>(), self.numel());
+            return self;
+        }
+        if (self.is_contiguous() && self.dtype() == DType::Int64) {
+            const int64_t n = self.numel();
+            int64_t* dst = self.data_ptr<int64_t>();
+            FastMT19937 rng(gen);
+            uint32_t buf[1024];
+            int64_t i = 0;
+            while (i < n) {
+                const int64_t blk = std::min<int64_t>(512, n - i);
+                rng.fill_u32(buf, blk * 2);
+                for (int64_t k = 0; k < blk; ++k) {
+                    const uint64_t bits = (static_cast<uint64_t>(buf[2 * k]) << 32)
+                                        | static_cast<uint64_t>(buf[2 * k + 1]);
+                    dst[i + k] = static_cast<int64_t>(bits & 0x7FFFFFFFFFFFFFFFULL);
+                }
+                i += blk;
+            }
+            return self;
+        }
+        if (self.is_contiguous() && self.dtype() == DType::Int32) {
+            const int64_t n = self.numel();
+            int32_t* dst = self.data_ptr<int32_t>();
+            FastMT19937 rng(gen);
+            uint32_t buf[512];
+            int64_t i = 0;
+            while (i < n) {
+                const int64_t blk = std::min<int64_t>(512, n - i);
+                rng.fill_u32(buf, blk);
+                for (int64_t k = 0; k < blk; ++k) {
+                    dst[i + k] = static_cast<int32_t>(buf[k] & 0x7FFFFFFFu);
+                }
+                i += blk;
+            }
+            return self;
+        }
         dispatch_all(self.dtype(), [&](auto tag) {
             using scalar_t = decltype(tag);
             if constexpr (std::is_same_v<scalar_t, uint64_t>) {
@@ -1241,6 +2210,28 @@ Tensor& uniform_kernel(Tensor& self, double from, double to,
     if (self.numel() == 0) return self;
     check_writable_inplace(self);
     auto& gen = generator.has_value() ? *generator : default_generator();
+    if (self.is_contiguous() && self.dtype() == DType::Float32) {
+        const int64_t n = self.numel();
+        float* dst = self.data_ptr<float>();
+        FastMT19937 rng(gen);
+        if (from == 0.0 && to == 1.0) {
+            rng.fill_uniform01_f32(dst, n);
+        } else {
+            const double span = to - from;
+            uint32_t buf[512];
+            int64_t i = 0;
+            while (i < n) {
+                const int64_t blk = std::min<int64_t>(512, n - i);
+                rng.fill_u32(buf, blk);
+                for (int64_t k = 0; k < blk; ++k) {
+                    const double x = static_cast<double>(buf[k] & 0x00FFFFFFu) * (1.0 / 16777216.0);
+                    dst[i + k] = static_cast<float>(x * span + from);
+                }
+                i += blk;
+            }
+        }
+        return self;
+    }
 
     dispatch_floating(self.dtype(), [&](auto tag) {
         using scalar_t = decltype(tag);

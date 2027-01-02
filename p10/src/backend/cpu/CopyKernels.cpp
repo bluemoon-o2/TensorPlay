@@ -7,13 +7,21 @@
 #include "SparseKernels.h"
 #include "Quantizer.h"
 #include "backend/cpu/CopyKernelsCommon.h"
+#include "cpu/vec/intrinsics.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <numeric>
 #include <type_traits>
 #include <vector>
+
+#if defined(__x86_64__)
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #ifdef USE_CUDA
 #include "CUDARuntime.h"
@@ -37,6 +45,1124 @@ namespace cpu {
 
 using namespace tensorplay::parallel;
 
+namespace {
+
+inline bool is_row_major_contiguous_fast(const Tensor& t) {
+    const IntArrayRef sz = t.sizes();
+    const IntArrayRef st = t.unsafeGetTensorImpl()->strides();
+    const int64_t nd = static_cast<int64_t>(sz.size());
+    if (nd == 0) return true;
+    if (nd == 1) return st[0] == 1 || sz[0] <= 1;
+    int64_t expected = 1;
+    for (int64_t i = nd - 1; i >= 0; --i) {
+        if (sz[i] != 1) {
+            if (st[i] != expected) return false;
+            expected *= sz[i];
+        }
+    }
+    return true;
+}
+
+inline void fast_copy_bytes(void* dst, const void* src, size_t nbytes) {
+    if (nbytes == 0 || dst == src) return;
+    const auto dst_addr = reinterpret_cast<uintptr_t>(dst);
+    const auto src_addr = reinterpret_cast<uintptr_t>(src);
+    const bool disjoint =
+        dst_addr + nbytes <= src_addr || src_addr + nbytes <= dst_addr;
+    if (!disjoint) {
+        std::memmove(dst, src, nbytes);
+        return;
+    }
+    constexpr size_t kParallelBytes = 131072;  // 128 KiB
+    const int64_t nthreads = get_num_threads();
+    if (nbytes < kParallelBytes || nthreads <= 1 || in_parallel_region()) {
+        std::memcpy(dst, src, nbytes);
+        return;
+    }
+    const int64_t max_chunks = static_cast<int64_t>(nbytes / 65536u);
+    const int64_t nchunks = std::max<int64_t>(1, std::min<int64_t>(nthreads, max_chunks));
+    if (nchunks <= 1) {
+        std::memcpy(dst, src, nbytes);
+        return;
+    }
+    const size_t raw_chunk =
+        (nbytes + static_cast<size_t>(nchunks) - 1u) / static_cast<size_t>(nchunks);
+    const size_t chunk = (raw_chunk + 63u) & ~size_t(63u);
+    auto* d = static_cast<char*>(dst);
+    const auto* s = static_cast<const char*>(src);
+    parallel_for(0, nchunks, 1, [&](int64_t b, int64_t e) {
+        const size_t off = static_cast<size_t>(b) * chunk;
+        if (off >= nbytes) return;
+        const size_t end_off = std::min(nbytes, static_cast<size_t>(e) * chunk);
+        std::memcpy(d + off, s + off, end_off - off);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Cache-blocked batched 2-D transpose for NCHW<->NHWC, 3D/4D permute/movedim,
+// and 2D matrix transpose (cached stores, zero NT-eviction / sfence overhead).
+// Computes dst[b][r * ldb + c] = src[b][c * lda + r] for r in [0, M), c in [0, N).
+// ---------------------------------------------------------------------------
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f"), always_inline))
+static inline void transpose_tile16x16_u32_avx512(
+        const uint32_t* __restrict s, int64_t lda,
+        uint32_t* __restrict d, int64_t ldb) {
+    const auto* sf = reinterpret_cast<const float*>(s);
+    auto* df = reinterpret_cast<float*>(d);
+    const __m512 r0  = _mm512_loadu_ps(sf +  0 * lda);
+    const __m512 r1  = _mm512_loadu_ps(sf +  1 * lda);
+    const __m512 r2  = _mm512_loadu_ps(sf +  2 * lda);
+    const __m512 r3  = _mm512_loadu_ps(sf +  3 * lda);
+    const __m512 r4  = _mm512_loadu_ps(sf +  4 * lda);
+    const __m512 r5  = _mm512_loadu_ps(sf +  5 * lda);
+    const __m512 r6  = _mm512_loadu_ps(sf +  6 * lda);
+    const __m512 r7  = _mm512_loadu_ps(sf +  7 * lda);
+    const __m512 r8  = _mm512_loadu_ps(sf +  8 * lda);
+    const __m512 r9  = _mm512_loadu_ps(sf +  9 * lda);
+    const __m512 r10 = _mm512_loadu_ps(sf + 10 * lda);
+    const __m512 r11 = _mm512_loadu_ps(sf + 11 * lda);
+    const __m512 r12 = _mm512_loadu_ps(sf + 12 * lda);
+    const __m512 r13 = _mm512_loadu_ps(sf + 13 * lda);
+    const __m512 r14 = _mm512_loadu_ps(sf + 14 * lda);
+    const __m512 r15 = _mm512_loadu_ps(sf + 15 * lda);
+
+    const __m512 t0  = _mm512_unpacklo_ps(r0,  r1);
+    const __m512 t1  = _mm512_unpackhi_ps(r0,  r1);
+    const __m512 t2  = _mm512_unpacklo_ps(r2,  r3);
+    const __m512 t3  = _mm512_unpackhi_ps(r2,  r3);
+    const __m512 t4  = _mm512_unpacklo_ps(r4,  r5);
+    const __m512 t5  = _mm512_unpackhi_ps(r4,  r5);
+    const __m512 t6  = _mm512_unpacklo_ps(r6,  r7);
+    const __m512 t7  = _mm512_unpackhi_ps(r6,  r7);
+    const __m512 t8  = _mm512_unpacklo_ps(r8,  r9);
+    const __m512 t9  = _mm512_unpackhi_ps(r8,  r9);
+    const __m512 t10 = _mm512_unpacklo_ps(r10, r11);
+    const __m512 t11 = _mm512_unpackhi_ps(r10, r11);
+    const __m512 t12 = _mm512_unpacklo_ps(r12, r13);
+    const __m512 t13 = _mm512_unpackhi_ps(r12, r13);
+    const __m512 t14 = _mm512_unpacklo_ps(r14, r15);
+    const __m512 t15 = _mm512_unpackhi_ps(r14, r15);
+
+    const __m512 u0  = _mm512_shuffle_ps(t0,  t2,  _MM_SHUFFLE(1, 0, 1, 0));
+    const __m512 u1  = _mm512_shuffle_ps(t0,  t2,  _MM_SHUFFLE(3, 2, 3, 2));
+    const __m512 u2  = _mm512_shuffle_ps(t1,  t3,  _MM_SHUFFLE(1, 0, 1, 0));
+    const __m512 u3  = _mm512_shuffle_ps(t1,  t3,  _MM_SHUFFLE(3, 2, 3, 2));
+    const __m512 u4  = _mm512_shuffle_ps(t4,  t6,  _MM_SHUFFLE(1, 0, 1, 0));
+    const __m512 u5  = _mm512_shuffle_ps(t4,  t6,  _MM_SHUFFLE(3, 2, 3, 2));
+    const __m512 u6  = _mm512_shuffle_ps(t5,  t7,  _MM_SHUFFLE(1, 0, 1, 0));
+    const __m512 u7  = _mm512_shuffle_ps(t5,  t7,  _MM_SHUFFLE(3, 2, 3, 2));
+    const __m512 u8  = _mm512_shuffle_ps(t8,  t10, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m512 u9  = _mm512_shuffle_ps(t8,  t10, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m512 u10 = _mm512_shuffle_ps(t9,  t11, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m512 u11 = _mm512_shuffle_ps(t9,  t11, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m512 u12 = _mm512_shuffle_ps(t12, t14, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m512 u13 = _mm512_shuffle_ps(t12, t14, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m512 u14 = _mm512_shuffle_ps(t13, t15, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m512 u15 = _mm512_shuffle_ps(t13, t15, _MM_SHUFFLE(3, 2, 3, 2));
+
+    // Transpose the 4x4 grid of 128-bit lanes across groups (0,4,8,12) + p.
+    const __m512 v0  = _mm512_shuffle_f32x4(u0,  u4,  0x88);
+    const __m512 v1  = _mm512_shuffle_f32x4(u0,  u4,  0xDD);
+    const __m512 v2  = _mm512_shuffle_f32x4(u8,  u12, 0x88);
+    const __m512 v3  = _mm512_shuffle_f32x4(u8,  u12, 0xDD);
+    _mm512_storeu_ps(df +  0 * ldb, _mm512_shuffle_f32x4(v0, v2, 0x88));
+    _mm512_storeu_ps(df +  4 * ldb, _mm512_shuffle_f32x4(v1, v3, 0x88));
+    _mm512_storeu_ps(df +  8 * ldb, _mm512_shuffle_f32x4(v0, v2, 0xDD));
+    _mm512_storeu_ps(df + 12 * ldb, _mm512_shuffle_f32x4(v1, v3, 0xDD));
+
+    const __m512 v4  = _mm512_shuffle_f32x4(u1,  u5,  0x88);
+    const __m512 v5  = _mm512_shuffle_f32x4(u1,  u5,  0xDD);
+    const __m512 v6  = _mm512_shuffle_f32x4(u9,  u13, 0x88);
+    const __m512 v7  = _mm512_shuffle_f32x4(u9,  u13, 0xDD);
+    _mm512_storeu_ps(df +  1 * ldb, _mm512_shuffle_f32x4(v4, v6, 0x88));
+    _mm512_storeu_ps(df +  5 * ldb, _mm512_shuffle_f32x4(v5, v7, 0x88));
+    _mm512_storeu_ps(df +  9 * ldb, _mm512_shuffle_f32x4(v4, v6, 0xDD));
+    _mm512_storeu_ps(df + 13 * ldb, _mm512_shuffle_f32x4(v5, v7, 0xDD));
+
+    const __m512 v8  = _mm512_shuffle_f32x4(u2,  u6,  0x88);
+    const __m512 v9  = _mm512_shuffle_f32x4(u2,  u6,  0xDD);
+    const __m512 v10 = _mm512_shuffle_f32x4(u10, u14, 0x88);
+    const __m512 v11 = _mm512_shuffle_f32x4(u10, u14, 0xDD);
+    _mm512_storeu_ps(df +  2 * ldb, _mm512_shuffle_f32x4(v8, v10, 0x88));
+    _mm512_storeu_ps(df +  6 * ldb, _mm512_shuffle_f32x4(v9, v11, 0x88));
+    _mm512_storeu_ps(df + 10 * ldb, _mm512_shuffle_f32x4(v8, v10, 0xDD));
+    _mm512_storeu_ps(df + 14 * ldb, _mm512_shuffle_f32x4(v9, v11, 0xDD));
+
+    const __m512 v12 = _mm512_shuffle_f32x4(u3,  u7,  0x88);
+    const __m512 v13 = _mm512_shuffle_f32x4(u3,  u7,  0xDD);
+    const __m512 v14 = _mm512_shuffle_f32x4(u11, u15, 0x88);
+    const __m512 v15 = _mm512_shuffle_f32x4(u11, u15, 0xDD);
+    _mm512_storeu_ps(df +  3 * ldb, _mm512_shuffle_f32x4(v12, v14, 0x88));
+    _mm512_storeu_ps(df +  7 * ldb, _mm512_shuffle_f32x4(v13, v15, 0x88));
+    _mm512_storeu_ps(df + 11 * ldb, _mm512_shuffle_f32x4(v12, v14, 0xDD));
+    _mm512_storeu_ps(df + 15 * ldb, _mm512_shuffle_f32x4(v13, v15, 0xDD));
+}
+
+__attribute__((target("avx512f"), noinline))
+static void transpose_strip_u32_avx512(
+        uint32_t* __restrict dst, int64_t ldb,
+        const uint32_t* __restrict src, int64_t lda,
+        int64_t r0, int64_t r1, int64_t N) {
+    alignas(64) uint32_t tile[16 * 16];
+    const bool direct_store = (ldb <= 128);
+    int64_t r = r0;
+    for (; r + 16 <= r1; r += 16) {
+        int64_t c = 0;
+        if (direct_store) {
+            for (; c + 16 <= N; c += 16) {
+                transpose_tile16x16_u32_avx512(
+                    src + c * lda + r, lda, dst + r * ldb + c, ldb);
+            }
+        } else {
+            for (; c + 16 <= N; c += 16) {
+                transpose_tile16x16_u32_avx512(
+                    src + c * lda + r, lda, tile, 16);
+                for (int64_t k = 0; k < 16; ++k) {
+                    _mm512_storeu_si512(
+                        reinterpret_cast<void*>(dst + (r + k) * ldb + c),
+                        _mm512_load_si512(reinterpret_cast<const void*>(tile + k * 16)));
+                }
+            }
+        }
+        if (c < N) {
+            const int64_t nc = N - c;
+            for (int64_t cc = 0; cc < nc; ++cc) {
+                const uint32_t* sc = src + (c + cc) * lda + r;
+                for (int64_t rr = 0; rr < 16; ++rr) tile[rr * 16 + cc] = sc[rr];
+            }
+            for (int64_t rr = 0; rr < 16; ++rr) {
+                std::memcpy(dst + (r + rr) * ldb + c, tile + rr * 16,
+                            static_cast<size_t>(nc) * sizeof(uint32_t));
+            }
+        }
+    }
+    if (r < r1) {
+        const int64_t nr = r1 - r;
+        for (int64_t c = 0; c < N; c += 16) {
+            const int64_t nc = std::min<int64_t>(16, N - c);
+            for (int64_t cc = 0; cc < nc; ++cc) {
+                const uint32_t* sc = src + (c + cc) * lda + r;
+                for (int64_t rr = 0; rr < nr; ++rr) tile[rr * 16 + cc] = sc[rr];
+            }
+            for (int64_t rr = 0; rr < nr; ++rr) {
+                std::memcpy(dst + (r + rr) * ldb + c, tile + rr * 16,
+                            static_cast<size_t>(nc) * sizeof(uint32_t));
+            }
+        }
+    }
+}
+
+__attribute__((target("avx2"), always_inline))
+static inline void transpose_tile8x8_u32_avx2(
+        const uint32_t* __restrict s, int64_t lda,
+        uint32_t* __restrict d, int64_t ldb) {
+    const auto* sf = reinterpret_cast<const float*>(s);
+    auto* df = reinterpret_cast<float*>(d);
+    const __m256 r0 = _mm256_loadu_ps(sf + 0 * lda);
+    const __m256 r1 = _mm256_loadu_ps(sf + 1 * lda);
+    const __m256 r2 = _mm256_loadu_ps(sf + 2 * lda);
+    const __m256 r3 = _mm256_loadu_ps(sf + 3 * lda);
+    const __m256 r4 = _mm256_loadu_ps(sf + 4 * lda);
+    const __m256 r5 = _mm256_loadu_ps(sf + 5 * lda);
+    const __m256 r6 = _mm256_loadu_ps(sf + 6 * lda);
+    const __m256 r7 = _mm256_loadu_ps(sf + 7 * lda);
+
+    const __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+    const __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+    const __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+    const __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+    const __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+    const __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+    const __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+    const __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+
+    const __m256 u0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 u1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m256 u2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 u3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m256 u4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 u5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m256 u6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 u7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+
+    _mm256_storeu_ps(df + 0 * ldb, _mm256_permute2f128_ps(u0, u4, 0x20));
+    _mm256_storeu_ps(df + 1 * ldb, _mm256_permute2f128_ps(u1, u5, 0x20));
+    _mm256_storeu_ps(df + 2 * ldb, _mm256_permute2f128_ps(u2, u6, 0x20));
+    _mm256_storeu_ps(df + 3 * ldb, _mm256_permute2f128_ps(u3, u7, 0x20));
+    _mm256_storeu_ps(df + 4 * ldb, _mm256_permute2f128_ps(u0, u4, 0x31));
+    _mm256_storeu_ps(df + 5 * ldb, _mm256_permute2f128_ps(u1, u5, 0x31));
+    _mm256_storeu_ps(df + 6 * ldb, _mm256_permute2f128_ps(u2, u6, 0x31));
+    _mm256_storeu_ps(df + 7 * ldb, _mm256_permute2f128_ps(u3, u7, 0x31));
+}
+
+__attribute__((target("avx2"), noinline))
+static void transpose_strip_u32_avx2(
+        uint32_t* __restrict dst, int64_t ldb,
+        const uint32_t* __restrict src, int64_t lda,
+        int64_t r0, int64_t r1, int64_t N) {
+    alignas(64) uint32_t tile[16 * 16];
+    const bool direct_store = (ldb <= 128);
+    int64_t r = r0;
+    for (; r + 16 <= r1; r += 16) {
+        int64_t c = 0;
+        for (; c + 16 <= N; c += 16) {
+            if (direct_store) {
+                transpose_tile8x8_u32_avx2(src + (c + 0) * lda + (r + 0), lda, dst + (r + 0) * ldb + (c + 0), ldb);
+                transpose_tile8x8_u32_avx2(src + (c + 0) * lda + (r + 8), lda, dst + (r + 8) * ldb + (c + 0), ldb);
+                transpose_tile8x8_u32_avx2(src + (c + 8) * lda + (r + 0), lda, dst + (r + 0) * ldb + (c + 8), ldb);
+                transpose_tile8x8_u32_avx2(src + (c + 8) * lda + (r + 8), lda, dst + (r + 8) * ldb + (c + 8), ldb);
+            } else {
+                transpose_tile8x8_u32_avx2(src + (c + 0) * lda + (r + 0), lda, tile + 0 * 16 + 0, 16);
+                transpose_tile8x8_u32_avx2(src + (c + 0) * lda + (r + 8), lda, tile + 8 * 16 + 0, 16);
+                transpose_tile8x8_u32_avx2(src + (c + 8) * lda + (r + 0), lda, tile + 0 * 16 + 8, 16);
+                transpose_tile8x8_u32_avx2(src + (c + 8) * lda + (r + 8), lda, tile + 8 * 16 + 8, 16);
+                for (int64_t k = 0; k < 16; ++k) {
+                    std::memcpy(dst + (r + k) * ldb + c, tile + k * 16,
+                                16 * sizeof(uint32_t));
+                }
+            }
+        }
+        if (c < N) {
+            const int64_t nc = N - c;
+            for (int64_t cc = 0; cc < nc; ++cc) {
+                const uint32_t* sc = src + (c + cc) * lda + r;
+                for (int64_t rr = 0; rr < 16; ++rr) tile[rr * 16 + cc] = sc[rr];
+            }
+            for (int64_t rr = 0; rr < 16; ++rr) {
+                std::memcpy(dst + (r + rr) * ldb + c, tile + rr * 16,
+                            static_cast<size_t>(nc) * sizeof(uint32_t));
+            }
+        }
+    }
+    if (r < r1) {
+        const int64_t nr = r1 - r;
+        for (int64_t c = 0; c < N; c += 16) {
+            const int64_t nc = std::min<int64_t>(16, N - c);
+            for (int64_t cc = 0; cc < nc; ++cc) {
+                const uint32_t* sc = src + (c + cc) * lda + r;
+                for (int64_t rr = 0; rr < nr; ++rr) tile[rr * 16 + cc] = sc[rr];
+            }
+            for (int64_t rr = 0; rr < nr; ++rr) {
+                std::memcpy(dst + (r + rr) * ldb + c, tile + rr * 16,
+                            static_cast<size_t>(nc) * sizeof(uint32_t));
+            }
+        }
+    }
+}
+
+__attribute__((target("avx2"), always_inline))
+static inline void transpose_tile4x4_u64_avx2(
+        const uint64_t* __restrict s, int64_t lda,
+        uint64_t* __restrict d, int64_t ldb) {
+    const auto* sd = reinterpret_cast<const double*>(s);
+    auto* dd = reinterpret_cast<double*>(d);
+    const __m256d r0 = _mm256_loadu_pd(sd + 0 * lda);
+    const __m256d r1 = _mm256_loadu_pd(sd + 1 * lda);
+    const __m256d r2 = _mm256_loadu_pd(sd + 2 * lda);
+    const __m256d r3 = _mm256_loadu_pd(sd + 3 * lda);
+    const __m256d t0 = _mm256_unpacklo_pd(r0, r1);
+    const __m256d t1 = _mm256_unpackhi_pd(r0, r1);
+    const __m256d t2 = _mm256_unpacklo_pd(r2, r3);
+    const __m256d t3 = _mm256_unpackhi_pd(r2, r3);
+    _mm256_storeu_pd(dd + 0 * ldb, _mm256_permute2f128_pd(t0, t2, 0x20));
+    _mm256_storeu_pd(dd + 1 * ldb, _mm256_permute2f128_pd(t1, t3, 0x20));
+    _mm256_storeu_pd(dd + 2 * ldb, _mm256_permute2f128_pd(t0, t2, 0x31));
+    _mm256_storeu_pd(dd + 3 * ldb, _mm256_permute2f128_pd(t1, t3, 0x31));
+}
+
+__attribute__((target("avx2"), noinline))
+static void transpose_strip_u64_avx2(
+        uint64_t* __restrict dst, int64_t ldb,
+        const uint64_t* __restrict src, int64_t lda,
+        int64_t r0, int64_t r1, int64_t N) {
+    alignas(64) uint64_t tile[8 * 8];
+    int64_t r = r0;
+    for (; r + 8 <= r1; r += 8) {
+        int64_t c = 0;
+        for (; c + 8 <= N; c += 8) {
+            transpose_tile4x4_u64_avx2(src + (c + 0) * lda + (r + 0), lda, tile + 0 * 8 + 0, 8);
+            transpose_tile4x4_u64_avx2(src + (c + 0) * lda + (r + 4), lda, tile + 4 * 8 + 0, 8);
+            transpose_tile4x4_u64_avx2(src + (c + 4) * lda + (r + 0), lda, tile + 0 * 8 + 4, 8);
+            transpose_tile4x4_u64_avx2(src + (c + 4) * lda + (r + 4), lda, tile + 4 * 8 + 4, 8);
+            for (int64_t k = 0; k < 8; ++k) {
+                std::memcpy(dst + (r + k) * ldb + c, tile + k * 8, 8 * sizeof(uint64_t));
+            }
+        }
+        if (c < N) {
+            const int64_t nc = N - c;
+            for (int64_t cc = 0; cc < nc; ++cc) {
+                const uint64_t* sc = src + (c + cc) * lda + r;
+                for (int64_t rr = 0; rr < 8; ++rr) tile[rr * 8 + cc] = sc[rr];
+            }
+            for (int64_t rr = 0; rr < 8; ++rr) {
+                std::memcpy(dst + (r + rr) * ldb + c, tile + rr * 8,
+                            static_cast<size_t>(nc) * sizeof(uint64_t));
+            }
+        }
+    }
+    if (r < r1) {
+        const int64_t nr = r1 - r;
+        for (int64_t c = 0; c < N; c += 8) {
+            const int64_t nc = std::min<int64_t>(8, N - c);
+            for (int64_t cc = 0; cc < nc; ++cc) {
+                const uint64_t* sc = src + (c + cc) * lda + r;
+                for (int64_t rr = 0; rr < nr; ++rr) tile[rr * 8 + cc] = sc[rr];
+            }
+            for (int64_t rr = 0; rr < nr; ++rr) {
+                std::memcpy(dst + (r + rr) * ldb + c, tile + rr * 8,
+                            static_cast<size_t>(nc) * sizeof(uint64_t));
+            }
+        }
+    }
+}
+#elif defined(__aarch64__)
+static inline void transpose_tile4x4_u32_neon(
+        const uint32_t* __restrict s, int64_t lda,
+        uint32_t* __restrict d, int64_t ldb) {
+    const uint32x4_t r0 = vld1q_u32(s + 0 * lda);
+    const uint32x4_t r1 = vld1q_u32(s + 1 * lda);
+    const uint32x4_t r2 = vld1q_u32(s + 2 * lda);
+    const uint32x4_t r3 = vld1q_u32(s + 3 * lda);
+    const uint32x4_t t0 = vtrn1q_u32(r0, r1);
+    const uint32x4_t t1 = vtrn2q_u32(r0, r1);
+    const uint32x4_t t2 = vtrn1q_u32(r2, r3);
+    const uint32x4_t t3 = vtrn2q_u32(r2, r3);
+    vst1q_u32(d + 0 * ldb, vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2))));
+    vst1q_u32(d + 1 * ldb, vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3))));
+    vst1q_u32(d + 2 * ldb, vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2))));
+    vst1q_u32(d + 3 * ldb, vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3))));
+}
+
+static void transpose_strip_u32_neon(
+        uint32_t* __restrict dst, int64_t ldb,
+        const uint32_t* __restrict src, int64_t lda,
+        int64_t r0, int64_t r1, int64_t N) {
+    alignas(64) uint32_t tile[16 * 16];
+    int64_t r = r0;
+    for (; r + 16 <= r1; r += 16) {
+        int64_t c = 0;
+        for (; c + 16 <= N; c += 16) {
+            // Read complete 64-byte cache lines along each source channel
+            // (cb outer, rb inner) into the 1 KB L1 tile, then write out
+            // 16 contiguous 64-byte destination cache lines.
+            for (int64_t cb = 0; cb < 16; cb += 4) {
+                for (int64_t rb = 0; rb < 16; rb += 4) {
+                    transpose_tile4x4_u32_neon(
+                        src + (c + cb) * lda + (r + rb), lda,
+                        tile + rb * 16 + cb, 16);
+                }
+            }
+            for (int64_t k = 0; k < 16; ++k) {
+                uint32_t* dk = dst + (r + k) * ldb + c;
+                const uint32_t* tk = tile + k * 16;
+                vst1q_u32(dk +  0, vld1q_u32(tk +  0));
+                vst1q_u32(dk +  4, vld1q_u32(tk +  4));
+                vst1q_u32(dk +  8, vld1q_u32(tk +  8));
+                vst1q_u32(dk + 12, vld1q_u32(tk + 12));
+            }
+        }
+        if (c < N) {
+            const int64_t nc = N - c;
+            for (int64_t cc = 0; cc < nc; ++cc) {
+                const uint32_t* sc = src + (c + cc) * lda + r;
+                for (int64_t rr = 0; rr < 16; ++rr) tile[rr * 16 + cc] = sc[rr];
+            }
+            for (int64_t rr = 0; rr < 16; ++rr) {
+                std::memcpy(dst + (r + rr) * ldb + c, tile + rr * 16,
+                            static_cast<size_t>(nc) * sizeof(uint32_t));
+            }
+        }
+    }
+    if (r < r1) {
+        const int64_t nr = r1 - r;
+        for (int64_t c = 0; c < N; c += 16) {
+            const int64_t nc = std::min<int64_t>(16, N - c);
+            for (int64_t cc = 0; cc < nc; ++cc) {
+                const uint32_t* sc = src + (c + cc) * lda + r;
+                for (int64_t rr = 0; rr < nr; ++rr) tile[rr * 16 + cc] = sc[rr];
+            }
+            for (int64_t rr = 0; rr < nr; ++rr) {
+                std::memcpy(dst + (r + rr) * ldb + c, tile + rr * 16,
+                            static_cast<size_t>(nc) * sizeof(uint32_t));
+            }
+        }
+    }
+}
+
+static void transpose_strip_u64_neon(
+        uint64_t* __restrict dst, int64_t ldb,
+        const uint64_t* __restrict src, int64_t lda,
+        int64_t r0, int64_t r1, int64_t N) {
+    alignas(64) uint64_t tile[8 * 8];
+    int64_t r = r0;
+    for (; r + 8 <= r1; r += 8) {
+        int64_t c = 0;
+        for (; c + 8 <= N; c += 8) {
+            for (int64_t cb = 0; cb < 8; cb += 2) {
+                for (int64_t rb = 0; rb < 8; rb += 2) {
+                    const uint64x2_t v0 = vld1q_u64(src + (c + cb) * lda + (r + rb));
+                    const uint64x2_t v1 = vld1q_u64(src + (c + cb + 1) * lda + (r + rb));
+                    vst1q_u64(tile + (rb + 0) * 8 + cb, vtrn1q_u64(v0, v1));
+                    vst1q_u64(tile + (rb + 1) * 8 + cb, vtrn2q_u64(v0, v1));
+                }
+            }
+            for (int64_t k = 0; k < 8; ++k) {
+                uint64_t* dk = dst + (r + k) * ldb + c;
+                const uint64_t* tk = tile + k * 8;
+                vst1q_u64(dk + 0, vld1q_u64(tk + 0));
+                vst1q_u64(dk + 2, vld1q_u64(tk + 2));
+                vst1q_u64(dk + 4, vld1q_u64(tk + 4));
+                vst1q_u64(dk + 6, vld1q_u64(tk + 6));
+            }
+        }
+        if (c < N) {
+            const int64_t nc = N - c;
+            for (int64_t cc = 0; cc < nc; ++cc) {
+                const uint64_t* sc = src + (c + cc) * lda + r;
+                for (int64_t rr = 0; rr < 8; ++rr) tile[rr * 8 + cc] = sc[rr];
+            }
+            for (int64_t rr = 0; rr < 8; ++rr) {
+                std::memcpy(dst + (r + rr) * ldb + c, tile + rr * 8,
+                            static_cast<size_t>(nc) * sizeof(uint64_t));
+            }
+        }
+    }
+    if (r < r1) {
+        const int64_t nr = r1 - r;
+        for (int64_t c = 0; c < N; c += 8) {
+            const int64_t nc = std::min<int64_t>(8, N - c);
+            for (int64_t cc = 0; cc < nc; ++cc) {
+                const uint64_t* sc = src + (c + cc) * lda + r;
+                for (int64_t rr = 0; rr < nr; ++rr) tile[rr * 8 + cc] = sc[rr];
+            }
+            for (int64_t rr = 0; rr < nr; ++rr) {
+                std::memcpy(dst + (r + rr) * ldb + c, tile + rr * 8,
+                            static_cast<size_t>(nc) * sizeof(uint64_t));
+            }
+        }
+    }
+}
+#endif
+
+template <typename ElemT, int64_t Block>
+static void transpose_strip_scalar(
+        ElemT* __restrict dst, int64_t ldb,
+        const ElemT* __restrict src, int64_t lda,
+        int64_t r0, int64_t r1, int64_t N) {
+    alignas(64) ElemT tile[Block * Block];
+    for (int64_t r = r0; r < r1; r += Block) {
+        const int64_t nr = std::min<int64_t>(Block, r1 - r);
+        for (int64_t c = 0; c < N; c += Block) {
+            const int64_t nc = std::min<int64_t>(Block, N - c);
+            for (int64_t cc = 0; cc < nc; ++cc) {
+                const ElemT* sc = src + (c + cc) * lda + r;
+                for (int64_t rr = 0; rr < nr; ++rr) tile[rr * Block + cc] = sc[rr];
+            }
+            for (int64_t rr = 0; rr < nr; ++rr) {
+                std::memcpy(dst + (r + rr) * ldb + c, tile + rr * Block,
+                            static_cast<size_t>(nc) * sizeof(ElemT));
+            }
+        }
+    }
+}
+
+static bool try_batched_transpose_copy(Tensor& self, const Tensor& src) {
+    if (self.dtype() != src.dtype() || self.sizes() != src.sizes()) return false;
+    const size_t elem_size = self.itemsize();
+    if (elem_size != 4 && elem_size != 8 && elem_size != 2) return false;
+    const int64_t ndim = self.dim();
+    if (ndim < 2 || ndim > 16) return false;
+
+    const IntArrayRef sz_ref = self.sizes();
+    const IntArrayRef ds_ref = self.unsafeGetTensorImpl()->strides();
+    const IntArrayRef ss_ref = src.unsafeGetTensorImpl()->strides();
+
+    // Drop singleton dims and coalesce adjacent regular dims on stack.
+    int64_t sz[16], ds[16], ss[16];
+    int m = 0;
+    for (int64_t i = 0; i < ndim; ++i) {
+        const int64_t s = sz_ref[i];
+        if (s == 1) continue;
+        if (s == 0) return true;
+        if (m > 0 &&
+            ds[m - 1] == s * ds_ref[i] &&
+            ss[m - 1] == s * ss_ref[i]) {
+            sz[m - 1] *= s;
+            ds[m - 1] = ds_ref[i];
+            ss[m - 1] = ss_ref[i];
+        } else {
+            sz[m] = s;
+            ds[m] = ds_ref[i];
+            ss[m] = ss_ref[i];
+            ++m;
+        }
+    }
+    if (m < 2 || m > 3) return false;
+
+    int64_t B = 1, db = 0, sb = 0;
+    int64_t M = 0, N = 0, ldb = 0, lda = 0;
+    if (m == 2) {
+        if (ds[1] != 1 || ss[0] != 1) return false;
+        M = sz[0];
+        N = sz[1];
+        ldb = ds[0];
+        lda = ss[1];
+    } else {
+        // m == 3: [B, M, N] where each batch slice transposes (N, M) -> (M, N).
+        if (ds[2] != 1 || ss[1] != 1) return false;
+        B = sz[0];
+        db = ds[0];
+        sb = ss[0];
+        M = sz[1];
+        N = sz[2];
+        ldb = ds[1];
+        lda = ss[2];
+    }
+    if (ldb < N || lda < M || db < 0 || sb < 0) return false;
+    if (B > 1 && db < (M - 1) * ldb + N) return false;
+    if (B * M * N < 256) return false;
+
+    // Require disjoint byte ranges to avoid aliasing hazards on in-place views.
+    const auto dst_addr = reinterpret_cast<uintptr_t>(self.data_ptr());
+    const auto src_addr = reinterpret_cast<uintptr_t>(src.data_ptr());
+    const size_t dst_span =
+        static_cast<size_t>((B - 1) * db + (M - 1) * ldb + N) * elem_size;
+    const size_t src_span =
+        static_cast<size_t>((B - 1) * sb + (N - 1) * lda + M) * elem_size;
+    if (!(dst_addr + dst_span <= src_addr || src_addr + src_span <= dst_addr)) {
+        return false;
+    }
+
+    const int64_t nthreads = get_num_threads();
+    const bool allow_parallel =
+        (static_cast<size_t>(B * M * N) * elem_size >= 65536u) &&
+        (nthreads > 1) && !in_parallel_region();
+
+    auto dispatch_strip = [&](int64_t b_idx, int64_t r0, int64_t r1) {
+        if (elem_size == 4) {
+            auto* d = static_cast<uint32_t*>(self.data_ptr()) + b_idx * db;
+            const auto* s = static_cast<const uint32_t*>(src.data_ptr()) + b_idx * sb;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            static const bool has_avx512 = ::tp_cpu_supports_avx512();
+            static const bool has_avx2 = ::tp_cpu_supports_avx2();
+            if (has_avx512) {
+                transpose_strip_u32_avx512(d, ldb, s, lda, r0, r1, N);
+                return;
+            }
+            if (has_avx2) {
+                transpose_strip_u32_avx2(d, ldb, s, lda, r0, r1, N);
+                return;
+            }
+#elif defined(__aarch64__)
+            transpose_strip_u32_neon(d, ldb, s, lda, r0, r1, N);
+            return;
+#endif
+            transpose_strip_scalar<uint32_t, 16>(d, ldb, s, lda, r0, r1, N);
+        } else if (elem_size == 8) {
+            auto* d = static_cast<uint64_t*>(self.data_ptr()) + b_idx * db;
+            const auto* s = static_cast<const uint64_t*>(src.data_ptr()) + b_idx * sb;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            static const bool has_avx2 = ::tp_cpu_supports_avx2();
+            if (has_avx2) {
+                transpose_strip_u64_avx2(d, ldb, s, lda, r0, r1, N);
+                return;
+            }
+#elif defined(__aarch64__)
+            transpose_strip_u64_neon(d, ldb, s, lda, r0, r1, N);
+            return;
+#endif
+            transpose_strip_scalar<uint64_t, 8>(d, ldb, s, lda, r0, r1, N);
+        } else {
+            auto* d = static_cast<uint16_t*>(self.data_ptr()) + b_idx * db;
+            const auto* s = static_cast<const uint16_t*>(src.data_ptr()) + b_idx * sb;
+            transpose_strip_scalar<uint16_t, 16>(d, ldb, s, lda, r0, r1, N);
+        }
+    };
+
+    if (!allow_parallel) {
+        for (int64_t b = 0; b < B; ++b) {
+            dispatch_strip(b, 0, M);
+        }
+        return true;
+    }
+
+    if (B >= nthreads * 2) {
+        parallel_for(0, B, 1, [&](int64_t bb, int64_t be) {
+            for (int64_t b = bb; b < be; ++b) {
+                dispatch_strip(b, 0, M);
+            }
+        });
+        return true;
+    }
+
+    const int64_t strip_h = (elem_size == 8) ? 8 : 16;
+    const int64_t strips_per_batch = (M + strip_h - 1) / strip_h;
+    const int64_t total_strips = B * strips_per_batch;
+    const int64_t grain = std::max<int64_t>(
+        1, static_cast<int64_t>(32768u / std::max<size_t>(static_cast<size_t>(strip_h * N) * elem_size, 1u)));
+    parallel_for(0, total_strips, grain, [&](int64_t sb_idx, int64_t se_idx) {
+        int64_t idx = sb_idx;
+        while (idx < se_idx) {
+            const int64_t b = idx / strips_per_batch;
+            const int64_t s0 = idx - b * strips_per_batch;
+            const int64_t s1 = std::min(strips_per_batch, s0 + (se_idx - idx));
+            const int64_t r0 = s0 * strip_h;
+            const int64_t r1 = std::min(M, s1 * strip_h);
+            dispatch_strip(b, r0, r1);
+            idx += (s1 - s0);
+        }
+    });
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// SIMD count + branchless compress-store helpers for masked_select_cpu
+// ---------------------------------------------------------------------------
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f,avx512bw,popcnt"), noinline))
+static int64_t count_mask_avx512(const uint8_t* m, int64_t begin, int64_t end) {
+    const __m512i zero = _mm512_setzero_si512();
+    int64_t cnt = 0;
+    int64_t i = begin;
+    for (; i + 64 <= end; i += 64) {
+        const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(m + i));
+        const uint64_t k = static_cast<uint64_t>(_mm512_cmpneq_epi8_mask(v, zero));
+        cnt += __builtin_popcountll(k);
+    }
+    for (; i < end; ++i) cnt += (m[i] != 0);
+    return cnt;
+}
+
+__attribute__((target("avx2,popcnt"), noinline))
+static int64_t count_mask_avx2(const uint8_t* m, int64_t begin, int64_t end) {
+    const __m256i zero = _mm256_setzero_si256();
+    int64_t cnt = 0;
+    int64_t i = begin;
+    for (; i + 32 <= end; i += 32) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(m + i));
+        const uint32_t eq = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero)));
+        cnt += __builtin_popcount(~eq);
+    }
+    for (; i < end; ++i) cnt += (m[i] != 0);
+    return cnt;
+}
+
+__attribute__((target("avx512f,avx512bw,popcnt"), noinline))
+static void compress_u32_avx512(const uint32_t* __restrict src,
+                                const uint8_t* __restrict m,
+                                int64_t begin, int64_t end,
+                                uint32_t* __restrict out,
+                                uint32_t* __restrict out_end) {
+    const __m512i zero = _mm512_setzero_si512();
+    const auto* sf = reinterpret_cast<const float*>(src);
+    auto* df = reinterpret_cast<float*>(out);
+    auto* df_end = reinterpret_cast<float*>(out_end);
+    int64_t i = begin;
+    for (; i + 64 <= end && df < df_end; i += 64) {
+        const __m512i mv = _mm512_loadu_si512(reinterpret_cast<const void*>(m + i));
+        const uint64_t k64 = static_cast<uint64_t>(_mm512_cmpneq_epi8_mask(mv, zero));
+        if (k64 == 0) continue;
+        if (k64 == ~uint64_t(0)) {
+            _mm512_storeu_ps(df +  0, _mm512_loadu_ps(sf + i +  0));
+            _mm512_storeu_ps(df + 16, _mm512_loadu_ps(sf + i + 16));
+            _mm512_storeu_ps(df + 32, _mm512_loadu_ps(sf + i + 32));
+            _mm512_storeu_ps(df + 48, _mm512_loadu_ps(sf + i + 48));
+            df += 64;
+            continue;
+        }
+        const __mmask16 k0 = static_cast<__mmask16>(k64 & 0xFFFFu);
+        const __mmask16 k1 = static_cast<__mmask16>((k64 >> 16) & 0xFFFFu);
+        const __mmask16 k2 = static_cast<__mmask16>((k64 >> 32) & 0xFFFFu);
+        const __mmask16 k3 = static_cast<__mmask16>(k64 >> 48);
+        if (k0) {
+            _mm512_mask_compressstoreu_ps(df, k0, _mm512_loadu_ps(sf + i + 0));
+            df += __builtin_popcount(k0);
+        }
+        if (k1) {
+            _mm512_mask_compressstoreu_ps(df, k1, _mm512_loadu_ps(sf + i + 16));
+            df += __builtin_popcount(k1);
+        }
+        if (k2) {
+            _mm512_mask_compressstoreu_ps(df, k2, _mm512_loadu_ps(sf + i + 32));
+            df += __builtin_popcount(k2);
+        }
+        if (k3) {
+            _mm512_mask_compressstoreu_ps(df, k3, _mm512_loadu_ps(sf + i + 48));
+            df += __builtin_popcount(k3);
+        }
+    }
+    for (; i < end && df < df_end; ++i) {
+        *df = sf[i];
+        df += (m[i] != 0);
+    }
+}
+
+__attribute__((target("avx512f,avx512bw,popcnt"), noinline))
+static void compress_u64_avx512(const uint64_t* __restrict src,
+                                const uint8_t* __restrict m,
+                                int64_t begin, int64_t end,
+                                uint64_t* __restrict out,
+                                uint64_t* __restrict out_end) {
+    const __m512i zero = _mm512_setzero_si512();
+    const auto* sd = reinterpret_cast<const double*>(src);
+    auto* dd = reinterpret_cast<double*>(out);
+    auto* dd_end = reinterpret_cast<double*>(out_end);
+    int64_t i = begin;
+    for (; i + 64 <= end && dd < dd_end; i += 64) {
+        const __m512i mv = _mm512_loadu_si512(reinterpret_cast<const void*>(m + i));
+        const uint64_t k64 = static_cast<uint64_t>(_mm512_cmpneq_epi8_mask(mv, zero));
+        if (k64 == 0) continue;
+        for (int g = 0; g < 8; ++g) {
+            const __mmask8 kg = static_cast<__mmask8>((k64 >> (g * 8)) & 0xFFu);
+            if (kg) {
+                _mm512_mask_compressstoreu_pd(dd, kg, _mm512_loadu_pd(sd + i + g * 8));
+                dd += __builtin_popcount(kg);
+            }
+        }
+    }
+    for (; i < end && dd < dd_end; ++i) {
+        *dd = sd[i];
+        dd += (m[i] != 0);
+    }
+}
+
+static const std::array<std::array<int32_t, 8>, 256>& avx2_compress_lut8() {
+    static const std::array<std::array<int32_t, 8>, 256> lut = []() {
+        std::array<std::array<int32_t, 8>, 256> t{};
+        for (int mask = 0; mask < 256; ++mask) {
+            int pos = 0;
+            for (int bit = 0; bit < 8; ++bit) {
+                if (mask & (1 << bit)) t[static_cast<size_t>(mask)][static_cast<size_t>(pos++)] = bit;
+            }
+            while (pos < 8) t[static_cast<size_t>(mask)][static_cast<size_t>(pos++)] = 0;
+        }
+        return t;
+    }();
+    return lut;
+}
+
+static const std::array<std::array<int32_t, 8>, 16>& avx2_compress_lut4_u64() {
+    static const std::array<std::array<int32_t, 8>, 16> lut = []() {
+        std::array<std::array<int32_t, 8>, 16> t{};
+        for (int mask = 0; mask < 16; ++mask) {
+            int pos = 0;
+            for (int bit = 0; bit < 4; ++bit) {
+                if (mask & (1 << bit)) {
+                    t[static_cast<size_t>(mask)][static_cast<size_t>(pos * 2)] = bit * 2;
+                    t[static_cast<size_t>(mask)][static_cast<size_t>(pos * 2 + 1)] = bit * 2 + 1;
+                    ++pos;
+                }
+            }
+        }
+        return t;
+    }();
+    return lut;
+}
+
+__attribute__((target("avx2,popcnt"), noinline))
+static void compress_u32_avx2(const uint32_t* __restrict src,
+                              const uint8_t* __restrict m,
+                              int64_t begin, int64_t end,
+                              uint32_t* __restrict out,
+                              uint32_t* __restrict out_end) {
+    const auto& lut = avx2_compress_lut8();
+    const __m256i zero = _mm256_setzero_si256();
+    const auto* sf = reinterpret_cast<const float*>(src);
+    auto* df = reinterpret_cast<float*>(out);
+    auto* df_end = reinterpret_cast<float*>(out_end);
+    int64_t i = begin;
+    for (; i + 32 <= end && df + 32 <= df_end; i += 32) {
+        const __m256i mv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(m + i));
+        const uint32_t mask32 = ~static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(mv, zero)));
+        if (mask32 == 0) continue;
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t m8 = (mask32 >> (g * 8)) & 0xFFu;
+            const __m256i idx = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(lut[m8].data()));
+            const __m256 v = _mm256_loadu_ps(sf + i + g * 8);
+            _mm256_storeu_ps(df, _mm256_permutevar8x32_ps(v, idx));
+            df += __builtin_popcount(m8);
+        }
+    }
+    for (; i + 8 <= end && df + 8 <= df_end; i += 8) {
+        const __m128i mv = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(m + i));
+        const uint32_t m8 = (~static_cast<uint32_t>(
+            _mm_movemask_epi8(_mm_cmpeq_epi8(mv, _mm_setzero_si128())))) & 0xFFu;
+        const __m256i idx = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(lut[m8].data()));
+        const __m256 v = _mm256_loadu_ps(sf + i);
+        _mm256_storeu_ps(df, _mm256_permutevar8x32_ps(v, idx));
+        df += __builtin_popcount(m8);
+    }
+    for (; i < end && df < df_end; ++i) {
+        *df = sf[i];
+        df += (m[i] != 0);
+    }
+}
+
+__attribute__((target("avx2,popcnt"), noinline))
+static void compress_u64_avx2(const uint64_t* __restrict src,
+                              const uint8_t* __restrict m,
+                              int64_t begin, int64_t end,
+                              uint64_t* __restrict out,
+                              uint64_t* __restrict out_end) {
+    const auto& lut = avx2_compress_lut4_u64();
+    const __m256i zero = _mm256_setzero_si256();
+    const auto* si = reinterpret_cast<const uint64_t*>(src);
+    auto* di = out;
+    int64_t i = begin;
+    for (; i + 32 <= end && di + 32 <= out_end; i += 32) {
+        const __m256i mv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(m + i));
+        const uint32_t mask32 = ~static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(mv, zero)));
+        if (mask32 == 0) continue;
+        for (int g = 0; g < 8; ++g) {
+            const uint32_t m4 = (mask32 >> (g * 4)) & 0xFu;
+            const __m256i idx = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(lut[m4].data()));
+            const __m256i v = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(si + i + g * 4));
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(di),
+                _mm256_permutevar8x32_epi32(v, idx));
+            di += __builtin_popcount(m4);
+        }
+    }
+    for (; i < end && di < out_end; ++i) {
+        *di = si[i];
+        di += (m[i] != 0);
+    }
+}
+#elif defined(__aarch64__)
+static int64_t count_mask_neon(const uint8_t* m, int64_t begin, int64_t end) {
+    int64_t cnt = 0;
+    int64_t i = begin;
+    const uint8x16_t zero = vdupq_n_u8(0);
+    while (i + 64 <= end) {
+        // Accumulate up to 240 iterations in uint8x16_t (max 240 <= 255)
+        // before widening so inner loop runs at 64 bytes per 8 instructions.
+        const int64_t batch_end = std::min(end, i + 240 * 64);
+        uint8x16_t a0 = zero, a1 = zero, a2 = zero, a3 = zero;
+        for (; i + 64 <= batch_end; i += 64) {
+            const uint8x16_t v0 = vld1q_u8(m + i);
+            const uint8x16_t v1 = vld1q_u8(m + i + 16);
+            const uint8x16_t v2 = vld1q_u8(m + i + 32);
+            const uint8x16_t v3 = vld1q_u8(m + i + 48);
+            // vtstq_u8(v, v) yields 0xFF (-1) for non-zero bytes; subtracting
+            // -1 adds +1 per non-zero byte without clamping.
+            a0 = vsubq_u8(a0, vtstq_u8(v0, v0));
+            a1 = vsubq_u8(a1, vtstq_u8(v1, v1));
+            a2 = vsubq_u8(a2, vtstq_u8(v2, v2));
+            a3 = vsubq_u8(a3, vtstq_u8(v3, v3));
+        }
+        cnt += static_cast<int64_t>(vaddlvq_u8(a0)) +
+               static_cast<int64_t>(vaddlvq_u8(a1)) +
+               static_cast<int64_t>(vaddlvq_u8(a2)) +
+               static_cast<int64_t>(vaddlvq_u8(a3));
+    }
+    for (; i < end; ++i) cnt += (m[i] != 0);
+    return cnt;
+}
+
+static const std::array<std::array<uint8_t, 16>, 16>& neon_compress_lut4_u32() {
+    static const std::array<std::array<uint8_t, 16>, 16> lut = []() {
+        std::array<std::array<uint8_t, 16>, 16> t{};
+        for (int mask = 0; mask < 16; ++mask) {
+            int pos = 0;
+            for (int lane = 0; lane < 4; ++lane) {
+                if (mask & (1 << lane)) {
+                    for (int b = 0; b < 4; ++b) {
+                        t[static_cast<size_t>(mask)][static_cast<size_t>(pos * 4 + b)] =
+                            static_cast<uint8_t>(lane * 4 + b);
+                    }
+                    ++pos;
+                }
+            }
+        }
+        return t;
+    }();
+    return lut;
+}
+
+static const std::array<std::array<uint8_t, 16>, 4>& neon_compress_lut2_u64() {
+    static const std::array<std::array<uint8_t, 16>, 4> lut = []() {
+        std::array<std::array<uint8_t, 16>, 4> t{};
+        for (int mask = 0; mask < 4; ++mask) {
+            int pos = 0;
+            for (int lane = 0; lane < 2; ++lane) {
+                if (mask & (1 << lane)) {
+                    for (int b = 0; b < 8; ++b) {
+                        t[static_cast<size_t>(mask)][static_cast<size_t>(pos * 8 + b)] =
+                            static_cast<uint8_t>(lane * 8 + b);
+                    }
+                    ++pos;
+                }
+            }
+        }
+        return t;
+    }();
+    return lut;
+}
+
+static constexpr uint8_t kPopcnt4[16] = {
+    0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4
+};
+static constexpr uint8_t kPopcnt2[4] = {0, 1, 1, 2};
+
+static void compress_u32_neon(const uint32_t* __restrict src,
+                              const uint8_t* __restrict m,
+                              int64_t begin, int64_t end,
+                              uint32_t* __restrict out,
+                              uint32_t* __restrict out_end) {
+    alignas(16) static constexpr uint8_t kBitWeights[16] = {
+        1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128
+    };
+    const uint8x16_t weights = vld1q_u8(kBitWeights);
+    const auto& lut = neon_compress_lut4_u32();
+    int64_t i = begin;
+    uint32_t* d = out;
+    for (; i + 16 <= end && d + 16 <= out_end; i += 16) {
+        const uint8x16_t raw = vld1q_u8(m + i);
+        const uint8x16_t weighted = vandq_u8(vtstq_u8(raw, raw), weights);
+        const uint8_t lo8 = vaddv_u8(vget_low_u8(weighted));
+        const uint8_t hi8 = vaddv_u8(vget_high_u8(weighted));
+        const uint32_t m0 = lo8 & 0xFu;
+        const uint32_t m1 = lo8 >> 4;
+        const uint32_t m2 = hi8 & 0xFu;
+        const uint32_t m3 = hi8 >> 4;
+
+        const uint8x16_t v0 = vld1q_u8(reinterpret_cast<const uint8_t*>(src + i + 0));
+        const uint8x16_t v1 = vld1q_u8(reinterpret_cast<const uint8_t*>(src + i + 4));
+        const uint8x16_t v2 = vld1q_u8(reinterpret_cast<const uint8_t*>(src + i + 8));
+        const uint8x16_t v3 = vld1q_u8(reinterpret_cast<const uint8_t*>(src + i + 12));
+
+        vst1q_u8(reinterpret_cast<uint8_t*>(d), vqtbl1q_u8(v0, vld1q_u8(lut[m0].data())));
+        d += kPopcnt4[m0];
+        vst1q_u8(reinterpret_cast<uint8_t*>(d), vqtbl1q_u8(v1, vld1q_u8(lut[m1].data())));
+        d += kPopcnt4[m1];
+        vst1q_u8(reinterpret_cast<uint8_t*>(d), vqtbl1q_u8(v2, vld1q_u8(lut[m2].data())));
+        d += kPopcnt4[m2];
+        vst1q_u8(reinterpret_cast<uint8_t*>(d), vqtbl1q_u8(v3, vld1q_u8(lut[m3].data())));
+        d += kPopcnt4[m3];
+    }
+    for (; i < end && d < out_end; ++i) {
+        *d = src[i];
+        d += (m[i] != 0);
+    }
+}
+
+static void compress_u64_neon(const uint64_t* __restrict src,
+                              const uint8_t* __restrict m,
+                              int64_t begin, int64_t end,
+                              uint64_t* __restrict out,
+                              uint64_t* __restrict out_end) {
+    alignas(16) static constexpr uint8_t kBitWeights[16] = {
+        1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128
+    };
+    const uint8x16_t weights = vld1q_u8(kBitWeights);
+    const auto& lut = neon_compress_lut2_u64();
+    int64_t i = begin;
+    uint64_t* d = out;
+    for (; i + 16 <= end && d + 16 <= out_end; i += 16) {
+        const uint8x16_t raw = vld1q_u8(m + i);
+        const uint8x16_t weighted = vandq_u8(vtstq_u8(raw, raw), weights);
+        const uint16_t mask16 = static_cast<uint16_t>(vaddv_u8(vget_low_u8(weighted))) |
+                                (static_cast<uint16_t>(vaddv_u8(vget_high_u8(weighted))) << 8);
+        for (int g = 0; g < 8; ++g) {
+            const uint32_t m2 = (mask16 >> (g * 2)) & 0x3u;
+            const uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t*>(src + i + g * 2));
+            vst1q_u8(reinterpret_cast<uint8_t*>(d), vqtbl1q_u8(v, vld1q_u8(lut[m2].data())));
+            d += kPopcnt2[m2];
+        }
+    }
+    for (; i < end && d < out_end; ++i) {
+        *d = src[i];
+        d += (m[i] != 0);
+    }
+}
+#endif
+
+static int64_t count_mask_range(const uint8_t* m, int64_t begin, int64_t end) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool has_avx512 =
+        ::tp_cpu_supports_avx512() && (__builtin_cpu_supports("popcnt") != 0);
+    static const bool has_avx2 =
+        ::tp_cpu_supports_avx2() && (__builtin_cpu_supports("popcnt") != 0);
+    if (has_avx512) return count_mask_avx512(m, begin, end);
+    if (has_avx2) return count_mask_avx2(m, begin, end);
+#elif defined(__aarch64__)
+    return count_mask_neon(m, begin, end);
+#endif
+    int64_t cnt = 0;
+    for (int64_t i = begin; i < end; ++i) cnt += (m[i] != 0);
+    return cnt;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f"), noinline))
+static void copy_row64_avx512(char* __restrict dst, const char* __restrict src,
+                              size_t nbytes) {
+    size_t off = 0;
+    for (; off + 256 <= nbytes; off += 256) {
+        const __m512i v0 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + off));
+        const __m512i v1 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + off + 64));
+        const __m512i v2 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + off + 128));
+        const __m512i v3 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + off + 192));
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + off), v0);
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + off + 64), v1);
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + off + 128), v2);
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + off + 192), v3);
+    }
+    for (; off + 64 <= nbytes; off += 64) {
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + off),
+                            _mm512_loadu_si512(reinterpret_cast<const void*>(src + off)));
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+static void copy_row64_avx2(char* __restrict dst, const char* __restrict src,
+                            size_t nbytes) {
+    for (size_t off = 0; off < nbytes; off += 64) {
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off));
+        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off + 32));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off), v0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off + 32), v1);
+    }
+}
+#elif defined(__aarch64__)
+static inline void copy_row64_neon(char* __restrict dst, const char* __restrict src,
+                                   size_t nbytes) {
+    for (size_t off = 0; off < nbytes; off += 64) {
+        const uint8x16_t v0 = vld1q_u8(reinterpret_cast<const uint8_t*>(src + off));
+        const uint8x16_t v1 = vld1q_u8(reinterpret_cast<const uint8_t*>(src + off + 16));
+        const uint8x16_t v2 = vld1q_u8(reinterpret_cast<const uint8_t*>(src + off + 32));
+        const uint8x16_t v3 = vld1q_u8(reinterpret_cast<const uint8_t*>(src + off + 48));
+        vst1q_u8(reinterpret_cast<uint8_t*>(dst + off), v0);
+        vst1q_u8(reinterpret_cast<uint8_t*>(dst + off + 16), v1);
+        vst1q_u8(reinterpret_cast<uint8_t*>(dst + off + 32), v2);
+        vst1q_u8(reinterpret_cast<uint8_t*>(dst + off + 48), v3);
+    }
+}
+#endif
+
+static inline void prefetch_embedding_row(const char* base, size_t row_bytes) {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(base, 0, 3);
+    if (row_bytes > 64) __builtin_prefetch(base + 64, 0, 3);
+    if (row_bytes > 128) __builtin_prefetch(base + 128, 0, 3);
+    if (row_bytes > 192) __builtin_prefetch(base + 192, 0, 3);
+    if (row_bytes > 256) __builtin_prefetch(base + 256, 0, 3);
+    if (row_bytes > 320) __builtin_prefetch(base + 320, 0, 3);
+    if (row_bytes > 384) __builtin_prefetch(base + 384, 0, 3);
+    if (row_bytes > 448) __builtin_prefetch(base + 448, 0, 3);
+#else
+    (void)base;
+    (void)row_bytes;
+#endif
+}
+
+}  // namespace
+
 Tensor& copy_kernel(Tensor& self, const Tensor& src_in, bool non_blocking) {
     if (self.impl()->quantizer() && src_in.impl()->quantizer()) {
         TP_CHECK(self.dtype()==src_in.dtype() && self.impl()->quantizer()->qscheme()==src_in.impl()->quantizer()->qscheme(),
@@ -48,7 +1174,7 @@ Tensor& copy_kernel(Tensor& self, const Tensor& src_in, bool non_blocking) {
     }
     // The source broadcasts to the destination's shape; a source that does
     // not is refused rather than read past its own elements.
-    const Tensor src = src_in.shape() == self.shape()
+    const Tensor src = src_in.sizes() == self.sizes()
         ? src_in : src_in.expand(static_cast<std::vector<int64_t>>(self.shape()));
 
     // of empty tensors away from memcpy/cudaMemcpyAsync.
@@ -170,12 +1296,28 @@ Tensor& copy_kernel(Tensor& self, const Tensor& src_in, bool non_blocking) {
                                  "out-of-tree device source");
     }
 
+    // Fast path 1: same-dtype row-major contiguous copy with zero heap
+    // allocations and single aligned memcpy per thread.
+    if (self.dtype() == src.dtype() &&
+        is_row_major_contiguous_fast(self) &&
+        is_row_major_contiguous_fast(src)) {
+        const size_t nbytes = static_cast<size_t>(self.numel()) * self.itemsize();
+        fast_copy_bytes(self.data_ptr(), src.data_ptr(), nbytes);
+        return self;
+    }
+
+    // Fast path 2: cache-blocked SIMD transpose (2D, 3D/4D NCHW<->NHWC,
+    // permute-copy, movedim-copy).
+    if (try_batched_transpose_copy(self, src)) {
+        return self;
+    }
+
     if (self.dtype() == src.dtype() && self.dim() == 2 && self.numel() >= 60 * 60 &&
-        self.shape() == src.shape()) {
+        self.sizes() == src.sizes()) {
         const int64_t rows = self.size(0);
         const int64_t cols = self.size(1);
-        const auto dst_strides = static_cast<std::vector<int64_t>>(self.strides());
-        const auto src_strides = static_cast<std::vector<int64_t>>(src.strides());
+        const IntArrayRef dst_strides = self.unsafeGetTensorImpl()->strides();
+        const IntArrayRef src_strides = src.unsafeGetTensorImpl()->strides();
         if (dst_strides.size() == 2 && src_strides.size() == 2 &&
             dst_strides[0] == cols && dst_strides[1] == 1 &&
             src_strides[0] == 1 && src_strides[1] == rows) {
@@ -201,49 +1343,189 @@ Tensor& copy_kernel(Tensor& self, const Tensor& src_in, bool non_blocking) {
 
 
 Tensor masked_select_cpu(const Tensor& self, const Tensor& mask) {
-    // 1. Broadcast shapes
-    std::vector<int64_t> broadcast_shape = broadcast_shapes(static_cast<std::vector<int64_t>>(self.shape()), static_cast<std::vector<int64_t>>(mask.shape()));
-    
-    Tensor self_expanded = self.expand(broadcast_shape);
-    Tensor mask_expanded = mask.expand(broadcast_shape);
-    
-    // 2. Make contiguous for simple iteration
-    Tensor self_contig = self_expanded.contiguous();
-    Tensor mask_contig = mask_expanded.contiguous();
-    
-    int64_t numel = self_contig.numel();
-    const uint8_t* mask_ptr = nullptr;
-    
-    // Handle mask dtype
-    if (mask_contig.dtype() == DType::Bool || mask_contig.dtype() == DType::UInt8) {
-        mask_ptr = mask_contig.data_ptr<uint8_t>();
-    } else {
+    if (mask.dtype() != DType::Bool && mask.dtype() != DType::UInt8) {
         TP_THROW(TypeError, "masked_select: mask must be Bool or Byte");
     }
-    
-    // 3. Count true elements
-    int64_t true_count = 0;
-    for (int64_t i = 0; i < numel; ++i) {
-        if (mask_ptr[i]) true_count++;
+
+    Tensor self_contig;
+    Tensor mask_contig;
+    if (self.sizes() == mask.sizes()) {
+        self_contig = is_row_major_contiguous_fast(self) ? self : self.contiguous();
+        mask_contig = is_row_major_contiguous_fast(mask) ? mask : mask.contiguous();
+    } else {
+        std::vector<int64_t> broadcast_shape = broadcast_shapes(
+            static_cast<std::vector<int64_t>>(self.shape()),
+            static_cast<std::vector<int64_t>>(mask.shape()));
+        self_contig = self.expand(broadcast_shape).contiguous();
+        mask_contig = mask.expand(broadcast_shape).contiguous();
     }
-    
-    // 4. Allocate result
+
+    const int64_t numel = self_contig.numel();
+    if (numel == 0) {
+        return Tensor::empty({0}, self.dtype(), self.device());
+    }
+
+    const uint8_t* mask_ptr = mask_contig.data_ptr<uint8_t>();
+    const int64_t nthreads = std::max<int64_t>(1, get_num_threads());
+    const bool use_parallel =
+        (numel >= GRAIN_SIZE) && (nthreads > 1) && !in_parallel_region();
+    const int64_t max_chunks = std::min<int64_t>(nthreads, 64);
+    const int64_t nchunks = use_parallel
+        ? std::max<int64_t>(1, std::min<int64_t>(max_chunks, numel / 16384))
+        : 1;
+
+    int64_t chunk_bounds[65];
+    int64_t chunk_offsets[65];
+    chunk_bounds[0] = 0;
+    for (int64_t c = 0; c < nchunks; ++c) {
+        const int64_t raw_end = (numel * (c + 1)) / nchunks;
+        chunk_bounds[c + 1] = (c + 1 == nchunks) ? numel : (raw_end & ~int64_t(63));
+    }
+
+    if (nchunks == 1) {
+        chunk_offsets[0] = 0;
+        chunk_offsets[1] = count_mask_range(mask_ptr, 0, numel);
+    } else {
+        int64_t chunk_counts[64];
+        parallel_for(0, nchunks, 1, [&](int64_t cb, int64_t ce) {
+            for (int64_t c = cb; c < ce; ++c) {
+                chunk_counts[c] = count_mask_range(
+                    mask_ptr, chunk_bounds[c], chunk_bounds[c + 1]);
+            }
+        });
+        int64_t running = 0;
+        for (int64_t c = 0; c < nchunks; ++c) {
+            chunk_offsets[c] = running;
+            running += chunk_counts[c];
+        }
+        chunk_offsets[nchunks] = running;
+    }
+
+    const int64_t true_count = chunk_offsets[nchunks];
     Tensor result = Tensor::empty({true_count}, self.dtype(), self.device());
-    
-    // 5. Fill result
+    if (true_count == 0) return result;
+
+    const size_t elem_size = self.itemsize();
+    const bool byte_addressed =
+        !isQuantizedType(self.dtype()) && subByteElementPerByte(self.dtype()) == 1;
+
+    if (byte_addressed && elem_size == 4) {
+        const auto* src = static_cast<const uint32_t*>(self_contig.data_ptr());
+        auto* dst = static_cast<uint32_t*>(result.data_ptr());
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        static const bool has_avx512 =
+            ::tp_cpu_supports_avx512() && (__builtin_cpu_supports("popcnt") != 0);
+        static const bool has_avx2 =
+            ::tp_cpu_supports_avx2() && (__builtin_cpu_supports("popcnt") != 0);
+#endif
+        auto run_chunk = [&](int64_t c) {
+            const int64_t b = chunk_bounds[c];
+            const int64_t e = chunk_bounds[c + 1];
+            const int64_t ob = chunk_offsets[c];
+            const int64_t oe = chunk_offsets[c + 1];
+            if (ob == oe) return;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (has_avx512) {
+                compress_u32_avx512(src, mask_ptr, b, e, dst + ob, dst + oe);
+                return;
+            }
+            if (has_avx2) {
+                compress_u32_avx2(src, mask_ptr, b, e, dst + ob, dst + oe);
+                return;
+            }
+#elif defined(__aarch64__)
+            compress_u32_neon(src, mask_ptr, b, e, dst + ob, dst + oe);
+            return;
+#endif
+            uint32_t* out = dst + ob;
+            uint32_t* out_end = dst + oe;
+            for (int64_t i = b; i < e && out < out_end; ++i) {
+                *out = src[i];
+                out += (mask_ptr[i] != 0);
+            }
+        };
+        if (nchunks == 1) {
+            run_chunk(0);
+        } else {
+            parallel_for(0, nchunks, 1, [&](int64_t cb, int64_t ce) {
+                for (int64_t c = cb; c < ce; ++c) run_chunk(c);
+            });
+        }
+        return result;
+    }
+
+    if (byte_addressed && elem_size == 8) {
+        const auto* src = static_cast<const uint64_t*>(self_contig.data_ptr());
+        auto* dst = static_cast<uint64_t*>(result.data_ptr());
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        static const bool has_avx512 =
+            ::tp_cpu_supports_avx512() && (__builtin_cpu_supports("popcnt") != 0);
+        static const bool has_avx2 =
+            ::tp_cpu_supports_avx2() && (__builtin_cpu_supports("popcnt") != 0);
+#endif
+        auto run_chunk = [&](int64_t c) {
+            const int64_t b = chunk_bounds[c];
+            const int64_t e = chunk_bounds[c + 1];
+            const int64_t ob = chunk_offsets[c];
+            const int64_t oe = chunk_offsets[c + 1];
+            if (ob == oe) return;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (has_avx512) {
+                compress_u64_avx512(src, mask_ptr, b, e, dst + ob, dst + oe);
+                return;
+            }
+            if (has_avx2) {
+                compress_u64_avx2(src, mask_ptr, b, e, dst + ob, dst + oe);
+                return;
+            }
+#elif defined(__aarch64__)
+            compress_u64_neon(src, mask_ptr, b, e, dst + ob, dst + oe);
+            return;
+#endif
+            uint64_t* out = dst + ob;
+            uint64_t* out_end = dst + oe;
+            for (int64_t i = b; i < e && out < out_end; ++i) {
+                *out = src[i];
+                out += (mask_ptr[i] != 0);
+            }
+        };
+        if (nchunks == 1) {
+            run_chunk(0);
+        } else {
+            parallel_for(0, nchunks, 1, [&](int64_t cb, int64_t ce) {
+                for (int64_t c = cb; c < ce; ++c) run_chunk(c);
+            });
+        }
+        return result;
+    }
+
+    // Generic fallback for remaining dtypes (branchless & parallel across chunks).
     dispatch_dtype(self.dtype(), [&](auto tag) {
         using T = typename decltype(tag)::type;
         const T* src = self_contig.data_ptr<T>();
         T* dst = result.data_ptr<T>();
-        
-        int64_t idx = 0;
-        for (int64_t i = 0; i < numel; ++i) {
-            if (mask_ptr[i]) {
-                dst[idx++] = src[i];
+        auto run_chunk = [&](int64_t c) {
+            const int64_t b = chunk_bounds[c];
+            const int64_t e = chunk_bounds[c + 1];
+            const int64_t ob = chunk_offsets[c];
+            const int64_t oe = chunk_offsets[c + 1];
+            if (ob == oe) return;
+            T* out = dst + ob;
+            T* out_end = dst + oe;
+            for (int64_t i = b; i < e && out < out_end; ++i) {
+                *out = src[i];
+                out += (mask_ptr[i] != 0);
             }
+        };
+        if (nchunks == 1) {
+            run_chunk(0);
+        } else {
+            parallel_for(0, nchunks, 1, [&](int64_t cb, int64_t ce) {
+                for (int64_t c = cb; c < ce; ++c) run_chunk(c);
+            });
         }
     });
-    
+
     return result;
 }
 
@@ -379,89 +1661,96 @@ Tensor embedding_cpu(const Tensor& weight, const Tensor& indices, int64_t paddin
     if (indices.dtype() != DType::Int64 && indices.dtype() != DType::Int32) {
         TP_THROW(TypeError, "embedding: indices must be Int64 or Int32");
     }
-
-    // 2. Calculate output shape
-    // Output shape = indices.shape + weight.shape[1:]
-    std::vector<int64_t> out_shape = static_cast<std::vector<int64_t>>(indices.shape());
-    std::vector<int64_t> weight_shape = static_cast<std::vector<int64_t>>(weight.shape());
-
     if (weight.dim() == 0) {
         TP_THROW(RuntimeError, "embedding: weight must be at least 1-dim");
     }
 
-    for (size_t i = 1; i < weight_shape.size(); ++i) {
-        out_shape.push_back(weight_shape[i]);
+    // 2. Calculate output shape = indices.shape + weight.shape[1:]
+    const IntArrayRef idx_sizes = indices.sizes();
+    const IntArrayRef w_sizes = weight.sizes();
+    std::vector<int64_t> out_shape;
+    out_shape.reserve(idx_sizes.size() + w_sizes.size() - 1);
+    out_shape.insert(out_shape.end(), idx_sizes.begin(), idx_sizes.end());
+    int64_t row_size = 1;
+    for (size_t i = 1; i < w_sizes.size(); ++i) {
+        out_shape.push_back(w_sizes[i]);
+        row_size *= w_sizes[i];
     }
 
     // 3. Allocate output
     Tensor output = Tensor::empty(out_shape, weight.dtype(), weight.device());
 
-    // 4. Copy data
-    int64_t num_indices = indices.numel();
-    int64_t row_size = 1;
-    for (size_t i = 1; i < weight_shape.size(); ++i) row_size *= weight_shape[i];
-    int64_t weight_size_0 = weight.size(0);
+    // 4. Single-pass validated copy with row prefetching
+    const int64_t num_indices = indices.numel();
+    const int64_t weight_size_0 = w_sizes[0];
     if (num_indices == 0 || row_size == 0) return output;
 
-    Tensor indices_contig = indices.contiguous();
-    Tensor weight_contig = weight.contiguous();
+    const Tensor indices_contig =
+        is_row_major_contiguous_fast(indices) ? indices : indices.contiguous();
+    const Tensor weight_contig =
+        is_row_major_contiguous_fast(weight) ? weight : weight.contiguous();
 
-    // Validate every lookup before the copy pass so the parallel region stays
-    // exception-free. Negative indices wrap around from the end of the table.
-    bool out_of_range = false;
-    if (indices.dtype() == DType::Int64) {
-        const int64_t* idx_data = indices_contig.data_ptr<int64_t>();
-        parallel_for(0, num_indices, 32768, [&](int64_t begin, int64_t end) {
-            for (int64_t i = begin; i < end; ++i) {
-                int64_t idx = idx_data[i];
-                if (idx < 0) idx += weight_size_0;
-                if (idx < 0 || idx >= weight_size_0) out_of_range = true;
-            }
-        });
-    } else {
-        const int32_t* idx_data = indices_contig.data_ptr<int32_t>();
-        parallel_for(0, num_indices, 32768, [&](int64_t begin, int64_t end) {
-            for (int64_t i = begin; i < end; ++i) {
-                int64_t idx = static_cast<int64_t>(idx_data[i]);
-                if (idx < 0) idx += weight_size_0;
-                if (idx < 0 || idx >= weight_size_0) out_of_range = true;
-            }
-        });
-    }
-    if (out_of_range) {
-        TP_THROW(IndexError, "embedding: index out of range");
-    }
+    const size_t row_bytes = static_cast<size_t>(row_size) * weight.itemsize();
+    const char* weight_data = static_cast<const char*>(weight_contig.data_ptr());
+    char* out_data = static_cast<char*>(output.data_ptr());
+    const uint64_t u_rows = static_cast<uint64_t>(weight_size_0);
+    const bool fast_row64 = (row_bytes >= 64u) && ((row_bytes & 63u) == 0u) && (row_bytes <= 1024u);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool has_avx512 = ::tp_cpu_supports_avx512();
+    static const bool has_avx2 = ::tp_cpu_supports_avx2();
+#endif
 
-    dispatch_dtype(weight.dtype(), [&](auto tag) {
-        using T = typename decltype(tag)::type;
-        const T* weight_data = weight_contig.data_ptr<T>();
-        T* out_data = output.data_ptr<T>();
-        const int64_t grain = embedding_grain_indices(row_size);
-
-        if (indices.dtype() == DType::Int64) {
-            const int64_t* idx_data = indices_contig.data_ptr<int64_t>();
-            parallel_for(0, num_indices, grain, [&](int64_t begin, int64_t end) {
-                for (int64_t i = begin; i < end; ++i) {
-                    int64_t idx = idx_data[i];
-                    if (idx < 0) idx += weight_size_0;
-                    std::memcpy(out_data + i * row_size,
-                                weight_data + idx * row_size,
-                                row_size * sizeof(T));
-                }
-            });
-        } else { // Int32
-            const int32_t* idx_data = indices_contig.data_ptr<int32_t>();
-            parallel_for(0, num_indices, grain, [&](int64_t begin, int64_t end) {
-                for (int64_t i = begin; i < end; ++i) {
-                    int64_t idx = static_cast<int64_t>(idx_data[i]);
-                    if (idx < 0) idx += weight_size_0;
-                    std::memcpy(out_data + i * row_size,
-                                weight_data + idx * row_size,
-                                row_size * sizeof(T));
-                }
-            });
+    auto copy_row = [&](char* d, const char* s) {
+        if (fast_row64) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (has_avx512) { copy_row64_avx512(d, s, row_bytes); return; }
+            if (has_avx2)   { copy_row64_avx2(d, s, row_bytes); return; }
+#elif defined(__aarch64__)
+            copy_row64_neon(d, s, row_bytes);
+            return;
+#endif
         }
-    });
+        std::memcpy(d, s, row_bytes);
+    };
+
+    auto run_embedding = [&]<typename IdxT>(const IdxT* idx_data) {
+        auto body = [&](int64_t begin, int64_t end) {
+            constexpr int64_t kPrefetchDist = 4;
+            for (int64_t i = begin; i < end; ++i) {
+                if (i + kPrefetchDist < end) {
+                    int64_t p_idx = static_cast<int64_t>(idx_data[i + kPrefetchDist]);
+                    if (p_idx < 0) p_idx += weight_size_0;
+                    if (static_cast<uint64_t>(p_idx) < u_rows) {
+                        prefetch_embedding_row(
+                            weight_data + static_cast<size_t>(p_idx) * row_bytes,
+                            row_bytes);
+                    }
+                }
+                int64_t idx = static_cast<int64_t>(idx_data[i]);
+                if (static_cast<uint64_t>(idx) >= u_rows) {
+                    if (idx < 0) idx += weight_size_0;
+                    if (static_cast<uint64_t>(idx) >= u_rows) {
+                        TP_THROW(IndexError, "embedding: index out of range");
+                    }
+                }
+                copy_row(out_data + static_cast<size_t>(i) * row_bytes,
+                         weight_data + static_cast<size_t>(idx) * row_bytes);
+            }
+        };
+        const size_t total_bytes = static_cast<size_t>(num_indices) * row_bytes;
+        if (total_bytes < 65536u || get_num_threads() <= 1 || in_parallel_region()) {
+            body(0, num_indices);
+        } else {
+            const int64_t grain = embedding_grain_indices(row_size);
+            parallel_for(0, num_indices, grain, body);
+        }
+    };
+
+    if (indices.dtype() == DType::Int64) {
+        run_embedding(indices_contig.data_ptr<int64_t>());
+    } else {
+        run_embedding(indices_contig.data_ptr<int32_t>());
+    }
 
     return output;
 }

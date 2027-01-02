@@ -13,6 +13,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <cmath>
 #include <complex>
 #include <limits>
@@ -29,6 +31,10 @@
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #define TP_REDUCE_CPU_X86_AVX2 1
+#endif
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#define TP_REDUCE_CPU_ARM64_NEON 1
 #endif
 
 namespace tensorplay {
@@ -262,10 +268,126 @@ std::tuple<Tensor, Tensor> aminmax_dim_cpu(const Tensor& self, int64_t dim,
 }
 
 #if defined(TP_REDUCE_CPU_X86_AVX2)
+inline bool reduce_has_avx2() {
+    static const bool supported = __builtin_cpu_supports("avx2");
+    return supported;
+}
+
 inline bool reduce_has_avx2_fma() {
     static const bool supported =
         __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
     return supported;
+}
+
+inline bool reduce_has_avx512f() {
+    static const bool supported = __builtin_cpu_supports("avx512f");
+    return supported;
+}
+
+inline bool reduce_has_avx512bw() {
+    static const bool supported =
+        __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw");
+    return supported;
+}
+
+__attribute__((target("avx512f"), always_inline))
+static inline __m512 fast_exp_nonpos_f32_avx512(__m512 x) {
+    // Degree-5 minimax exp(x) for x <= 0: x = n * ln(2) + r, |r| <= ln(2)/2.
+    const __m512 c1 = _mm512_set1_ps(0.999999701f);
+    const __m512 c2 = _mm512_set1_ps(0.499991506f);
+    const __m512 c3 = _mm512_set1_ps(0.166676521f);
+    const __m512 c4 = _mm512_set1_ps(0.0418978221f);
+    const __m512 c5 = _mm512_set1_ps(0.00828929059f);
+    const __m512 log2e = _mm512_castsi512_ps(_mm512_set1_epi32(0x3fb8aa3b));
+    const __m512 ln2 = _mm512_castsi512_ps(_mm512_set1_epi32(0x3f317218));
+    const __m512 ln_min = _mm512_castsi512_ps(_mm512_set1_epi32(0xc2aeac50));
+    const __m512 half = _mm512_set1_ps(0.5f);
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 two = _mm512_set1_ps(2.0f);
+    const __m512 zero = _mm512_setzero_ps();
+    const __m512i bias = _mm512_set1_epi32(127);
+
+    const __mmask16 underflow = _mm512_cmp_ps_mask(x, ln_min, _CMP_LT_OS);
+    const __m512 xc = _mm512_max_ps(x, ln_min);
+    const __m512 fx = _mm512_roundscale_ps(
+        _mm512_fmadd_ps(xc, log2e, half),
+        _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+    const __m512 r = _mm512_fnmadd_ps(fx, ln2, xc);
+    __m512 poly = _mm512_fmadd_ps(r, c5, c4);
+    poly = _mm512_fmadd_ps(r, poly, c3);
+    poly = _mm512_fmadd_ps(r, poly, c2);
+    poly = _mm512_fmadd_ps(r, poly, c1);
+    poly = _mm512_fmadd_ps(r, poly, one);
+    const __m512i exp_i = _mm512_slli_epi32(
+        _mm512_add_epi32(_mm512_cvtps_epi32(_mm512_sub_ps(fx, one)), bias), 23);
+    const __m512 scale = _mm512_mask_blend_ps(underflow, _mm512_castsi512_ps(exp_i), zero);
+    return _mm512_mul_ps(_mm512_mul_ps(poly, scale), two);
+}
+
+__attribute__((target("avx512f"), noinline))
+static void logsumexp_lastdim_f32_avx512_range(
+        const float* __restrict__ src, float* __restrict__ dst,
+        int64_t begin, int64_t end, int64_t D) {
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    for (int64_t r = begin; r < end; ++r) {
+        const float* row = src + r * D;
+        __m512 vmax0 = _mm512_set1_ps(neg_inf);
+        __m512 vmax1 = vmax0;
+        __mmask16 nan_mask = 0;
+        int64_t j = 0;
+        for (; j + 32 <= D; j += 32) {
+            const __m512 v0 = _mm512_loadu_ps(row + j);
+            const __m512 v1 = _mm512_loadu_ps(row + j + 16);
+            nan_mask = static_cast<__mmask16>(
+                nan_mask | _mm512_cmp_ps_mask(v0, v0, _CMP_UNORD_Q) |
+                _mm512_cmp_ps_mask(v1, v1, _CMP_UNORD_Q));
+            vmax0 = _mm512_max_ps(vmax0, v0);
+            vmax1 = _mm512_max_ps(vmax1, v1);
+        }
+        __m512 vmax = _mm512_max_ps(vmax0, vmax1);
+        for (; j + 16 <= D; j += 16) {
+            const __m512 v = _mm512_loadu_ps(row + j);
+            nan_mask = static_cast<__mmask16>(
+                nan_mask | _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q));
+            vmax = _mm512_max_ps(vmax, v);
+        }
+        bool has_nan = (nan_mask != 0);
+        float mx = _mm512_reduce_max_ps(vmax);
+        for (; j < D; ++j) {
+            const float v = row[j];
+            if (std::isnan(v)) has_nan = true;
+            else if (v > mx) mx = v;
+        }
+        if (has_nan) {
+            dst[r] = qnan;
+            continue;
+        }
+        if (std::isinf(mx)) {
+            dst[r] = mx;
+            continue;
+        }
+        const __m512 vmx = _mm512_set1_ps(mx);
+        __m512 vsum0 = _mm512_setzero_ps();
+        __m512 vsum1 = _mm512_setzero_ps();
+        j = 0;
+        for (; j + 32 <= D; j += 32) {
+            const __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(row + j), vmx);
+            const __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(row + j + 16), vmx);
+            vsum0 = _mm512_add_ps(vsum0, fast_exp_nonpos_f32_avx512(d0));
+            vsum1 = _mm512_add_ps(vsum1, fast_exp_nonpos_f32_avx512(d1));
+        }
+        __m512 vsum = _mm512_add_ps(vsum0, vsum1);
+        for (; j + 16 <= D; j += 16) {
+            const __m512 d = _mm512_sub_ps(_mm512_loadu_ps(row + j), vmx);
+            vsum = _mm512_add_ps(vsum, fast_exp_nonpos_f32_avx512(d));
+        }
+        float sum = _mm512_reduce_add_ps(vsum);
+        for (; j < D; ++j) {
+            sum += std::exp(row[j] - mx);
+        }
+        dst[r] = mx + std::log(sum);
+    }
 }
 
 __attribute__((target("avx2,fma"), always_inline))
@@ -375,6 +497,103 @@ void logsumexp_lastdim_f32_avx2_range(
 }
 #endif
 
+#if defined(TP_REDUCE_CPU_ARM64_NEON)
+static inline float32x4_t fast_exp_nonpos_f32_neon(float32x4_t x) {
+    // Degree-5 minimax exp(x) for x <= 0: x = n * ln(2) + r, |r| <= ln(2)/2.
+    const float32x4_t c1 = vdupq_n_f32(0.999999701f);
+    const float32x4_t c2 = vdupq_n_f32(0.499991506f);
+    const float32x4_t c3 = vdupq_n_f32(0.166676521f);
+    const float32x4_t c4 = vdupq_n_f32(0.0418978221f);
+    const float32x4_t c5 = vdupq_n_f32(0.00828929059f);
+    const float32x4_t log2e = vreinterpretq_f32_u32(vdupq_n_u32(0x3fb8aa3bu));
+    const float32x4_t ln2 = vreinterpretq_f32_u32(vdupq_n_u32(0x3f317218u));
+    const float32x4_t ln_min = vreinterpretq_f32_u32(vdupq_n_u32(0xc2aeac50u));
+    const float32x4_t half = vdupq_n_f32(0.5f);
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t two = vdupq_n_f32(2.0f);
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const int32x4_t bias = vdupq_n_s32(127);
+
+    const uint32x4_t underflow = vcltq_f32(x, ln_min);
+    const float32x4_t xc = vmaxnmq_f32(x, ln_min);
+    const float32x4_t fx = vrndmq_f32(vfmaq_f32(half, xc, log2e));
+    const float32x4_t r = vfmsq_f32(xc, fx, ln2);
+    float32x4_t poly = vfmaq_f32(c4, r, c5);
+    poly = vfmaq_f32(c3, r, poly);
+    poly = vfmaq_f32(c2, r, poly);
+    poly = vfmaq_f32(c1, r, poly);
+    poly = vfmaq_f32(one, r, poly);
+    const int32x4_t exp_i = vshlq_n_s32(
+        vaddq_s32(vcvtnq_s32_f32(vsubq_f32(fx, one)), bias), 23);
+    const float32x4_t scale = vbslq_f32(underflow, zero, vreinterpretq_f32_s32(exp_i));
+    return vmulq_f32(vmulq_f32(poly, scale), two);
+}
+
+static void logsumexp_lastdim_f32_neon_range(
+        const float* __restrict__ src, float* __restrict__ dst,
+        int64_t begin, int64_t end, int64_t D) {
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    for (int64_t r = begin; r < end; ++r) {
+        const float* row = src + r * D;
+        float32x4_t vmax0 = vdupq_n_f32(neg_inf);
+        float32x4_t vmax1 = vmax0;
+        float32x4_t vmax2 = vmax0;
+        float32x4_t vmax3 = vmax0;
+        int64_t j = 0;
+        // ARMv8 vmaxq_f32 / vmaxvq_f32 propagate NaN natively.
+        for (; j + 16 <= D; j += 16) {
+            vmax0 = vmaxq_f32(vmax0, vld1q_f32(row + j));
+            vmax1 = vmaxq_f32(vmax1, vld1q_f32(row + j + 4));
+            vmax2 = vmaxq_f32(vmax2, vld1q_f32(row + j + 8));
+            vmax3 = vmaxq_f32(vmax3, vld1q_f32(row + j + 12));
+        }
+        float32x4_t vmax = vmaxq_f32(vmaxq_f32(vmax0, vmax1), vmaxq_f32(vmax2, vmax3));
+        for (; j + 4 <= D; j += 4) {
+            vmax = vmaxq_f32(vmax, vld1q_f32(row + j));
+        }
+        float mx = vmaxvq_f32(vmax);
+        for (; j < D; ++j) {
+            const float v = row[j];
+            if (std::isnan(v)) {
+                mx = qnan;
+                break;
+            }
+            if (!std::isnan(mx) && v > mx) mx = v;
+        }
+        if (std::isnan(mx)) {
+            dst[r] = qnan;
+            continue;
+        }
+        if (std::isinf(mx)) {
+            dst[r] = mx;
+            continue;
+        }
+        const float32x4_t vmx = vdupq_n_f32(mx);
+        float32x4_t vsum0 = vdupq_n_f32(0.0f);
+        float32x4_t vsum1 = vsum0;
+        float32x4_t vsum2 = vsum0;
+        float32x4_t vsum3 = vsum0;
+        j = 0;
+        for (; j + 16 <= D; j += 16) {
+            vsum0 = vaddq_f32(vsum0, fast_exp_nonpos_f32_neon(vsubq_f32(vld1q_f32(row + j), vmx)));
+            vsum1 = vaddq_f32(vsum1, fast_exp_nonpos_f32_neon(vsubq_f32(vld1q_f32(row + j + 4), vmx)));
+            vsum2 = vaddq_f32(vsum2, fast_exp_nonpos_f32_neon(vsubq_f32(vld1q_f32(row + j + 8), vmx)));
+            vsum3 = vaddq_f32(vsum3, fast_exp_nonpos_f32_neon(vsubq_f32(vld1q_f32(row + j + 12), vmx)));
+        }
+        float32x4_t vsum = vaddq_f32(vaddq_f32(vsum0, vsum1), vaddq_f32(vsum2, vsum3));
+        for (; j + 4 <= D; j += 4) {
+            vsum = vaddq_f32(vsum, fast_exp_nonpos_f32_neon(vsubq_f32(vld1q_f32(row + j), vmx)));
+        }
+        float sum = vaddvq_f32(vsum);
+        for (; j < D; ++j) {
+            sum += std::exp(row[j] - mx);
+        }
+        dst[r] = mx + std::log(sum);
+    }
+}
+#endif
+
 // Every listed dimension is reduced in one pass; an empty list reduces them
 // all.  Integer and boolean inputs answer in the default floating type.
 Tensor logsumexp_cpu(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim) {
@@ -402,10 +621,33 @@ Tensor logsumexp_cpu(const Tensor& self, const std::vector<int64_t>& dim, bool k
     if (dims.empty()) {
         for (int64_t i = 0; i < nd; ++i) dims.push_back(i);
     }
-#if defined(TP_REDUCE_CPU_X86_AVX2)
+#if defined(TP_REDUCE_CPU_X86_AVX2) || defined(TP_REDUCE_CPU_ARM64_NEON)
     if (self.dtype() == DType::Float32 && dims.size() == 1 &&
-        dims[0] == nd - 1 && self.is_contiguous() && self.numel() > 0 &&
-        reduce_has_avx2_fma()) {
+        dims[0] == nd - 1 && self.is_contiguous() && self.numel() > 0) {
+#if defined(TP_REDUCE_CPU_X86_AVX2)
+        const bool use_avx512 = reduce_has_avx512f();
+        const bool use_avx2 = !use_avx512 && reduce_has_avx2_fma();
+        if (use_avx512 || use_avx2) {
+            const int64_t D = self.size(nd - 1);
+            const int64_t outer = self.numel() / D;
+            std::vector<int64_t> out_shape;
+            out_shape.reserve(static_cast<size_t>(nd));
+            for (int64_t i = 0; i < nd - 1; ++i) out_shape.push_back(self.size(i));
+            if (keepdim) out_shape.push_back(1);
+            Tensor out = Tensor::empty(out_shape, DType::Float32, self.device());
+            const float* src_ptr = self.data_ptr<float>();
+            float* dst_ptr = out.data_ptr<float>();
+            const int64_t grain = std::max<int64_t>(1, 8192 / std::max<int64_t>(1, D));
+            parallel_for(0, outer, grain, [&](int64_t begin, int64_t end) {
+                if (use_avx512) {
+                    logsumexp_lastdim_f32_avx512_range(src_ptr, dst_ptr, begin, end, D);
+                } else {
+                    logsumexp_lastdim_f32_avx2_range(src_ptr, dst_ptr, begin, end, D);
+                }
+            });
+            return out;
+        }
+#elif defined(TP_REDUCE_CPU_ARM64_NEON)
         const int64_t D = self.size(nd - 1);
         const int64_t outer = self.numel() / D;
         std::vector<int64_t> out_shape;
@@ -417,9 +659,10 @@ Tensor logsumexp_cpu(const Tensor& self, const std::vector<int64_t>& dim, bool k
         float* dst_ptr = out.data_ptr<float>();
         const int64_t grain = std::max<int64_t>(1, 8192 / std::max<int64_t>(1, D));
         parallel_for(0, outer, grain, [&](int64_t begin, int64_t end) {
-            logsumexp_lastdim_f32_avx2_range(src_ptr, dst_ptr, begin, end, D);
+            logsumexp_lastdim_f32_neon_range(src_ptr, dst_ptr, begin, end, D);
         });
         return out;
+#endif
     }
 #endif
     // The answer is built the way the reference runtime builds it: the
@@ -932,6 +1175,160 @@ inline bool summary_value_less(
     return lhs.second < rhs.second;
 }
 
+constexpr size_t kMaxReduceTlsBytes = 1u << 20;  // 1 MiB cap per retained TLS buffer
+
+template <typename T>
+inline std::vector<T>& acquire_bounded_scratch(
+        std::vector<T>& tl_buf, std::vector<T>& local_buf, int64_t need) {
+    const size_t n = static_cast<size_t>(need);
+    constexpr size_t kElemBytes = std::is_same_v<T, bool> ? size_t{1} : sizeof(T);
+    if (n <= kMaxReduceTlsBytes / kElemBytes) {
+        if (tl_buf.size() < n) {
+            tl_buf.reserve(n);
+            tl_buf.resize(n);
+        }
+        return tl_buf;
+    }
+    if (local_buf.size() < n) {
+        local_buf.reserve(n);
+        local_buf.resize(n);
+    }
+    return local_buf;
+}
+
+// Fast O(N) single-pass hash-table mode for non-NaN 32-bit/64-bit numeric slices.
+// Uses <= 25% load factor (L1d-resident for d_size <= 1024) so empty-slot probes
+// terminate on probe #0 ~87.5% of the time; aborts to sort fallback on NaN or
+// pathological hash collisions.
+template <typename T>
+static bool mode_slice_hash(const T* src, int64_t d_size, int64_t inner,
+                            T& out_val, int64_t& out_idx) {
+    if (d_size < 16 || d_size > 8192) return false;
+    using KeyT = std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>;
+    size_t cap = 64;
+    while (cap < static_cast<size_t>(d_size) * 4u) cap <<= 1;
+    static thread_local std::vector<uint16_t> tl_cnt;
+    static thread_local std::vector<KeyT> tl_key;
+    if (tl_cnt.size() < cap) {
+        tl_cnt.reserve(cap);
+        tl_cnt.resize(cap);
+        tl_key.reserve(cap);
+        tl_key.resize(cap);
+    }
+    uint16_t* cnt = tl_cnt.data();
+    KeyT* key = tl_key.data();
+    std::memset(cnt, 0, cap * sizeof(uint16_t));
+    const size_t mask = cap - 1u;
+
+    uint32_t best_count = 0;
+    T best_val{};
+    int64_t best_first = 0;
+    for (int64_t j = 0; j < d_size; ++j) {
+        const T v = (inner == 1) ? src[j] : src[j * inner];
+        KeyT k;
+        if constexpr (std::is_same_v<T, float>) {
+            uint32_t bits;
+            std::memcpy(&bits, &v, sizeof(bits));
+            if ((bits & 0x7FFFFFFFu) > 0x7F800000u) return false;
+            k = (bits == 0x80000000u) ? 0u : bits;
+        } else if constexpr (std::is_same_v<T, double>) {
+            uint64_t bits;
+            std::memcpy(&bits, &v, sizeof(bits));
+            if ((bits & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL) return false;
+            k = (bits == 0x8000000000000000ULL) ? 0ULL : bits;
+        } else {
+            k = static_cast<KeyT>(v);
+        }
+        size_t slot;
+        if constexpr (sizeof(KeyT) == 4) {
+            uint32_t h = (k ^ (k >> 16)) * 0x9e3779b1u;
+            h ^= h >> 16;
+            slot = static_cast<size_t>(h) & mask;
+        } else {
+            uint64_t h = (k ^ (k >> 33)) * 0xff51afd7ed558ccdULL;
+            h ^= h >> 33;
+            slot = static_cast<size_t>(h) & mask;
+        }
+        uint32_t probes = 0;
+        while (cnt[slot] != 0 && key[slot] != k) {
+            slot = (slot + 1u) & mask;
+            if (++probes > 64u) return false;
+        }
+        const uint32_t c = static_cast<uint32_t>(++cnt[slot]);
+        if (c == 1u) {
+            key[slot] = k;
+        }
+        if (c > best_count || (c == best_count && v < best_val)) {
+            best_count = c;
+            best_val = v;
+            best_first = j;
+        }
+    }
+    if (best_count == 1u) {
+        out_val = best_val;
+        out_idx = best_first;
+        return true;
+    }
+    for (int64_t j = 0; j < d_size; ++j) {
+        const T v = (inner == 1) ? src[j] : src[j * inner];
+        if (v == best_val) {
+            out_val = v;
+            out_idx = j;
+            return true;
+        }
+    }
+    return false;
+}
+
+template <typename T>
+static void mode_slice_byte_hist(const T* src, int64_t d_size, int64_t inner,
+                                 T& out_val, int64_t& out_idx) {
+    if constexpr (std::is_same_v<T, bool>) {
+        int64_t trues = 0;
+        int64_t first_false = -1;
+        int64_t first_true = -1;
+        for (int64_t j = 0; j < d_size; ++j) {
+            const bool v = (inner == 1) ? src[j] : src[j * inner];
+            if (v) {
+                ++trues;
+                if (first_true < 0) first_true = j;
+            } else {
+                if (first_false < 0) first_false = j;
+            }
+        }
+        const bool best_val = (trues > d_size - trues);
+        out_val = best_val;
+        out_idx = best_val ? first_true : first_false;
+        return;
+    }
+    int64_t hist[256] = {};
+    constexpr uint8_t kFlip = std::is_signed_v<T> ? 0x80u : 0x00u;
+    for (int64_t j = 0; j < d_size; ++j) {
+        const T v = (inner == 1) ? src[j] : src[j * inner];
+        const uint8_t bucket = static_cast<uint8_t>(static_cast<uint8_t>(v) ^ kFlip);
+        ++hist[bucket];
+    }
+    int64_t best_count = 0;
+    int best_bucket = 0;
+    for (int b = 0; b < 256; ++b) {
+        if (hist[b] > best_count) {
+            best_count = hist[b];
+            best_bucket = b;
+        }
+    }
+    const T best_val = static_cast<T>(static_cast<uint8_t>(best_bucket ^ kFlip));
+    int64_t best_index = 0;
+    for (int64_t j = 0; j < d_size; ++j) {
+        const T v = (inner == 1) ? src[j] : src[j * inner];
+        if (v == best_val) {
+            best_index = j;
+            break;
+        }
+    }
+    out_val = best_val;
+    out_idx = best_index;
+}
+
 std::tuple<Tensor, Tensor> mode_cpu(const Tensor& self, int64_t dim,
                                     bool keepdim) {
     const int64_t nd = self.dim();
@@ -946,7 +1343,8 @@ std::tuple<Tensor, Tensor> mode_cpu(const Tensor& self, int64_t dim,
         return {values, indices};
     }
     dim = wrap_dim(dim, nd);
-    Tensor sc = self.contiguous();
+    Tensor sc_owned;
+    const Tensor& sc = self.is_contiguous() ? self : (sc_owned = self.contiguous());
     const int64_t d_size = sc.size(dim);
     if (d_size == 0) {
         TP_THROW(RuntimeError,
@@ -967,27 +1365,66 @@ std::tuple<Tensor, Tensor> mode_cpu(const Tensor& self, int64_t dim,
         const ctype* sp = sc.data_ptr<ctype>(); \
         ctype* vp = values.data_ptr<ctype>(); \
         int64_t* ip = indices.data_ptr<int64_t>(); \
-        const int64_t slice_grain = std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(d_size, 1)); \
+        const int64_t slice_grain = std::max<int64_t>( \
+            1, GRAIN_SIZE / std::max<int64_t>(d_size * 4, 1)); \
         parallel_for(0, outer * inner, slice_grain, [&](int64_t b, int64_t e) { \
             using pair_t = std::pair<ctype, int64_t>; \
-            static thread_local std::vector<pair_t> buf; \
-            if (static_cast<int64_t>(buf.size()) < d_size) buf.resize(static_cast<size_t>(d_size)); \
-            static thread_local std::vector<ctype> vbuf; \
-            if (static_cast<int64_t>(vbuf.size()) < d_size) vbuf.resize(static_cast<size_t>(d_size)); \
+            static thread_local std::vector<pair_t> tl_buf; \
+            static thread_local std::vector<ctype> tl_vbuf; \
+            std::vector<pair_t> local_buf; \
+            std::vector<ctype> local_vbuf; \
             for (int64_t si = b; si < e; ++si) { \
-                const int64_t o = si / inner, in2 = si % inner; \
+                const int64_t o = (inner == 1) ? si : (si / inner); \
+                const int64_t in2 = (inner == 1) ? 0 : (si % inner); \
                 const ctype* src = sp + o * d_size * inner + in2; \
-                for (int64_t j = 0; j < d_size; ++j) vbuf[j] = src[j * inner]; \
-                /* A slice free of NaN sorts as bare values -- a four-byte \
-                 * element halves the sort's traffic against the pair form, \
-                 * and the winning value's first occurrence answers the \
-                 * index afterwards. */ \
+                if (d_size == 1) { \
+                    vp[si] = src[0]; \
+                    ip[si] = 0; \
+                    continue; \
+                } \
+                if constexpr (std::is_same_v<ctype, bool>) { \
+                    ctype bv{}; \
+                    int64_t bi = 0; \
+                    mode_slice_byte_hist<ctype>(src, d_size, inner, bv, bi); \
+                    vp[si] = bv; \
+                    ip[si] = bi; \
+                    continue; \
+                } else if constexpr (std::is_same_v<ctype, uint8_t> || \
+                                     std::is_same_v<ctype, int8_t>) { \
+                    if (d_size >= 16) { \
+                        ctype bv{}; \
+                        int64_t bi = 0; \
+                        mode_slice_byte_hist<ctype>(src, d_size, inner, bv, bi); \
+                        vp[si] = bv; \
+                        ip[si] = bi; \
+                        continue; \
+                    } \
+                } else if constexpr (std::is_same_v<ctype, float> || \
+                                     std::is_same_v<ctype, double> || \
+                                     std::is_same_v<ctype, int32_t> || \
+                                     std::is_same_v<ctype, uint32_t> || \
+                                     std::is_same_v<ctype, int64_t> || \
+                                     std::is_same_v<ctype, uint64_t>) { \
+                    ctype bv{}; \
+                    int64_t bi = 0; \
+                    if (mode_slice_hash<ctype>(src, d_size, inner, bv, bi)) { \
+                        vp[si] = bv; \
+                        ip[si] = bi; \
+                        continue; \
+                    } \
+                } \
+                auto& vbuf = acquire_bounded_scratch(tl_vbuf, local_vbuf, d_size); \
+                if (inner == 1) { \
+                    std::copy_n(src, d_size, vbuf.begin()); \
+                } else { \
+                    for (int64_t j = 0; j < d_size; ++j) vbuf[j] = src[j * inner]; \
+                } \
                 bool has_nan = false; \
                 for (int64_t j = 0; j < d_size; ++j) { \
                     if (summary_value_is_nan(vbuf[j])) { has_nan = true; break; } \
                 } \
-                ctype best_value; \
-                int64_t best_index; \
+                ctype best_value{}; \
+                int64_t best_index = 0; \
                 if (!has_nan) { \
                     std::sort(vbuf.begin(), vbuf.begin() + d_size); \
                     int64_t best_count = 0, run = 0; \
@@ -1000,6 +1437,7 @@ std::tuple<Tensor, Tensor> mode_cpu(const Tensor& self, int64_t dim,
                         if (src[j * inner] == best_value) best_index = j; \
                     } \
                 } else { \
+                    auto& buf = acquire_bounded_scratch(tl_buf, local_buf, d_size); \
                     for (int64_t j = 0; j < d_size; ++j) buf[j] = {vbuf[j], j}; \
                     std::sort(buf.begin(), buf.begin() + d_size, summary_value_less<ctype>); \
                     int64_t best_count = 0, run = 0; \
@@ -1039,6 +1477,219 @@ struct KthValueLess {
     }
 };
 
+#if defined(TP_REDUCE_CPU_X86_AVX2)
+__attribute__((target("avx512f"), noinline))
+static bool kthvalue_small_k_f32_avx512(const float* src, int64_t d_size, int64_t k,
+                                        float* top_v, int64_t* top_i) {
+    float thresh = top_v[k - 1];
+    __m512 vthresh = _mm512_set1_ps(thresh);
+    int64_t j = k;
+    for (; j + 16 <= d_size; j += 16) {
+        const __m512 v = _mm512_loadu_ps(src + j);
+        uint32_t bad = static_cast<uint32_t>(_mm512_cmp_ps_mask(v, vthresh, _CMP_NGE_UQ));
+        if (__builtin_expect(bad != 0u, 0)) {
+            while (bad != 0u) {
+                const int lane = __builtin_ctz(bad);
+                bad &= bad - 1u;
+                const int64_t idx = j + lane;
+                const float val = src[idx];
+                if (std::isnan(val)) return false;
+                if (val < thresh) {
+                    int64_t pos = k - 1;
+                    while (pos > 0 && val < top_v[pos - 1]) {
+                        top_v[pos] = top_v[pos - 1];
+                        top_i[pos] = top_i[pos - 1];
+                        --pos;
+                    }
+                    top_v[pos] = val;
+                    top_i[pos] = idx;
+                    thresh = top_v[k - 1];
+                }
+            }
+            vthresh = _mm512_set1_ps(thresh);
+        }
+    }
+    for (; j < d_size; ++j) {
+        const float val = src[j];
+        if (__builtin_expect(!(val >= thresh), 0)) {
+            if (std::isnan(val)) return false;
+            int64_t pos = k - 1;
+            while (pos > 0 && val < top_v[pos - 1]) {
+                top_v[pos] = top_v[pos - 1];
+                top_i[pos] = top_i[pos - 1];
+                --pos;
+            }
+            top_v[pos] = val;
+            top_i[pos] = j;
+            thresh = top_v[k - 1];
+        }
+    }
+    return true;
+}
+
+__attribute__((target("avx2"), noinline))
+static bool kthvalue_small_k_f32_avx2(const float* src, int64_t d_size, int64_t k,
+                                      float* top_v, int64_t* top_i) {
+    float thresh = top_v[k - 1];
+    __m256 vthresh = _mm256_set1_ps(thresh);
+    int64_t j = k;
+    for (; j + 8 <= d_size; j += 8) {
+        const __m256 v = _mm256_loadu_ps(src + j);
+        uint32_t bad = static_cast<uint32_t>(
+            _mm256_movemask_ps(_mm256_cmp_ps(v, vthresh, _CMP_NGE_UQ)));
+        if (__builtin_expect(bad != 0u, 0)) {
+            while (bad != 0u) {
+                const int lane = __builtin_ctz(bad);
+                bad &= bad - 1u;
+                const int64_t idx = j + lane;
+                const float val = src[idx];
+                if (std::isnan(val)) return false;
+                if (val < thresh) {
+                    int64_t pos = k - 1;
+                    while (pos > 0 && val < top_v[pos - 1]) {
+                        top_v[pos] = top_v[pos - 1];
+                        top_i[pos] = top_i[pos - 1];
+                        --pos;
+                    }
+                    top_v[pos] = val;
+                    top_i[pos] = idx;
+                    thresh = top_v[k - 1];
+                }
+            }
+            vthresh = _mm256_set1_ps(thresh);
+        }
+    }
+    for (; j < d_size; ++j) {
+        const float val = src[j];
+        if (__builtin_expect(!(val >= thresh), 0)) {
+            if (std::isnan(val)) return false;
+            int64_t pos = k - 1;
+            while (pos > 0 && val < top_v[pos - 1]) {
+                top_v[pos] = top_v[pos - 1];
+                top_i[pos] = top_i[pos - 1];
+                --pos;
+            }
+            top_v[pos] = val;
+            top_i[pos] = j;
+            thresh = top_v[k - 1];
+        }
+    }
+    return true;
+}
+#endif
+
+#if defined(TP_REDUCE_CPU_ARM64_NEON)
+static bool kthvalue_small_k_f32_neon(const float* src, int64_t d_size, int64_t k,
+                                      float* top_v, int64_t* top_i) {
+    float thresh = top_v[k - 1];
+    float32x4_t vthresh = vdupq_n_f32(thresh);
+    int64_t j = k;
+    for (; j + 8 <= d_size; j += 8) {
+        const float32x4_t v0 = vld1q_f32(src + j);
+        const float32x4_t v1 = vld1q_f32(src + j + 4);
+        const uint32x4_t ok = vandq_u32(vcgeq_f32(v0, vthresh), vcgeq_f32(v1, vthresh));
+        if (__builtin_expect(vminvq_u32(ok) == 0u, 0)) {
+            for (int64_t lane = 0; lane < 8; ++lane) {
+                const int64_t idx = j + lane;
+                const float val = src[idx];
+                if (__builtin_expect(!(val >= thresh), 0)) {
+                    if (std::isnan(val)) return false;
+                    int64_t pos = k - 1;
+                    while (pos > 0 && val < top_v[pos - 1]) {
+                        top_v[pos] = top_v[pos - 1];
+                        top_i[pos] = top_i[pos - 1];
+                        --pos;
+                    }
+                    top_v[pos] = val;
+                    top_i[pos] = idx;
+                    thresh = top_v[k - 1];
+                }
+            }
+            vthresh = vdupq_n_f32(thresh);
+        }
+    }
+    for (; j < d_size; ++j) {
+        const float val = src[j];
+        if (__builtin_expect(!(val >= thresh), 0)) {
+            if (std::isnan(val)) return false;
+            int64_t pos = k - 1;
+            while (pos > 0 && val < top_v[pos - 1]) {
+                top_v[pos] = top_v[pos - 1];
+                top_i[pos] = top_i[pos - 1];
+                --pos;
+            }
+            top_v[pos] = val;
+            top_i[pos] = j;
+            thresh = top_v[k - 1];
+        }
+    }
+    return true;
+}
+#endif
+
+template <typename T>
+static bool kthvalue_small_k_fp(const T* src, int64_t d_size, int64_t inner,
+                                int64_t k, T& out_val, int64_t& out_idx) {
+    T top_v[8] = {};
+    int64_t top_i[8] = {};
+    for (int64_t j = 0; j < k; ++j) {
+        const T val = (inner == 1) ? src[j] : src[j * inner];
+        if (std::isnan(val)) return false;
+        int64_t pos = j;
+        while (pos > 0 && val < top_v[pos - 1]) {
+            top_v[pos] = top_v[pos - 1];
+            top_i[pos] = top_i[pos - 1];
+            --pos;
+        }
+        top_v[pos] = val;
+        top_i[pos] = j;
+    }
+    if constexpr (std::is_same_v<T, float>) {
+        if (inner == 1) {
+#if defined(TP_REDUCE_CPU_X86_AVX2)
+            static const bool has_avx512 = reduce_has_avx512f();
+            static const bool has_avx2 = reduce_has_avx2();
+            if (has_avx512) {
+                if (!kthvalue_small_k_f32_avx512(src, d_size, k, top_v, top_i)) return false;
+                out_val = top_v[k - 1];
+                out_idx = top_i[k - 1];
+                return true;
+            }
+            if (has_avx2) {
+                if (!kthvalue_small_k_f32_avx2(src, d_size, k, top_v, top_i)) return false;
+                out_val = top_v[k - 1];
+                out_idx = top_i[k - 1];
+                return true;
+            }
+#elif defined(TP_REDUCE_CPU_ARM64_NEON)
+            if (!kthvalue_small_k_f32_neon(src, d_size, k, top_v, top_i)) return false;
+            out_val = top_v[k - 1];
+            out_idx = top_i[k - 1];
+            return true;
+#endif
+        }
+    }
+    T thresh = top_v[k - 1];
+    for (int64_t j = k; j < d_size; ++j) {
+        const T val = (inner == 1) ? src[j] : src[j * inner];
+        if (__builtin_expect(!(val >= thresh), 0)) {
+            if (std::isnan(val)) return false;
+            int64_t pos = k - 1;
+            while (pos > 0 && val < top_v[pos - 1]) {
+                top_v[pos] = top_v[pos - 1];
+                top_i[pos] = top_i[pos - 1];
+                --pos;
+            }
+            top_v[pos] = val;
+            top_i[pos] = j;
+            thresh = top_v[k - 1];
+        }
+    }
+    out_val = top_v[k - 1];
+    out_idx = top_i[k - 1];
+    return true;
+}
+
 // `nan_is_answer` decides what a slice holding a NaN reports: the k-th smallest
 // element of the whole slice (kthvalue), or that NaN together with the position
 // it occupies (median).  Both answers come out of the same walk, so the NaN
@@ -1062,7 +1713,8 @@ std::tuple<Tensor, Tensor> kthvalue_dim_impl(const Tensor& self, int64_t k,
         return {values, indices};
     }
     dim = wrap_dim(dim, nd);
-    Tensor sc = self.contiguous();
+    Tensor sc_owned;
+    const Tensor& sc = self.is_contiguous() ? self : (sc_owned = self.contiguous());
     const int64_t d_size = sc.size(dim);
     if (k < 1 || k > d_size)
         TP_THROW(RuntimeError, "kthvalue(): selected number k out of range for dim ", dim);
@@ -1083,23 +1735,27 @@ std::tuple<Tensor, Tensor> kthvalue_dim_impl(const Tensor& self, int64_t k,
         const int64_t slice_grain = \
             std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(d_size, 1)); \
         parallel_for(0, outer * inner, slice_grain, [&](int64_t b, int64_t e) { \
-            std::vector<std::pair<ctype, int64_t>> buf(d_size); \
-            std::vector<ctype> vals; \
-            if constexpr (std::is_same_v<ctype, float> || std::is_same_v<ctype, double>) { \
-                vals.resize(static_cast<size_t>(d_size)); \
-            } \
+            static thread_local std::vector<std::pair<ctype, int64_t>> tl_buf; \
+            static thread_local std::vector<ctype> tl_vals; \
+            std::vector<std::pair<ctype, int64_t>> local_buf; \
+            std::vector<ctype> local_vals; \
             for (int64_t si = b; si < e; ++si) { \
-                const int64_t o = si / inner, in2 = si % inner; \
+                const int64_t o = (inner == 1) ? si : (si / inner); \
+                const int64_t in2 = (inner == 1) ? 0 : (si % inner); \
                 const ctype* src = sp + o * d_size * inner + in2; \
                 const int64_t oi = keepdim ? si : (o * inner + in2); \
                 int64_t first_nan = -1; \
                 if constexpr (std::is_same_v<ctype, float> || std::is_same_v<ctype, double>) { \
-                    /* Selecting over a dense copy of the slice keeps every probe in \
-                       one short contiguous run and swaps a single element instead \
-                       of a value/index pair; the index follows from the original \
-                       slice under the same tie rule (value, then position).  Rows \
-                       holding a NaN keep the pair path, where the NaN ordering and \
-                       the index tie-break live. */ \
+                    if (k <= 8 && d_size >= 16) { \
+                        ctype out_v{}; \
+                        int64_t out_i = 0; \
+                        if (kthvalue_small_k_fp<ctype>(src, d_size, inner, k, out_v, out_i)) { \
+                            vp[oi] = out_v; \
+                            ip[oi] = out_i; \
+                            continue; \
+                        } \
+                    } \
+                    auto& vals = acquire_bounded_scratch(tl_vals, local_vals, d_size); \
                     bool has_nan = false; \
                     for (int64_t j = 0; j < d_size; ++j) { \
                         const ctype v = src[j * inner]; \
@@ -1114,7 +1770,8 @@ std::tuple<Tensor, Tensor> kthvalue_dim_impl(const Tensor& self, int64_t k,
                         continue; \
                     } \
                     if (!has_nan) { \
-                        std::nth_element(vals.begin(), vals.begin() + (k - 1), vals.end()); \
+                        std::nth_element(vals.begin(), vals.begin() + (k - 1), \
+                                         vals.begin() + d_size); \
                         const ctype v = vals[static_cast<size_t>(k - 1)]; \
                         int64_t less = 0; \
                         for (int64_t j = 0; j < d_size; ++j) \
@@ -1130,6 +1787,7 @@ std::tuple<Tensor, Tensor> kthvalue_dim_impl(const Tensor& self, int64_t k,
                         continue; \
                     } \
                 } else if (nan_is_answer) { \
+                    auto& buf = acquire_bounded_scratch(tl_buf, local_buf, d_size); \
                     for (int64_t j = 0; j < d_size; ++j) { \
                         const ctype v = src[j * inner]; \
                         buf[static_cast<size_t>(j)] = {v, j}; \
@@ -1141,8 +1799,10 @@ std::tuple<Tensor, Tensor> kthvalue_dim_impl(const Tensor& self, int64_t k,
                         continue; \
                     } \
                 } \
+                auto& buf = acquire_bounded_scratch(tl_buf, local_buf, d_size); \
                 for (int64_t j = 0; j < d_size; ++j) buf[j] = {src[j * inner], j}; \
-                std::nth_element(buf.begin(), buf.begin() + (k - 1), buf.end(), KthValueLess<ctype>{}); \
+                std::nth_element(buf.begin(), buf.begin() + (k - 1), \
+                                 buf.begin() + d_size, KthValueLess<ctype>{}); \
                 vp[oi] = buf[static_cast<size_t>(k - 1)].first; \
                 ip[oi] = buf[static_cast<size_t>(k - 1)].second; \
             } \
@@ -1182,22 +1842,533 @@ inline bool count_nonzero_value(const scalar_t& value) {
     }
 }
 
+#if defined(TP_REDUCE_CPU_X86_AVX2)
+__attribute__((target("avx512f,popcnt"), noinline))
+static int64_t count_nonzero_f32_avx512(const float* p, int64_t n) {
+    const __m512 zero = _mm512_setzero_ps();
+    int64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+    int64_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        const uint32_t m0 = static_cast<uint32_t>(_mm512_cmp_ps_mask(_mm512_loadu_ps(p + i), zero, _CMP_NEQ_UQ));
+        const uint32_t m1 = static_cast<uint32_t>(_mm512_cmp_ps_mask(_mm512_loadu_ps(p + i + 16), zero, _CMP_NEQ_UQ));
+        const uint32_t m2 = static_cast<uint32_t>(_mm512_cmp_ps_mask(_mm512_loadu_ps(p + i + 32), zero, _CMP_NEQ_UQ));
+        const uint32_t m3 = static_cast<uint32_t>(_mm512_cmp_ps_mask(_mm512_loadu_ps(p + i + 48), zero, _CMP_NEQ_UQ));
+        c0 += __builtin_popcount(m0);
+        c1 += __builtin_popcount(m1);
+        c2 += __builtin_popcount(m2);
+        c3 += __builtin_popcount(m3);
+    }
+    int64_t cnt = c0 + c1 + c2 + c3;
+    for (; i + 16 <= n; i += 16) {
+        const uint32_t m = static_cast<uint32_t>(_mm512_cmp_ps_mask(_mm512_loadu_ps(p + i), zero, _CMP_NEQ_UQ));
+        cnt += __builtin_popcount(m);
+    }
+    for (; i < n; ++i) cnt += (p[i] != 0.0f) ? 1 : 0;
+    return cnt;
+}
+
+__attribute__((target("avx2"), noinline))
+static int64_t count_nonzero_f32_avx2(const float* p, int64_t n) {
+    const __m256 zero = _mm256_setzero_ps();
+    int64_t total = 0;
+    int64_t i = 0;
+    constexpr int64_t kChunk = 1 << 24;
+    while (i + 32 <= n) {
+        const int64_t chunk_end = std::min(n, i + kChunk);
+        __m256i a0 = _mm256_setzero_si256();
+        __m256i a1 = _mm256_setzero_si256();
+        __m256i a2 = _mm256_setzero_si256();
+        __m256i a3 = _mm256_setzero_si256();
+        for (; i + 32 <= chunk_end; i += 32) {
+            a0 = _mm256_sub_epi32(a0, _mm256_castps_si256(_mm256_cmp_ps(_mm256_loadu_ps(p + i), zero, _CMP_NEQ_UQ)));
+            a1 = _mm256_sub_epi32(a1, _mm256_castps_si256(_mm256_cmp_ps(_mm256_loadu_ps(p + i + 8), zero, _CMP_NEQ_UQ)));
+            a2 = _mm256_sub_epi32(a2, _mm256_castps_si256(_mm256_cmp_ps(_mm256_loadu_ps(p + i + 16), zero, _CMP_NEQ_UQ)));
+            a3 = _mm256_sub_epi32(a3, _mm256_castps_si256(_mm256_cmp_ps(_mm256_loadu_ps(p + i + 24), zero, _CMP_NEQ_UQ)));
+        }
+        const __m256i sum = _mm256_add_epi32(_mm256_add_epi32(a0, a1), _mm256_add_epi32(a2, a3));
+        alignas(32) uint32_t lanes[8];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), sum);
+        for (int k = 0; k < 8; ++k) total += static_cast<int64_t>(lanes[k]);
+    }
+    for (; i < n; ++i) total += (p[i] != 0.0f) ? 1 : 0;
+    return total;
+}
+
+__attribute__((target("avx512f,popcnt"), noinline))
+static int64_t count_nonzero_f64_avx512(const double* p, int64_t n) {
+    const __m512d zero = _mm512_setzero_pd();
+    int64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const uint32_t m0 = static_cast<uint32_t>(_mm512_cmp_pd_mask(_mm512_loadu_pd(p + i), zero, _CMP_NEQ_UQ));
+        const uint32_t m1 = static_cast<uint32_t>(_mm512_cmp_pd_mask(_mm512_loadu_pd(p + i + 8), zero, _CMP_NEQ_UQ));
+        const uint32_t m2 = static_cast<uint32_t>(_mm512_cmp_pd_mask(_mm512_loadu_pd(p + i + 16), zero, _CMP_NEQ_UQ));
+        const uint32_t m3 = static_cast<uint32_t>(_mm512_cmp_pd_mask(_mm512_loadu_pd(p + i + 24), zero, _CMP_NEQ_UQ));
+        c0 += __builtin_popcount(m0);
+        c1 += __builtin_popcount(m1);
+        c2 += __builtin_popcount(m2);
+        c3 += __builtin_popcount(m3);
+    }
+    int64_t cnt = c0 + c1 + c2 + c3;
+    for (; i + 8 <= n; i += 8) {
+        const uint32_t m = static_cast<uint32_t>(_mm512_cmp_pd_mask(_mm512_loadu_pd(p + i), zero, _CMP_NEQ_UQ));
+        cnt += __builtin_popcount(m);
+    }
+    for (; i < n; ++i) cnt += (p[i] != 0.0) ? 1 : 0;
+    return cnt;
+}
+
+__attribute__((target("avx2"), noinline))
+static int64_t count_nonzero_f64_avx2(const double* p, int64_t n) {
+    const __m256d zero = _mm256_setzero_pd();
+    __m256i a0 = _mm256_setzero_si256();
+    __m256i a1 = _mm256_setzero_si256();
+    __m256i a2 = _mm256_setzero_si256();
+    __m256i a3 = _mm256_setzero_si256();
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        a0 = _mm256_sub_epi64(a0, _mm256_castpd_si256(_mm256_cmp_pd(_mm256_loadu_pd(p + i), zero, _CMP_NEQ_UQ)));
+        a1 = _mm256_sub_epi64(a1, _mm256_castpd_si256(_mm256_cmp_pd(_mm256_loadu_pd(p + i + 4), zero, _CMP_NEQ_UQ)));
+        a2 = _mm256_sub_epi64(a2, _mm256_castpd_si256(_mm256_cmp_pd(_mm256_loadu_pd(p + i + 8), zero, _CMP_NEQ_UQ)));
+        a3 = _mm256_sub_epi64(a3, _mm256_castpd_si256(_mm256_cmp_pd(_mm256_loadu_pd(p + i + 12), zero, _CMP_NEQ_UQ)));
+    }
+    const __m256i sum = _mm256_add_epi64(_mm256_add_epi64(a0, a1), _mm256_add_epi64(a2, a3));
+    alignas(32) int64_t lanes[4];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), sum);
+    int64_t total = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+    for (; i < n; ++i) total += (p[i] != 0.0) ? 1 : 0;
+    return total;
+}
+
+__attribute__((target("avx512f,popcnt"), noinline))
+static int64_t count_nonzero_u32_avx512(const uint32_t* p, int64_t n) {
+    const __m512i zero = _mm512_setzero_si512();
+    int64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+    int64_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        c0 += __builtin_popcount(static_cast<uint32_t>(_mm512_cmpneq_epi32_mask(_mm512_loadu_si512(p + i), zero)));
+        c1 += __builtin_popcount(static_cast<uint32_t>(_mm512_cmpneq_epi32_mask(_mm512_loadu_si512(p + i + 16), zero)));
+        c2 += __builtin_popcount(static_cast<uint32_t>(_mm512_cmpneq_epi32_mask(_mm512_loadu_si512(p + i + 32), zero)));
+        c3 += __builtin_popcount(static_cast<uint32_t>(_mm512_cmpneq_epi32_mask(_mm512_loadu_si512(p + i + 48), zero)));
+    }
+    int64_t cnt = c0 + c1 + c2 + c3;
+    for (; i + 16 <= n; i += 16) {
+        cnt += __builtin_popcount(static_cast<uint32_t>(_mm512_cmpneq_epi32_mask(_mm512_loadu_si512(p + i), zero)));
+    }
+    for (; i < n; ++i) cnt += (p[i] != 0u) ? 1 : 0;
+    return cnt;
+}
+
+__attribute__((target("avx2"), noinline))
+static int64_t count_nonzero_u32_avx2(const uint32_t* p, int64_t n) {
+    const __m256i zero = _mm256_setzero_si256();
+    int64_t zeros = 0;
+    int64_t i = 0;
+    constexpr int64_t kChunk = 1 << 24;
+    while (i + 32 <= n) {
+        const int64_t chunk_end = std::min(n, i + kChunk);
+        __m256i z0 = _mm256_setzero_si256();
+        __m256i z1 = _mm256_setzero_si256();
+        __m256i z2 = _mm256_setzero_si256();
+        __m256i z3 = _mm256_setzero_si256();
+        for (; i + 32 <= chunk_end; i += 32) {
+            z0 = _mm256_sub_epi32(z0, _mm256_cmpeq_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i)), zero));
+            z1 = _mm256_sub_epi32(z1, _mm256_cmpeq_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 8)), zero));
+            z2 = _mm256_sub_epi32(z2, _mm256_cmpeq_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 16)), zero));
+            z3 = _mm256_sub_epi32(z3, _mm256_cmpeq_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 24)), zero));
+        }
+        const __m256i sum = _mm256_add_epi32(_mm256_add_epi32(z0, z1), _mm256_add_epi32(z2, z3));
+        alignas(32) uint32_t lanes[8];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), sum);
+        for (int k = 0; k < 8; ++k) zeros += static_cast<int64_t>(lanes[k]);
+    }
+    int64_t nonzero = i - zeros;
+    for (; i < n; ++i) nonzero += (p[i] != 0u) ? 1 : 0;
+    return nonzero;
+}
+
+__attribute__((target("avx512f,popcnt"), noinline))
+static int64_t count_nonzero_u64_avx512(const uint64_t* p, int64_t n) {
+    const __m512i zero = _mm512_setzero_si512();
+    int64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        c0 += __builtin_popcount(static_cast<uint32_t>(_mm512_cmpneq_epi64_mask(_mm512_loadu_si512(p + i), zero)));
+        c1 += __builtin_popcount(static_cast<uint32_t>(_mm512_cmpneq_epi64_mask(_mm512_loadu_si512(p + i + 8), zero)));
+        c2 += __builtin_popcount(static_cast<uint32_t>(_mm512_cmpneq_epi64_mask(_mm512_loadu_si512(p + i + 16), zero)));
+        c3 += __builtin_popcount(static_cast<uint32_t>(_mm512_cmpneq_epi64_mask(_mm512_loadu_si512(p + i + 24), zero)));
+    }
+    int64_t cnt = c0 + c1 + c2 + c3;
+    for (; i + 8 <= n; i += 8) {
+        cnt += __builtin_popcount(static_cast<uint32_t>(_mm512_cmpneq_epi64_mask(_mm512_loadu_si512(p + i), zero)));
+    }
+    for (; i < n; ++i) cnt += (p[i] != 0ULL) ? 1 : 0;
+    return cnt;
+}
+
+__attribute__((target("avx2"), noinline))
+static int64_t count_nonzero_u64_avx2(const uint64_t* p, int64_t n) {
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i z0 = _mm256_setzero_si256();
+    __m256i z1 = _mm256_setzero_si256();
+    __m256i z2 = _mm256_setzero_si256();
+    __m256i z3 = _mm256_setzero_si256();
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        z0 = _mm256_sub_epi64(z0, _mm256_cmpeq_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i)), zero));
+        z1 = _mm256_sub_epi64(z1, _mm256_cmpeq_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 4)), zero));
+        z2 = _mm256_sub_epi64(z2, _mm256_cmpeq_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 8)), zero));
+        z3 = _mm256_sub_epi64(z3, _mm256_cmpeq_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 12)), zero));
+    }
+    const __m256i sum = _mm256_add_epi64(_mm256_add_epi64(z0, z1), _mm256_add_epi64(z2, z3));
+    alignas(32) int64_t lanes[4];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), sum);
+    int64_t nonzero = i - (lanes[0] + lanes[1] + lanes[2] + lanes[3]);
+    for (; i < n; ++i) nonzero += (p[i] != 0ULL) ? 1 : 0;
+    return nonzero;
+}
+
+__attribute__((target("avx512f,avx512bw,popcnt"), noinline))
+static int64_t count_nonzero_u16_avx512(const void* raw, int64_t n, uint16_t mask_bits) {
+    const auto* bp = static_cast<const uint8_t*>(raw);
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i vmask = _mm512_set1_epi16(static_cast<short>(mask_bits));
+    int64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+    int64_t i = 0;
+    for (; i + 128 <= n; i += 128) {
+        c0 += __builtin_popcount(static_cast<uint32_t>(_mm512_cmpneq_epi16_mask(_mm512_and_si512(_mm512_loadu_si512(bp + i * 2), vmask), zero)));
+        c1 += __builtin_popcount(static_cast<uint32_t>(_mm512_cmpneq_epi16_mask(_mm512_and_si512(_mm512_loadu_si512(bp + (i + 32) * 2), vmask), zero)));
+        c2 += __builtin_popcount(static_cast<uint32_t>(_mm512_cmpneq_epi16_mask(_mm512_and_si512(_mm512_loadu_si512(bp + (i + 64) * 2), vmask), zero)));
+        c3 += __builtin_popcount(static_cast<uint32_t>(_mm512_cmpneq_epi16_mask(_mm512_and_si512(_mm512_loadu_si512(bp + (i + 96) * 2), vmask), zero)));
+    }
+    int64_t cnt = c0 + c1 + c2 + c3;
+    for (; i + 32 <= n; i += 32) {
+        cnt += __builtin_popcount(static_cast<uint32_t>(_mm512_cmpneq_epi16_mask(_mm512_and_si512(_mm512_loadu_si512(bp + i * 2), vmask), zero)));
+    }
+    for (; i < n; ++i) {
+        uint16_t v;
+        std::memcpy(&v, bp + i * 2, sizeof(v));
+        cnt += ((v & mask_bits) != 0u) ? 1 : 0;
+    }
+    return cnt;
+}
+
+__attribute__((target("avx2"), noinline))
+static int64_t count_nonzero_u16_avx2(const void* raw, int64_t n, uint16_t mask_bits) {
+    const auto* bp = static_cast<const uint8_t*>(raw);
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i vmask = _mm256_set1_epi16(static_cast<short>(mask_bits));
+    int64_t zeros = 0;
+    int64_t i = 0;
+    // <= 1024 iters * 64 elems = 65536 elems -> max lane in sum <= 4096 << 65535.
+    constexpr int64_t kChunk = 1 << 16;
+    while (i + 64 <= n) {
+        const int64_t chunk_end = std::min(n, i + kChunk);
+        __m256i z0 = _mm256_setzero_si256();
+        __m256i z1 = _mm256_setzero_si256();
+        __m256i z2 = _mm256_setzero_si256();
+        __m256i z3 = _mm256_setzero_si256();
+        for (; i + 64 <= chunk_end; i += 64) {
+            z0 = _mm256_sub_epi16(z0, _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp + i * 2)), vmask), zero));
+            z1 = _mm256_sub_epi16(z1, _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp + (i + 16) * 2)), vmask), zero));
+            z2 = _mm256_sub_epi16(z2, _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp + (i + 32) * 2)), vmask), zero));
+            z3 = _mm256_sub_epi16(z3, _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp + (i + 48) * 2)), vmask), zero));
+        }
+        const __m256i sum = _mm256_add_epi16(_mm256_add_epi16(z0, z1), _mm256_add_epi16(z2, z3));
+        alignas(32) uint16_t lanes[16];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), sum);
+        for (int k = 0; k < 16; ++k) zeros += static_cast<int64_t>(lanes[k]);
+    }
+    int64_t nonzero = i - zeros;
+    for (; i < n; ++i) {
+        uint16_t v;
+        std::memcpy(&v, bp + i * 2, sizeof(v));
+        nonzero += ((v & mask_bits) != 0u) ? 1 : 0;
+    }
+    return nonzero;
+}
+
+__attribute__((target("avx512f,avx512bw,popcnt"), noinline))
+static int64_t count_nonzero_u8_avx512(const uint8_t* p, int64_t n) {
+    const __m512i zero = _mm512_setzero_si512();
+    int64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+    int64_t i = 0;
+    for (; i + 256 <= n; i += 256) {
+        c0 += __builtin_popcountll(static_cast<uint64_t>(_mm512_cmpneq_epi8_mask(_mm512_loadu_si512(p + i), zero)));
+        c1 += __builtin_popcountll(static_cast<uint64_t>(_mm512_cmpneq_epi8_mask(_mm512_loadu_si512(p + i + 64), zero)));
+        c2 += __builtin_popcountll(static_cast<uint64_t>(_mm512_cmpneq_epi8_mask(_mm512_loadu_si512(p + i + 128), zero)));
+        c3 += __builtin_popcountll(static_cast<uint64_t>(_mm512_cmpneq_epi8_mask(_mm512_loadu_si512(p + i + 192), zero)));
+    }
+    int64_t cnt = c0 + c1 + c2 + c3;
+    for (; i + 64 <= n; i += 64) {
+        cnt += __builtin_popcountll(static_cast<uint64_t>(_mm512_cmpneq_epi8_mask(_mm512_loadu_si512(p + i), zero)));
+    }
+    for (; i < n; ++i) cnt += (p[i] != 0u) ? 1 : 0;
+    return cnt;
+}
+
+__attribute__((target("avx2"), noinline))
+static int64_t count_nonzero_u8_avx2(const uint8_t* p, int64_t n) {
+    const __m256i zero = _mm256_setzero_si256();
+    int64_t zeros = 0;
+    int64_t i = 0;
+    // 60 iters * 128 bytes = 7680 bytes -> each lane in z0..z3 <= 60, sum <= 240 <= 255.
+    constexpr int64_t kChunk = 60 * 128;
+    while (i + 128 <= n) {
+        const int64_t chunk_end = std::min(n, i + kChunk);
+        __m256i z0 = _mm256_setzero_si256();
+        __m256i z1 = _mm256_setzero_si256();
+        __m256i z2 = _mm256_setzero_si256();
+        __m256i z3 = _mm256_setzero_si256();
+        for (; i + 128 <= chunk_end; i += 128) {
+            z0 = _mm256_sub_epi8(z0, _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i)), zero));
+            z1 = _mm256_sub_epi8(z1, _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 32)), zero));
+            z2 = _mm256_sub_epi8(z2, _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 64)), zero));
+            z3 = _mm256_sub_epi8(z3, _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 96)), zero));
+        }
+        const __m256i sum = _mm256_add_epi8(_mm256_add_epi8(z0, z1), _mm256_add_epi8(z2, z3));
+        const __m256i sad = _mm256_sad_epu8(sum, zero);
+        alignas(32) uint64_t lanes[4];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), sad);
+        zeros += static_cast<int64_t>(lanes[0] + lanes[1] + lanes[2] + lanes[3]);
+    }
+    int64_t nonzero = i - zeros;
+    for (; i < n; ++i) nonzero += (p[i] != 0u) ? 1 : 0;
+    return nonzero;
+}
+#endif
+
+#if defined(TP_REDUCE_CPU_ARM64_NEON)
+static int64_t count_nonzero_f32_neon(const float* p, int64_t n) {
+    uint64_t zeros = 0;
+    int64_t i = 0;
+    constexpr int64_t kChunk = 1 << 24;
+    while (i + 16 <= n) {
+        const int64_t chunk_end = std::min(n, i + kChunk);
+        uint32x4_t z0 = vdupq_n_u32(0);
+        uint32x4_t z1 = vdupq_n_u32(0);
+        uint32x4_t z2 = vdupq_n_u32(0);
+        uint32x4_t z3 = vdupq_n_u32(0);
+        for (; i + 16 <= chunk_end; i += 16) {
+            z0 = vsubq_u32(z0, vceqzq_f32(vld1q_f32(p + i)));
+            z1 = vsubq_u32(z1, vceqzq_f32(vld1q_f32(p + i + 4)));
+            z2 = vsubq_u32(z2, vceqzq_f32(vld1q_f32(p + i + 8)));
+            z3 = vsubq_u32(z3, vceqzq_f32(vld1q_f32(p + i + 12)));
+        }
+        const uint32x4_t sum = vaddq_u32(vaddq_u32(z0, z1), vaddq_u32(z2, z3));
+        zeros += vaddlvq_u32(sum);
+    }
+    int64_t nonzero = i - static_cast<int64_t>(zeros);
+    for (; i < n; ++i) nonzero += (p[i] != 0.0f) ? 1 : 0;
+    return nonzero;
+}
+
+static int64_t count_nonzero_f64_neon(const double* p, int64_t n) {
+    uint64x2_t z0 = vdupq_n_u64(0);
+    uint64x2_t z1 = vdupq_n_u64(0);
+    uint64x2_t z2 = vdupq_n_u64(0);
+    uint64x2_t z3 = vdupq_n_u64(0);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        z0 = vsubq_u64(z0, vceqzq_f64(vld1q_f64(p + i)));
+        z1 = vsubq_u64(z1, vceqzq_f64(vld1q_f64(p + i + 2)));
+        z2 = vsubq_u64(z2, vceqzq_f64(vld1q_f64(p + i + 4)));
+        z3 = vsubq_u64(z3, vceqzq_f64(vld1q_f64(p + i + 6)));
+    }
+    const uint64x2_t sum = vaddq_u64(vaddq_u64(z0, z1), vaddq_u64(z2, z3));
+    int64_t nonzero = i - static_cast<int64_t>(vaddvq_u64(sum));
+    for (; i < n; ++i) nonzero += (p[i] != 0.0) ? 1 : 0;
+    return nonzero;
+}
+
+static int64_t count_nonzero_u32_neon(const uint32_t* p, int64_t n) {
+    uint64_t zeros = 0;
+    int64_t i = 0;
+    constexpr int64_t kChunk = 1 << 24;
+    while (i + 16 <= n) {
+        const int64_t chunk_end = std::min(n, i + kChunk);
+        uint32x4_t z0 = vdupq_n_u32(0);
+        uint32x4_t z1 = vdupq_n_u32(0);
+        uint32x4_t z2 = vdupq_n_u32(0);
+        uint32x4_t z3 = vdupq_n_u32(0);
+        for (; i + 16 <= chunk_end; i += 16) {
+            z0 = vsubq_u32(z0, vceqzq_u32(vld1q_u32(p + i)));
+            z1 = vsubq_u32(z1, vceqzq_u32(vld1q_u32(p + i + 4)));
+            z2 = vsubq_u32(z2, vceqzq_u32(vld1q_u32(p + i + 8)));
+            z3 = vsubq_u32(z3, vceqzq_u32(vld1q_u32(p + i + 12)));
+        }
+        const uint32x4_t sum = vaddq_u32(vaddq_u32(z0, z1), vaddq_u32(z2, z3));
+        zeros += vaddlvq_u32(sum);
+    }
+    int64_t nonzero = i - static_cast<int64_t>(zeros);
+    for (; i < n; ++i) nonzero += (p[i] != 0u) ? 1 : 0;
+    return nonzero;
+}
+
+static int64_t count_nonzero_u64_neon(const uint64_t* p, int64_t n) {
+    uint64x2_t z0 = vdupq_n_u64(0);
+    uint64x2_t z1 = vdupq_n_u64(0);
+    uint64x2_t z2 = vdupq_n_u64(0);
+    uint64x2_t z3 = vdupq_n_u64(0);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        z0 = vsubq_u64(z0, vceqzq_u64(vld1q_u64(p + i)));
+        z1 = vsubq_u64(z1, vceqzq_u64(vld1q_u64(p + i + 2)));
+        z2 = vsubq_u64(z2, vceqzq_u64(vld1q_u64(p + i + 4)));
+        z3 = vsubq_u64(z3, vceqzq_u64(vld1q_u64(p + i + 6)));
+    }
+    const uint64x2_t sum = vaddq_u64(vaddq_u64(z0, z1), vaddq_u64(z2, z3));
+    int64_t nonzero = i - static_cast<int64_t>(vaddvq_u64(sum));
+    for (; i < n; ++i) nonzero += (p[i] != 0ULL) ? 1 : 0;
+    return nonzero;
+}
+
+static int64_t count_nonzero_u16_neon(const void* raw, int64_t n, uint16_t mask_bits) {
+    const auto* bp = static_cast<const uint8_t*>(raw);
+    const uint16x8_t vmask = vdupq_n_u16(mask_bits);
+    uint64_t zeros = 0;
+    int64_t i = 0;
+    // <= 2048 iters * 32 elems = 65536 elems -> max lane in sum <= 8192 << 65535.
+    constexpr int64_t kChunk = 1 << 16;
+    while (i + 32 <= n) {
+        const int64_t chunk_end = std::min(n, i + kChunk);
+        uint16x8_t z0 = vdupq_n_u16(0);
+        uint16x8_t z1 = vdupq_n_u16(0);
+        uint16x8_t z2 = vdupq_n_u16(0);
+        uint16x8_t z3 = vdupq_n_u16(0);
+        for (; i + 32 <= chunk_end; i += 32) {
+            z0 = vsubq_u16(z0, vceqzq_u16(vandq_u16(vreinterpretq_u16_u8(vld1q_u8(bp + i * 2)), vmask)));
+            z1 = vsubq_u16(z1, vceqzq_u16(vandq_u16(vreinterpretq_u16_u8(vld1q_u8(bp + (i + 8) * 2)), vmask)));
+            z2 = vsubq_u16(z2, vceqzq_u16(vandq_u16(vreinterpretq_u16_u8(vld1q_u8(bp + (i + 16) * 2)), vmask)));
+            z3 = vsubq_u16(z3, vceqzq_u16(vandq_u16(vreinterpretq_u16_u8(vld1q_u8(bp + (i + 24) * 2)), vmask)));
+        }
+        const uint16x8_t sum = vaddq_u16(vaddq_u16(z0, z1), vaddq_u16(z2, z3));
+        zeros += static_cast<uint64_t>(vaddlvq_u16(sum));
+    }
+    int64_t nonzero = i - static_cast<int64_t>(zeros);
+    for (; i < n; ++i) {
+        uint16_t v;
+        std::memcpy(&v, bp + i * 2, sizeof(v));
+        nonzero += ((v & mask_bits) != 0u) ? 1 : 0;
+    }
+    return nonzero;
+}
+
+static int64_t count_nonzero_u8_neon(const uint8_t* p, int64_t n) {
+    uint64_t zeros = 0;
+    int64_t i = 0;
+    // 60 iters * 64 bytes = 3840 bytes -> each lane in z0..z3 <= 60, sum <= 240 <= 255.
+    constexpr int64_t kChunk = 60 * 64;
+    while (i + 64 <= n) {
+        const int64_t chunk_end = std::min(n, i + kChunk);
+        uint8x16_t z0 = vdupq_n_u8(0);
+        uint8x16_t z1 = vdupq_n_u8(0);
+        uint8x16_t z2 = vdupq_n_u8(0);
+        uint8x16_t z3 = vdupq_n_u8(0);
+        for (; i + 64 <= chunk_end; i += 64) {
+            z0 = vsubq_u8(z0, vceqzq_u8(vld1q_u8(p + i)));
+            z1 = vsubq_u8(z1, vceqzq_u8(vld1q_u8(p + i + 16)));
+            z2 = vsubq_u8(z2, vceqzq_u8(vld1q_u8(p + i + 32)));
+            z3 = vsubq_u8(z3, vceqzq_u8(vld1q_u8(p + i + 48)));
+        }
+        const uint8x16_t sum = vaddq_u8(vaddq_u8(z0, z1), vaddq_u8(z2, z3));
+        zeros += static_cast<uint64_t>(vaddlvq_u8(sum));
+    }
+    int64_t nonzero = i - static_cast<int64_t>(zeros);
+    for (; i < n; ++i) nonzero += (p[i] != 0u) ? 1 : 0;
+    return nonzero;
+}
+#endif
+
+template <typename scalar_t>
+static int64_t count_nonzero_contiguous_range(const scalar_t* p, int64_t n) {
+    if (n <= 0) return 0;
+#if defined(TP_REDUCE_CPU_X86_AVX2)
+    static const bool has_avx512f = reduce_has_avx512f();
+    static const bool has_avx512bw = reduce_has_avx512bw();
+    static const bool has_avx2 = reduce_has_avx2();
+    if constexpr (std::is_same_v<scalar_t, float>) {
+        if (has_avx512f) return count_nonzero_f32_avx512(p, n);
+        if (has_avx2) return count_nonzero_f32_avx2(p, n);
+    } else if constexpr (std::is_same_v<scalar_t, double>) {
+        if (has_avx512f) return count_nonzero_f64_avx512(p, n);
+        if (has_avx2) return count_nonzero_f64_avx2(p, n);
+    } else if constexpr (std::is_same_v<scalar_t, int32_t> || std::is_same_v<scalar_t, uint32_t>) {
+        const auto* up = reinterpret_cast<const uint32_t*>(p);
+        if (has_avx512f) return count_nonzero_u32_avx512(up, n);
+        if (has_avx2) return count_nonzero_u32_avx2(up, n);
+    } else if constexpr (std::is_same_v<scalar_t, int64_t> || std::is_same_v<scalar_t, uint64_t>) {
+        const auto* up = reinterpret_cast<const uint64_t*>(p);
+        if (has_avx512f) return count_nonzero_u64_avx512(up, n);
+        if (has_avx2) return count_nonzero_u64_avx2(up, n);
+    } else if constexpr (std::is_same_v<scalar_t, int16_t> || std::is_same_v<scalar_t, uint16_t>) {
+        if (has_avx512bw) return count_nonzero_u16_avx512(p, n, 0xFFFFu);
+        if (has_avx2) return count_nonzero_u16_avx2(p, n, 0xFFFFu);
+    } else if constexpr (std::is_same_v<scalar_t, Half> || std::is_same_v<scalar_t, BFloat16>) {
+        if (has_avx512bw) return count_nonzero_u16_avx512(p, n, 0x7FFFu);
+        if (has_avx2) return count_nonzero_u16_avx2(p, n, 0x7FFFu);
+    } else if constexpr (std::is_same_v<scalar_t, uint8_t> || std::is_same_v<scalar_t, int8_t> ||
+                         std::is_same_v<scalar_t, bool>) {
+        const auto* up = reinterpret_cast<const uint8_t*>(p);
+        if (has_avx512bw) return count_nonzero_u8_avx512(up, n);
+        if (has_avx2) return count_nonzero_u8_avx2(up, n);
+    }
+#elif defined(TP_REDUCE_CPU_ARM64_NEON)
+    if constexpr (std::is_same_v<scalar_t, float>) {
+        return count_nonzero_f32_neon(p, n);
+    } else if constexpr (std::is_same_v<scalar_t, double>) {
+        return count_nonzero_f64_neon(p, n);
+    } else if constexpr (std::is_same_v<scalar_t, int32_t> || std::is_same_v<scalar_t, uint32_t>) {
+        return count_nonzero_u32_neon(reinterpret_cast<const uint32_t*>(p), n);
+    } else if constexpr (std::is_same_v<scalar_t, int64_t> || std::is_same_v<scalar_t, uint64_t>) {
+        return count_nonzero_u64_neon(reinterpret_cast<const uint64_t*>(p), n);
+    } else if constexpr (std::is_same_v<scalar_t, int16_t> || std::is_same_v<scalar_t, uint16_t>) {
+        return count_nonzero_u16_neon(p, n, 0xFFFFu);
+    } else if constexpr (std::is_same_v<scalar_t, Half> || std::is_same_v<scalar_t, BFloat16>) {
+        return count_nonzero_u16_neon(p, n, 0x7FFFu);
+    } else if constexpr (std::is_same_v<scalar_t, uint8_t> || std::is_same_v<scalar_t, int8_t> ||
+                         std::is_same_v<scalar_t, bool>) {
+        return count_nonzero_u8_neon(reinterpret_cast<const uint8_t*>(p), n);
+    }
+#endif
+    int64_t local_count = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        local_count += count_nonzero_value(p[i]) ? 1 : 0;
+    }
+    return local_count;
+}
+
 template <typename scalar_t>
 int64_t count_nonzero_flat_cpu_impl(const Tensor& self) {
-    Tensor input = self.contiguous();
+    Tensor owned;
+    const Tensor& input = self.is_contiguous() ? self : (owned = self.contiguous());
+    const int64_t n = input.numel();
+    if (n == 0) return 0;
     const scalar_t* input_data = input.data_ptr<scalar_t>();
-    std::vector<int64_t> thread_counts(
-        static_cast<size_t>(get_num_threads()), 0);
-    parallel_for(0, input.numel(), GRAIN_SIZE,
-                 [&](int64_t begin, int64_t end) {
-        int64_t local_count = 0;
-        for (int64_t i = begin; i < end; ++i) {
-            local_count += count_nonzero_value(input_data[i]) ? 1 : 0;
-        }
-        thread_counts[static_cast<size_t>(get_thread_num())] += local_count;
+    const int64_t nthreads = get_num_threads();
+    const int64_t grain = std::max<int64_t>(
+        1, static_cast<int64_t>(65536u / std::max<size_t>(sizeof(scalar_t), 1u)));
+    if (n <= grain || nthreads <= 1 || in_parallel_region()) {
+        return count_nonzero_contiguous_range<scalar_t>(input_data, n);
+    }
+    struct alignas(64) PaddedCount {
+        int64_t value = 0;
+    };
+    PaddedCount stack_counts[64];
+    std::vector<PaddedCount> heap_counts;
+    PaddedCount* counts = stack_counts;
+    const size_t nslots = static_cast<size_t>(nthreads);
+    if (nslots > 64u) {
+        heap_counts.resize(nslots);
+        counts = heap_counts.data();
+    }
+    parallel_for(0, n, grain, [&](int64_t begin, int64_t end) {
+        const int64_t local_count =
+            count_nonzero_contiguous_range<scalar_t>(input_data + begin, end - begin);
+        counts[static_cast<size_t>(get_thread_num())].value += local_count;
     });
     int64_t count = 0;
-    for (const int64_t thread_count : thread_counts) count += thread_count;
+    for (size_t t = 0; t < nslots; ++t) count += counts[t].value;
     return count;
 }
 
@@ -1218,7 +2389,8 @@ Tensor count_nonzero_one_dim_cpu_impl(const Tensor& self, int64_t dim) {
     for (int64_t i = dim + 1; i < nd; ++i) inner *= self.size(i);
     const int64_t dim_size = self.size(dim);
 
-    Tensor sc = self.contiguous();
+    Tensor sc_owned;
+    const Tensor& sc = self.is_contiguous() ? self : (sc_owned = self.contiguous());
     Tensor out = Tensor::empty(out_shape, DType::Int64, self.device());
     const int64_t tasks = outer * inner;
     if (tasks == 0) return out;
@@ -1234,10 +2406,19 @@ Tensor count_nonzero_one_dim_cpu_impl(const Tensor& self, int64_t dim) {
     // One task counts one row, so the grain counts the rows a chunk covers.
     const int64_t grain = std::max<int64_t>(
         1, GRAIN_SIZE / std::max<int64_t>(dim_size * inner, 1));
+    if (inner == 1) {
+        parallel_for(0, outer, grain, [&](int64_t begin, int64_t end) {
+            for (int64_t o = begin; o < end; ++o) {
+                op[o] = count_nonzero_contiguous_range<scalar_t>(
+                    in + o * dim_size, dim_size);
+            }
+        });
+        return out;
+    }
     parallel_for(0, tasks, grain, [&](int64_t begin, int64_t end) {
         for (int64_t t = begin; t < end; ++t) {
-            const int64_t o = inner == 1 ? t : t / inner;
-            const int64_t in_off = inner == 1 ? 0 : t % inner;
+            const int64_t o = t / inner;
+            const int64_t in_off = t % inner;
             const int64_t base = o * dim_size * inner + in_off;
             int64_t count = 0;
             for (int64_t k = 0; k < dim_size; ++k) {
@@ -1259,7 +2440,9 @@ Tensor count_nonzero_cpu(const Tensor& self, const std::vector<int64_t>& dim) {
             default: TP_THROW(TypeError, "count_nonzero: unsupported dtype");
         }
 #undef TP_COUNT_CASE
-        return Tensor::zeros({}, DType::Int64, self.device()).fill_(Scalar(count));
+        Tensor out = Tensor::empty({}, DType::Int64, self.device());
+        *out.data_ptr<int64_t>() = count;
+        return out;
     }
     // One reduced dimension has a walk of its own; more than one falls back
     // to the composed reduction.

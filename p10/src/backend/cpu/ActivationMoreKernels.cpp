@@ -34,12 +34,18 @@
 #include "OpMathType.h"
 #include "Utils.h"
 #include "cpu/ActivationUnaryKernels.h"
+#include "cpu/VecUnary.h"
 
 #include <cmath>
 #include <optional>
 #include <tuple>
 #include <utility>
 #include <vector>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include "OutWrite.h"
 
 namespace tensorplay {
@@ -496,25 +502,76 @@ Tensor& _log_softmax_backward_data_out_cpu(const Tensor& grad_output,
 // _prelu_kernel
 // ---------------------------------------------------------------------------
 
-// One sweep of the per-layer PReLU form (single-element slope).  Positive
-// lanes pass through, negative lanes scale; a lane select preserves the
-// negative answers.  The target attribute is what makes the compiler keep
-// the lane loop instead of falling back to a scalar walk; the guard below
-// is about the toolchain that offers the attribute, not the ISA macro.
+// Vectorized sweeps for per-layer (scalar weight) and elementwise PReLU.
+// Note on scalar slope fast paths (for finite w > 0):
+//   0 < w <= 1: x > 0 ? x : w*x  ==  max(w*x, x)  (NaN propagates via 2nd op on x86 and vmaxq on NEON)
+//   w > 1:      x > 0 ? x : w*x  ==  min(w*x, x)  (even if w*x overflows to +inf for huge x > 0, min(+inf, x) == x)
+//   w == 0:     x > 0 ? x : 0    ==  max(0, x)    (for -0.0, -0.0 > 0 is false -> 0.0 * -0.0 = -0.0, and vmaxps(+0, -0) = -0.0)
+// Note: we use general compare-blend for w <= 0 or non-finite w (including NaN/Inf).
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-__attribute__((target("avx2,fma"), noinline))
-static void prelu_f32_sweep(const float* x, float* d, float w, int64_t n) {
+__attribute__((target("avx512f"), noinline))
+static void prelu_f32_sweep_avx512(const float* __restrict x, float* __restrict d,
+                                   float w, int64_t n) {
     int64_t i = 0;
-    // The target attribute above enables the AVX2 ISA for this function even
-    // though the translation unit compiles without it, so no __AVX2__ guard
-    // belongs here -- the macro stays undefined and would cut the lanes out.
-    const __m256 vw = _mm256_set1_ps(w);
-    const __m256 zero = _mm256_setzero_ps();
-    for (; i + 8 <= n; i += 8) {
-        const __m256 v = _mm256_loadu_ps(x + i);
-        const __m256 neg = _mm256_mul_ps(v, vw);
-        const __m256 mask = _mm256_cmp_ps(v, zero, _CMP_GT_OQ);
-        _mm256_storeu_ps(d + i, _mm256_blendv_ps(neg, v, mask));
+    const __m512 vw = _mm512_set1_ps(w);
+    if (w > 0.0f && w <= 1.0f) {
+        for (; i + 64 <= n; i += 64) {
+            const __m512 x0 = _mm512_loadu_ps(x + i);
+            const __m512 x1 = _mm512_loadu_ps(x + i + 16);
+            const __m512 x2 = _mm512_loadu_ps(x + i + 32);
+            const __m512 x3 = _mm512_loadu_ps(x + i + 48);
+            const __m512 r0 = _mm512_max_ps(_mm512_mul_ps(x0, vw), x0);
+            const __m512 r1 = _mm512_max_ps(_mm512_mul_ps(x1, vw), x1);
+            const __m512 r2 = _mm512_max_ps(_mm512_mul_ps(x2, vw), x2);
+            const __m512 r3 = _mm512_max_ps(_mm512_mul_ps(x3, vw), x3);
+            _mm512_storeu_ps(d + i,      r0);
+            _mm512_storeu_ps(d + i + 16, r1);
+            _mm512_storeu_ps(d + i + 32, r2);
+            _mm512_storeu_ps(d + i + 48, r3);
+        }
+        for (; i + 16 <= n; i += 16) {
+            const __m512 v = _mm512_loadu_ps(x + i);
+            _mm512_storeu_ps(d + i, _mm512_max_ps(_mm512_mul_ps(v, vw), v));
+        }
+    } else if (w > 1.0f && std::isfinite(w)) {
+        for (; i + 64 <= n; i += 64) {
+            const __m512 x0 = _mm512_loadu_ps(x + i);
+            const __m512 x1 = _mm512_loadu_ps(x + i + 16);
+            const __m512 x2 = _mm512_loadu_ps(x + i + 32);
+            const __m512 x3 = _mm512_loadu_ps(x + i + 48);
+            const __m512 r0 = _mm512_min_ps(_mm512_mul_ps(x0, vw), x0);
+            const __m512 r1 = _mm512_min_ps(_mm512_mul_ps(x1, vw), x1);
+            const __m512 r2 = _mm512_min_ps(_mm512_mul_ps(x2, vw), x2);
+            const __m512 r3 = _mm512_min_ps(_mm512_mul_ps(x3, vw), x3);
+            _mm512_storeu_ps(d + i,      r0);
+            _mm512_storeu_ps(d + i + 16, r1);
+            _mm512_storeu_ps(d + i + 32, r2);
+            _mm512_storeu_ps(d + i + 48, r3);
+        }
+        for (; i + 16 <= n; i += 16) {
+            const __m512 v = _mm512_loadu_ps(x + i);
+            _mm512_storeu_ps(d + i, _mm512_min_ps(_mm512_mul_ps(v, vw), v));
+        }
+    } else {
+        const __m512 zero = _mm512_setzero_ps();
+        for (; i + 64 <= n; i += 64) {
+            const __m512 x0 = _mm512_loadu_ps(x + i);
+            const __m512 x1 = _mm512_loadu_ps(x + i + 16);
+            const __m512 x2 = _mm512_loadu_ps(x + i + 32);
+            const __m512 x3 = _mm512_loadu_ps(x + i + 48);
+            const __m512 r0 = _mm512_mask_mov_ps(_mm512_mul_ps(x0, vw), _mm512_cmp_ps_mask(x0, zero, _CMP_GT_OQ), x0);
+            const __m512 r1 = _mm512_mask_mov_ps(_mm512_mul_ps(x1, vw), _mm512_cmp_ps_mask(x1, zero, _CMP_GT_OQ), x1);
+            const __m512 r2 = _mm512_mask_mov_ps(_mm512_mul_ps(x2, vw), _mm512_cmp_ps_mask(x2, zero, _CMP_GT_OQ), x2);
+            const __m512 r3 = _mm512_mask_mov_ps(_mm512_mul_ps(x3, vw), _mm512_cmp_ps_mask(x3, zero, _CMP_GT_OQ), x3);
+            _mm512_storeu_ps(d + i,      r0);
+            _mm512_storeu_ps(d + i + 16, r1);
+            _mm512_storeu_ps(d + i + 32, r2);
+            _mm512_storeu_ps(d + i + 48, r3);
+        }
+        for (; i + 16 <= n; i += 16) {
+            const __m512 v = _mm512_loadu_ps(x + i);
+            _mm512_storeu_ps(d + i, _mm512_mask_mov_ps(_mm512_mul_ps(v, vw), _mm512_cmp_ps_mask(v, zero, _CMP_GT_OQ), v));
+        }
     }
     for (; i < n; ++i) {
         const float v = x[i];
@@ -522,13 +579,135 @@ static void prelu_f32_sweep(const float* x, float* d, float w, int64_t n) {
     }
 }
 
-// One sweep of the elementwise PReLU form (a slope per element).  Positive
-// lanes pass through, negative lanes scale by their own slope.
-__attribute__((target("avx2,fma"), noinline))
-static void prelu_f32_sweep_elementwise(const float* x, const float* w,
-                                        float* d, int64_t n) {
+__attribute__((target("avx512f"), noinline))
+static void prelu_f32_sweep_elementwise_avx512(const float* __restrict x,
+                                               const float* __restrict w,
+                                               float* __restrict d, int64_t n) {
+    int64_t i = 0;
+    const __m512 zero = _mm512_setzero_ps();
+    for (; i + 64 <= n; i += 64) {
+        const __m512 x0 = _mm512_loadu_ps(x + i);
+        const __m512 x1 = _mm512_loadu_ps(x + i + 16);
+        const __m512 x2 = _mm512_loadu_ps(x + i + 32);
+        const __m512 x3 = _mm512_loadu_ps(x + i + 48);
+        const __m512 w0 = _mm512_loadu_ps(w + i);
+        const __m512 w1 = _mm512_loadu_ps(w + i + 16);
+        const __m512 w2 = _mm512_loadu_ps(w + i + 32);
+        const __m512 w3 = _mm512_loadu_ps(w + i + 48);
+        const __m512 r0 = _mm512_mask_mov_ps(_mm512_mul_ps(x0, w0), _mm512_cmp_ps_mask(x0, zero, _CMP_GT_OQ), x0);
+        const __m512 r1 = _mm512_mask_mov_ps(_mm512_mul_ps(x1, w1), _mm512_cmp_ps_mask(x1, zero, _CMP_GT_OQ), x1);
+        const __m512 r2 = _mm512_mask_mov_ps(_mm512_mul_ps(x2, w2), _mm512_cmp_ps_mask(x2, zero, _CMP_GT_OQ), x2);
+        const __m512 r3 = _mm512_mask_mov_ps(_mm512_mul_ps(x3, w3), _mm512_cmp_ps_mask(x3, zero, _CMP_GT_OQ), x3);
+        _mm512_storeu_ps(d + i,      r0);
+        _mm512_storeu_ps(d + i + 16, r1);
+        _mm512_storeu_ps(d + i + 32, r2);
+        _mm512_storeu_ps(d + i + 48, r3);
+    }
+    for (; i + 16 <= n; i += 16) {
+        const __m512 v = _mm512_loadu_ps(x + i);
+        const __m512 neg = _mm512_mul_ps(v, _mm512_loadu_ps(w + i));
+        _mm512_storeu_ps(d + i, _mm512_mask_mov_ps(neg, _mm512_cmp_ps_mask(v, zero, _CMP_GT_OQ), v));
+    }
+    for (; i < n; ++i) {
+        const float v = x[i];
+        d[i] = v > 0.0f ? v : v * w[i];
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+static void prelu_f32_sweep(const float* __restrict x, float* __restrict d,
+                            float w, int64_t n) {
+    int64_t i = 0;
+    const __m256 vw = _mm256_set1_ps(w);
+    if (w > 0.0f && w <= 1.0f) {
+        for (; i + 32 <= n; i += 32) {
+            const __m256 x0 = _mm256_loadu_ps(x + i);
+            const __m256 x1 = _mm256_loadu_ps(x + i + 8);
+            const __m256 x2 = _mm256_loadu_ps(x + i + 16);
+            const __m256 x3 = _mm256_loadu_ps(x + i + 24);
+            const __m256 r0 = _mm256_max_ps(_mm256_mul_ps(x0, vw), x0);
+            const __m256 r1 = _mm256_max_ps(_mm256_mul_ps(x1, vw), x1);
+            const __m256 r2 = _mm256_max_ps(_mm256_mul_ps(x2, vw), x2);
+            const __m256 r3 = _mm256_max_ps(_mm256_mul_ps(x3, vw), x3);
+            _mm256_storeu_ps(d + i,      r0);
+            _mm256_storeu_ps(d + i + 8,  r1);
+            _mm256_storeu_ps(d + i + 16, r2);
+            _mm256_storeu_ps(d + i + 24, r3);
+        }
+        for (; i + 8 <= n; i += 8) {
+            const __m256 v = _mm256_loadu_ps(x + i);
+            _mm256_storeu_ps(d + i, _mm256_max_ps(_mm256_mul_ps(v, vw), v));
+        }
+    } else if (w > 1.0f && std::isfinite(w)) {
+        for (; i + 32 <= n; i += 32) {
+            const __m256 x0 = _mm256_loadu_ps(x + i);
+            const __m256 x1 = _mm256_loadu_ps(x + i + 8);
+            const __m256 x2 = _mm256_loadu_ps(x + i + 16);
+            const __m256 x3 = _mm256_loadu_ps(x + i + 24);
+            const __m256 r0 = _mm256_min_ps(_mm256_mul_ps(x0, vw), x0);
+            const __m256 r1 = _mm256_min_ps(_mm256_mul_ps(x1, vw), x1);
+            const __m256 r2 = _mm256_min_ps(_mm256_mul_ps(x2, vw), x2);
+            const __m256 r3 = _mm256_min_ps(_mm256_mul_ps(x3, vw), x3);
+            _mm256_storeu_ps(d + i,      r0);
+            _mm256_storeu_ps(d + i + 8,  r1);
+            _mm256_storeu_ps(d + i + 16, r2);
+            _mm256_storeu_ps(d + i + 24, r3);
+        }
+        for (; i + 8 <= n; i += 8) {
+            const __m256 v = _mm256_loadu_ps(x + i);
+            _mm256_storeu_ps(d + i, _mm256_min_ps(_mm256_mul_ps(v, vw), v));
+        }
+    } else {
+        const __m256 zero = _mm256_setzero_ps();
+        for (; i + 32 <= n; i += 32) {
+            const __m256 x0 = _mm256_loadu_ps(x + i);
+            const __m256 x1 = _mm256_loadu_ps(x + i + 8);
+            const __m256 x2 = _mm256_loadu_ps(x + i + 16);
+            const __m256 x3 = _mm256_loadu_ps(x + i + 24);
+            const __m256 r0 = _mm256_blendv_ps(_mm256_mul_ps(x0, vw), x0, _mm256_cmp_ps(x0, zero, _CMP_GT_OQ));
+            const __m256 r1 = _mm256_blendv_ps(_mm256_mul_ps(x1, vw), x1, _mm256_cmp_ps(x1, zero, _CMP_GT_OQ));
+            const __m256 r2 = _mm256_blendv_ps(_mm256_mul_ps(x2, vw), x2, _mm256_cmp_ps(x2, zero, _CMP_GT_OQ));
+            const __m256 r3 = _mm256_blendv_ps(_mm256_mul_ps(x3, vw), x3, _mm256_cmp_ps(x3, zero, _CMP_GT_OQ));
+            _mm256_storeu_ps(d + i,      r0);
+            _mm256_storeu_ps(d + i + 8,  r1);
+            _mm256_storeu_ps(d + i + 16, r2);
+            _mm256_storeu_ps(d + i + 24, r3);
+        }
+        for (; i + 8 <= n; i += 8) {
+            const __m256 v = _mm256_loadu_ps(x + i);
+            _mm256_storeu_ps(d + i, _mm256_blendv_ps(_mm256_mul_ps(v, vw), v, _mm256_cmp_ps(v, zero, _CMP_GT_OQ)));
+        }
+    }
+    for (; i < n; ++i) {
+        const float v = x[i];
+        d[i] = v > 0.0f ? v : v * w;
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+static void prelu_f32_sweep_elementwise(const float* __restrict x,
+                                        const float* __restrict w,
+                                        float* __restrict d, int64_t n) {
     int64_t i = 0;
     const __m256 zero = _mm256_setzero_ps();
+    for (; i + 32 <= n; i += 32) {
+        const __m256 x0 = _mm256_loadu_ps(x + i);
+        const __m256 x1 = _mm256_loadu_ps(x + i + 8);
+        const __m256 x2 = _mm256_loadu_ps(x + i + 16);
+        const __m256 x3 = _mm256_loadu_ps(x + i + 24);
+        const __m256 w0 = _mm256_loadu_ps(w + i);
+        const __m256 w1 = _mm256_loadu_ps(w + i + 8);
+        const __m256 w2 = _mm256_loadu_ps(w + i + 16);
+        const __m256 w3 = _mm256_loadu_ps(w + i + 24);
+        const __m256 r0 = _mm256_blendv_ps(_mm256_mul_ps(x0, w0), x0, _mm256_cmp_ps(x0, zero, _CMP_GT_OQ));
+        const __m256 r1 = _mm256_blendv_ps(_mm256_mul_ps(x1, w1), x1, _mm256_cmp_ps(x1, zero, _CMP_GT_OQ));
+        const __m256 r2 = _mm256_blendv_ps(_mm256_mul_ps(x2, w2), x2, _mm256_cmp_ps(x2, zero, _CMP_GT_OQ));
+        const __m256 r3 = _mm256_blendv_ps(_mm256_mul_ps(x3, w3), x3, _mm256_cmp_ps(x3, zero, _CMP_GT_OQ));
+        _mm256_storeu_ps(d + i,      r0);
+        _mm256_storeu_ps(d + i + 8,  r1);
+        _mm256_storeu_ps(d + i + 16, r2);
+        _mm256_storeu_ps(d + i + 24, r3);
+    }
     for (; i + 8 <= n; i += 8) {
         const __m256 v = _mm256_loadu_ps(x + i);
         const __m256 neg = _mm256_mul_ps(v, _mm256_loadu_ps(w + i));
@@ -540,7 +719,110 @@ static void prelu_f32_sweep_elementwise(const float* x, const float* w,
         d[i] = v > 0.0f ? v : v * w[i];
     }
 }
-#endif  // __x86_64__ && (__GNUC__ || __clang__)
+#elif defined(__aarch64__)
+static void prelu_f32_sweep_neon(const float* __restrict x, float* __restrict d,
+                                 float w, int64_t n) {
+    int64_t i = 0;
+    const float32x4_t vw = vdupq_n_f32(w);
+    if (w > 0.0f && w <= 1.0f) {
+        for (; i + 16 <= n; i += 16) {
+            const float32x4_t x0 = vld1q_f32(x + i);
+            const float32x4_t x1 = vld1q_f32(x + i + 4);
+            const float32x4_t x2 = vld1q_f32(x + i + 8);
+            const float32x4_t x3 = vld1q_f32(x + i + 12);
+            const float32x4_t r0 = vmaxq_f32(vmulq_f32(x0, vw), x0);
+            const float32x4_t r1 = vmaxq_f32(vmulq_f32(x1, vw), x1);
+            const float32x4_t r2 = vmaxq_f32(vmulq_f32(x2, vw), x2);
+            const float32x4_t r3 = vmaxq_f32(vmulq_f32(x3, vw), x3);
+            vst1q_f32(d + i,      r0);
+            vst1q_f32(d + i + 4,  r1);
+            vst1q_f32(d + i + 8,  r2);
+            vst1q_f32(d + i + 12, r3);
+        }
+        for (; i + 4 <= n; i += 4) {
+            const float32x4_t v = vld1q_f32(x + i);
+            vst1q_f32(d + i, vmaxq_f32(vmulq_f32(v, vw), v));
+        }
+    } else if (w > 1.0f && std::isfinite(w)) {
+        for (; i + 16 <= n; i += 16) {
+            const float32x4_t x0 = vld1q_f32(x + i);
+            const float32x4_t x1 = vld1q_f32(x + i + 4);
+            const float32x4_t x2 = vld1q_f32(x + i + 8);
+            const float32x4_t x3 = vld1q_f32(x + i + 12);
+            const float32x4_t r0 = vminq_f32(vmulq_f32(x0, vw), x0);
+            const float32x4_t r1 = vminq_f32(vmulq_f32(x1, vw), x1);
+            const float32x4_t r2 = vminq_f32(vmulq_f32(x2, vw), x2);
+            const float32x4_t r3 = vminq_f32(vmulq_f32(x3, vw), x3);
+            vst1q_f32(d + i,      r0);
+            vst1q_f32(d + i + 4,  r1);
+            vst1q_f32(d + i + 8,  r2);
+            vst1q_f32(d + i + 12, r3);
+        }
+        for (; i + 4 <= n; i += 4) {
+            const float32x4_t v = vld1q_f32(x + i);
+            vst1q_f32(d + i, vminq_f32(vmulq_f32(v, vw), v));
+        }
+    } else {
+        const float32x4_t zero = vdupq_n_f32(0.0f);
+        for (; i + 16 <= n; i += 16) {
+            const float32x4_t x0 = vld1q_f32(x + i);
+            const float32x4_t x1 = vld1q_f32(x + i + 4);
+            const float32x4_t x2 = vld1q_f32(x + i + 8);
+            const float32x4_t x3 = vld1q_f32(x + i + 12);
+            const float32x4_t r0 = vbslq_f32(vcgtq_f32(x0, zero), x0, vmulq_f32(x0, vw));
+            const float32x4_t r1 = vbslq_f32(vcgtq_f32(x1, zero), x1, vmulq_f32(x1, vw));
+            const float32x4_t r2 = vbslq_f32(vcgtq_f32(x2, zero), x2, vmulq_f32(x2, vw));
+            const float32x4_t r3 = vbslq_f32(vcgtq_f32(x3, zero), x3, vmulq_f32(x3, vw));
+            vst1q_f32(d + i,      r0);
+            vst1q_f32(d + i + 4,  r1);
+            vst1q_f32(d + i + 8,  r2);
+            vst1q_f32(d + i + 12, r3);
+        }
+        for (; i + 4 <= n; i += 4) {
+            const float32x4_t v = vld1q_f32(x + i);
+            vst1q_f32(d + i, vbslq_f32(vcgtq_f32(v, zero), v, vmulq_f32(v, vw)));
+        }
+    }
+    for (; i < n; ++i) {
+        const float v = x[i];
+        d[i] = v > 0.0f ? v : v * w;
+    }
+}
+
+static void prelu_f32_sweep_elementwise_neon(const float* __restrict x,
+                                             const float* __restrict w,
+                                             float* __restrict d, int64_t n) {
+    int64_t i = 0;
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    for (; i + 16 <= n; i += 16) {
+        const float32x4_t x0 = vld1q_f32(x + i);
+        const float32x4_t x1 = vld1q_f32(x + i + 4);
+        const float32x4_t x2 = vld1q_f32(x + i + 8);
+        const float32x4_t x3 = vld1q_f32(x + i + 12);
+        const float32x4_t w0 = vld1q_f32(w + i);
+        const float32x4_t w1 = vld1q_f32(w + i + 4);
+        const float32x4_t w2 = vld1q_f32(w + i + 8);
+        const float32x4_t w3 = vld1q_f32(w + i + 12);
+        const float32x4_t r0 = vbslq_f32(vcgtq_f32(x0, zero), x0, vmulq_f32(x0, w0));
+        const float32x4_t r1 = vbslq_f32(vcgtq_f32(x1, zero), x1, vmulq_f32(x1, w1));
+        const float32x4_t r2 = vbslq_f32(vcgtq_f32(x2, zero), x2, vmulq_f32(x2, w2));
+        const float32x4_t r3 = vbslq_f32(vcgtq_f32(x3, zero), x3, vmulq_f32(x3, w3));
+        vst1q_f32(d + i,      r0);
+        vst1q_f32(d + i + 4,  r1);
+        vst1q_f32(d + i + 8,  r2);
+        vst1q_f32(d + i + 12, r3);
+    }
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t v = vld1q_f32(x + i);
+        const float32x4_t wv = vld1q_f32(w + i);
+        vst1q_f32(d + i, vbslq_f32(vcgtq_f32(v, zero), v, vmulq_f32(v, wv)));
+    }
+    for (; i < n; ++i) {
+        const float v = x[i];
+        d[i] = v > 0.0f ? v : v * w[i];
+    }
+}
+#endif  // __x86_64__ / __aarch64__
 
 Tensor _prelu_kernel_cpu(const Tensor& self, const Tensor& weight_in) {
     if (isQuantizedType(self.dtype())) return quantized::prelu(self, weight_in);
@@ -551,36 +833,67 @@ Tensor _prelu_kernel_cpu(const Tensor& self, const Tensor& weight_in) {
         weight_in.dtype() == self.dtype() ? weight_in : weight_in.to(self.dtype());
     Tensor result = Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()),
                                   self.dtype(), self.device());
-    // Contiguous input with a single-element weight (the common per-layer
-    // form) answers in one vectorizable sweep: the slope product replaces
-    // the negative branch with a blend of the two candidates.
     const int64_t n = self.numel();
-    if (n > 0 && self.is_contiguous() && result.is_contiguous() &&
+    if (n == 0) return result;
+    if (self.is_contiguous() && result.is_contiguous() &&
         (weight.numel() == 1 || weight.numel() == n) &&
         weight.is_contiguous()) {
-        #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         if (self.dtype() == DType::Float32) {
             const float* x = self.data_ptr<float>();
             const float* wp = weight.data_ptr<float>();
             float* d = result.data_ptr<float>();
-            if (weight.numel() == 1) {
-                prelu_f32_sweep(x, d, wp[0], n);
+            const bool scalar_w = (weight.numel() == 1);
+            const float w0 = wp[0];
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (vecunary::avx512_available()) {
+                if (n <= GRAIN_SIZE) {
+                    if (scalar_w) prelu_f32_sweep_avx512(x, d, w0, n);
+                    else prelu_f32_sweep_elementwise_avx512(x, wp, d, n);
+                } else {
+                    parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) {
+                        if (scalar_w) prelu_f32_sweep_avx512(x + b, d + b, w0, e - b);
+                        else prelu_f32_sweep_elementwise_avx512(x + b, wp + b, d + b, e - b);
+                    });
+                }
+                return result;
+            }
+            if (vecunary::avx2_available()) {
+                if (n <= GRAIN_SIZE) {
+                    if (scalar_w) prelu_f32_sweep(x, d, w0, n);
+                    else prelu_f32_sweep_elementwise(x, wp, d, n);
+                } else {
+                    parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) {
+                        if (scalar_w) prelu_f32_sweep(x + b, d + b, w0, e - b);
+                        else prelu_f32_sweep_elementwise(x + b, wp + b, d + b, e - b);
+                    });
+                }
+                return result;
+            }
+#elif defined(__aarch64__)
+            if (n <= GRAIN_SIZE) {
+                if (scalar_w) prelu_f32_sweep_neon(x, d, w0, n);
+                else prelu_f32_sweep_elementwise_neon(x, wp, d, n);
             } else {
-                prelu_f32_sweep_elementwise(x, wp, d, n);
+                parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) {
+                    if (scalar_w) prelu_f32_sweep_neon(x + b, d + b, w0, e - b);
+                    else prelu_f32_sweep_elementwise_neon(x + b, wp + b, d + b, e - b);
+                });
             }
             return result;
-        }
 #endif
+        }
         if (self.dtype() == DType::Float64) {
             const double* x = self.data_ptr<double>();
             double* d = result.data_ptr<double>();
             const bool scalar_w = weight.numel() == 1;
             const double* wp = weight.data_ptr<double>();
-            for (int64_t i = 0; i < n; ++i) {
-                const double w = scalar_w ? wp[0] : wp[i];
-                const double v = x[i];
-                d[i] = v > 0.0 ? v : v * w;
-            }
+            parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) {
+                for (int64_t i = b; i < e; ++i) {
+                    const double w = scalar_w ? wp[0] : wp[i];
+                    const double v = x[i];
+                    d[i] = v > 0.0 ? v : v * w;
+                }
+            });
             return result;
         }
     }

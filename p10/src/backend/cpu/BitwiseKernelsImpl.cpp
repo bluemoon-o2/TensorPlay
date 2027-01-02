@@ -49,17 +49,32 @@ inline void parallel_binary_vectorized(
         ScalarOp scalar_op, VectorOp vector_op) {
     using Vec = tensorplay::vec::Vectorized<T>;
     constexpr int64_t width = Vec::size();
-    parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+    constexpr int64_t width4 = width * 4;
+    auto run_range = [&](int64_t begin, int64_t end) {
         int64_t index = begin;
-        const int64_t vector_end = begin + ((end - begin) / width) * width;
-        for (; index < vector_end; index += width) {
+        for (; index + width4 <= end; index += width4) {
+            const Vec r0 = vector_op(Vec::loadu(lhs + index),             Vec::loadu(rhs + index));
+            const Vec r1 = vector_op(Vec::loadu(lhs + index + width),     Vec::loadu(rhs + index + width));
+            const Vec r2 = vector_op(Vec::loadu(lhs + index + 2 * width), Vec::loadu(rhs + index + 2 * width));
+            const Vec r3 = vector_op(Vec::loadu(lhs + index + 3 * width), Vec::loadu(rhs + index + 3 * width));
+            r0.store(output + index);
+            r1.store(output + index + width);
+            r2.store(output + index + 2 * width);
+            r3.store(output + index + 3 * width);
+        }
+        for (; index + width <= end; index += width) {
             vector_op(Vec::loadu(lhs + index), Vec::loadu(rhs + index))
                 .store(output + index);
         }
         for (; index < end; ++index) {
             output[index] = scalar_op(lhs[index], rhs[index]);
         }
-    });
+    };
+    if (n <= GRAIN_SIZE) {
+        run_range(0, n);
+    } else {
+        parallel_for(0, n, GRAIN_SIZE, run_range);
+    }
 }
 
 template <typename T, typename ScalarOp, typename VectorOp>
@@ -68,18 +83,33 @@ inline void parallel_scalar_vectorized(
         ScalarOp scalar_op, VectorOp vector_op) {
     using Vec = tensorplay::vec::Vectorized<T>;
     constexpr int64_t width = Vec::size();
+    constexpr int64_t width4 = width * 4;
     const Vec vector_scalar(scalar);
-    parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+    auto run_range = [&](int64_t begin, int64_t end) {
         int64_t index = begin;
-        const int64_t vector_end = begin + ((end - begin) / width) * width;
-        for (; index < vector_end; index += width) {
+        for (; index + width4 <= end; index += width4) {
+            const Vec r0 = vector_op(Vec::loadu(input + index),             vector_scalar);
+            const Vec r1 = vector_op(Vec::loadu(input + index + width),     vector_scalar);
+            const Vec r2 = vector_op(Vec::loadu(input + index + 2 * width), vector_scalar);
+            const Vec r3 = vector_op(Vec::loadu(input + index + 3 * width), vector_scalar);
+            r0.store(output + index);
+            r1.store(output + index + width);
+            r2.store(output + index + 2 * width);
+            r3.store(output + index + 3 * width);
+        }
+        for (; index + width <= end; index += width) {
             vector_op(Vec::loadu(input + index), vector_scalar)
                 .store(output + index);
         }
         for (; index < end; ++index) {
             output[index] = scalar_op(input[index], scalar);
         }
-    });
+    };
+    if (n <= GRAIN_SIZE) {
+        run_range(0, n);
+    } else {
+        parallel_for(0, n, GRAIN_SIZE, run_range);
+    }
 }
 
 template <typename T, typename ScalarOp, typename VectorOp>
@@ -88,16 +118,31 @@ inline void parallel_unary_vectorized(
         ScalarOp scalar_op, VectorOp vector_op) {
     using Vec = tensorplay::vec::Vectorized<T>;
     constexpr int64_t width = Vec::size();
-    parallel_for(0, n, GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+    constexpr int64_t width4 = width * 4;
+    auto run_range = [&](int64_t begin, int64_t end) {
         int64_t index = begin;
-        const int64_t vector_end = begin + ((end - begin) / width) * width;
-        for (; index < vector_end; index += width) {
+        for (; index + width4 <= end; index += width4) {
+            const Vec r0 = vector_op(Vec::loadu(input + index));
+            const Vec r1 = vector_op(Vec::loadu(input + index + width));
+            const Vec r2 = vector_op(Vec::loadu(input + index + 2 * width));
+            const Vec r3 = vector_op(Vec::loadu(input + index + 3 * width));
+            r0.store(output + index);
+            r1.store(output + index + width);
+            r2.store(output + index + 2 * width);
+            r3.store(output + index + 3 * width);
+        }
+        for (; index + width <= end; index += width) {
             vector_op(Vec::loadu(input + index)).store(output + index);
         }
         for (; index < end; ++index) {
             output[index] = scalar_op(input[index]);
         }
-    });
+    };
+    if (n <= GRAIN_SIZE) {
+        run_range(0, n);
+    } else {
+        parallel_for(0, n, GRAIN_SIZE, run_range);
+    }
 }
 
 // The scalar shift path clamps invalid amounts through bitwise_shift_value;

@@ -13,6 +13,11 @@
 #include <tuple>
 #include <type_traits>
 #include <vector>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace tensorplay::cpu {
 
@@ -103,6 +108,111 @@ struct max_pool_accum<tensorplay::BFloat16> {
     using type = float;
 };
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+inline bool maxpool1d_has_avx512() {
+    static const bool ok = __builtin_cpu_supports("avx512f") != 0;
+    return ok;
+}
+inline bool maxpool1d_has_avx2() {
+    static const bool ok = __builtin_cpu_supports("avx2") != 0;
+    return ok;
+}
+
+__attribute__((target("avx512f"), noinline))
+void max_pool1d_f32_k2s2_avx512(
+        float* output, const float* input,
+        int64_t begin, int64_t end, int64_t iw, int64_t ow) {
+    const __m512i idx_even = _mm512_set_epi32(
+        30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i idx_odd = _mm512_set_epi32(
+        31, 29, 27, 25, 23, 21, 19, 17, 15, 13, 11, 9, 7, 5, 3, 1);
+    for (int64_t plane = begin; plane < end; ++plane) {
+        float* op = output + plane * ow;
+        const float* ip = input + plane * iw;
+        int64_t oj = 0;
+        for (; oj + 16 <= ow; oj += 16) {
+            const __m512 v0 = _mm512_loadu_ps(ip + 2 * oj);
+            const __m512 v1 = _mm512_loadu_ps(ip + 2 * oj + 16);
+            const __m512 a = _mm512_permutex2var_ps(v0, idx_even, v1);
+            const __m512 b = _mm512_permutex2var_ps(v0, idx_odd, v1);
+            const __mmask16 take_b =
+                _mm512_cmp_ps_mask(a, b, _CMP_LT_OQ) |
+                _mm512_cmp_ps_mask(b, b, _CMP_UNORD_Q);
+            _mm512_storeu_ps(op + oj, _mm512_mask_blend_ps(take_b, a, b));
+        }
+        for (; oj + 8 <= ow; oj += 8) {
+            const __m256 v0 = _mm256_loadu_ps(ip + 2 * oj);
+            const __m256 v1 = _mm256_loadu_ps(ip + 2 * oj + 8);
+            const __m256 a = _mm256_shuffle_ps(v0, v1, 0x88);
+            const __m256 b = _mm256_shuffle_ps(v0, v1, 0xDD);
+            const __m256 take_b = _mm256_or_ps(
+                _mm256_cmp_ps(a, b, _CMP_LT_OQ),
+                _mm256_cmp_ps(b, b, _CMP_UNORD_Q));
+            const __m256 best = _mm256_blendv_ps(a, b, take_b);
+            const __m256 ordered = _mm256_castsi256_ps(
+                _mm256_permute4x64_epi64(_mm256_castps_si256(best), 0xD8));
+            _mm256_storeu_ps(op + oj, ordered);
+        }
+        for (; oj < ow; ++oj) {
+            const float a = ip[2 * oj], b = ip[2 * oj + 1];
+            op[oj] = (std::isnan(b) || a < b) ? b : a;
+        }
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+void max_pool1d_f32_k2s2_avx2(
+        float* output, const float* input,
+        int64_t begin, int64_t end, int64_t iw, int64_t ow) {
+    for (int64_t plane = begin; plane < end; ++plane) {
+        float* op = output + plane * ow;
+        const float* ip = input + plane * iw;
+        int64_t oj = 0;
+        for (; oj + 8 <= ow; oj += 8) {
+            const __m256 v0 = _mm256_loadu_ps(ip + 2 * oj);
+            const __m256 v1 = _mm256_loadu_ps(ip + 2 * oj + 8);
+            const __m256 a = _mm256_shuffle_ps(v0, v1, 0x88);
+            const __m256 b = _mm256_shuffle_ps(v0, v1, 0xDD);
+            const __m256 take_b = _mm256_or_ps(
+                _mm256_cmp_ps(a, b, _CMP_LT_OQ),
+                _mm256_cmp_ps(b, b, _CMP_UNORD_Q));
+            const __m256 best = _mm256_blendv_ps(a, b, take_b);
+            const __m256 ordered = _mm256_castsi256_ps(
+                _mm256_permute4x64_epi64(_mm256_castps_si256(best), 0xD8));
+            _mm256_storeu_ps(op + oj, ordered);
+        }
+        for (; oj < ow; ++oj) {
+            const float a = ip[2 * oj], b = ip[2 * oj + 1];
+            op[oj] = (std::isnan(b) || a < b) ? b : a;
+        }
+    }
+}
+#elif defined(__aarch64__)
+inline void max_pool1d_f32_k2s2_neon(
+        float* output, const float* input,
+        int64_t begin, int64_t end, int64_t iw, int64_t ow) {
+    for (int64_t plane = begin; plane < end; ++plane) {
+        float* op = output + plane * ow;
+        const float* ip = input + plane * iw;
+        int64_t oj = 0;
+        for (; oj + 8 <= ow; oj += 8) {
+            const float32x4x2_t p0 = vld2q_f32(ip + 2 * oj);
+            const float32x4x2_t p1 = vld2q_f32(ip + 2 * oj + 8);
+            vst1q_f32(op + oj, vmaxq_f32(p0.val[0], p0.val[1]));
+            vst1q_f32(op + oj + 4, vmaxq_f32(p1.val[0], p1.val[1]));
+        }
+        for (; oj + 4 <= ow; oj += 4) {
+            const float32x4x2_t p0 = vld2q_f32(ip + 2 * oj);
+            vst1q_f32(op + oj, vmaxq_f32(p0.val[0], p0.val[1]));
+        }
+        for (; oj < ow; ++oj) {
+            const float a = ip[2 * oj], b = ip[2 * oj + 1];
+            op[oj] = (std::isnan(b) || a < b) ? b : a;
+        }
+    }
+}
+#endif
+
 template <typename scalar_t>
 void max_pool1d_kernel(
     scalar_t* output, const scalar_t* input, int64_t nb, int64_t nc,
@@ -115,6 +225,23 @@ void max_pool1d_kernel(
 
     auto run_range = [&](int64_t begin, int64_t end) {
         if (interior_only && kw == 2 && dj == 1) {
+            if constexpr (std::is_same_v<scalar_t, float>) {
+                if (sj == 2) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                    if (maxpool1d_has_avx512()) {
+                        max_pool1d_f32_k2s2_avx512(output, input, begin, end, iw, ow);
+                        return;
+                    }
+                    if (maxpool1d_has_avx2()) {
+                        max_pool1d_f32_k2s2_avx2(output, input, begin, end, iw, ow);
+                        return;
+                    }
+#elif defined(__aarch64__)
+                    max_pool1d_f32_k2s2_neon(output, input, begin, end, iw, ow);
+                    return;
+#endif
+                }
+            }
             for (int64_t plane = begin; plane < end; ++plane) {
                 scalar_t* op = output + plane * ow;
                 const scalar_t* ip = input + plane * iw;

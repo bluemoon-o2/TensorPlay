@@ -849,7 +849,7 @@ Tensor log_sigmoid_kernel_impl(const Tensor& self) {
 Tensor& log_sigmoid_out_cpu(const Tensor& self, Tensor& out) {
     return unary_float_strict_out_kernel(self, out, "log_sigmoid",
                                          log_sigmoid_kernel_impl, log_sigmoid_map,
-                                         vecunary::VOp::None);
+                                         vecunary::VOp::LogSigmoid);
 }
 
 Tensor log_sigmoid_backward_kernel_impl(const Tensor& grad_output, const Tensor& self) {

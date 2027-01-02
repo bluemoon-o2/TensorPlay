@@ -249,6 +249,78 @@ Tensor diag_embed_cpu(const Tensor& self, int64_t offset, int64_t dim1_, int64_t
     if (dim1 == dim2) TP_THROW(RuntimeError, "diagonal dimensions cannot be identical");
     int64_t new_dim_len =
         checked_diagonal_extent(self.size(-1), offset, "diag_embed");
+
+    // Fast fused zero-and-scatter path for 1D contiguous inputs (e.g. diag(v)):
+    // zeroes L2-sized row strips and immediately populates their diagonal
+    // entries while the cache lines are hot in L2, avoiding a full second pass
+    // of cold DRAM RFO misses plus diagonal()/copy_() dispatch overhead.
+    if (self.dim() == 1 && !isQuantizedType(self.dtype()) &&
+        subByteElementPerByte(self.dtype()) == 1) {
+        Tensor src_c = self.is_contiguous() ? self : self.contiguous();
+        Tensor result = Tensor::empty({new_dim_len, new_dim_len}, self.dtype(), self.device());
+        if (new_dim_len == 0) return result;
+
+        const int64_t len = src_c.size(0);
+        const int64_t eff_offset = (dim1 == 0) ? offset : -offset;
+        const int64_t row_start = eff_offset < 0 ? -eff_offset : 0;
+        const int64_t col_start = eff_offset > 0 ? eff_offset : 0;
+        const size_t elem_bytes = result.itemsize();
+        const size_t row_bytes = static_cast<size_t>(new_dim_len) * elem_bytes;
+        const size_t total_bytes = static_cast<size_t>(new_dim_len) * row_bytes;
+        const char* src_bytes = static_cast<const char*>(src_c.data_ptr());
+        char* dst_bytes = static_cast<char*>(result.data_ptr());
+
+        // Strip size targets ~512 KiB so zeroed rows stay warm in L2 cache
+        // while still being large enough for full DC ZVA / ERMS throughput.
+        const int64_t strip_rows = std::max<int64_t>(
+            1, static_cast<int64_t>((512u * 1024u) / std::max<size_t>(row_bytes, 1u)));
+
+        auto fill_rows = [&](int64_t rb, int64_t re) {
+            for (int64_t s0 = rb; s0 < re; s0 += strip_rows) {
+                const int64_t s1 = std::min(re, s0 + strip_rows);
+                std::memset(dst_bytes + static_cast<size_t>(s0) * row_bytes, 0,
+                            static_cast<size_t>(s1 - s0) * row_bytes);
+                const int64_t dr0 = std::max(s0, row_start);
+                const int64_t dr1 = std::min(s1, row_start + len);
+                if (dr0 >= dr1) continue;
+                if (elem_bytes == 4) {
+                    const auto* sp = reinterpret_cast<const uint32_t*>(src_bytes);
+                    auto* dp = reinterpret_cast<uint32_t*>(dst_bytes);
+                    for (int64_t r = dr0; r < dr1; ++r) {
+                        const int64_t i = r - row_start;
+                        dp[r * new_dim_len + (col_start + i)] = sp[i];
+                    }
+                } else if (elem_bytes == 8) {
+                    const auto* sp = reinterpret_cast<const uint64_t*>(src_bytes);
+                    auto* dp = reinterpret_cast<uint64_t*>(dst_bytes);
+                    for (int64_t r = dr0; r < dr1; ++r) {
+                        const int64_t i = r - row_start;
+                        dp[r * new_dim_len + (col_start + i)] = sp[i];
+                    }
+                } else {
+                    for (int64_t r = dr0; r < dr1; ++r) {
+                        const int64_t i = r - row_start;
+                        std::memcpy(
+                            dst_bytes + (static_cast<size_t>(r) * static_cast<size_t>(new_dim_len) +
+                                         static_cast<size_t>(col_start + i)) * elem_bytes,
+                            src_bytes + static_cast<size_t>(i) * elem_bytes,
+                            elem_bytes);
+                    }
+                }
+            }
+        };
+
+        const int64_t nthreads = get_num_threads();
+        if (total_bytes <= 256u * 1024u || nthreads <= 1 || in_parallel_region()) {
+            fill_rows(0, new_dim_len);
+        } else {
+            const int64_t row_grain = std::max<int64_t>(
+                1, static_cast<int64_t>((256u * 1024u) / std::max<size_t>(row_bytes, 1u)));
+            parallel_for(0, new_dim_len, row_grain, fill_rows);
+        }
+        return result;
+    }
+
     const Size self_shape = self.shape();
     std::vector<int64_t> sizes(self_shape.begin(), self_shape.end());
     sizes.pop_back();
@@ -351,31 +423,16 @@ std::vector<Tensor> tensor_split_cpu(const Tensor& self, int64_t sections, int64
 Tensor flip_cpu(const Tensor& self, const std::vector<int64_t>& dims) {
     if (isQuantizedType(self.dtype())) return quantized::with_quantizer(flip_cpu(quantized::storage_view(self), dims), self);
 
-    // flip: negative dims wrap; repeated dims are rejected.
-    // wraps with wrap_scalar=true and rejects duplicate dims, then reverses
-    // each listed dim.
-    int64_t nd = self.dim();
-    std::vector<bool> seen(nd > 0 ? nd : 1, false);
-    std::vector<bool> flip_mask(nd, false);
-    for (auto d : dims) {
-        int64_t w = wrap_dim_scalar(d, nd);
-        if (nd > 0) {
-            if (seen[w]) {
-                TP_THROW(RuntimeError, "dim ", w,
-                         " appears multiple times in the list of dims");
-            }
-            seen[w] = true;
-            flip_mask[w] = true;
-        }
-    }
-
+    // Fast path for single-dim contiguous flip without allocating seen/mask vectors.
+    const int64_t nd = self.dim();
     if (dims.size() == 1 && nd > 0 && self.is_contiguous() &&
         self.numel() > 0) {
         const int64_t dim = wrap_dim(dims[0], nd);
-        const int64_t dim_size = self.size(dim);
+        const IntArrayRef sh = self.sizes();
+        const int64_t dim_size = sh[static_cast<size_t>(dim)];
         int64_t outer = 1, inner = 1;
-        outer_inner(static_cast<std::vector<int64_t>>(self.shape()), dim,
-                    outer, inner);
+        for (int64_t i = 0; i < dim; ++i) outer *= sh[static_cast<size_t>(i)];
+        for (int64_t i = dim + 1; i < nd; ++i) inner *= sh[static_cast<size_t>(i)];
         Tensor out = empty_transform_output(self);
         const char* src = static_cast<const char*>(self.data_ptr());
         char* dst = static_cast<char*>(out.data_ptr());
@@ -424,34 +481,79 @@ Tensor flip_cpu(const Tensor& self, const std::vector<int64_t>& dims) {
         const size_t block_bytes =
             static_cast<size_t>(inner) * self.itemsize();
         const int64_t total_blocks = outer * dim_size;
-        constexpr int64_t kFlipSerialBytes = 131072;  // 128 KiB
-        if (total_blocks * static_cast<int64_t>(block_bytes) <= kFlipSerialBytes) {
-            for (int64_t block = 0; block < total_blocks; ++block) {
-                const int64_t outer_index = block / dim_size;
-                const int64_t dim_index = block % dim_size;
-                const int64_t source_block =
-                    outer_index * dim_size + dim_size - 1 - dim_index;
-                std::memcpy(dst + block * block_bytes,
-                            src + source_block * block_bytes, block_bytes);
+        const size_t total_bytes = static_cast<size_t>(total_blocks) * block_bytes;
+        constexpr size_t kFlipSerialBytes = 131072;  // 128 KiB
+        auto copy_block_range = [&](int64_t begin, int64_t end) {
+            if (outer == 1) {
+                for (int64_t block = begin; block < end; ++block) {
+                    const int64_t src_b = dim_size - 1 - block;
+#if defined(__GNUC__) || defined(__clang__)
+                    if (block + 1 < end) {
+                        const char* next_s =
+                            src + static_cast<size_t>(src_b - 1) * block_bytes;
+                        __builtin_prefetch(next_s, 0, 3);
+                        if (block_bytes > 64) __builtin_prefetch(next_s + 64, 0, 3);
+                        if (block_bytes > 128) __builtin_prefetch(next_s + 128, 0, 3);
+                        if (block_bytes > 192) __builtin_prefetch(next_s + 192, 0, 3);
+                    }
+#endif
+                    std::memcpy(dst + static_cast<size_t>(block) * block_bytes,
+                                src + static_cast<size_t>(src_b) * block_bytes,
+                                block_bytes);
+                }
+                return;
             }
+            int64_t o = begin / dim_size;
+            int64_t d = begin - o * dim_size;
+            for (int64_t block = begin; block < end; ++block) {
+                const int64_t src_b = o * dim_size + (dim_size - 1 - d);
+#if defined(__GNUC__) || defined(__clang__)
+                if (block + 1 < end) {
+                    const int64_t next_o = (d + 1 == dim_size) ? (o + 1) : o;
+                    const int64_t next_d = (d + 1 == dim_size) ? 0 : (d + 1);
+                    const char* next_s =
+                        src + static_cast<size_t>(next_o * dim_size + (dim_size - 1 - next_d)) *
+                                  block_bytes;
+                    __builtin_prefetch(next_s, 0, 3);
+                    if (block_bytes > 64) __builtin_prefetch(next_s + 64, 0, 3);
+                    if (block_bytes > 128) __builtin_prefetch(next_s + 128, 0, 3);
+                    if (block_bytes > 192) __builtin_prefetch(next_s + 192, 0, 3);
+                }
+#endif
+                std::memcpy(dst + static_cast<size_t>(block) * block_bytes,
+                            src + static_cast<size_t>(src_b) * block_bytes,
+                            block_bytes);
+                if (++d == dim_size) {
+                    d = 0;
+                    ++o;
+                }
+            }
+        };
+        if (total_bytes <= kFlipSerialBytes || get_num_threads() <= 1 || in_parallel_region()) {
+            copy_block_range(0, total_blocks);
             return out;
         }
-        // One work item is a whole block, so express grain in blocks using a
-        // 128 KiB threshold to avoid thread wake-up overhead on small flips.
         const int64_t block_grain = std::max<int64_t>(
-            1, kFlipSerialBytes / static_cast<int64_t>(block_bytes));
-        parallel_for(0, total_blocks, block_grain,
-                     [&](int64_t begin, int64_t end) {
-            for (int64_t block = begin; block < end; ++block) {
-                const int64_t outer_index = block / dim_size;
-                const int64_t dim_index = block % dim_size;
-                const int64_t source_block =
-                    outer_index * dim_size + dim_size - 1 - dim_index;
-                std::memcpy(dst + block * block_bytes,
-                            src + source_block * block_bytes, block_bytes);
-            }
-        });
+            1, static_cast<int64_t>(kFlipSerialBytes / std::max<size_t>(block_bytes, 1u)));
+        parallel_for(0, total_blocks, block_grain, copy_block_range);
         return out;
+    }
+
+    // flip: negative dims wrap; repeated dims are rejected.
+    // wraps with wrap_scalar=true and rejects duplicate dims, then reverses
+    // each listed dim.
+    std::vector<bool> seen(nd > 0 ? nd : 1, false);
+    std::vector<bool> flip_mask(nd, false);
+    for (auto d : dims) {
+        int64_t w = wrap_dim_scalar(d, nd);
+        if (nd > 0) {
+            if (seen[w]) {
+                TP_THROW(RuntimeError, "dim ", w,
+                         " appears multiple times in the list of dims");
+            }
+            seen[w] = true;
+            flip_mask[w] = true;
+        }
     }
 
     Tensor sc = self.contiguous();
@@ -636,13 +738,12 @@ Tensor rot90_cpu(const Tensor& self, int64_t k, const std::vector<int64_t>& dims
     k = (4 + (k % 4)) % 4;
     // transpose_ on the fresh flip result: a view with swapped sizes/strides.
     auto transpose_view = [](const Tensor& x, int64_t a, int64_t b) {
-        std::vector<int64_t> sizes(x.dim()), strides(x.dim());
-        for (int64_t i = 0; i < x.dim(); ++i) {
-            sizes[i] = x.size(i);
-            strides[i] = x.stride(i);
-        }
-        std::swap(sizes[a], sizes[b]);
-        std::swap(strides[a], strides[b]);
+        const IntArrayRef xs = x.sizes();
+        const IntArrayRef xst = x.unsafeGetTensorImpl()->strides();
+        std::vector<int64_t> sizes(xs.begin(), xs.end());
+        std::vector<int64_t> strides(xst.begin(), xst.end());
+        std::swap(sizes[static_cast<size_t>(a)], sizes[static_cast<size_t>(b)]);
+        std::swap(strides[static_cast<size_t>(a)], strides[static_cast<size_t>(b)]);
         return x.as_strided(sizes, strides);
     };
     switch (k) {

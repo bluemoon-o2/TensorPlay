@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -81,15 +82,24 @@ void upsample_nearest2d_cl_typed(const T* in, T* out,
     // One output row per task, so the row index resolves the height step and
     // the pixel walk is one span copy per output column.
     const int64_t rows = N * oH;
-    parallel_for(0, rows, 1, [&](int64_t begin, int64_t end) {
+    const int64_t row_elems = oW * C;
+    const int64_t row_grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(row_elems, 1));
+    parallel_for(0, rows, row_grain, [&](int64_t begin, int64_t end) {
+        int64_t prev_n = -1;
+        int64_t prev_ih = -1;
+        const T* prev_out_row = nullptr;
         for (int64_t r = begin; r < end; ++r) {
             const int64_t oh = r % oH;
             const int64_t n = r / oH;
             const int64_t ih = (H == oH)
                 ? oh
                 : std::min(static_cast<int64_t>(std::floor(static_cast<float>(oh) * hscale)), H - 1);
+            T* out_row = out + r * row_elems;
+            if (n == prev_n && ih == prev_ih && prev_out_row != nullptr) {
+                std::memcpy(out_row, prev_out_row, static_cast<size_t>(row_elems) * sizeof(T));
+                continue;
+            }
             const T* row = in + ((n * H + ih) * W) * C;
-            T* out_row = out + r * oW * C;
             for (int64_t ow = 0; ow < oW; ++ow) {
                 const T* src = row + woff[static_cast<size_t>(ow)];
                 T* dst = out_row + ow * C;
@@ -101,6 +111,9 @@ void upsample_nearest2d_cl_typed(const T* in, T* out,
                     dst[c] = src[c];
                 }
             }
+            prev_n = n;
+            prev_ih = ih;
+            prev_out_row = out_row;
         }
     });
 }

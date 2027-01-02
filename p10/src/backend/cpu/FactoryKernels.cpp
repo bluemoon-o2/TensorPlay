@@ -22,6 +22,9 @@
 #include <type_traits>
 #include <algorithm>
 #include <cstring>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -132,27 +135,39 @@ namespace {
 // E|z|^2 == 1; complex rand draws components uniform on [0, 1).
 constexpr double kComplexComponentStd = 0.7071067811865476;  // 1/sqrt(2)
 
-// Spread large zero fills across the intra-op pool in 256 KB chunks so
-// multi-megabyte buffers saturate aggregate memory write bandwidth rather than
-// a single core's store queue.
+// Spread large zero fills across the intra-op pool with one contiguous 64-byte
+// aligned memset per thread so glibc DC ZVA / ERMS loops run without per-chunk
+// call overhead and saturate aggregate memory write bandwidth.
 void zero_fill(void* data, size_t nbytes) {
-    constexpr size_t kChunk = 256 * 1024;
+    if (nbytes == 0) return;
+    constexpr size_t kMinParallel = 256 * 1024;
+    const int64_t nthreads = tensorplay::parallel::get_num_threads();
 #if defined(_OPENMP)
-    if (nbytes > kChunk && !omp_in_parallel()) {
+    const bool allow_parallel =
+        (nbytes > kMinParallel) && (nthreads > 1) && !omp_in_parallel() &&
+        !tensorplay::parallel::in_parallel_region();
 #else
-    if (nbytes > kChunk) {
+    const bool allow_parallel =
+        (nbytes > kMinParallel) && (nthreads > 1) &&
+        !tensorplay::parallel::in_parallel_region();
 #endif
-        const int64_t chunks =
-            static_cast<int64_t>((nbytes + kChunk - 1) / kChunk);
-        tensorplay::parallel::parallel_for(
-            0, chunks, 1, [&](int64_t begin, int64_t end) {
-                for (int64_t c = begin; c < end; ++c) {
-                    const size_t off = static_cast<size_t>(c) * kChunk;
-                    const size_t len = std::min(kChunk, nbytes - off);
-                    std::memset(static_cast<char*>(data) + off, 0, len);
-                }
-            });
-        return;
+    if (allow_parallel) {
+        const int64_t nchunks = std::max<int64_t>(
+            1, std::min<int64_t>(nthreads, static_cast<int64_t>(nbytes / (128u * 1024u))));
+        if (nchunks > 1) {
+            const size_t raw_chunk =
+                (nbytes + static_cast<size_t>(nchunks) - 1u) / static_cast<size_t>(nchunks);
+            const size_t chunk = (raw_chunk + 63u) & ~size_t(63u);
+            auto* base = static_cast<char*>(data);
+            tensorplay::parallel::parallel_for(
+                0, nchunks, 1, [&](int64_t begin, int64_t end) {
+                    const size_t off = static_cast<size_t>(begin) * chunk;
+                    if (off >= nbytes) return;
+                    const size_t end_off = std::min(nbytes, static_cast<size_t>(end) * chunk);
+                    std::memset(base + off, 0, end_off - off);
+                });
+            return;
+        }
     }
     std::memset(data, 0, nbytes);
 }
@@ -187,6 +202,34 @@ DType infer_full_dtype(const Scalar& fill_value) {
 }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f"), noinline))
+void fill_span_avx512(float* data, int64_t begin, int64_t end, float value) {
+    const __m512 block = _mm512_set1_ps(value);
+    int64_t at = begin;
+    for (; at + 64 <= end; at += 64) {
+        _mm512_storeu_ps(data + at, block);
+        _mm512_storeu_ps(data + at + 16, block);
+        _mm512_storeu_ps(data + at + 32, block);
+        _mm512_storeu_ps(data + at + 48, block);
+    }
+    for (; at + 16 <= end; at += 16) _mm512_storeu_ps(data + at, block);
+    for (; at < end; ++at) data[at] = value;
+}
+
+__attribute__((target("avx512f"), noinline))
+void fill_span_avx512(double* data, int64_t begin, int64_t end, double value) {
+    const __m512d block = _mm512_set1_pd(value);
+    int64_t at = begin;
+    for (; at + 32 <= end; at += 32) {
+        _mm512_storeu_pd(data + at, block);
+        _mm512_storeu_pd(data + at + 8, block);
+        _mm512_storeu_pd(data + at + 16, block);
+        _mm512_storeu_pd(data + at + 24, block);
+    }
+    for (; at + 8 <= end; at += 8) _mm512_storeu_pd(data + at, block);
+    for (; at < end; ++at) data[at] = value;
+}
+
 // A dense fill moves destination bytes and nothing else: no operand is read and
 // the written bytes are not read back, so the walk is a pure store stream and
 // its cost is how many bytes one store instruction carries.  This file is
@@ -195,7 +238,7 @@ DType infer_full_dtype(const Scalar& fill_value) {
 // and is reached only when the running part answers for it.  A chunk whose
 // edges are not whole vectors is finished element by element on both ends,
 // which is also what keeps the aligned stores on aligned addresses.
-__attribute__((target("avx2")))
+__attribute__((target("avx2"), noinline))
 void fill_span_wide(float* data, int64_t begin, int64_t end, float value) {
     const __m256 block = _mm256_set1_ps(value);
     int64_t at = begin;
@@ -203,11 +246,17 @@ void fill_span_wide(float* data, int64_t begin, int64_t end, float value) {
         data[at] = value;
         ++at;
     }
+    for (; at + 32 <= end; at += 32) {
+        _mm256_store_ps(data + at, block);
+        _mm256_store_ps(data + at + 8, block);
+        _mm256_store_ps(data + at + 16, block);
+        _mm256_store_ps(data + at + 24, block);
+    }
     for (; at + 8 <= end; at += 8) _mm256_store_ps(data + at, block);
     for (; at < end; ++at) data[at] = value;
 }
 
-__attribute__((target("avx2")))
+__attribute__((target("avx2"), noinline))
 void fill_span_wide(double* data, int64_t begin, int64_t end, double value) {
     const __m256d block = _mm256_set1_pd(value);
     int64_t at = begin;
@@ -215,7 +264,65 @@ void fill_span_wide(double* data, int64_t begin, int64_t end, double value) {
         data[at] = value;
         ++at;
     }
+    for (; at + 16 <= end; at += 16) {
+        _mm256_store_pd(data + at, block);
+        _mm256_store_pd(data + at + 4, block);
+        _mm256_store_pd(data + at + 8, block);
+        _mm256_store_pd(data + at + 12, block);
+    }
     for (; at + 4 <= end; at += 4) _mm256_store_pd(data + at, block);
+    for (; at < end; ++at) data[at] = value;
+}
+#elif defined(__aarch64__)
+inline void fill_span_neon(float* data, int64_t begin, int64_t end, float value) {
+    const float32x4_t v = vdupq_n_f32(value);
+    int64_t at = begin;
+    for (; at + 16 <= end; at += 16) {
+        vst1q_f32(data + at, v);
+        vst1q_f32(data + at + 4, v);
+        vst1q_f32(data + at + 8, v);
+        vst1q_f32(data + at + 12, v);
+    }
+    for (; at + 4 <= end; at += 4) vst1q_f32(data + at, v);
+    for (; at < end; ++at) data[at] = value;
+}
+
+inline void fill_span_neon(double* data, int64_t begin, int64_t end, double value) {
+    const float64x2_t v = vdupq_n_f64(value);
+    int64_t at = begin;
+    for (; at + 8 <= end; at += 8) {
+        vst1q_f64(data + at, v);
+        vst1q_f64(data + at + 2, v);
+        vst1q_f64(data + at + 4, v);
+        vst1q_f64(data + at + 6, v);
+    }
+    for (; at + 2 <= end; at += 2) vst1q_f64(data + at, v);
+    for (; at < end; ++at) data[at] = value;
+}
+
+inline void fill_span_neon_u32(uint32_t* data, int64_t begin, int64_t end, uint32_t value) {
+    const uint32x4_t v = vdupq_n_u32(value);
+    int64_t at = begin;
+    for (; at + 16 <= end; at += 16) {
+        vst1q_u32(data + at, v);
+        vst1q_u32(data + at + 4, v);
+        vst1q_u32(data + at + 8, v);
+        vst1q_u32(data + at + 12, v);
+    }
+    for (; at + 4 <= end; at += 4) vst1q_u32(data + at, v);
+    for (; at < end; ++at) data[at] = value;
+}
+
+inline void fill_span_neon_u64(uint64_t* data, int64_t begin, int64_t end, uint64_t value) {
+    const uint64x2_t v = vdupq_n_u64(value);
+    int64_t at = begin;
+    for (; at + 8 <= end; at += 8) {
+        vst1q_u64(data + at, v);
+        vst1q_u64(data + at + 2, v);
+        vst1q_u64(data + at + 4, v);
+        vst1q_u64(data + at + 6, v);
+    }
+    for (; at + 2 <= end; at += 2) vst1q_u64(data + at, v);
     for (; at < end; ++at) data[at] = value;
 }
 #endif
@@ -239,6 +346,7 @@ inline int uniform_fill_byte(ctype value) {
 // chunk: one byte repeated, wide vector stores, or plain element stores.
 struct FillForm {
     int fill_byte;
+    bool avx512;
     bool wide;
 };
 
@@ -254,12 +362,32 @@ inline void fill_dense_span(ctype* data, int64_t begin, int64_t end, ctype value
         return;
     }
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    if (form.wide) {
-        if constexpr (std::is_same_v<ctype, float> ||
-                      std::is_same_v<ctype, double>) {
+    if constexpr (std::is_same_v<ctype, float> ||
+                  std::is_same_v<ctype, double>) {
+        if (form.avx512) {
+            fill_span_avx512(data, begin, end, value);
+            return;
+        }
+        if (form.wide) {
             fill_span_wide(data, begin, end, value);
             return;
         }
+    }
+#elif defined(__aarch64__)
+    if constexpr (std::is_same_v<ctype, float> ||
+                  std::is_same_v<ctype, double>) {
+        fill_span_neon(data, begin, end, value);
+        return;
+    } else if constexpr (sizeof(ctype) == 4 && std::is_trivially_copyable_v<ctype>) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        fill_span_neon_u32(reinterpret_cast<uint32_t*>(data), begin, end, bits);
+        return;
+    } else if constexpr (sizeof(ctype) == 8 && std::is_trivially_copyable_v<ctype>) {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        fill_span_neon_u64(reinterpret_cast<uint64_t*>(data), begin, end, bits);
+        return;
     }
 #endif
     std::fill(data + begin, data + end, value);
@@ -285,16 +413,23 @@ Tensor& fill_kernel(Tensor& self, const Scalar& value) {
     // Chunks are handed to the intra-op pool once the element count clears
     // the grain threshold; smaller fills stay on the calling thread.
     if (self.is_contiguous()) {
-        const bool wide = tp_cpu_supports_avx2();
+        static const bool avx512 = tp_cpu_supports_avx512();
+        static const bool wide = tp_cpu_supports_avx2();
+        const int64_t n = self.numel();
         #define OP_CASE(ctype, name) \
         case DType::name: { \
             const ctype val = value.to<ctype>(); \
-            const FillForm form{uniform_fill_byte(val), wide}; \
+            const FillForm form{uniform_fill_byte(val), avx512, wide}; \
             ctype* data = self.data_ptr<ctype>(); \
-            parallel::parallel_for(0, self.numel(), parallel::GRAIN_SIZE, \
-                [data, val, form](int64_t begin, int64_t end) { \
-                    fill_dense_span(data, begin, end, val, form); \
-                }); \
+            if (n <= parallel::GRAIN_SIZE || parallel::get_num_threads() <= 1 || \
+                parallel::in_parallel_region()) { \
+                fill_dense_span(data, 0, n, val, form); \
+            } else { \
+                parallel::parallel_for(0, n, parallel::GRAIN_SIZE, \
+                    [data, val, form](int64_t begin, int64_t end) { \
+                        fill_dense_span(data, begin, end, val, form); \
+                    }); \
+            } \
             break; \
         }
         switch (self.dtype()) {

@@ -183,6 +183,8 @@ int64_t dot_scalar(const X* x, const int8_t* w, int64_t K) {
 struct IntegerProduct {
     dnnl::memory::desc src, weight, dst,logical_weight;
     dnnl::matmul product;
+    dnnl::reorder weight_reorder;
+    bool need_weight_reorder = true;
     dnnl::memory weight_memory;
     Tensor weight_source;
     uint32_t weight_version=0;
@@ -190,16 +192,22 @@ struct IntegerProduct {
     std::vector<uint8_t> scratch;
     IntegerProduct(const std::array<int64_t, 6>& key) {
         using DT = dnnl::memory::data_type;
+        auto& eng = OneDNNContext::get_engine();
         src = dnnl::memory::desc({key[0], key[2]}, key[4] ? DT::u8 : DT::s8, {key[2], 1});
         logical_weight = dnnl::memory::desc({key[2], key[1]}, DT::s8, {1, key[3]});
         weight = dnnl::memory::desc({key[2], key[1]}, DT::s8,dnnl::memory::format_tag::any);
         dst = dnnl::memory::desc({key[0], key[1]}, DT::s32, {key[1], 1});
         dnnl::primitive_attr attr;
         attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
-        const auto desc = dnnl::matmul::primitive_desc(OneDNNContext::get_engine(), src, weight, dst, attr);
+        const auto desc = dnnl::matmul::primitive_desc(eng, src, weight, dst, attr);
         product = dnnl::matmul(desc);
         weight=desc.weights_desc();
-        weight_memory=dnnl::memory(weight,OneDNNContext::get_engine());
+        weight_memory=dnnl::memory(weight,eng);
+        need_weight_reorder = (weight != logical_weight);
+        if (need_weight_reorder) {
+            weight_reorder = dnnl::reorder(
+                dnnl::reorder::primitive_desc(eng, logical_weight, eng, weight));
+        }
         scratch_desc = desc.scratchpad_desc();
         scratch.resize(scratch_desc.get_size());
     }
@@ -232,16 +240,20 @@ bool linear_integer_product(const X* x, const Tensor& packed, const int64_t* off
     auto& stream = OneDNNContext::get_stream();
     const bool cacheable=packed.impl()->version_counter().is_enabled();
     const uint32_t version=cacheable ? packed._version() : 0;
-    if (!cacheable || !kernel.weight_source.defined() || kernel.weight_source.impl()!=packed.impl()
+    dnnl::memory weight_arg = kernel.weight_memory;
+    if (!kernel.need_weight_reorder) {
+        weight_arg = dnnl::memory(kernel.logical_weight, engine,
+                                  const_cast<int8_t*>(packed.data_ptr<int8_t>()));
+    } else if (!cacheable || !kernel.weight_source.defined() || kernel.weight_source.impl()!=packed.impl()
         || kernel.weight_version!=version) {
         auto original=dnnl::memory(kernel.logical_weight,engine,const_cast<int8_t*>(packed.data_ptr<int8_t>()));
-        dnnl::reorder(original,kernel.weight_memory).execute(stream,original,kernel.weight_memory);
+        kernel.weight_reorder.execute(stream,original,kernel.weight_memory);
         kernel.weight_source=packed;
         kernel.weight_version=version;
     }
     kernel.product.execute(stream, {
         {DNNL_ARG_SRC, dnnl::memory(kernel.src, engine, const_cast<X*>(x))},
-        {DNNL_ARG_WEIGHTS, kernel.weight_memory},
+        {DNNL_ARG_WEIGHTS, weight_arg},
         {DNNL_ARG_DST, dnnl::memory(kernel.dst, engine, acc.data_ptr())},
         {DNNL_ARG_SCRATCHPAD, dnnl::memory(kernel.scratch_desc, engine, kernel.scratch.data())}});
     stream.wait();
@@ -270,7 +282,8 @@ struct PackedConvOneDNN {
     dnnl::memory::desc bias_md;
     dnnl::memory::desc scratch_desc;
     dnnl::convolution_forward conv;
-    dnnl::reorder src_reorder, dst_reorder;
+    dnnl::reorder weight_reorder, src_reorder, dst_reorder;
+    bool need_weight_reorder = true;
     bool need_src_reorder = false;
     bool need_dst_reorder = false;
     bool has_bias = false;
@@ -354,6 +367,11 @@ struct PackedConvOneDNN {
         expected_weight_md = pd.weights_desc();
         expected_dst_md = pd.dst_desc();
         weight_memory = dnnl::memory(expected_weight_md, eng);
+        need_weight_reorder = (expected_weight_md != logical_weight_md);
+        if (need_weight_reorder) {
+            weight_reorder = dnnl::reorder(
+                dnnl::reorder::primitive_desc(eng, logical_weight_md, eng, expected_weight_md));
+        }
 
         need_src_reorder = (expected_src_md != user_src_md);
         if (need_src_reorder) {
@@ -377,7 +395,7 @@ bool conv2d_onednn_packed(const X* x, const Tensor& packed,
         const float* scales, const int64_t* zps, const float* bias,
         const quant::PackedGeometry& g, Tensor& out, double xs, int64_t xz,
         double ys, int64_t yz, bool relu, bool output_float) {
-    if (!OneDNNContext::is_enabled() || g.linear || g.rank != 2 ||
+    if (!OneDNNContext::is_enabled() || g.linear || (g.rank != 1 && g.rank != 2) ||
         output_float || g.activation != 0 || g.residual != nullptr ||
         g.rows <= 0 || g.outputs <= 0 || g.K <= 0 ||
         std::fegetround() != FE_TONEAREST) {
@@ -391,10 +409,20 @@ bool conv2d_onednn_packed(const X* x, const Tensor& packed,
         if (scales[n] != scales[0]) { per_channel = true; break; }
     }
     const int64_t batch = g.rows / g.spatial;
+    const bool is_1d = (g.rank == 1);
+    const int64_t ih = is_1d ? 1 : g.in[0];
+    const int64_t iw = is_1d ? g.in[0] : g.in[1];
+    const int64_t kh = is_1d ? 1 : g.kernel[0];
+    const int64_t kw = is_1d ? g.kernel[0] : g.kernel[1];
+    const int64_t sh = is_1d ? 1 : g.stride[0];
+    const int64_t sw = is_1d ? g.stride[0] : g.stride[1];
+    const int64_t ph = is_1d ? 0 : g.padding[0];
+    const int64_t pw = is_1d ? g.padding[0] : g.padding[1];
+    const int64_t dh = is_1d ? 1 : g.dilation[0];
+    const int64_t dw = is_1d ? g.dilation[0] : g.dilation[1];
     const std::array<int64_t, 22> key{
-        batch, g.channels, g.in[0], g.in[1], g.outputs,
-        g.kernel[0], g.kernel[1], g.stride[0], g.stride[1],
-        g.padding[0], g.padding[1], g.dilation[0], g.dilation[1],
+        batch, g.channels, ih, iw, g.outputs,
+        kh, kw, sh, sw, ph, pw, dh, dw,
         g.groups, bias ? 1 : 0, std::is_same_v<X, uint8_t> ? 1 : 0,
         relu ? 1 : 0, per_channel ? 1 : 0, g.padded_K,
         parallel::get_num_threads(),
@@ -416,14 +444,18 @@ bool conv2d_onednn_packed(const X* x, const Tensor& packed,
 
     const bool cacheable = packed.impl()->version_counter().is_enabled();
     const uint32_t version = cacheable ? packed._version() : 0;
-    if (!cacheable || !kernel.weight_source.defined() ||
+    dnnl::memory weight_arg = kernel.weight_memory;
+    if (!kernel.need_weight_reorder) {
+        weight_arg = dnnl::memory(
+            kernel.logical_weight_md, eng,
+            const_cast<int8_t*>(packed.data_ptr<int8_t>()));
+    } else if (!cacheable || !kernel.weight_source.defined() ||
         kernel.weight_source.impl() != packed.impl() ||
         kernel.weight_version != version) {
         auto original = dnnl::memory(
             kernel.logical_weight_md, eng,
             const_cast<int8_t*>(packed.data_ptr<int8_t>()));
-        dnnl::reorder(original, kernel.weight_memory)
-            .execute(stream, original, kernel.weight_memory);
+        kernel.weight_reorder.execute(stream, original, kernel.weight_memory);
         kernel.weight_source = packed;
         kernel.weight_version = version;
     }
@@ -454,7 +486,7 @@ bool conv2d_onednn_packed(const X* x, const Tensor& packed,
 
     std::unordered_map<int, dnnl::memory> args{
         {DNNL_ARG_SRC, src_mem},
-        {DNNL_ARG_WEIGHTS, kernel.weight_memory},
+        {DNNL_ARG_WEIGHTS, weight_arg},
         {DNNL_ARG_DST, dst_mem},
         {DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC, sc_src_mem},
         {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, sc_wei_mem},
@@ -619,6 +651,372 @@ void block_vnni(const X* x, const int8_t* w, int64_t K, int64_t padded_K,
 }
 #endif  // !defined(TP_NO_AVXVNNI_ASM)
 
+// Fused AVX-512 VNNI 4x4 microkernel + epilogue for quantized linear.
+// Processes 64 bytes per vpdpbusd instruction with 16 zmm accumulators in
+// registers and fuses the affine dequant/requant epilogue without per-tile
+// call overhead.
+template<class X, bool OutputFloat>
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni"), noinline))
+void linear_rows_avx512_vnni(
+        const X* x, const int8_t* w, const int64_t* offsets,
+        const float* scales, const int64_t* zps, const float* bias,
+        const quant::PackedGeometry& g,
+        float* dst_float, X* dst_codes,
+        int64_t row_begin, int64_t row_end,
+        double xs, int64_t xz, double inv_ys, int64_t yz,
+        bool relu, bool all_wz_zero, bool fast_round) {
+    constexpr int64_t shift = std::is_same_v<X, int8_t> ? 128 : 0;
+    constexpr double lo = std::is_same_v<X, uint8_t> ? 0.0 : -128.0;
+    constexpr double hi = lo + 255.0;
+    const int64_t K = g.K;
+    const int64_t padded_K = g.padded_K;
+    const int64_t N = g.outputs;
+    const __m512i sign_flip = _mm512_set1_epi8(-128);
+    const __m256i sign_flip256 = _mm256_set1_epi8(-128);
+    const __m128i sign_flip128 = _mm_set1_epi8(-128);
+
+    for (int64_t row = row_begin; row < row_end; row += 4) {
+        const int64_t rb = std::min<int64_t>(4, row_end - row);
+        int64_t rsums[4]{0, 0, 0, 0};
+        if (!all_wz_zero) {
+            for (int64_t r = 0; r < rb; ++r) {
+                const X* xr = x + (row + r) * K;
+                int64_t s = 0;
+                for (int64_t k = 0; k < K; ++k) s += xr[k];
+                rsums[r] = s;
+            }
+        }
+        for (int64_t n = 0; n < N; n += 4) {
+            const int64_t cb = std::min<int64_t>(4, N - n);
+            int64_t totals[4][4]{};
+            int64_t k = 0;
+            while (k + 64 <= K) {
+                const int64_t stop = std::min(k + 16384, K - (K % 64));
+                __m512i acc[4][4];
+                for (int r = 0; r < 4; ++r)
+                    for (int c = 0; c < 4; ++c)
+                        acc[r][c] = _mm512_setzero_si512();
+                for (; k < stop; k += 64) {
+                    __m512i wv[4];
+                    #pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c) {
+                        wv[c] = c < cb
+                            ? _mm512_loadu_si512(reinterpret_cast<const void*>(w + (n + c) * padded_K + k))
+                            : _mm512_setzero_si512();
+                    }
+                    if (rb == 4) {
+                        #pragma GCC unroll 4
+                        for (int r = 0; r < 4; ++r) {
+                            __m512i xv = _mm512_loadu_si512(reinterpret_cast<const void*>(x + (row + r) * K + k));
+                            if constexpr (std::is_same_v<X, int8_t>) xv = _mm512_xor_si512(xv, sign_flip);
+                            #pragma GCC unroll 4
+                            for (int c = 0; c < 4; ++c)
+                                acc[r][c] = _mm512_dpbusd_epi32(acc[r][c], xv, wv[c]);
+                        }
+                    } else {
+                        for (int64_t r = 0; r < rb; ++r) {
+                            __m512i xv = _mm512_loadu_si512(reinterpret_cast<const void*>(x + (row + r) * K + k));
+                            if constexpr (std::is_same_v<X, int8_t>) xv = _mm512_xor_si512(xv, sign_flip);
+                            #pragma GCC unroll 4
+                            for (int c = 0; c < 4; ++c)
+                                acc[r][c] = _mm512_dpbusd_epi32(acc[r][c], xv, wv[c]);
+                        }
+                    }
+                }
+                alignas(64) int32_t lanes16[16];
+                for (int64_t r = 0; r < rb; ++r)
+                    for (int64_t c = 0; c < cb; ++c) {
+                        _mm512_store_si512(reinterpret_cast<__m512i*>(lanes16), acc[r][c]);
+                        int64_t s = 0;
+                        #pragma GCC unroll 16
+                        for (int l = 0; l < 16; ++l) s += lanes16[l];
+                        totals[r][c] += s;
+                    }
+            }
+            if (k + 32 <= K) {
+                __m256i wv[4];
+                for (int64_t c = 0; c < cb; ++c)
+                    wv[c] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + (n + c) * padded_K + k));
+                alignas(32) int32_t lanes[8];
+                for (int64_t r = 0; r < rb; ++r) {
+                    __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + (row + r) * K + k));
+                    if constexpr (std::is_same_v<X, int8_t>) xv = _mm256_xor_si256(xv, sign_flip256);
+                    for (int64_t c = 0; c < cb; ++c) {
+                        __m256i a = _mm256_dpbusd_epi32(_mm256_setzero_si256(), xv, wv[c]);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), a);
+                        for (int l = 0; l < 8; ++l) totals[r][c] += lanes[l];
+                    }
+                }
+                k += 32;
+            }
+            if (k + 16 <= K) {
+                __m128i wv[4];
+                for (int64_t c = 0; c < cb; ++c)
+                    wv[c] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + (n + c) * padded_K + k));
+                alignas(16) int32_t lanes[4];
+                for (int64_t r = 0; r < rb; ++r) {
+                    __m128i xv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + (row + r) * K + k));
+                    if constexpr (std::is_same_v<X, int8_t>) xv = _mm_xor_si128(xv, sign_flip128);
+                    for (int64_t c = 0; c < cb; ++c) {
+                        __m128i a = _mm_dpbusd_epi32(_mm_setzero_si128(), xv, wv[c]);
+                        _mm_store_si128(reinterpret_cast<__m128i*>(lanes), a);
+                        totals[r][c] += static_cast<int64_t>(lanes[0]) + lanes[1] + lanes[2] + lanes[3];
+                    }
+                }
+                k += 16;
+            }
+            for (; k < K; ++k) {
+                for (int64_t r = 0; r < rb; ++r) {
+                    const int64_t xv = static_cast<int64_t>(x[(row + r) * K + k]) + shift;
+                    for (int64_t c = 0; c < cb; ++c)
+                        totals[r][c] += xv * w[(n + c) * padded_K + k];
+                }
+            }
+            for (int64_t r = 0; r < rb; ++r) {
+                const int64_t idx_base = (row + r) * N + n;
+                const int64_t rsum = rsums[r];
+                for (int64_t c = 0; c < cb; ++c) {
+                    const int64_t col_i = n + c;
+                    const int64_t acc_val = all_wz_zero
+                        ? (totals[r][c] - (xz + shift) * offsets[col_i])
+                        : (totals[r][c] - (xz + shift) * offsets[col_i] - zps[col_i] * rsum + K * xz * zps[col_i]);
+                    double value = quant::packed_real_value(acc_val, xs, scales[col_i], bias ? bias[col_i] : 0.f, OutputFloat);
+                    if (g.activation != 0 || g.residual != nullptr) value = quant::packed_activation(value, idx_base + c, g);
+                    if (relu && value < 0.0) value = 0.0;
+                    if constexpr (OutputFloat) {
+                        dst_float[idx_base + c] = static_cast<float>(value);
+                    } else {
+                        double rounded;
+                        if (fast_round) {
+                            __m128d v = _mm_set_sd(value * inv_ys);
+                            rounded = _mm_cvtsd_f64(_mm_round_sd(v, v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                        } else {
+                            rounded = std::nearbyint(value * inv_ys);
+                        }
+                        const double code = rounded + static_cast<double>(yz);
+                        const double clamped = code < lo ? lo : (code > hi ? hi : code);
+                        dst_codes[idx_base + c] = static_cast<X>(clamped);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#if !defined(TP_NO_AVXVNNI_ASM)
+template<class X, bool OutputFloat>
+__attribute__((target("avx2,avxvnni"), noinline))
+void linear_rows_avx2_vnni(
+        const X* x, const int8_t* w, const int64_t* offsets,
+        const float* scales, const int64_t* zps, const float* bias,
+        const quant::PackedGeometry& g,
+        float* dst_float, X* dst_codes,
+        int64_t row_begin, int64_t row_end,
+        double xs, int64_t xz, double inv_ys, int64_t yz,
+        bool relu, bool all_wz_zero, bool fast_round) {
+    constexpr int64_t shift = std::is_same_v<X, int8_t> ? 128 : 0;
+    constexpr double lo = std::is_same_v<X, uint8_t> ? 0.0 : -128.0;
+    constexpr double hi = lo + 255.0;
+    const int64_t K = g.K;
+    const int64_t padded_K = g.padded_K;
+    const int64_t N = g.outputs;
+    const __m256i sign_flip = _mm256_set1_epi8(-128);
+    const __m128i sign_flip128 = _mm_set1_epi8(-128);
+
+    for (int64_t row = row_begin; row < row_end; row += 2) {
+        const int64_t rb = std::min<int64_t>(2, row_end - row);
+        int64_t rsums[2]{0, 0};
+        if (!all_wz_zero) {
+            for (int64_t r = 0; r < rb; ++r) {
+                const X* xr = x + (row + r) * K;
+                int64_t s = 0;
+                for (int64_t k = 0; k < K; ++k) s += xr[k];
+                rsums[r] = s;
+            }
+        }
+        for (int64_t n = 0; n < N; n += 4) {
+            const int64_t cb = std::min<int64_t>(4, N - n);
+            int64_t totals[2][4]{};
+            int64_t k = 0;
+            while (k + 32 <= K) {
+                const int64_t stop = std::min(k + 16384, K - (K % 32));
+                __m256i acc[2][4];
+                for (int r = 0; r < 2; ++r)
+                    for (int c = 0; c < 4; ++c)
+                        acc[r][c] = _mm256_setzero_si256();
+                for (; k < stop; k += 32) {
+                    __m256i wv[4];
+                    #pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c)
+                        wv[c] = c < cb ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + (n + c) * padded_K + k)) : _mm256_setzero_si256();
+                    for (int64_t r = 0; r < rb; ++r) {
+                        __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + (row + r) * K + k));
+                        if constexpr (std::is_same_v<X, int8_t>) xv = _mm256_xor_si256(xv, sign_flip);
+                        #pragma GCC unroll 4
+                        for (int c = 0; c < 4; ++c)
+                            acc[r][c] = _mm256_dpbusd_epi32(acc[r][c], xv, wv[c]);
+                    }
+                }
+                alignas(32) int32_t lanes[8];
+                for (int64_t r = 0; r < rb; ++r)
+                    for (int64_t c = 0; c < cb; ++c) {
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), acc[r][c]);
+                        for (int l = 0; l < 8; ++l) totals[r][c] += lanes[l];
+                    }
+            }
+            if (k + 16 <= K) {
+                __m128i wv[4];
+                for (int64_t c = 0; c < cb; ++c)
+                    wv[c] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + (n + c) * padded_K + k));
+                alignas(16) int32_t lanes[4];
+                for (int64_t r = 0; r < rb; ++r) {
+                    __m128i xv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + (row + r) * K + k));
+                    if constexpr (std::is_same_v<X, int8_t>) xv = _mm_xor_si128(xv, sign_flip128);
+                    for (int64_t c = 0; c < cb; ++c) {
+                        __m128i a = _mm_dpbusd_epi32(_mm_setzero_si128(), xv, wv[c]);
+                        _mm_store_si128(reinterpret_cast<__m128i*>(lanes), a);
+                        totals[r][c] += static_cast<int64_t>(lanes[0]) + lanes[1] + lanes[2] + lanes[3];
+                    }
+                }
+                k += 16;
+            }
+            for (; k < K; ++k) {
+                for (int64_t r = 0; r < rb; ++r) {
+                    const int64_t xv = static_cast<int64_t>(x[(row + r) * K + k]) + shift;
+                    for (int64_t c = 0; c < cb; ++c)
+                        totals[r][c] += xv * w[(n + c) * padded_K + k];
+                }
+            }
+            for (int64_t r = 0; r < rb; ++r) {
+                const int64_t idx_base = (row + r) * N + n;
+                const int64_t rsum = rsums[r];
+                for (int64_t c = 0; c < cb; ++c) {
+                    const int64_t col_i = n + c;
+                    const int64_t acc_val = all_wz_zero
+                        ? (totals[r][c] - (xz + shift) * offsets[col_i])
+                        : (totals[r][c] - (xz + shift) * offsets[col_i] - zps[col_i] * rsum + K * xz * zps[col_i]);
+                    double value = quant::packed_real_value(acc_val, xs, scales[col_i], bias ? bias[col_i] : 0.f, OutputFloat);
+                    if (g.activation != 0 || g.residual != nullptr) value = quant::packed_activation(value, idx_base + c, g);
+                    if (relu && value < 0.0) value = 0.0;
+                    if constexpr (OutputFloat) {
+                        dst_float[idx_base + c] = static_cast<float>(value);
+                    } else {
+                        double rounded;
+                        if (fast_round) {
+                            __m128d v = _mm_set_sd(value * inv_ys);
+                            rounded = _mm_cvtsd_f64(_mm_round_sd(v, v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                        } else {
+                            rounded = std::nearbyint(value * inv_ys);
+                        }
+                        const double code = rounded + static_cast<double>(yz);
+                        const double clamped = code < lo ? lo : (code > hi ? hi : code);
+                        dst_codes[idx_base + c] = static_cast<X>(clamped);
+                    }
+                }
+            }
+        }
+    }
+}
+#endif  // !defined(TP_NO_AVXVNNI_ASM)
+
+template<class X, bool OutputFloat>
+__attribute__((target("avx2"), noinline))
+void linear_rows_avx2(
+        const X* x, const int8_t* w, const int64_t* offsets,
+        const float* scales, const int64_t* zps, const float* bias,
+        const quant::PackedGeometry& g,
+        float* dst_float, X* dst_codes,
+        int64_t row_begin, int64_t row_end,
+        double xs, int64_t xz, double inv_ys, int64_t yz,
+        bool relu, bool all_wz_zero, bool fast_round) {
+    constexpr double lo = std::is_same_v<X, uint8_t> ? 0.0 : -128.0;
+    constexpr double hi = lo + 255.0;
+    const int64_t K = g.K;
+    const int64_t padded_K = g.padded_K;
+    const int64_t N = g.outputs;
+
+    for (int64_t row = row_begin; row < row_end; row += 2) {
+        const int64_t rb = std::min<int64_t>(2, row_end - row);
+        int64_t rsums[2]{0, 0};
+        if (!all_wz_zero) {
+            for (int64_t r = 0; r < rb; ++r) {
+                const X* xr = x + (row + r) * K;
+                int64_t s = 0;
+                for (int64_t k = 0; k < K; ++k) s += xr[k];
+                rsums[r] = s;
+            }
+        }
+        for (int64_t n = 0; n < N; n += 4) {
+            const int64_t cb = std::min<int64_t>(4, N - n);
+            int64_t totals[2][4]{};
+            int64_t k = 0;
+            while (k + 16 <= K) {
+                const int64_t stop = std::min(k + 8192, K - (K % 16));
+                __m256i acc[2][4];
+                for (int r = 0; r < 2; ++r)
+                    for (int c = 0; c < 4; ++c)
+                        acc[r][c] = _mm256_setzero_si256();
+                for (; k < stop; k += 16) {
+                    __m256i wv[4];
+                    #pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c) {
+                        wv[c] = c < cb
+                            ? _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + (n + c) * padded_K + k)))
+                            : _mm256_setzero_si256();
+                    }
+                    for (int64_t r = 0; r < rb; ++r) {
+                        const __m128i xb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + (row + r) * K + k));
+                        const __m256i xv = std::is_same_v<X, uint8_t> ? _mm256_cvtepu8_epi16(xb) : _mm256_cvtepi8_epi16(xb);
+                        #pragma GCC unroll 4
+                        for (int c = 0; c < 4; ++c)
+                            acc[r][c] = _mm256_add_epi32(acc[r][c], _mm256_madd_epi16(xv, wv[c]));
+                    }
+                }
+                alignas(32) int32_t lanes[8];
+                for (int64_t r = 0; r < rb; ++r)
+                    for (int64_t c = 0; c < cb; ++c) {
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), acc[r][c]);
+                        for (int l = 0; l < 8; ++l) totals[r][c] += lanes[l];
+                    }
+            }
+            for (; k < K; ++k) {
+                for (int64_t r = 0; r < rb; ++r) {
+                    const int64_t xv = static_cast<int64_t>(x[(row + r) * K + k]);
+                    for (int64_t c = 0; c < cb; ++c)
+                        totals[r][c] += xv * w[(n + c) * padded_K + k];
+                }
+            }
+            for (int64_t r = 0; r < rb; ++r) {
+                const int64_t idx_base = (row + r) * N + n;
+                const int64_t rsum = rsums[r];
+                for (int64_t c = 0; c < cb; ++c) {
+                    const int64_t col_i = n + c;
+                    const int64_t acc_val = all_wz_zero
+                        ? (totals[r][c] - xz * offsets[col_i])
+                        : (totals[r][c] - xz * offsets[col_i] - zps[col_i] * rsum + K * xz * zps[col_i]);
+                    double value = quant::packed_real_value(acc_val, xs, scales[col_i], bias ? bias[col_i] : 0.f, OutputFloat);
+                    if (g.activation != 0 || g.residual != nullptr) value = quant::packed_activation(value, idx_base + c, g);
+                    if (relu && value < 0.0) value = 0.0;
+                    if constexpr (OutputFloat) {
+                        dst_float[idx_base + c] = static_cast<float>(value);
+                    } else {
+                        double rounded;
+                        if (fast_round) {
+                            __m128d v = _mm_set_sd(value * inv_ys);
+                            rounded = _mm_cvtsd_f64(_mm_round_sd(v, v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                        } else {
+                            rounded = std::nearbyint(value * inv_ys);
+                        }
+                        const double code = rounded + static_cast<double>(yz);
+                        const double clamped = code < lo ? lo : (code > hi ? hi : code);
+                        dst_codes[idx_base + c] = static_cast<X>(clamped);
+                    }
+                }
+            }
+        }
+    }
+}
+
 template<class X>
 void linear_vnni(const X* x, const int8_t* w, const int64_t* offsets,
         const float* scales, const int64_t* zps, const float* bias,
@@ -627,6 +1025,62 @@ void linear_vnni(const X* x, const int8_t* w, const int64_t* offsets,
     const int64_t row_tiles = (g.rows + 1) / 2, column_tiles = (g.outputs + 63) / 64;
     auto* dst_float=output_float ? out.data_ptr<float>() : nullptr;
     auto* dst_codes=output_float ? nullptr : out.data_ptr<X>();
+    const double inv_ys = output_float ? 1.0 : (1.0 / ys);
+    bool all_wz_zero = true;
+    for (int64_t n = 0; n < g.outputs; ++n) {
+        if (zps[n] != 0) { all_wz_zero = false; break; }
+    }
+    const bool fast_round = std::fegetround() == FE_TONEAREST;
+    if (!saturating) {
+        static const bool has_avx512_vnni =
+            __builtin_cpu_supports("avx512f") &&
+            __builtin_cpu_supports("avx512bw") &&
+            __builtin_cpu_supports("avx512vl") &&
+            __builtin_cpu_supports("avx512vnni");
+#if !defined(TP_NO_AVXVNNI_ASM)
+        static const bool has_avx2_vnni = __builtin_cpu_supports("avxvnni");
+#else
+        constexpr bool has_avx2_vnni = false;
+#endif
+        static const bool has_avx2 = __builtin_cpu_supports("avx2");
+        const int64_t work = g.rows * g.outputs * g.K;
+        const int64_t serial_limit = has_avx512_vnni ? 1048576 : 524288;
+        auto run_rows = [&](int64_t r0, int64_t r1) {
+            if (has_avx512_vnni) {
+                if (output_float)
+                    linear_rows_avx512_vnni<X, true>(x, w, offsets, scales, zps, bias, g, dst_float, dst_codes, r0, r1, xs, xz, inv_ys, yz, relu, all_wz_zero, fast_round);
+                else
+                    linear_rows_avx512_vnni<X, false>(x, w, offsets, scales, zps, bias, g, dst_float, dst_codes, r0, r1, xs, xz, inv_ys, yz, relu, all_wz_zero, fast_round);
+            }
+#if !defined(TP_NO_AVXVNNI_ASM)
+            else if (has_avx2_vnni) {
+                if (output_float)
+                    linear_rows_avx2_vnni<X, true>(x, w, offsets, scales, zps, bias, g, dst_float, dst_codes, r0, r1, xs, xz, inv_ys, yz, relu, all_wz_zero, fast_round);
+                else
+                    linear_rows_avx2_vnni<X, false>(x, w, offsets, scales, zps, bias, g, dst_float, dst_codes, r0, r1, xs, xz, inv_ys, yz, relu, all_wz_zero, fast_round);
+            }
+#endif
+            else if (has_avx2) {
+                if (output_float)
+                    linear_rows_avx2<X, true>(x, w, offsets, scales, zps, bias, g, dst_float, dst_codes, r0, r1, xs, xz, inv_ys, yz, relu, all_wz_zero, fast_round);
+                else
+                    linear_rows_avx2<X, false>(x, w, offsets, scales, zps, bias, g, dst_float, dst_codes, r0, r1, xs, xz, inv_ys, yz, relu, all_wz_zero, fast_round);
+            }
+        };
+        if (has_avx512_vnni || has_avx2_vnni || has_avx2) {
+            if (work <= serial_limit || g.rows <= 4) {
+                run_rows(0, g.rows);
+            } else {
+                const int64_t row_step = has_avx512_vnni ? 4 : 2;
+                const int64_t nblocks = (g.rows + row_step - 1) / row_step;
+                const int64_t grain = std::max<int64_t>(1, 131072 / std::max<int64_t>(row_step * g.outputs * g.K, 1));
+                parallel::parallel_for(0, nblocks, grain, [&](int64_t b0, int64_t b1) {
+                    run_rows(b0 * row_step, std::min(b1 * row_step, g.rows));
+                });
+            }
+            return;
+        }
+    }
     auto store = [&](int64_t row, int64_t n, int64_t dot, int64_t sum) {
         const int64_t shift = std::is_same_v<X, int8_t> ? 128 : 0;
         const int64_t acc = dot - (xz + shift) * offsets[n] - zps[n] * sum + g.K * xz * zps[n];
@@ -637,11 +1091,11 @@ void linear_vnni(const X* x, const int8_t* w, const int64_t* offsets,
         if (output_float) dst_float[index] = static_cast<float>(value);
         else {
             constexpr int64_t lo = std::is_same_v<X, uint8_t> ? 0 : -128;
-            dst_codes[index] = static_cast<X>(std::clamp(std::nearbyint(value / ys) + yz, static_cast<double>(lo), static_cast<double>(lo + 255)));
+            dst_codes[index] = static_cast<X>(std::clamp(std::nearbyint(value * inv_ys) + yz, static_cast<double>(lo), static_cast<double>(lo + 255)));
         }
     };
     const int64_t tasks = row_tiles * column_tiles;
-    const int64_t parallel_work = output_float ? 65536 : 65536;
+    const int64_t parallel_work = 262144;
     const int64_t grain = g.rows * g.outputs * g.K < parallel_work ? tasks : 1;
     parallel::parallel_for(0, tasks, grain, [&](int64_t begin, int64_t end) {
         for (int64_t task = begin; task < end; ++task) {
@@ -649,7 +1103,9 @@ void linear_vnni(const X* x, const int8_t* w, const int64_t* offsets,
             const int64_t n0 = (task % column_tiles) * 64, n1 = std::min(n0 + 64, g.outputs);
             const int64_t rows = std::min<int64_t>(2, g.rows - row);
             int64_t sums[4]{};
-            for (int r = 0; r < rows; ++r) for (int64_t k = 0; k < g.K; ++k) sums[r] += x[(row + r) * g.K + k];
+            if (!all_wz_zero) {
+                for (int r = 0; r < rows; ++r) for (int64_t k = 0; k < g.K; ++k) sums[r] += x[(row + r) * g.K + k];
+            }
             for (int64_t n = n0; n < n1; n += 4) {
                 const int64_t columns = std::min<int64_t>(4, n1 - n);
                 if (saturating) {
@@ -659,19 +1115,6 @@ void linear_vnni(const X* x, const int8_t* w, const int64_t* offsets,
                     for (int r=0;r<rows;++r) for (int c=0;c<columns;++c)
                         store(row+r,n+c,totals[r][c],sums[r]);
                 }
-#if !defined(TP_NO_AVXVNNI_ASM)
-                else if (rows == 2) {
-                    int64_t totals[2][4];
-                    block_vnni<X,2>(x + row * g.K, w + n * g.padded_K, g.K, g.padded_K, columns, totals);
-                    for (int r = 0; r < 2; ++r) for (int c = 0; c < columns; ++c) store(row + r, n + c, totals[r][c], sums[r]);
-                } else {
-                    for (int r = 0; r < rows; ++r) {
-                        int64_t totals[1][4];
-                        block_vnni<X,1>(x + (row + r) * g.K, w + n * g.padded_K, g.K, g.padded_K, columns, totals);
-                        for (int c = 0; c < columns; ++c) store(row + r, n + c, totals[0][c], sums[r]);
-                    }
-                }
-#endif
             }
         }
     });
@@ -841,7 +1284,13 @@ void run(const Tensor& input, const Tensor& packed, const Tensor& offsets,
 #else
     static const bool vnni = __builtin_cpu_supports("avxvnni");
 #endif
-    if (g.linear && (vnni || saturating)) {
+    static const bool has_avx512_vnni =
+        __builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512bw") &&
+        __builtin_cpu_supports("avx512vl") &&
+        __builtin_cpu_supports("avx512vnni");
+    static const bool has_avx2_lin = __builtin_cpu_supports("avx2");
+    if (g.linear && (has_avx512_vnni || vnni || has_avx2_lin || saturating)) {
         linear_vnni(xp, wp, col, sc, wz, bp, g, out, xs, xz, ys, yz, relu, output_float,saturating);
         return;
     }
@@ -874,7 +1323,10 @@ void run(const Tensor& input, const Tensor& packed, const Tensor& offsets,
         if (wz[n] != 0) { all_wz_zero = false; break; }
     }
 
-    parallel::parallel_for(0, tiles * g.groups, 1, [&](int64_t begin, int64_t end) {
+    const int64_t total_macs = g.rows * (g.outputs / g.groups) * g.K;
+    const int64_t total_tasks = tiles * g.groups;
+    const int64_t task_grain = total_macs <= 262144 ? total_tasks : 1;
+    parallel::parallel_for(0, total_tasks, task_grain, [&](int64_t begin, int64_t end) {
         std::vector<X> columns(g.linear ? 0 : tile_rows * g.K);
         std::vector<int64_t> row_sums(static_cast<size_t>(tile_rows));
         for (int64_t task = begin; task < end; ++task) {
@@ -1031,16 +1483,27 @@ void run(const Tensor& input, const Tensor& packed, const Tensor& offsets,
 std::tuple<Tensor, Tensor> _quantized_weight_prepack_cpu(const Tensor& weight) {
     const auto [K, padded_K] = quant::packed_weight_shape(weight);
     const Tensor w = weight.contiguous();
-    Tensor packed = Tensor::zeros({weight.size(0), padded_K}, DType::Int8, weight.device());
-    Tensor offsets = Tensor::zeros({weight.size(0)}, DType::Int64, weight.device());
-    parallel::parallel_for(0, weight.size(0), 16, [&](int64_t begin, int64_t end) {
+    const int64_t N = weight.size(0);
+    Tensor packed = Tensor::zeros({N, padded_K}, DType::Int8, weight.device());
+    Tensor offsets = Tensor::zeros({N}, DType::Int64, weight.device());
+    const int8_t* w_ptr = w.data_ptr<int8_t>();
+    int8_t* p_ptr = packed.data_ptr<int8_t>();
+    int64_t* off_ptr = offsets.data_ptr<int64_t>();
+    auto run_range = [&](int64_t begin, int64_t end) {
         for (int64_t n = begin; n < end; ++n) {
-            if (K) std::memcpy(packed.data_ptr<int8_t>() + n * padded_K, w.data_ptr<int8_t>() + n * K, K);
+            const int8_t* src = w_ptr + n * K;
+            if (K) std::memcpy(p_ptr + n * padded_K, src, K);
             int64_t sum = 0;
-            for (int64_t k = 0; k < K; ++k) sum += w.data_ptr<int8_t>()[n * K + k];
-            offsets.data_ptr<int64_t>()[n] = sum;
+            for (int64_t k = 0; k < K; ++k) sum += src[k];
+            off_ptr[n] = sum;
         }
-    });
+    };
+    if (N * K < 65536) {
+        run_range(0, N);
+    } else {
+        const int64_t grain = std::max<int64_t>(16, 65536 / std::max<int64_t>(K, 1));
+        parallel::parallel_for(0, N, grain, run_range);
+    }
     return {packed, offsets};
 }
 

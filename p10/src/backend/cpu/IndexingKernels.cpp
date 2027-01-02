@@ -28,6 +28,11 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace tensorplay {
 namespace cpu {
@@ -177,6 +182,144 @@ static const int64_t* prepare_broadcast_inner_index_cpu(
     return owner.data_ptr<int64_t>();
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f,avx512bw"), noinline))
+static void masked_fill_u32_avx512(const uint32_t* __restrict s,
+                                   const uint8_t* __restrict m,
+                                   uint32_t v, uint32_t* __restrict d,
+                                   int64_t b, int64_t e) {
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i fill = _mm512_set1_epi32(static_cast<int32_t>(v));
+    int64_t i = b;
+    for (; i + 64 <= e; i += 64) {
+        const __m512i mv = _mm512_loadu_si512(reinterpret_cast<const void*>(m + i));
+        const uint64_t k64 = static_cast<uint64_t>(_mm512_cmpneq_epi8_mask(mv, zero));
+        const __mmask16 k0 = static_cast<__mmask16>(k64 & 0xFFFFu);
+        const __mmask16 k1 = static_cast<__mmask16>((k64 >> 16) & 0xFFFFu);
+        const __mmask16 k2 = static_cast<__mmask16>((k64 >> 32) & 0xFFFFu);
+        const __mmask16 k3 = static_cast<__mmask16>(k64 >> 48);
+        const __m512i s0 = _mm512_loadu_si512(reinterpret_cast<const void*>(s + i + 0));
+        const __m512i s1 = _mm512_loadu_si512(reinterpret_cast<const void*>(s + i + 16));
+        const __m512i s2 = _mm512_loadu_si512(reinterpret_cast<const void*>(s + i + 32));
+        const __m512i s3 = _mm512_loadu_si512(reinterpret_cast<const void*>(s + i + 48));
+        _mm512_storeu_si512(reinterpret_cast<void*>(d + i +  0), _mm512_mask_mov_epi32(s0, k0, fill));
+        _mm512_storeu_si512(reinterpret_cast<void*>(d + i + 16), _mm512_mask_mov_epi32(s1, k1, fill));
+        _mm512_storeu_si512(reinterpret_cast<void*>(d + i + 32), _mm512_mask_mov_epi32(s2, k2, fill));
+        _mm512_storeu_si512(reinterpret_cast<void*>(d + i + 48), _mm512_mask_mov_epi32(s3, k3, fill));
+    }
+    for (; i < e; ++i) d[i] = m[i] ? v : s[i];
+}
+
+__attribute__((target("avx512f,avx512bw"), noinline))
+static void masked_fill_u64_avx512(const uint64_t* __restrict s,
+                                   const uint8_t* __restrict m,
+                                   uint64_t v, uint64_t* __restrict d,
+                                   int64_t b, int64_t e) {
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i fill = _mm512_set1_epi64(static_cast<long long>(v));
+    int64_t i = b;
+    for (; i + 64 <= e; i += 64) {
+        const __m512i mv = _mm512_loadu_si512(reinterpret_cast<const void*>(m + i));
+        const uint64_t k64 = static_cast<uint64_t>(_mm512_cmpneq_epi8_mask(mv, zero));
+        for (int g = 0; g < 8; ++g) {
+            const __mmask8 kg = static_cast<__mmask8>((k64 >> (g * 8)) & 0xFFu);
+            const __m512i sg = _mm512_loadu_si512(reinterpret_cast<const void*>(s + i + g * 8));
+            _mm512_storeu_si512(reinterpret_cast<void*>(d + i + g * 8),
+                                _mm512_mask_mov_epi64(sg, kg, fill));
+        }
+    }
+    for (; i < e; ++i) d[i] = m[i] ? v : s[i];
+}
+
+__attribute__((target("avx2"), noinline))
+static void masked_fill_u32_avx2(const uint32_t* __restrict s,
+                                 const uint8_t* __restrict m,
+                                 uint32_t v, uint32_t* __restrict d,
+                                 int64_t b, int64_t e) {
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i fill = _mm256_set1_epi32(static_cast<int32_t>(v));
+    int64_t i = b;
+    for (; i + 8 <= e; i += 8) {
+        const __m128i mb = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(m + i));
+        const __m256i mw = _mm256_cvtepu8_epi32(mb);
+        const __m256i is_zero = _mm256_cmpeq_epi32(mw, zero);
+        const __m256i sv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + i),
+                            _mm256_blendv_epi8(fill, sv, is_zero));
+    }
+    for (; i < e; ++i) d[i] = m[i] ? v : s[i];
+}
+
+__attribute__((target("avx2"), noinline))
+static void masked_fill_u64_avx2(const uint64_t* __restrict s,
+                                 const uint8_t* __restrict m,
+                                 uint64_t v, uint64_t* __restrict d,
+                                 int64_t b, int64_t e) {
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i fill = _mm256_set1_epi64x(static_cast<long long>(v));
+    int64_t i = b;
+    for (; i + 4 <= e; i += 4) {
+        uint32_t m4 = 0;
+        std::memcpy(&m4, m + i, sizeof(m4));
+        const __m128i mb = _mm_cvtsi32_si128(static_cast<int>(m4));
+        const __m256i mw = _mm256_cvtepu8_epi64(mb);
+        const __m256i is_zero = _mm256_cmpeq_epi64(mw, zero);
+        const __m256i sv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + i),
+                            _mm256_blendv_epi8(fill, sv, is_zero));
+    }
+    for (; i < e; ++i) d[i] = m[i] ? v : s[i];
+}
+#elif defined(__aarch64__)
+static void masked_fill_u32_neon(const uint32_t* __restrict s,
+                                 const uint8_t* __restrict m,
+                                 uint32_t v, uint32_t* __restrict d,
+                                 int64_t b, int64_t e) {
+    const uint8x16_t zero8 = vdupq_n_u8(0);
+    const uint32x4_t vval = vdupq_n_u32(v);
+    int64_t i = b;
+    for (; i + 16 <= e; i += 16) {
+        const uint8x16_t is_zero = vceqq_u8(vld1q_u8(m + i), zero8);
+        const uint16x8_t lo16 = vreinterpretq_u16_u8(vzip1q_u8(is_zero, is_zero));
+        const uint16x8_t hi16 = vreinterpretq_u16_u8(vzip2q_u8(is_zero, is_zero));
+        const uint32x4_t m0 = vreinterpretq_u32_u16(vzip1q_u16(lo16, lo16));
+        const uint32x4_t m1 = vreinterpretq_u32_u16(vzip2q_u16(lo16, lo16));
+        const uint32x4_t m2 = vreinterpretq_u32_u16(vzip1q_u16(hi16, hi16));
+        const uint32x4_t m3 = vreinterpretq_u32_u16(vzip2q_u16(hi16, hi16));
+        vst1q_u32(d + i +  0, vbslq_u32(m0, vld1q_u32(s + i +  0), vval));
+        vst1q_u32(d + i +  4, vbslq_u32(m1, vld1q_u32(s + i +  4), vval));
+        vst1q_u32(d + i +  8, vbslq_u32(m2, vld1q_u32(s + i +  8), vval));
+        vst1q_u32(d + i + 12, vbslq_u32(m3, vld1q_u32(s + i + 12), vval));
+    }
+    for (; i < e; ++i) d[i] = m[i] ? v : s[i];
+}
+
+static void masked_fill_u64_neon(const uint64_t* __restrict s,
+                                 const uint8_t* __restrict m,
+                                 uint64_t v, uint64_t* __restrict d,
+                                 int64_t b, int64_t e) {
+    const uint8x8_t zero8 = vdup_n_u8(0);
+    const uint64x2_t vval = vdupq_n_u64(v);
+    int64_t i = b;
+    for (; i + 8 <= e; i += 8) {
+        const uint8x8_t is_zero = vceq_u8(vld1_u8(m + i), zero8);
+        const uint16x8_t z16 = vreinterpretq_u16_u8(vcombine_u8(vzip1_u8(is_zero, is_zero),
+                                                                vzip2_u8(is_zero, is_zero)));
+        const uint32x4_t lo32 = vreinterpretq_u32_u16(vzip1q_u16(z16, z16));
+        const uint32x4_t hi32 = vreinterpretq_u32_u16(vzip2q_u16(z16, z16));
+        const uint64x2_t m0 = vreinterpretq_u64_u32(vzip1q_u32(lo32, lo32));
+        const uint64x2_t m1 = vreinterpretq_u64_u32(vzip2q_u32(lo32, lo32));
+        const uint64x2_t m2 = vreinterpretq_u64_u32(vzip1q_u32(hi32, hi32));
+        const uint64x2_t m3 = vreinterpretq_u64_u32(vzip2q_u32(hi32, hi32));
+        vst1q_u64(d + i + 0, vbslq_u64(m0, vld1q_u64(s + i + 0), vval));
+        vst1q_u64(d + i + 2, vbslq_u64(m1, vld1q_u64(s + i + 2), vval));
+        vst1q_u64(d + i + 4, vbslq_u64(m2, vld1q_u64(s + i + 4), vval));
+        vst1q_u64(d + i + 6, vbslq_u64(m3, vld1q_u64(s + i + 6), vval));
+    }
+    for (; i < e; ++i) d[i] = m[i] ? v : s[i];
+}
+#endif
+
 } // anonymous namespace
 
 // ---------------------------------------------------------------------------
@@ -192,26 +335,114 @@ Tensor masked_fill_cpu(const Tensor& self, const Tensor& mask, const Scalar& val
     if (mask.dtype() != DType::Bool) {
         TP_THROW(TypeError, "masked_fill only supports boolean masks");
     }
-    std::vector<int64_t> out_shape = broadcast_shapes(
-        static_cast<std::vector<int64_t>>(self.shape()),
-        static_cast<std::vector<int64_t>>(mask.shape()));
-    Tensor self_b = self.expand(out_shape).contiguous();
-    Tensor mask_b = mask.expand(out_shape).contiguous();
-    // The pass below writes every element, so an uninitialized result
-    // avoids a full extra copy of the input.
-    Tensor result = Tensor::empty(out_shape, self.dtype(), self.device());
-    int64_t n = result.numel();
+    Tensor self_b;
+    Tensor mask_b;
+    Tensor result;
+    if (self.sizes() == mask.sizes()) {
+        self_b = self.is_contiguous() ? self : self.contiguous();
+        mask_b = mask.is_contiguous() ? mask : mask.contiguous();
+        const IntArrayRef sh = self.sizes();
+        result = Tensor::empty(std::vector<int64_t>(sh.begin(), sh.end()),
+                               self.dtype(), self.device());
+    } else {
+        std::vector<int64_t> out_shape = broadcast_shapes(
+            static_cast<std::vector<int64_t>>(self.shape()),
+            static_cast<std::vector<int64_t>>(mask.shape()));
+        self_b = self.expand(out_shape).contiguous();
+        mask_b = mask.expand(out_shape).contiguous();
+        result = Tensor::empty(out_shape, self.dtype(), self.device());
+    }
+    const int64_t n = result.numel();
+    if (n == 0) return result;
+    const uint8_t* mb = reinterpret_cast<const uint8_t*>(mask_b.data_ptr<bool>());
+
+    auto run_range = [&](auto fn) {
+        if (n <= GRAIN_SIZE || get_num_threads() <= 1 || in_parallel_region()) {
+            fn(0, n);
+        } else {
+            parallel_for(0, n, GRAIN_SIZE, fn);
+        }
+    };
+
 #define TP_MF_CASE(ctype, name) \
     case DType::name: { \
         const ctype* s = self_b.data_ptr<ctype>(); \
-        const bool* m = mask_b.data_ptr<bool>(); \
-        ctype v = value.to<ctype>(); \
+        const ctype v = value.to<ctype>(); \
         ctype* d = result.data_ptr<ctype>(); \
-        parallel_for(0, n, GRAIN_SIZE, [&](int64_t b, int64_t e) { \
-            for (int64_t i = b; i < e; ++i) d[i] = m[i] ? v : s[i]; \
+        run_range([=](int64_t b, int64_t e) { \
+            for (int64_t i = b; i < e; ++i) d[i] = mb[i] ? v : s[i]; \
         }); \
         break; \
     }
+    if (self.dtype() == DType::Float32 || self.dtype() == DType::Int32 ||
+        self.dtype() == DType::UInt32) {
+        uint32_t vbits = 0;
+        if (self.dtype() == DType::Float32) {
+            const float fv = value.to<float>();
+            std::memcpy(&vbits, &fv, sizeof(vbits));
+        } else if (self.dtype() == DType::Int32) {
+            const int32_t iv = value.to<int32_t>();
+            std::memcpy(&vbits, &iv, sizeof(vbits));
+        } else {
+            vbits = value.to<uint32_t>();
+        }
+        const auto* su = static_cast<const uint32_t*>(self_b.data_ptr());
+        auto* du = static_cast<uint32_t*>(result.data_ptr());
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        static const bool has_avx512 = ::tp_cpu_supports_avx512();
+        static const bool has_avx2 = ::tp_cpu_supports_avx2();
+        if (has_avx512) {
+            run_range([=](int64_t b, int64_t e) { masked_fill_u32_avx512(su, mb, vbits, du, b, e); });
+            return result;
+        }
+        if (has_avx2) {
+            run_range([=](int64_t b, int64_t e) { masked_fill_u32_avx2(su, mb, vbits, du, b, e); });
+            return result;
+        }
+#elif defined(__aarch64__)
+        run_range([=](int64_t b, int64_t e) { masked_fill_u32_neon(su, mb, vbits, du, b, e); });
+        return result;
+#endif
+        run_range([=](int64_t b, int64_t e) {
+            for (int64_t i = b; i < e; ++i) du[i] = mb[i] ? vbits : su[i];
+        });
+        return result;
+    }
+    if (self.dtype() == DType::Float64 || self.dtype() == DType::Int64 ||
+        self.dtype() == DType::UInt64) {
+        uint64_t vbits = 0;
+        if (self.dtype() == DType::Float64) {
+            const double dv = value.to<double>();
+            std::memcpy(&vbits, &dv, sizeof(vbits));
+        } else if (self.dtype() == DType::Int64) {
+            const int64_t iv = value.to<int64_t>();
+            std::memcpy(&vbits, &iv, sizeof(vbits));
+        } else {
+            vbits = value.to<uint64_t>();
+        }
+        const auto* su = static_cast<const uint64_t*>(self_b.data_ptr());
+        auto* du = static_cast<uint64_t*>(result.data_ptr());
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        static const bool has_avx512 = ::tp_cpu_supports_avx512();
+        static const bool has_avx2 = ::tp_cpu_supports_avx2();
+        if (has_avx512) {
+            run_range([=](int64_t b, int64_t e) { masked_fill_u64_avx512(su, mb, vbits, du, b, e); });
+            return result;
+        }
+        if (has_avx2) {
+            run_range([=](int64_t b, int64_t e) { masked_fill_u64_avx2(su, mb, vbits, du, b, e); });
+            return result;
+        }
+#elif defined(__aarch64__)
+        run_range([=](int64_t b, int64_t e) { masked_fill_u64_neon(su, mb, vbits, du, b, e); });
+        return result;
+#endif
+        run_range([=](int64_t b, int64_t e) {
+            for (int64_t i = b; i < e; ++i) du[i] = mb[i] ? vbits : su[i];
+        });
+        return result;
+    }
+
     switch (self.dtype()) {
         TENSORPLAY_FORALL_SCALAR_TYPES(TP_MF_CASE)
         default: TP_THROW(TypeError, "masked_fill: unsupported dtype");
@@ -1020,47 +1251,81 @@ Tensor logcumsumexp_cpu(const Tensor& self, int64_t dim, std::optional<DType> dt
 // stride pattern predicts; the line behind a pick a few steps ahead is asked
 // for while the current element is answered.
 template <typename ctype>
-void gather_named_rows(const ctype* self, const int64_t* index, ctype* result,
+void gather_named_rows(const ctype* __restrict self, const int64_t* __restrict index,
+                       ctype* __restrict result,
                        int64_t idx_outer, int64_t idx_dim_size,
                        int64_t self_dim_size, int64_t self_inner) {
-    // A row whose picks fit the first-level cache is asked for as a whole
-    // before any of them is read, which lets the memory system overlap the
-    // misses of the entire row.  A wider row would drop the early lines again
-    // before they are used, so those keep a rolling lookahead.
-    constexpr int64_t kPrefetchWholeRow = 128;
-    constexpr int64_t kLookahead = 16;
-    const int64_t row_grain =
-        std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(idx_dim_size, 1));
-    parallel_for(0, idx_outer, row_grain, [&](int64_t gb, int64_t ge) {
-        for (int64_t g = gb; g < ge; ++g) {
-            const ctype* s_g = self + g * self_dim_size * self_inner;
-            const int64_t* ip_row = index + g * idx_dim_size;
-            ctype* d_row = result + g * idx_dim_size;
-            if (idx_dim_size <= kPrefetchWholeRow) {
-                for (int64_t c = 0; c < idx_dim_size; ++c)
-                    prefetch_read(s_g + ip_row[c] * self_inner);
-                for (int64_t c = 0; c < idx_dim_size; ++c) {
-                    const int64_t pick = ip_row[c];
-                    if (pick < 0 || pick >= self_dim_size) {
+    const uint64_t limit = static_cast<uint64_t>(self_dim_size);
+    const int64_t self_row_stride = self_dim_size * self_inner;
+    const bool fits_l1 =
+        (self_inner == 1) &&
+        (static_cast<size_t>(self_dim_size) * sizeof(ctype) <= 8192u);
+
+    auto body = [&](int64_t gb, int64_t ge) {
+        if (fits_l1) {
+            // Each source row fits in L1d and rows walk sequentially across g:
+            // avoid issuing a prefetch storm or reading ip_row twice; unroll 4x
+            // with a single combined unsigned bounds check per 4 elements.
+            for (int64_t g = gb; g < ge; ++g) {
+                const ctype* __restrict s_g = self + g * self_row_stride;
+                const int64_t* __restrict ip_row = index + g * idx_dim_size;
+                ctype* __restrict d_row = result + g * idx_dim_size;
+                int64_t c = 0;
+                for (; c + 4 <= idx_dim_size; c += 4) {
+                    const int64_t p0 = ip_row[c + 0];
+                    const int64_t p1 = ip_row[c + 1];
+                    const int64_t p2 = ip_row[c + 2];
+                    const int64_t p3 = ip_row[c + 3];
+                    if (static_cast<uint64_t>(p0) >= limit ||
+                        static_cast<uint64_t>(p1) >= limit ||
+                        static_cast<uint64_t>(p2) >= limit ||
+                        static_cast<uint64_t>(p3) >= limit) {
                         TP_THROW(IndexError, "gather", ": index out of range");
                     }
-                    d_row[c] = s_g[pick * self_inner];
+                    d_row[c + 0] = s_g[p0];
+                    d_row[c + 1] = s_g[p1];
+                    d_row[c + 2] = s_g[p2];
+                    d_row[c + 3] = s_g[p3];
                 }
-                continue;
+                for (; c < idx_dim_size; ++c) {
+                    const int64_t pick = ip_row[c];
+                    if (static_cast<uint64_t>(pick) >= limit) {
+                        TP_THROW(IndexError, "gather", ": index out of range");
+                    }
+                    d_row[c] = s_g[pick];
+                }
             }
-            int64_t c = 0;
-            for (; c < idx_dim_size; ++c) {
+            return;
+        }
+        constexpr int64_t kLookahead = 8;
+        for (int64_t g = gb; g < ge; ++g) {
+            const ctype* __restrict s_g = self + g * self_row_stride;
+            const int64_t* __restrict ip_row = index + g * idx_dim_size;
+            ctype* __restrict d_row = result + g * idx_dim_size;
+            for (int64_t c = 0; c < idx_dim_size; ++c) {
                 if (c + kLookahead < idx_dim_size) {
-                    prefetch_read(s_g + ip_row[c + kLookahead] * self_inner);
+                    const int64_t next_pick = ip_row[c + kLookahead];
+                    if (static_cast<uint64_t>(next_pick) < limit) {
+                        prefetch_read(s_g + next_pick * self_inner);
+                    }
                 }
                 const int64_t pick = ip_row[c];
-                if (pick < 0 || pick >= self_dim_size) {
+                if (static_cast<uint64_t>(pick) >= limit) {
                     TP_THROW(IndexError, "gather", ": index out of range");
                 }
                 d_row[c] = s_g[pick * self_inner];
             }
         }
-    });
+    };
+
+    const int64_t total_elems = idx_outer * idx_dim_size;
+    if (total_elems <= GRAIN_SIZE || get_num_threads() <= 1 || in_parallel_region()) {
+        body(0, idx_outer);
+    } else {
+        const int64_t row_grain =
+            std::max<int64_t>(1, GRAIN_SIZE / std::max<int64_t>(idx_dim_size, 1));
+        parallel_for(0, idx_outer, row_grain, body);
+    }
 }
 
 Tensor gather_cpu(const Tensor& self, int64_t dim, const Tensor& index) {
@@ -1586,7 +1851,8 @@ static Tensor index_select_rows(const Tensor& self, int64_t dim,
                                 const char* op) {
     if (isQuantizedType(self.dtype())) { quantized::q_scale(self); return quantized::with_quantizer(index_select_rows(quantized::storage_view(self), dim, index, wrap_negative, op), self); }
 
-    int64_t nd = self.dim();
+    const IntArrayRef self_sizes = self.sizes();
+    const int64_t nd = static_cast<int64_t>(self_sizes.size());
     dim = wrap_dim(dim, nd);
     // A 0-dim index is treated as a single-element vector, matching the
     // behaviour of the reference implementation.
@@ -1596,18 +1862,68 @@ static Tensor index_select_rows(const Tensor& self, int64_t dim,
     } else if (index_t.dim() != 1) {
         TP_THROW(IndexError, "index_select(): index should be a vector");
     }
-    int64_t row = self.size(dim);
+    const int64_t row = self_sizes[static_cast<size_t>(dim)];
     int64_t outer = 1, inner = 1;
-    outer_inner(static_cast<std::vector<int64_t>>(self.shape()), dim, outer, inner);
+    for (int64_t i = 0; i < dim; ++i) outer *= self_sizes[static_cast<size_t>(i)];
+    for (int64_t i = dim + 1; i < nd; ++i) inner *= self_sizes[static_cast<size_t>(i)];
     // Every walk below reads the index where it lies and checks the values as
     // it gathers them, so the index is not walked a second time.
     Tensor idx = prepare_index_cpu(index_t);
-    int64_t n_idx = idx.numel();
+    const int64_t n_idx = idx.numel();
     const int64_t* ip = idx.data_ptr<int64_t>();
-    std::vector<int64_t> out_shape(static_cast<std::vector<int64_t>>(self.shape()));
-    out_shape[dim] = n_idx;
+    std::vector<int64_t> out_shape(self_sizes.begin(), self_sizes.end());
+    out_shape[static_cast<size_t>(dim)] = n_idx;
     Tensor result = Tensor::empty(out_shape, self.dtype(), self.device());
-    Tensor self_c = self.contiguous();
+    if (n_idx == 0 || outer == 0 || inner == 0) return result;
+    Tensor self_c = self.is_contiguous() ? self : self.contiguous();
+
+    // Fast path for dim == 0 row selection (outer == 1, inner > 1):
+    // dtype-independent byte-row copies with lookahead software prefetching to
+    // hide random L3/DRAM miss latency across large source tables.
+    if (outer == 1 && inner > 1 && subByteElementPerByte(self.dtype()) == 1) {
+        const size_t row_bytes = static_cast<size_t>(inner) * self_c.itemsize();
+        const char* s_bytes = static_cast<const char*>(self_c.data_ptr());
+        char* d_bytes = static_cast<char*>(result.data_ptr());
+        const uint64_t u_row = static_cast<uint64_t>(row);
+        auto copy_rows = [&](int64_t b, int64_t e) {
+            constexpr int64_t kPrefetchAhead = 2;
+            for (int64_t k = b; k < e; ++k) {
+                if (k + kPrefetchAhead < e) {
+                    int64_t nv = ip[k + kPrefetchAhead];
+                    if (nv < 0 && wrap_negative) nv += row;
+                    if (static_cast<uint64_t>(nv) < u_row) {
+                        const char* ps = s_bytes + static_cast<size_t>(nv) * row_bytes;
+                        prefetch_read(ps);
+                        if (row_bytes > 64) prefetch_read(ps + 64);
+                        if (row_bytes > 128) prefetch_read(ps + 128);
+                        if (row_bytes > 192) prefetch_read(ps + 192);
+                        if (row_bytes > 256) prefetch_read(ps + 256);
+                        if (row_bytes > 320) prefetch_read(ps + 320);
+                        if (row_bytes > 384) prefetch_read(ps + 384);
+                        if (row_bytes > 448) prefetch_read(ps + 448);
+                    }
+                }
+                int64_t v = ip[k];
+                if (static_cast<uint64_t>(v) >= u_row) {
+                    if (v < 0 && wrap_negative) v += row;
+                    if (static_cast<uint64_t>(v) >= u_row) {
+                        TP_THROW(IndexError, op, ": index out of range");
+                    }
+                }
+                std::memcpy(d_bytes + static_cast<size_t>(k) * row_bytes,
+                            s_bytes + static_cast<size_t>(v) * row_bytes,
+                            row_bytes);
+            }
+        };
+        if (n_idx * inner <= GRAIN_SIZE || get_num_threads() <= 1 || in_parallel_region()) {
+            copy_rows(0, n_idx);
+        } else {
+            const int64_t slice_grain = std::max<int64_t>(1, GRAIN_SIZE / inner);
+            parallel_for(0, n_idx, slice_grain, copy_rows);
+        }
+        return result;
+    }
+
     // When the selection walks the last dimension, the copies either spread
     // over the outer slots or over the index: too few outer slots to fill the
     // pool means the index carries the parallelism.
@@ -2993,12 +3309,80 @@ Tensor bincount_cpu(const Tensor& self, const std::optional<Tensor>& weights_opt
 // ---------------------------------------------------------------------------
 
 Tensor take_cpu(const Tensor& self, const Tensor& index) {
-    Tensor flat = self.reshape({self.numel()});
-    // take counts negative indices from the end of the flattened input, so
-    // the walk below reads the index where it lies instead of a copy of it.
-    return index_select_rows(flat, 0, index.reshape({index.numel()}),
-                              /*wrap_negative=*/true, "take")
-        .reshape(static_cast<std::vector<int64_t>>(index.shape()));
+    if (isQuantizedType(self.dtype()) || subByteElementPerByte(self.dtype()) != 1) {
+        Tensor flat = self.reshape({self.numel()});
+        return index_select_rows(flat, 0, index.reshape({index.numel()}),
+                                 /*wrap_negative=*/true, "take")
+            .reshape(static_cast<std::vector<int64_t>>(index.shape()));
+    }
+    const IntArrayRef idx_sizes = index.sizes();
+    Tensor result = Tensor::empty(
+        std::vector<int64_t>(idx_sizes.begin(), idx_sizes.end()),
+        self.dtype(), self.device());
+    const int64_t n_idx = result.numel();
+    if (n_idx == 0) return result;
+
+    const Tensor self_c = self.is_contiguous() ? self : self.contiguous();
+    const Tensor idx_c = (index.dtype() == DType::Int64 && index.is_contiguous())
+        ? index
+        : prepare_index_cpu(index);
+    const int64_t n_self = self_c.numel();
+    const uint64_t u_self = static_cast<uint64_t>(n_self);
+    const int64_t* ip = idx_c.data_ptr<int64_t>();
+
+    auto wrap_check = [n_self, u_self](int64_t v) -> int64_t {
+        if (static_cast<uint64_t>(v) >= u_self) {
+            if (v < 0) v += n_self;
+            if (static_cast<uint64_t>(v) >= u_self) {
+                TP_THROW(IndexError, "take: index out of range");
+            }
+        }
+        return v;
+    };
+
+#define TP_TAKE_CASE(ctype, name) \
+    case DType::name: { \
+        const ctype* __restrict s = self_c.data_ptr<ctype>(); \
+        ctype* __restrict d = result.data_ptr<ctype>(); \
+        auto body = [&](int64_t kb, int64_t ke) { \
+            int64_t k = kb; \
+            for (; k + 4 <= ke; k += 4) { \
+                int64_t v0 = ip[k + 0]; \
+                int64_t v1 = ip[k + 1]; \
+                int64_t v2 = ip[k + 2]; \
+                int64_t v3 = ip[k + 3]; \
+                if (static_cast<uint64_t>(v0) >= u_self || \
+                    static_cast<uint64_t>(v1) >= u_self || \
+                    static_cast<uint64_t>(v2) >= u_self || \
+                    static_cast<uint64_t>(v3) >= u_self) { \
+                    v0 = wrap_check(v0); \
+                    v1 = wrap_check(v1); \
+                    v2 = wrap_check(v2); \
+                    v3 = wrap_check(v3); \
+                } \
+                d[k + 0] = s[v0]; \
+                d[k + 1] = s[v1]; \
+                d[k + 2] = s[v2]; \
+                d[k + 3] = s[v3]; \
+            } \
+            for (; k < ke; ++k) { \
+                d[k] = s[wrap_check(ip[k])]; \
+            } \
+        }; \
+        if (n_idx <= GRAIN_SIZE || get_num_threads() <= 1 || in_parallel_region()) { \
+            body(0, n_idx); \
+        } else { \
+            parallel_for(0, n_idx, GRAIN_SIZE, body); \
+        } \
+        break; \
+    }
+    switch (self.dtype()) {
+        TENSORPLAY_FORALL_SCALAR_TYPES(TP_TAKE_CASE)
+        TENSORPLAY_FORALL_COMPLEX_TYPES(TP_TAKE_CASE)
+        default: TP_THROW(TypeError, "take: unsupported dtype");
+    }
+#undef TP_TAKE_CASE
+    return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -3324,35 +3708,205 @@ std::tuple<Tensor, Tensor, Tensor> unique_flat_cpu_template(
     return {values, inverse, counts};
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f"), noinline))
+static int64_t unique_consec_values_f32_avx512(const float* __restrict in,
+                                               float* __restrict out,
+                                               int64_t numel) {
+    out[0] = in[0];
+    int64_t out_idx = 1;
+    int64_t i = 1;
+    for (; i + 16 <= numel; i += 16) {
+        const __m512 curr = _mm512_loadu_ps(in + i);
+        const __m512 prev = _mm512_loadu_ps(in + i - 1);
+        if (_mm512_cmp_ps_mask(curr, prev, _CMP_EQ_OQ) == 0) {
+            _mm512_storeu_ps(out + out_idx, curr);
+            out_idx += 16;
+        } else {
+            float last = out[out_idx - 1];
+            for (int64_t j = 0; j < 16; ++j) {
+                const float v = in[i + j];
+                if (v != last) {
+                    out[out_idx++] = v;
+                    last = v;
+                }
+            }
+        }
+    }
+    float last = out[out_idx - 1];
+    for (; i < numel; ++i) {
+        const float v = in[i];
+        if (v != last) {
+            out[out_idx++] = v;
+            last = v;
+        }
+    }
+    return out_idx;
+}
+
+__attribute__((target("avx2"), noinline))
+static int64_t unique_consec_values_f32_avx2(const float* __restrict in,
+                                             float* __restrict out,
+                                             int64_t numel) {
+    out[0] = in[0];
+    int64_t out_idx = 1;
+    int64_t i = 1;
+    for (; i + 8 <= numel; i += 8) {
+        const __m256 curr = _mm256_loadu_ps(in + i);
+        const __m256 prev = _mm256_loadu_ps(in + i - 1);
+        if (_mm256_movemask_ps(_mm256_cmp_ps(curr, prev, _CMP_EQ_OQ)) == 0) {
+            _mm256_storeu_ps(out + out_idx, curr);
+            out_idx += 8;
+        } else {
+            float last = out[out_idx - 1];
+            for (int64_t j = 0; j < 8; ++j) {
+                const float v = in[i + j];
+                if (v != last) {
+                    out[out_idx++] = v;
+                    last = v;
+                }
+            }
+        }
+    }
+    float last = out[out_idx - 1];
+    for (; i < numel; ++i) {
+        const float v = in[i];
+        if (v != last) {
+            out[out_idx++] = v;
+            last = v;
+        }
+    }
+    return out_idx;
+}
+#elif defined(__aarch64__)
+static int64_t unique_consec_values_f32_neon(const float* __restrict in,
+                                             float* __restrict out,
+                                             int64_t numel) {
+    out[0] = in[0];
+    int64_t out_idx = 1;
+    int64_t i = 1;
+    for (; i + 16 <= numel; i += 16) {
+        const float32x4_t c0 = vld1q_f32(in + i +  0);
+        const float32x4_t p0 = vld1q_f32(in + i -  1);
+        const float32x4_t c1 = vld1q_f32(in + i +  4);
+        const float32x4_t p1 = vld1q_f32(in + i +  3);
+        const float32x4_t c2 = vld1q_f32(in + i +  8);
+        const float32x4_t p2 = vld1q_f32(in + i +  7);
+        const float32x4_t c3 = vld1q_f32(in + i + 12);
+        const float32x4_t p3 = vld1q_f32(in + i + 11);
+        const uint32x4_t any_eq = vorrq_u32(
+            vorrq_u32(vceqq_f32(c0, p0), vceqq_f32(c1, p1)),
+            vorrq_u32(vceqq_f32(c2, p2), vceqq_f32(c3, p3)));
+        if (vmaxvq_u32(any_eq) == 0) {
+            vst1q_f32(out + out_idx +  0, c0);
+            vst1q_f32(out + out_idx +  4, c1);
+            vst1q_f32(out + out_idx +  8, c2);
+            vst1q_f32(out + out_idx + 12, c3);
+            out_idx += 16;
+        } else {
+            float last = out[out_idx - 1];
+            for (int64_t j = 0; j < 16; ++j) {
+                const float v = in[i + j];
+                if (v != last) {
+                    out[out_idx++] = v;
+                    last = v;
+                }
+            }
+        }
+    }
+    for (; i + 4 <= numel; i += 4) {
+        const float32x4_t c0 = vld1q_f32(in + i);
+        const float32x4_t p0 = vld1q_f32(in + i - 1);
+        if (vmaxvq_u32(vceqq_f32(c0, p0)) == 0) {
+            vst1q_f32(out + out_idx, c0);
+            out_idx += 4;
+        } else {
+            float last = out[out_idx - 1];
+            for (int64_t j = 0; j < 4; ++j) {
+                const float v = in[i + j];
+                if (v != last) {
+                    out[out_idx++] = v;
+                    last = v;
+                }
+            }
+        }
+    }
+    float last = out[out_idx - 1];
+    for (; i < numel; ++i) {
+        const float v = in[i];
+        if (v != last) {
+            out[out_idx++] = v;
+            last = v;
+        }
+    }
+    return out_idx;
+}
+#endif
+
 template <typename scalar_t>
 std::tuple<Tensor, Tensor, Tensor> unique_consecutive_flat_cpu_template(
         const Tensor& self, bool return_inverse, bool return_counts) {
-    Tensor input = self.dim() == 0 ? self.reshape({1})
-                                   : self.reshape({-1}).contiguous();
+    const Tensor input = self.is_contiguous() ? self : self.contiguous();
     const int64_t numel = input.numel();
-    Tensor values = Tensor::empty({0}, self.dtype(), self.device());
-    Tensor inverse = Tensor::empty({0}, DType::Int64, self.device());
-    Tensor counts = Tensor::empty({0}, DType::Int64, self.device());
     if (numel == 0) {
-        if (return_inverse) {
-            inverse.resize_(static_cast<std::vector<int64_t>>(self.shape()));
-        }
+        Tensor values = Tensor::empty({0}, self.dtype(), self.device());
+        Tensor inverse = return_inverse
+            ? Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()),
+                            DType::Int64, self.device())
+            : Tensor::empty({0}, DType::Int64, self.device());
+        Tensor counts = Tensor::empty({0}, DType::Int64, self.device());
         return {values, inverse, counts};
     }
 
-    values = Tensor::empty({numel}, self.dtype(), self.device());
+    Tensor values = Tensor::empty({numel}, self.dtype(), self.device());
     scalar_t* value_data = values.data_ptr<scalar_t>();
     const scalar_t* input_data = input.data_ptr<scalar_t>();
-    int64_t* inverse_data = nullptr;
-    if (return_inverse) {
-        inverse.resize_(static_cast<std::vector<int64_t>>(self.shape()));
-        inverse_data = inverse.data_ptr<int64_t>();
+
+    if (!return_inverse && !return_counts) {
+        int64_t group_count = 0;
+        if constexpr (std::is_same_v<scalar_t, float>) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            static const bool has_avx512 = ::tp_cpu_supports_avx512();
+            static const bool has_avx2 = ::tp_cpu_supports_avx2();
+            if (has_avx512) {
+                group_count = unique_consec_values_f32_avx512(input_data, value_data, numel);
+            } else if (has_avx2) {
+                group_count = unique_consec_values_f32_avx2(input_data, value_data, numel);
+            }
+#elif defined(__aarch64__)
+            group_count = unique_consec_values_f32_neon(input_data, value_data, numel);
+#endif
+        }
+        if (group_count == 0) {
+            scalar_t last_value = input_data[0];
+            value_data[0] = last_value;
+            int64_t out_idx = 1;
+            for (int64_t i = 1; i < numel; ++i) {
+                const scalar_t value = input_data[i];
+                if (value != last_value) {
+                    value_data[out_idx++] = value;
+                    last_value = value;
+                }
+            }
+            group_count = out_idx;
+        }
+        if (group_count != numel) {
+            values.resize_({group_count});
+        }
+        return {values,
+                Tensor::empty({0}, DType::Int64, self.device()),
+                Tensor::empty({0}, DType::Int64, self.device())};
     }
-    int64_t* counts_data = nullptr;
-    if (return_counts) {
-        counts.resize_({numel});
-        counts_data = counts.data_ptr<int64_t>();
-    }
+
+    Tensor inverse = return_inverse
+        ? Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()),
+                        DType::Int64, self.device())
+        : Tensor::empty({0}, DType::Int64, self.device());
+    Tensor counts = return_counts
+        ? Tensor::empty({numel}, DType::Int64, self.device())
+        : Tensor::empty({0}, DType::Int64, self.device());
+    int64_t* inverse_data = return_inverse ? inverse.data_ptr<int64_t>() : nullptr;
+    int64_t* counts_data = return_counts ? counts.data_ptr<int64_t>() : nullptr;
 
     scalar_t last_value = input_data[0];
     value_data[0] = last_value;
@@ -3372,8 +3926,10 @@ std::tuple<Tensor, Tensor, Tensor> unique_consecutive_flat_cpu_template(
     }
     if (counts_data) counts_data[group] = numel - group_start;
     const int64_t group_count = group + 1;
-    values.resize_({group_count});
-    if (counts_data) counts.resize_({group_count});
+    if (group_count != numel) {
+        values.resize_({group_count});
+        if (counts_data) counts.resize_({group_count});
+    }
     return {values, inverse, counts};
 }
 

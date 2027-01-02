@@ -70,13 +70,28 @@ Tensor mean_kernel(const Tensor& self, DType dtype) {
     if (isQuantizedType(self.dtype())) return quantized::moment(self, {}, false, false, 1., dtype);
 
     DType out_dtype = (dtype == DType::Undefined) ? (isFloatingOrComplexType(self.dtype()) ? self.dtype() : DType::Float32) : dtype;
+    const int64_t n = self.numel();
     if (mean_needs_opmath(out_dtype)) {
         Tensor s = sum_kernel(self, DType::Float32);
-        s /= Scalar(self.numel());
+        if (s.numel() == 1 && s.is_contiguous()) {
+            *s.data_ptr<float>() /= static_cast<float>(n);
+            return s.to(out_dtype);
+        }
+        s /= Scalar(n);
         return s.to(out_dtype);
     }
     Tensor s = sum_kernel(self, out_dtype);
-    s /= Scalar(self.numel());
+    if (s.numel() == 1 && s.is_contiguous()) {
+        if (out_dtype == DType::Float32) {
+            *s.data_ptr<float>() /= static_cast<float>(n);
+            return s;
+        }
+        if (out_dtype == DType::Float64) {
+            *s.data_ptr<double>() /= static_cast<double>(n);
+            return s;
+        }
+    }
+    s /= Scalar(n);
     return s;
 }
 

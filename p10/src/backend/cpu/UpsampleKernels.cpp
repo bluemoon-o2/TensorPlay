@@ -168,6 +168,278 @@ inline std::vector<int64_t> grad_input_shape(const Tensor& grad_output,
     return input_size;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+inline bool upsample_has_avx512() {
+    static const bool ok = __builtin_cpu_supports("avx512f") != 0;
+    return ok;
+}
+inline bool upsample_has_avx2() {
+    static const bool ok = __builtin_cpu_supports("avx2") != 0;
+    return ok;
+}
+
+__attribute__((target("avx512f"), noinline))
+void nearest_row_2x_f32_avx512(const float* src, float* dst, int64_t W1) {
+    const __m512i idx_lo = _mm512_set_epi32(
+        7, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 0);
+    const __m512i idx_hi = _mm512_set_epi32(
+        15, 15, 14, 14, 13, 13, 12, 12, 11, 11, 10, 10, 9, 9, 8, 8);
+    int64_t x = 0;
+    for (; x + 16 <= W1; x += 16) {
+        const __m512 v = _mm512_loadu_ps(src + x);
+        _mm512_storeu_ps(dst + 2 * x, _mm512_permutexvar_ps(idx_lo, v));
+        _mm512_storeu_ps(dst + 2 * x + 16, _mm512_permutexvar_ps(idx_hi, v));
+    }
+    for (; x + 8 <= W1; x += 8) {
+        const __m256 v = _mm256_loadu_ps(src + x);
+        const __m256 lo = _mm256_unpacklo_ps(v, v);
+        const __m256 hi = _mm256_unpackhi_ps(v, v);
+        _mm256_storeu_ps(dst + 2 * x, _mm256_permute2f128_ps(lo, hi, 0x20));
+        _mm256_storeu_ps(dst + 2 * x + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
+    }
+    for (; x < W1; ++x) {
+        const float val = src[x];
+        dst[2 * x] = val;
+        dst[2 * x + 1] = val;
+    }
+}
+
+__attribute__((target("avx512f"), noinline))
+void nearest2d_2x2_f32_avx512(const float* in, float* out,
+                              int64_t row_begin, int64_t row_end, int64_t W1) {
+    const __m512i idx_lo = _mm512_set_epi32(
+        7, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 0);
+    const __m512i idx_hi = _mm512_set_epi32(
+        15, 15, 14, 14, 13, 13, 12, 12, 11, 11, 10, 10, 9, 9, 8, 8);
+    const int64_t W2 = 2 * W1;
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const float* src = in + r * W1;
+        float* dst0 = out + (2 * r) * W2;
+        float* dst1 = dst0 + W2;
+        int64_t x = 0;
+        if (W1 <= 1024) {
+            for (; x + 16 <= W1; x += 16) {
+                const __m512 v = _mm512_loadu_ps(src + x);
+                const __m512 lo = _mm512_permutexvar_ps(idx_lo, v);
+                const __m512 hi = _mm512_permutexvar_ps(idx_hi, v);
+                _mm512_storeu_ps(dst0 + 2 * x, lo);
+                _mm512_storeu_ps(dst0 + 2 * x + 16, hi);
+                _mm512_storeu_ps(dst1 + 2 * x, lo);
+                _mm512_storeu_ps(dst1 + 2 * x + 16, hi);
+            }
+            for (; x + 8 <= W1; x += 8) {
+                const __m256 v = _mm256_loadu_ps(src + x);
+                const __m256 lo = _mm256_unpacklo_ps(v, v);
+                const __m256 hi = _mm256_unpackhi_ps(v, v);
+                const __m256 o0 = _mm256_permute2f128_ps(lo, hi, 0x20);
+                const __m256 o1 = _mm256_permute2f128_ps(lo, hi, 0x31);
+                _mm256_storeu_ps(dst0 + 2 * x, o0);
+                _mm256_storeu_ps(dst0 + 2 * x + 8, o1);
+                _mm256_storeu_ps(dst1 + 2 * x, o0);
+                _mm256_storeu_ps(dst1 + 2 * x + 8, o1);
+            }
+            for (; x < W1; ++x) {
+                const float val = src[x];
+                dst0[2 * x] = val; dst0[2 * x + 1] = val;
+                dst1[2 * x] = val; dst1[2 * x + 1] = val;
+            }
+        } else {
+            for (; x + 16 <= W1; x += 16) {
+                const __m512 v = _mm512_loadu_ps(src + x);
+                _mm512_storeu_ps(dst0 + 2 * x, _mm512_permutexvar_ps(idx_lo, v));
+                _mm512_storeu_ps(dst0 + 2 * x + 16, _mm512_permutexvar_ps(idx_hi, v));
+            }
+            for (; x < W1; ++x) {
+                const float val = src[x];
+                dst0[2 * x] = val; dst0[2 * x + 1] = val;
+            }
+            std::memcpy(dst1, dst0, static_cast<size_t>(W2) * sizeof(float));
+        }
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+void nearest_row_2x_f32_avx2(const float* src, float* dst, int64_t W1) {
+    int64_t x = 0;
+    for (; x + 8 <= W1; x += 8) {
+        const __m256 v = _mm256_loadu_ps(src + x);
+        const __m256 lo = _mm256_unpacklo_ps(v, v);
+        const __m256 hi = _mm256_unpackhi_ps(v, v);
+        _mm256_storeu_ps(dst + 2 * x, _mm256_permute2f128_ps(lo, hi, 0x20));
+        _mm256_storeu_ps(dst + 2 * x + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
+    }
+    for (; x < W1; ++x) {
+        const float val = src[x];
+        dst[2 * x] = val;
+        dst[2 * x + 1] = val;
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+void nearest2d_2x2_f32_avx2(const float* in, float* out,
+                            int64_t row_begin, int64_t row_end, int64_t W1) {
+    const int64_t W2 = 2 * W1;
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const float* src = in + r * W1;
+        float* dst0 = out + (2 * r) * W2;
+        float* dst1 = dst0 + W2;
+        int64_t x = 0;
+        if (W1 <= 1024) {
+            for (; x + 8 <= W1; x += 8) {
+                const __m256 v = _mm256_loadu_ps(src + x);
+                const __m256 lo = _mm256_unpacklo_ps(v, v);
+                const __m256 hi = _mm256_unpackhi_ps(v, v);
+                const __m256 o0 = _mm256_permute2f128_ps(lo, hi, 0x20);
+                const __m256 o1 = _mm256_permute2f128_ps(lo, hi, 0x31);
+                _mm256_storeu_ps(dst0 + 2 * x, o0);
+                _mm256_storeu_ps(dst0 + 2 * x + 8, o1);
+                _mm256_storeu_ps(dst1 + 2 * x, o0);
+                _mm256_storeu_ps(dst1 + 2 * x + 8, o1);
+            }
+            for (; x < W1; ++x) {
+                const float val = src[x];
+                dst0[2 * x] = val; dst0[2 * x + 1] = val;
+                dst1[2 * x] = val; dst1[2 * x + 1] = val;
+            }
+        } else {
+            for (; x + 8 <= W1; x += 8) {
+                const __m256 v = _mm256_loadu_ps(src + x);
+                const __m256 lo = _mm256_unpacklo_ps(v, v);
+                const __m256 hi = _mm256_unpackhi_ps(v, v);
+                _mm256_storeu_ps(dst0 + 2 * x, _mm256_permute2f128_ps(lo, hi, 0x20));
+                _mm256_storeu_ps(dst0 + 2 * x + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
+            }
+            for (; x < W1; ++x) {
+                const float val = src[x];
+                dst0[2 * x] = val; dst0[2 * x + 1] = val;
+            }
+            std::memcpy(dst1, dst0, static_cast<size_t>(W2) * sizeof(float));
+        }
+    }
+}
+
+__attribute__((target("avx512f"), noinline))
+void nearest_row_stride2_f32_avx512(const float* src, float* dst, int64_t W2) {
+    const __m512i idx_even = _mm512_set_epi32(
+        30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+    int64_t x = 0;
+    for (; x + 16 <= W2; x += 16) {
+        const __m512 v0 = _mm512_loadu_ps(src + 2 * x);
+        const __m512 v1 = _mm512_loadu_ps(src + 2 * x + 16);
+        _mm512_storeu_ps(dst + x, _mm512_permutex2var_ps(v0, idx_even, v1));
+    }
+    for (; x + 8 <= W2; x += 8) {
+        const __m256 v0 = _mm256_loadu_ps(src + 2 * x);
+        const __m256 v1 = _mm256_loadu_ps(src + 2 * x + 8);
+        const __m256 ev = _mm256_shuffle_ps(v0, v1, 0x88);
+        const __m256 ordered = _mm256_castsi256_ps(
+            _mm256_permute4x64_epi64(_mm256_castps_si256(ev), 0xD8));
+        _mm256_storeu_ps(dst + x, ordered);
+    }
+    for (; x < W2; ++x) dst[x] = src[2 * x];
+}
+
+__attribute__((target("avx2"), noinline))
+void nearest_row_stride2_f32_avx2(const float* src, float* dst, int64_t W2) {
+    int64_t x = 0;
+    for (; x + 8 <= W2; x += 8) {
+        const __m256 v0 = _mm256_loadu_ps(src + 2 * x);
+        const __m256 v1 = _mm256_loadu_ps(src + 2 * x + 8);
+        const __m256 ev = _mm256_shuffle_ps(v0, v1, 0x88);
+        const __m256 ordered = _mm256_castsi256_ps(
+            _mm256_permute4x64_epi64(_mm256_castps_si256(ev), 0xD8));
+        _mm256_storeu_ps(dst + x, ordered);
+    }
+    for (; x < W2; ++x) dst[x] = src[2 * x];
+}
+#elif defined(__aarch64__)
+inline void nearest_row_2x_f32_neon(const float* src, float* dst, int64_t W1) {
+    int64_t x = 0;
+    for (; x + 8 <= W1; x += 8) {
+        const float32x4_t v0 = vld1q_f32(src + x);
+        const float32x4_t v1 = vld1q_f32(src + x + 4);
+        vst1q_f32(dst + 2 * x, vzip1q_f32(v0, v0));
+        vst1q_f32(dst + 2 * x + 4, vzip2q_f32(v0, v0));
+        vst1q_f32(dst + 2 * x + 8, vzip1q_f32(v1, v1));
+        vst1q_f32(dst + 2 * x + 12, vzip2q_f32(v1, v1));
+    }
+    for (; x + 4 <= W1; x += 4) {
+        const float32x4_t v0 = vld1q_f32(src + x);
+        vst1q_f32(dst + 2 * x, vzip1q_f32(v0, v0));
+        vst1q_f32(dst + 2 * x + 4, vzip2q_f32(v0, v0));
+    }
+    for (; x < W1; ++x) {
+        const float val = src[x];
+        dst[2 * x] = val;
+        dst[2 * x + 1] = val;
+    }
+}
+
+inline void nearest2d_2x2_f32_neon(const float* in, float* out,
+                                   int64_t row_begin, int64_t row_end, int64_t W1) {
+    const int64_t W2 = 2 * W1;
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const float* src = in + r * W1;
+        float* dst0 = out + (2 * r) * W2;
+        float* dst1 = dst0 + W2;
+        int64_t x = 0;
+        if (W1 <= 1024) {
+            for (; x + 8 <= W1; x += 8) {
+                const float32x4_t v0 = vld1q_f32(src + x);
+                const float32x4_t v1 = vld1q_f32(src + x + 4);
+                const float32x4_t o0 = vzip1q_f32(v0, v0);
+                const float32x4_t o1 = vzip2q_f32(v0, v0);
+                const float32x4_t o2 = vzip1q_f32(v1, v1);
+                const float32x4_t o3 = vzip2q_f32(v1, v1);
+                vst1q_f32(dst0 + 2 * x, o0);
+                vst1q_f32(dst0 + 2 * x + 4, o1);
+                vst1q_f32(dst0 + 2 * x + 8, o2);
+                vst1q_f32(dst0 + 2 * x + 12, o3);
+                vst1q_f32(dst1 + 2 * x, o0);
+                vst1q_f32(dst1 + 2 * x + 4, o1);
+                vst1q_f32(dst1 + 2 * x + 8, o2);
+                vst1q_f32(dst1 + 2 * x + 12, o3);
+            }
+            for (; x + 4 <= W1; x += 4) {
+                const float32x4_t v0 = vld1q_f32(src + x);
+                const float32x4_t o0 = vzip1q_f32(v0, v0);
+                const float32x4_t o1 = vzip2q_f32(v0, v0);
+                vst1q_f32(dst0 + 2 * x, o0);
+                vst1q_f32(dst0 + 2 * x + 4, o1);
+                vst1q_f32(dst1 + 2 * x, o0);
+                vst1q_f32(dst1 + 2 * x + 4, o1);
+            }
+            for (; x < W1; ++x) {
+                const float val = src[x];
+                dst0[2 * x] = val; dst0[2 * x + 1] = val;
+                dst1[2 * x] = val; dst1[2 * x + 1] = val;
+            }
+        } else {
+            nearest_row_2x_f32_neon(src, dst0, W1);
+            std::memcpy(dst1, dst0, static_cast<size_t>(W2) * sizeof(float));
+        }
+    }
+}
+
+inline void nearest_row_stride2_f32_neon(const float* src, float* dst, int64_t W2) {
+    int64_t x = 0;
+    for (; x + 8 <= W2; x += 8) {
+        const float32x4_t a0 = vld1q_f32(src + 2 * x);
+        const float32x4_t a1 = vld1q_f32(src + 2 * x + 4);
+        const float32x4_t a2 = vld1q_f32(src + 2 * x + 8);
+        const float32x4_t a3 = vld1q_f32(src + 2 * x + 12);
+        vst1q_f32(dst + x, vuzp1q_f32(a0, a1));
+        vst1q_f32(dst + x + 4, vuzp1q_f32(a2, a3));
+    }
+    for (; x + 4 <= W2; x += 4) {
+        const float32x4_t a0 = vld1q_f32(src + 2 * x);
+        const float32x4_t a1 = vld1q_f32(src + 2 * x + 4);
+        vst1q_f32(dst + x, vuzp1q_f32(a0, a1));
+    }
+    for (; x < W2; ++x) dst[x] = src[2 * x];
+}
+#endif
+
 // One resampled axis: the source index of every output position, plus the
 // shape that index sequence turned out to have.  Nearest never needs a weight,
 // so a table of indices is the whole plan; a sequence that is a plain copy or a
@@ -177,7 +449,7 @@ struct NearestAxis {
     int64_t src_size = 0;
     int64_t dst_size = 0;
     int64_t run = 1;            // 1: copy, >1: each source index covers `run`
-                                // outputs in order, 0: read `map`
+                                // outputs in order, -2: stride-2 downsample, 0: read `map`
 };
 
 inline NearestAxis nearest_axis(float scale, int64_t src_size, int64_t dst_size) {
@@ -192,39 +464,73 @@ inline NearestAxis nearest_axis(float scale, int64_t src_size, int64_t dst_size)
     ax.map.resize(static_cast<size_t>(dst_size));
     for (int64_t i = 0; i < dst_size; ++i)
         ax.map[i] = nearest_neighbor_compute_source_index(scale, i, src_size);
-    if (dst_size % src_size != 0) return ax;
-    const int64_t run = dst_size / src_size;
-    if (run <= 1) return ax;
-    for (int64_t i = 0; i < src_size; ++i) {
-        for (int64_t k = 0; k < run; ++k) {
-            if (ax.map[i * run + k] != i) return ax;
+    if (dst_size > src_size && dst_size % src_size == 0) {
+        const int64_t run = dst_size / src_size;
+        bool ok = true;
+        for (int64_t i = 0; i < src_size && ok; ++i) {
+            for (int64_t k = 0; k < run; ++k) {
+                if (ax.map[i * run + k] != i) { ok = false; break; }
+            }
         }
+        if (ok) { ax.run = run; return ax; }
     }
-    ax.run = run;
+    if (src_size >= 2 * dst_size && dst_size > 0) {
+        bool stride2 = true;
+        for (int64_t i = 0; i < dst_size; ++i) {
+            if (ax.map[i] != 2 * i) { stride2 = false; break; }
+        }
+        if (stride2) { ax.run = -2; return ax; }
+    }
     return ax;
 }
 
 // The source index of one output position of an axis.
 inline int64_t axis_index(const NearestAxis& ax, int64_t i) {
     if (ax.run == 1) return i;
+    if (ax.run == -2) return 2 * i;
     return ax.map[static_cast<size_t>(i)];
 }
 
 // One output row from one source row when the axis is the last dimension: the
 // row is covered either by a straight copy, by a source element repeated over
-// its run of outputs, or by one indexed load per output element.
+// its run of outputs, by stride-2 downsample, or by one indexed load per output element.
 template <typename T>
 inline void nearest_row(const T* src, T* dst, const NearestAxis& ax) {
     if (ax.run == 1) {
         const int64_t n = ax.src_size;
-        // A narrow row is a handful of registers: the library call costs more
-        // than the copy itself, and its setup is a fixed cost the row walk pays
-        // once per row.
         if (n <= 64) {
             for (int64_t i = 0; i < n; ++i) dst[i] = src[i];
         } else {
             std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(T));
         }
+        return;
+    }
+    if (ax.run == 2) {
+        if constexpr (std::is_same_v<T, float>) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (upsample_has_avx512()) { nearest_row_2x_f32_avx512(src, dst, ax.src_size); return; }
+            if (upsample_has_avx2()) { nearest_row_2x_f32_avx2(src, dst, ax.src_size); return; }
+#elif defined(__aarch64__)
+            nearest_row_2x_f32_neon(src, dst, ax.src_size); return;
+#endif
+        }
+        for (int64_t i = 0; i < ax.src_size; ++i) {
+            const T v = src[i];
+            dst[2 * i] = v;
+            dst[2 * i + 1] = v;
+        }
+        return;
+    }
+    if (ax.run == -2) {
+        if constexpr (std::is_same_v<T, float>) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (upsample_has_avx512()) { nearest_row_stride2_f32_avx512(src, dst, ax.dst_size); return; }
+            if (upsample_has_avx2()) { nearest_row_stride2_f32_avx2(src, dst, ax.dst_size); return; }
+#elif defined(__aarch64__)
+            nearest_row_stride2_f32_neon(src, dst, ax.dst_size); return;
+#endif
+        }
+        for (int64_t i = 0; i < ax.dst_size; ++i) dst[i] = src[2 * i];
         return;
     }
     if (ax.run > 1) {
@@ -314,26 +620,99 @@ Tensor upsample_nearest2d_cpu(const Tensor& self, const std::vector<int64_t>& ou
     const NearestAxis height_axis =
         nearest_axis(compute_scales_value_f(scales_h, H1, H2), H1, H2);
 
+    if (height_axis.run == 2 && width_axis.run == 2 && in.dtype() == DType::Float32) {
+        const float* idata = in.data_ptr<float>();
+        float* odata = result.data_ptr<float>();
+        const int64_t total_in_rows = N * C * H1;
+        const int64_t row_grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(2 * W2, 1));
+        auto run_2x2 = [&](int64_t begin, int64_t end) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (upsample_has_avx512()) {
+                nearest2d_2x2_f32_avx512(idata, odata, begin, end, W1);
+                return;
+            }
+            if (upsample_has_avx2()) {
+                nearest2d_2x2_f32_avx2(idata, odata, begin, end, W1);
+                return;
+            }
+#elif defined(__aarch64__)
+            nearest2d_2x2_f32_neon(idata, odata, begin, end, W1);
+            return;
+#endif
+            for (int64_t r = begin; r < end; ++r) {
+                const float* src = idata + r * W1;
+                float* dst0 = odata + (2 * r) * W2;
+                float* dst1 = dst0 + W2;
+                for (int64_t x = 0; x < W1; ++x) {
+                    const float v = src[x];
+                    dst0[2 * x] = v; dst0[2 * x + 1] = v;
+                }
+                std::memcpy(dst1, dst0, static_cast<size_t>(W2) * sizeof(float));
+            }
+        };
+        if (total_in_rows * 2 * W2 <= 32768) {
+            run_2x2(0, total_in_rows);
+        } else {
+            parallel_for(0, total_in_rows, row_grain, run_2x2);
+        }
+        return result;
+    }
+
     UP_DISPATCH(in, {
         const scalar_t* idata = in.data_ptr<scalar_t>();
         scalar_t* odata = result.data_ptr<scalar_t>();
-        // Parallel over (n, c, h2) output rows: the row resolves its source
-        // row once, then writes the whole row from the width plan.  A task
-        // finds the height and (n, c) of its first row once and then carries
-        // them for the rest, so the run of rows costs one increment each.
-        parallel_for(0, N * C * H2, 1, [&](int64_t begin, int64_t end) {
-            int64_t h2 = begin % H2;
-            int64_t nc = begin / H2;
-            for (int64_t idx = begin; idx < end; ++idx) {
-                const int64_t h1 = axis_index(height_axis, h2);
-                nearest_row<scalar_t>(idata + (nc * H1 + h1) * W1,
-                                      odata + idx * W2, width_axis);
-                if (++h2 == H2) {
-                    h2 = 0;
-                    ++nc;
+        if (height_axis.run == 2 && width_axis.run == 2) {
+            const int64_t total_in_rows = N * C * H1;
+            const int64_t row_grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(2 * W2, 1));
+            auto run_2x2 = [&](int64_t begin, int64_t end) {
+                for (int64_t r = begin; r < end; ++r) {
+                    const scalar_t* src = idata + r * W1;
+                    scalar_t* dst0 = odata + (2 * r) * W2;
+                    scalar_t* dst1 = dst0 + W2;
+                    for (int64_t x = 0; x < W1; ++x) {
+                        const scalar_t v = src[x];
+                        dst0[2 * x] = v; dst0[2 * x + 1] = v;
+                    }
+                    std::memcpy(dst1, dst0, static_cast<size_t>(W2) * sizeof(scalar_t));
                 }
+            };
+            if (total_in_rows * 2 * W2 <= 32768) {
+                run_2x2(0, total_in_rows);
+            } else {
+                parallel_for(0, total_in_rows, row_grain, run_2x2);
             }
-        });
+        } else {
+            const int64_t total_out_rows = N * C * H2;
+            const int64_t row_grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(W2, 1));
+            auto run_rows = [&](int64_t begin, int64_t end) {
+                int64_t h2 = begin % H2;
+                int64_t nc = begin / H2;
+                int64_t prev_nc = -1;
+                int64_t prev_h1 = -1;
+                const scalar_t* prev_out = nullptr;
+                for (int64_t idx = begin; idx < end; ++idx) {
+                    const int64_t h1 = axis_index(height_axis, h2);
+                    scalar_t* out_row = odata + idx * W2;
+                    if (nc == prev_nc && h1 == prev_h1 && prev_out != nullptr) {
+                        std::memcpy(out_row, prev_out, static_cast<size_t>(W2) * sizeof(scalar_t));
+                    } else {
+                        nearest_row<scalar_t>(idata + (nc * H1 + h1) * W1, out_row, width_axis);
+                        prev_nc = nc;
+                        prev_h1 = h1;
+                        prev_out = out_row;
+                    }
+                    if (++h2 == H2) {
+                        h2 = 0;
+                        ++nc;
+                    }
+                }
+            };
+            if (total_out_rows * W2 <= 32768) {
+                run_rows(0, total_out_rows);
+            } else {
+                parallel_for(0, total_out_rows, row_grain, run_rows);
+            }
+        }
     });
     return result;
 }

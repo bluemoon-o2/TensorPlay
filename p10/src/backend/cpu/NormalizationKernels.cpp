@@ -481,10 +481,29 @@ static std::tuple<Tensor, Tensor, Tensor> group_norm_backward_cpu_impl(
         TP_THROW(RuntimeError, "group_norm_backward: spatial dimensions must be positive");
     int64_t group_size = D * spatial_size; // Normalization size
 
-    if (input.dtype() != DType::Float32 && input.dtype() != DType::Float64)
-        TP_THROW(NotImplementedError, "group_norm_backward only supports Float32 and Float64");
+    if (input.dtype() != DType::Float32 && input.dtype() != DType::Float64 &&
+        input.dtype() != DType::Float16 && input.dtype() != DType::BFloat16)
+        TP_THROW(NotImplementedError,
+                 "group_norm_backward only supports Float32/Float64/Float16/BFloat16");
     if (grad_output.dtype() != input.dtype())
         TP_THROW(RuntimeError, "group_norm_backward: grad_output dtype must match input dtype");
+    if (input.dtype() == DType::Float16 || input.dtype() == DType::BFloat16) {
+        const DType dt = input.dtype();
+        Tensor gy_f = grad_output.to(DType::Float32);
+        Tensor in_f = input.to(DType::Float32);
+        std::optional<Tensor> w_f = (weight_opt.has_value() && weight_opt->defined())
+            ? std::optional<Tensor>(weight_opt->to(DType::Float32)) : std::nullopt;
+        std::optional<Tensor> b_f = (bias_opt.has_value() && bias_opt->defined())
+            ? std::optional<Tensor>(bias_opt->to(DType::Float32)) : std::nullopt;
+        auto g = group_norm_backward_cpu_impl(
+            gy_f, in_f, num_groups, w_f, b_f, eps, mean_opt, rstd_opt, output_mask);
+        auto cast_opt = [dt](const Tensor& t) {
+            return t.defined() ? t.to(dt) : Tensor();
+        };
+        return std::make_tuple(cast_opt(std::get<0>(g)),
+                               cast_opt(std::get<1>(g)),
+                               cast_opt(std::get<2>(g)));
+    }
     if (input.dtype() == DType::Float64) {
         return group_norm_backward_cpu_f64(grad_output, input, G, weight_opt, bias_opt, eps,
                                            mean_opt, rstd_opt, output_mask);
@@ -1269,6 +1288,540 @@ Tensor layer_norm_cpu(const Tensor& input, const std::vector<int64_t>& normalize
 // Group Normalization
 // ============================================================================
 
+namespace {
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+inline bool gn_has_avx512f() {
+    static const bool ok = __builtin_cpu_supports("avx512f");
+    return ok;
+}
+
+inline bool gn_has_avx2_fma() {
+    static const bool ok =
+        __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    return ok;
+}
+
+inline bool gn_has_avx2_fma_f16c() {
+    static const bool ok = __builtin_cpu_supports("avx2") &&
+                           __builtin_cpu_supports("fma") &&
+                           __builtin_cpu_supports("f16c");
+    return ok;
+}
+
+__attribute__((target("avx512f"), always_inline))
+static inline __m512 gn_bf16_load16_avx512(const uint16_t* p) {
+    return _mm512_castsi512_ps(_mm512_slli_epi32(
+        _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p))), 16));
+}
+
+__attribute__((target("avx512f"), always_inline))
+static inline void gn_bf16_store16_avx512(uint16_t* dst, __m512 v) {
+    const __m512i u = _mm512_castps_si512(v);
+    const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
+    const __m512i bias = _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), lsb);
+    const __m512i abs_u = _mm512_and_si512(u, _mm512_set1_epi32(0x7FFFFFFF));
+    const __mmask16 is_nan = _mm512_cmpgt_epi32_mask(abs_u, _mm512_set1_epi32(0x7F800000));
+    const __m512i rounded = _mm512_srli_epi32(_mm512_add_epi32(u, bias), 16);
+    const __m512i nan_val = _mm512_or_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(0x0040));
+    const __m512i res = _mm512_mask_blend_epi32(is_nan, rounded, nan_val);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), _mm512_cvtepi32_epi16(res));
+}
+
+__attribute__((target("avx512f"), noinline))
+static void gn_stats_f16_avx512(const uint16_t* __restrict__ x, int64_t n,
+                                float eps, float* mean_out, float* rstd_out) {
+    __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps();
+    __m512 q0 = _mm512_setzero_ps(), q1 = _mm512_setzero_ps();
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m512 v0 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i)));
+        const __m512 v1 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i + 16)));
+        s0 = _mm512_add_ps(s0, v0);
+        s1 = _mm512_add_ps(s1, v1);
+        q0 = _mm512_fmadd_ps(v0, v0, q0);
+        q1 = _mm512_fmadd_ps(v1, v1, q1);
+    }
+    for (; i + 16 <= n; i += 16) {
+        const __m512 v0 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i)));
+        s0 = _mm512_add_ps(s0, v0);
+        q0 = _mm512_fmadd_ps(v0, v0, q0);
+    }
+    float sum = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
+    float sq = _mm512_reduce_add_ps(_mm512_add_ps(q0, q1));
+    const auto* hx = reinterpret_cast<const tensorplay::Half*>(x);
+    for (; i < n; ++i) {
+        const float v = static_cast<float>(hx[i]);
+        sum += v;
+        sq += v * v;
+    }
+    const float inv_n = 1.0f / static_cast<float>(n);
+    const float mean = sum * inv_n;
+    const float raw_var = sq * inv_n - mean * mean;
+    const float var = (raw_var < 0.0f) ? 0.0f : raw_var;
+    *mean_out = mean;
+    *rstd_out = 1.0f / std::sqrt(var + eps);
+}
+
+__attribute__((target("avx512f"), noinline))
+static void gn_apply_f16_avx512(const uint16_t* __restrict__ in,
+                                uint16_t* __restrict__ out,
+                                int64_t channels, int64_t spatial,
+                                float mean, float rstd,
+                                const tensorplay::Half* w,
+                                const tensorplay::Half* b) {
+    for (int64_t c = 0; c < channels; ++c) {
+        const float wc = w ? static_cast<float>(w[c]) : 1.0f;
+        const float bc = b ? static_cast<float>(b[c]) : 0.0f;
+        const float scale = rstd * wc;
+        const float shift = bc - scale * mean;
+        const __m512 vscale = _mm512_set1_ps(scale);
+        const __m512 vshift = _mm512_set1_ps(shift);
+        const uint16_t* ip = in + c * spatial;
+        uint16_t* op = out + c * spatial;
+        int64_t s = 0;
+        for (; s + 32 <= spatial; s += 32) {
+            const __m512 y0 = _mm512_fmadd_ps(
+                _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ip + s))),
+                vscale, vshift);
+            const __m512 y1 = _mm512_fmadd_ps(
+                _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ip + s + 16))),
+                vscale, vshift);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(op + s),
+                                _mm512_cvtps_ph(y0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(op + s + 16),
+                                _mm512_cvtps_ph(y1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        }
+        for (; s + 16 <= spatial; s += 16) {
+            const __m512 y0 = _mm512_fmadd_ps(
+                _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ip + s))),
+                vscale, vshift);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(op + s),
+                                _mm512_cvtps_ph(y0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        }
+        const auto* hip = reinterpret_cast<const tensorplay::Half*>(ip);
+        auto* hop = reinterpret_cast<tensorplay::Half*>(op);
+        for (; s < spatial; ++s) {
+            hop[s] = static_cast<tensorplay::Half>(static_cast<float>(hip[s]) * scale + shift);
+        }
+    }
+}
+
+__attribute__((target("avx512f"), noinline))
+static void gn_stats_bf16_avx512(const uint16_t* __restrict__ x, int64_t n,
+                                 float eps, float* mean_out, float* rstd_out) {
+    __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps();
+    __m512 q0 = _mm512_setzero_ps(), q1 = _mm512_setzero_ps();
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m512 v0 = gn_bf16_load16_avx512(x + i);
+        const __m512 v1 = gn_bf16_load16_avx512(x + i + 16);
+        s0 = _mm512_add_ps(s0, v0);
+        s1 = _mm512_add_ps(s1, v1);
+        q0 = _mm512_fmadd_ps(v0, v0, q0);
+        q1 = _mm512_fmadd_ps(v1, v1, q1);
+    }
+    for (; i + 16 <= n; i += 16) {
+        const __m512 v0 = gn_bf16_load16_avx512(x + i);
+        s0 = _mm512_add_ps(s0, v0);
+        q0 = _mm512_fmadd_ps(v0, v0, q0);
+    }
+    float sum = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
+    float sq = _mm512_reduce_add_ps(_mm512_add_ps(q0, q1));
+    const auto* bx = reinterpret_cast<const tensorplay::BFloat16*>(x);
+    for (; i < n; ++i) {
+        const float v = static_cast<float>(bx[i]);
+        sum += v;
+        sq += v * v;
+    }
+    const float inv_n = 1.0f / static_cast<float>(n);
+    const float mean = sum * inv_n;
+    const float raw_var = sq * inv_n - mean * mean;
+    const float var = (raw_var < 0.0f) ? 0.0f : raw_var;
+    *mean_out = mean;
+    *rstd_out = 1.0f / std::sqrt(var + eps);
+}
+
+__attribute__((target("avx512f"), noinline))
+static void gn_apply_bf16_avx512(const uint16_t* __restrict__ in,
+                                 uint16_t* __restrict__ out,
+                                 int64_t channels, int64_t spatial,
+                                 float mean, float rstd,
+                                 const tensorplay::BFloat16* w,
+                                 const tensorplay::BFloat16* b) {
+    for (int64_t c = 0; c < channels; ++c) {
+        const float wc = w ? static_cast<float>(w[c]) : 1.0f;
+        const float bc = b ? static_cast<float>(b[c]) : 0.0f;
+        const float scale = rstd * wc;
+        const float shift = bc - scale * mean;
+        const __m512 vscale = _mm512_set1_ps(scale);
+        const __m512 vshift = _mm512_set1_ps(shift);
+        const uint16_t* ip = in + c * spatial;
+        uint16_t* op = out + c * spatial;
+        int64_t s = 0;
+        for (; s + 32 <= spatial; s += 32) {
+            gn_bf16_store16_avx512(op + s, _mm512_fmadd_ps(gn_bf16_load16_avx512(ip + s), vscale, vshift));
+            gn_bf16_store16_avx512(op + s + 16, _mm512_fmadd_ps(gn_bf16_load16_avx512(ip + s + 16), vscale, vshift));
+        }
+        for (; s + 16 <= spatial; s += 16) {
+            gn_bf16_store16_avx512(op + s, _mm512_fmadd_ps(gn_bf16_load16_avx512(ip + s), vscale, vshift));
+        }
+        const auto* bip = reinterpret_cast<const tensorplay::BFloat16*>(ip);
+        auto* bop = reinterpret_cast<tensorplay::BFloat16*>(op);
+        for (; s < spatial; ++s) {
+            bop[s] = static_cast<tensorplay::BFloat16>(static_cast<float>(bip[s]) * scale + shift);
+        }
+    }
+}
+
+__attribute__((target("avx2,fma"), always_inline))
+static inline void gn_bf16_store8_avx2(uint16_t* dst, __m256 v) {
+    const __m256i u = _mm256_castps_si256(v);
+    const __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(u, 16), _mm256_set1_epi32(1));
+    const __m256i bias = _mm256_add_epi32(_mm256_set1_epi32(0x7FFF), lsb);
+    const __m256i abs_u = _mm256_and_si256(u, _mm256_set1_epi32(0x7FFFFFFF));
+    const __m256i is_nan = _mm256_cmpgt_epi32(abs_u, _mm256_set1_epi32(0x7F800000));
+    const __m256i rounded = _mm256_srli_epi32(_mm256_add_epi32(u, bias), 16);
+    const __m256i nan_val = _mm256_or_si256(_mm256_srli_epi32(u, 16), _mm256_set1_epi32(0x0040));
+    const __m256i res = _mm256_blendv_epi8(rounded, nan_val, is_nan);
+    const __m128i lo = _mm256_castsi256_si128(res);
+    const __m128i hi = _mm256_extracti128_si256(res, 1);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm_packus_epi32(lo, hi));
+}
+
+__attribute__((target("avx2,fma,f16c"), noinline))
+static void gn_stats_f16_avx2(const uint16_t* __restrict__ x, int64_t n,
+                              float eps, float* mean_out, float* rstd_out) {
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+    __m256 q0 = _mm256_setzero_ps(), q1 = _mm256_setzero_ps();
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256 v0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x + i)));
+        const __m256 v1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x + i + 8)));
+        s0 = _mm256_add_ps(s0, v0);
+        s1 = _mm256_add_ps(s1, v1);
+        q0 = _mm256_fmadd_ps(v0, v0, q0);
+        q1 = _mm256_fmadd_ps(v1, v1, q1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x + i)));
+        s0 = _mm256_add_ps(s0, v0);
+        q0 = _mm256_fmadd_ps(v0, v0, q0);
+    }
+    float sum = ln_hsum256_ps(_mm256_add_ps(s0, s1));
+    float sq = ln_hsum256_ps(_mm256_add_ps(q0, q1));
+    const auto* hx = reinterpret_cast<const tensorplay::Half*>(x);
+    for (; i < n; ++i) {
+        const float v = static_cast<float>(hx[i]);
+        sum += v;
+        sq += v * v;
+    }
+    const float inv_n = 1.0f / static_cast<float>(n);
+    const float mean = sum * inv_n;
+    const float raw_var = sq * inv_n - mean * mean;
+    const float var = (raw_var < 0.0f) ? 0.0f : raw_var;
+    *mean_out = mean;
+    *rstd_out = 1.0f / std::sqrt(var + eps);
+}
+
+__attribute__((target("avx2,fma,f16c"), noinline))
+static void gn_apply_f16_avx2(const uint16_t* __restrict__ in,
+                              uint16_t* __restrict__ out,
+                              int64_t channels, int64_t spatial,
+                              float mean, float rstd,
+                              const tensorplay::Half* w,
+                              const tensorplay::Half* b) {
+    for (int64_t c = 0; c < channels; ++c) {
+        const float wc = w ? static_cast<float>(w[c]) : 1.0f;
+        const float bc = b ? static_cast<float>(b[c]) : 0.0f;
+        const float scale = rstd * wc;
+        const float shift = bc - scale * mean;
+        const __m256 vscale = _mm256_set1_ps(scale);
+        const __m256 vshift = _mm256_set1_ps(shift);
+        const uint16_t* ip = in + c * spatial;
+        uint16_t* op = out + c * spatial;
+        int64_t s = 0;
+        for (; s + 16 <= spatial; s += 16) {
+            const __m256 y0 = _mm256_fmadd_ps(
+                _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ip + s))),
+                vscale, vshift);
+            const __m256 y1 = _mm256_fmadd_ps(
+                _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ip + s + 8))),
+                vscale, vshift);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(op + s),
+                             _mm256_cvtps_ph(y0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(op + s + 8),
+                             _mm256_cvtps_ph(y1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        }
+        for (; s + 8 <= spatial; s += 8) {
+            const __m256 y0 = _mm256_fmadd_ps(
+                _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ip + s))),
+                vscale, vshift);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(op + s),
+                             _mm256_cvtps_ph(y0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        }
+        const auto* hip = reinterpret_cast<const tensorplay::Half*>(ip);
+        auto* hop = reinterpret_cast<tensorplay::Half*>(op);
+        for (; s < spatial; ++s) {
+            hop[s] = static_cast<tensorplay::Half>(static_cast<float>(hip[s]) * scale + shift);
+        }
+    }
+}
+
+__attribute__((target("avx2,fma"), noinline))
+static void gn_stats_bf16_avx2(const uint16_t* __restrict__ x, int64_t n,
+                               float eps, float* mean_out, float* rstd_out) {
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+    __m256 q0 = _mm256_setzero_ps(), q1 = _mm256_setzero_ps();
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256 v0 = ln_bf16_load8(x + i);
+        const __m256 v1 = ln_bf16_load8(x + i + 8);
+        s0 = _mm256_add_ps(s0, v0);
+        s1 = _mm256_add_ps(s1, v1);
+        q0 = _mm256_fmadd_ps(v0, v0, q0);
+        q1 = _mm256_fmadd_ps(v1, v1, q1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v0 = ln_bf16_load8(x + i);
+        s0 = _mm256_add_ps(s0, v0);
+        q0 = _mm256_fmadd_ps(v0, v0, q0);
+    }
+    float sum = ln_hsum256_ps(_mm256_add_ps(s0, s1));
+    float sq = ln_hsum256_ps(_mm256_add_ps(q0, q1));
+    const auto* bx = reinterpret_cast<const tensorplay::BFloat16*>(x);
+    for (; i < n; ++i) {
+        const float v = static_cast<float>(bx[i]);
+        sum += v;
+        sq += v * v;
+    }
+    const float inv_n = 1.0f / static_cast<float>(n);
+    const float mean = sum * inv_n;
+    const float raw_var = sq * inv_n - mean * mean;
+    const float var = (raw_var < 0.0f) ? 0.0f : raw_var;
+    *mean_out = mean;
+    *rstd_out = 1.0f / std::sqrt(var + eps);
+}
+
+__attribute__((target("avx2,fma"), noinline))
+static void gn_apply_bf16_avx2(const uint16_t* __restrict__ in,
+                               uint16_t* __restrict__ out,
+                               int64_t channels, int64_t spatial,
+                               float mean, float rstd,
+                               const tensorplay::BFloat16* w,
+                               const tensorplay::BFloat16* b) {
+    for (int64_t c = 0; c < channels; ++c) {
+        const float wc = w ? static_cast<float>(w[c]) : 1.0f;
+        const float bc = b ? static_cast<float>(b[c]) : 0.0f;
+        const float scale = rstd * wc;
+        const float shift = bc - scale * mean;
+        const __m256 vscale = _mm256_set1_ps(scale);
+        const __m256 vshift = _mm256_set1_ps(shift);
+        const uint16_t* ip = in + c * spatial;
+        uint16_t* op = out + c * spatial;
+        int64_t s = 0;
+        for (; s + 16 <= spatial; s += 16) {
+            gn_bf16_store8_avx2(op + s, _mm256_fmadd_ps(ln_bf16_load8(ip + s), vscale, vshift));
+            gn_bf16_store8_avx2(op + s + 8, _mm256_fmadd_ps(ln_bf16_load8(ip + s + 8), vscale, vshift));
+        }
+        for (; s + 8 <= spatial; s += 8) {
+            gn_bf16_store8_avx2(op + s, _mm256_fmadd_ps(ln_bf16_load8(ip + s), vscale, vshift));
+        }
+        const auto* bip = reinterpret_cast<const tensorplay::BFloat16*>(ip);
+        auto* bop = reinterpret_cast<tensorplay::BFloat16*>(op);
+        for (; s < spatial; ++s) {
+            bop[s] = static_cast<tensorplay::BFloat16>(static_cast<float>(bip[s]) * scale + shift);
+        }
+    }
+}
+#elif defined(__aarch64__)
+static inline void gn_neon_bf16_store4(uint16_t* dst, float32x4_t v) {
+    const uint32x4_t u = vreinterpretq_u32_f32(v);
+    const uint32x4_t lsb = vandq_u32(vshrq_n_u32(u, 16), vdupq_n_u32(1));
+    const uint32x4_t bias = vaddq_u32(vdupq_n_u32(0x7FFF), lsb);
+    const uint32x4_t abs_u = vandq_u32(u, vdupq_n_u32(0x7FFFFFFF));
+    const uint32x4_t is_nan = vcgtq_u32(abs_u, vdupq_n_u32(0x7F800000));
+    const uint32x4_t rounded = vshrq_n_u32(vaddq_u32(u, bias), 16);
+    const uint32x4_t nan_val = vorrq_u32(vshrq_n_u32(u, 16), vdupq_n_u32(0x0040));
+    vst1_u16(dst, vmovn_u32(vbslq_u32(is_nan, nan_val, rounded)));
+}
+
+static void gn_stats_f16_neon(const uint16_t* __restrict__ x, int64_t n,
+                              float eps, float* mean_out, float* rstd_out) {
+    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
+    float32x4_t q0 = s0, q1 = s0, q2 = s0, q3 = s0;
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const float32x4_t v0 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(x + i)));
+        const float32x4_t v1 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(x + i + 4)));
+        const float32x4_t v2 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(x + i + 8)));
+        const float32x4_t v3 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(x + i + 12)));
+        s0 = vaddq_f32(s0, v0); q0 = vfmaq_f32(q0, v0, v0);
+        s1 = vaddq_f32(s1, v1); q1 = vfmaq_f32(q1, v1, v1);
+        s2 = vaddq_f32(s2, v2); q2 = vfmaq_f32(q2, v2, v2);
+        s3 = vaddq_f32(s3, v3); q3 = vfmaq_f32(q3, v3, v3);
+    }
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t v0 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(x + i)));
+        s0 = vaddq_f32(s0, v0);
+        q0 = vfmaq_f32(q0, v0, v0);
+    }
+    float sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+    float sq = vaddvq_f32(vaddq_f32(vaddq_f32(q0, q1), vaddq_f32(q2, q3)));
+    const auto* hx = reinterpret_cast<const tensorplay::Half*>(x);
+    for (; i < n; ++i) {
+        const float v = static_cast<float>(hx[i]);
+        sum += v;
+        sq += v * v;
+    }
+    const float inv_n = 1.0f / static_cast<float>(n);
+    const float mean = sum * inv_n;
+    const float raw_var = sq * inv_n - mean * mean;
+    const float var = (raw_var < 0.0f) ? 0.0f : raw_var;
+    *mean_out = mean;
+    *rstd_out = 1.0f / std::sqrt(var + eps);
+}
+
+static void gn_apply_f16_neon(const uint16_t* __restrict__ in,
+                              uint16_t* __restrict__ out,
+                              int64_t channels, int64_t spatial,
+                              float mean, float rstd,
+                              const tensorplay::Half* w,
+                              const tensorplay::Half* b) {
+    for (int64_t c = 0; c < channels; ++c) {
+        const float wc = w ? static_cast<float>(w[c]) : 1.0f;
+        const float bc = b ? static_cast<float>(b[c]) : 0.0f;
+        const float scale = rstd * wc;
+        const float shift = bc - scale * mean;
+        const float32x4_t vscale = vdupq_n_f32(scale);
+        const float32x4_t vshift = vdupq_n_f32(shift);
+        const uint16_t* ip = in + c * spatial;
+        uint16_t* op = out + c * spatial;
+        int64_t s = 0;
+        for (; s + 8 <= spatial; s += 8) {
+            const float32x4_t y0 = vfmaq_f32(vshift, vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(ip + s))), vscale);
+            const float32x4_t y1 = vfmaq_f32(vshift, vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(ip + s + 4))), vscale);
+            vst1_u16(op + s,     vreinterpret_u16_f16(vcvt_f16_f32(y0)));
+            vst1_u16(op + s + 4, vreinterpret_u16_f16(vcvt_f16_f32(y1)));
+        }
+        for (; s + 4 <= spatial; s += 4) {
+            const float32x4_t y0 = vfmaq_f32(vshift, vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(ip + s))), vscale);
+            vst1_u16(op + s, vreinterpret_u16_f16(vcvt_f16_f32(y0)));
+        }
+        const auto* hip = reinterpret_cast<const tensorplay::Half*>(ip);
+        auto* hop = reinterpret_cast<tensorplay::Half*>(op);
+        for (; s < spatial; ++s) {
+            hop[s] = static_cast<tensorplay::Half>(static_cast<float>(hip[s]) * scale + shift);
+        }
+    }
+}
+
+static void gn_stats_bf16_neon(const uint16_t* __restrict__ x, int64_t n,
+                               float eps, float* mean_out, float* rstd_out) {
+    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
+    float32x4_t q0 = s0, q1 = s0, q2 = s0, q3 = s0;
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const float32x4_t v0 = ln_neon_bf16_load4(x + i);
+        const float32x4_t v1 = ln_neon_bf16_load4(x + i + 4);
+        const float32x4_t v2 = ln_neon_bf16_load4(x + i + 8);
+        const float32x4_t v3 = ln_neon_bf16_load4(x + i + 12);
+        s0 = vaddq_f32(s0, v0); q0 = vfmaq_f32(q0, v0, v0);
+        s1 = vaddq_f32(s1, v1); q1 = vfmaq_f32(q1, v1, v1);
+        s2 = vaddq_f32(s2, v2); q2 = vfmaq_f32(q2, v2, v2);
+        s3 = vaddq_f32(s3, v3); q3 = vfmaq_f32(q3, v3, v3);
+    }
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t v0 = ln_neon_bf16_load4(x + i);
+        s0 = vaddq_f32(s0, v0);
+        q0 = vfmaq_f32(q0, v0, v0);
+    }
+    float sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+    float sq = vaddvq_f32(vaddq_f32(vaddq_f32(q0, q1), vaddq_f32(q2, q3)));
+    const auto* bx = reinterpret_cast<const tensorplay::BFloat16*>(x);
+    for (; i < n; ++i) {
+        const float v = static_cast<float>(bx[i]);
+        sum += v;
+        sq += v * v;
+    }
+    const float inv_n = 1.0f / static_cast<float>(n);
+    const float mean = sum * inv_n;
+    const float raw_var = sq * inv_n - mean * mean;
+    const float var = (raw_var < 0.0f) ? 0.0f : raw_var;
+    *mean_out = mean;
+    *rstd_out = 1.0f / std::sqrt(var + eps);
+}
+
+static void gn_apply_bf16_neon(const uint16_t* __restrict__ in,
+                               uint16_t* __restrict__ out,
+                               int64_t channels, int64_t spatial,
+                               float mean, float rstd,
+                               const tensorplay::BFloat16* w,
+                               const tensorplay::BFloat16* b) {
+    for (int64_t c = 0; c < channels; ++c) {
+        const float wc = w ? static_cast<float>(w[c]) : 1.0f;
+        const float bc = b ? static_cast<float>(b[c]) : 0.0f;
+        const float scale = rstd * wc;
+        const float shift = bc - scale * mean;
+        const float32x4_t vscale = vdupq_n_f32(scale);
+        const float32x4_t vshift = vdupq_n_f32(shift);
+        const uint16_t* ip = in + c * spatial;
+        uint16_t* op = out + c * spatial;
+        int64_t s = 0;
+        for (; s + 8 <= spatial; s += 8) {
+            gn_neon_bf16_store4(op + s,     vfmaq_f32(vshift, ln_neon_bf16_load4(ip + s), vscale));
+            gn_neon_bf16_store4(op + s + 4, vfmaq_f32(vshift, ln_neon_bf16_load4(ip + s + 4), vscale));
+        }
+        for (; s + 4 <= spatial; s += 4) {
+            gn_neon_bf16_store4(op + s, vfmaq_f32(vshift, ln_neon_bf16_load4(ip + s), vscale));
+        }
+        const auto* bip = reinterpret_cast<const tensorplay::BFloat16*>(ip);
+        auto* bop = reinterpret_cast<tensorplay::BFloat16*>(op);
+        for (; s < spatial; ++s) {
+            bop[s] = static_cast<tensorplay::BFloat16>(static_cast<float>(bip[s]) * scale + shift);
+        }
+    }
+}
+#endif
+
+template <typename LowT>
+static void gn_stats_lowp_scalar(const LowT* __restrict__ x, int64_t n,
+                                 float eps, float* mean_out, float* rstd_out) {
+    float sum = 0.0f, sq = 0.0f;
+    for (int64_t i = 0; i < n; ++i) {
+        const float v = static_cast<float>(x[i]);
+        sum += v;
+        sq += v * v;
+    }
+    const float inv_n = 1.0f / static_cast<float>(n);
+    const float mean = sum * inv_n;
+    const float raw_var = sq * inv_n - mean * mean;
+    const float var = (raw_var < 0.0f) ? 0.0f : raw_var;
+    *mean_out = mean;
+    *rstd_out = 1.0f / std::sqrt(var + eps);
+}
+
+template <typename LowT>
+static void gn_apply_lowp_scalar(const LowT* __restrict__ in,
+                                 LowT* __restrict__ out,
+                                 int64_t channels, int64_t spatial,
+                                 float mean, float rstd,
+                                 const LowT* w, const LowT* b) {
+    for (int64_t c = 0; c < channels; ++c) {
+        const float wc = w ? static_cast<float>(w[c]) : 1.0f;
+        const float bc = b ? static_cast<float>(b[c]) : 0.0f;
+        const float scale = rstd * wc;
+        const float shift = bc - scale * mean;
+        const LowT* ip = in + c * spatial;
+        LowT* op = out + c * spatial;
+        for (int64_t s = 0; s < spatial; ++s) {
+            op[s] = static_cast<LowT>(static_cast<float>(ip[s]) * scale + shift);
+        }
+    }
+}
+
+}  // namespace
+
 static Tensor group_norm_cpu_impl(
         const Tensor& input, int64_t num_groups,
         const std::optional<Tensor>& weight_opt,
@@ -1310,6 +1863,7 @@ static Tensor group_norm_cpu_impl(
 
     Tensor input_c = input.contiguous();
     Tensor out = Tensor::empty_like(input_c);
+    if (N == 0) return out;
     
     if (input.dtype() == DType::Float32) {
         float* out_ptr = out.data_ptr<float>();
@@ -1355,6 +1909,138 @@ static Tensor group_norm_cpu_impl(
                 }
             }
         });
+    } else if (input.dtype() == DType::Float16) {
+        const std::optional<Tensor> w_dense = dense_affine(weight_opt);
+        const std::optional<Tensor> b_dense = dense_affine(bias_opt);
+        const tensorplay::Half* in_ptr = input_c.data_ptr<tensorplay::Half>();
+        tensorplay::Half* out_ptr = out.data_ptr<tensorplay::Half>();
+        const tensorplay::Half* w_ptr = (w_dense.has_value() && w_dense->defined())
+            ? w_dense->data_ptr<tensorplay::Half>() : nullptr;
+        const tensorplay::Half* b_ptr = (b_dense.has_value() && b_dense->defined())
+            ? b_dense->data_ptr<tensorplay::Half>() : nullptr;
+        const auto* in_u16 = reinterpret_cast<const uint16_t*>(in_ptr);
+        auto* out_u16 = reinterpret_cast<uint16_t*>(out_ptr);
+        const float feps = static_cast<float>(eps);
+        const int64_t group_rows = N * num_groups;
+        const int64_t row_grain = std::max<int64_t>(
+            1, tensorplay::parallel::GRAIN_SIZE / std::max<int64_t>(inner_size, 1));
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        const bool use_avx512 = gn_has_avx512f();
+        const bool use_avx2 = !use_avx512 && gn_has_avx2_fma_f16c();
+#endif
+        tensorplay::parallel::parallel_for(0, group_rows, row_grain,
+            [&](int64_t rb, int64_t re) {
+            for (int64_t row = rb; row < re; ++row) {
+                const int64_t n = row / num_groups;
+                const int64_t g = row % num_groups;
+                const int64_t c_start = g * channels_per_group;
+                const int64_t offset = n * C * spatial_size + c_start * spatial_size;
+                float mean = 0.0f, inv_std = 0.0f;
+                const tensorplay::Half* wc = w_ptr ? (w_ptr + c_start) : nullptr;
+                const tensorplay::Half* bc = b_ptr ? (b_ptr + c_start) : nullptr;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (use_avx512) {
+                    gn_stats_f16_avx512(in_u16 + offset, inner_size, feps, &mean, &inv_std);
+                    if (mean_out) normalization_stats_write(*mean_out, row, mean);
+                    if (rstd_out) normalization_stats_write(*rstd_out, row, inv_std);
+                    gn_apply_f16_avx512(in_u16 + offset, out_u16 + offset,
+                                        channels_per_group, spatial_size,
+                                        mean, inv_std, wc, bc);
+                    continue;
+                }
+                if (use_avx2) {
+                    gn_stats_f16_avx2(in_u16 + offset, inner_size, feps, &mean, &inv_std);
+                    if (mean_out) normalization_stats_write(*mean_out, row, mean);
+                    if (rstd_out) normalization_stats_write(*rstd_out, row, inv_std);
+                    gn_apply_f16_avx2(in_u16 + offset, out_u16 + offset,
+                                      channels_per_group, spatial_size,
+                                      mean, inv_std, wc, bc);
+                    continue;
+                }
+#elif defined(__aarch64__)
+                gn_stats_f16_neon(in_u16 + offset, inner_size, feps, &mean, &inv_std);
+                if (mean_out) normalization_stats_write(*mean_out, row, mean);
+                if (rstd_out) normalization_stats_write(*rstd_out, row, inv_std);
+                gn_apply_f16_neon(in_u16 + offset, out_u16 + offset,
+                                  channels_per_group, spatial_size,
+                                  mean, inv_std, wc, bc);
+                continue;
+#endif
+                (void)in_u16; (void)out_u16;
+                gn_stats_lowp_scalar(in_ptr + offset, inner_size, feps, &mean, &inv_std);
+                if (mean_out) normalization_stats_write(*mean_out, row, mean);
+                if (rstd_out) normalization_stats_write(*rstd_out, row, inv_std);
+                gn_apply_lowp_scalar(in_ptr + offset, out_ptr + offset,
+                                     channels_per_group, spatial_size,
+                                     mean, inv_std, wc, bc);
+            }
+        });
+    } else if (input.dtype() == DType::BFloat16) {
+        const std::optional<Tensor> w_dense = dense_affine(weight_opt);
+        const std::optional<Tensor> b_dense = dense_affine(bias_opt);
+        const tensorplay::BFloat16* in_ptr = input_c.data_ptr<tensorplay::BFloat16>();
+        tensorplay::BFloat16* out_ptr = out.data_ptr<tensorplay::BFloat16>();
+        const tensorplay::BFloat16* w_ptr = (w_dense.has_value() && w_dense->defined())
+            ? w_dense->data_ptr<tensorplay::BFloat16>() : nullptr;
+        const tensorplay::BFloat16* b_ptr = (b_dense.has_value() && b_dense->defined())
+            ? b_dense->data_ptr<tensorplay::BFloat16>() : nullptr;
+        const auto* in_u16 = reinterpret_cast<const uint16_t*>(in_ptr);
+        auto* out_u16 = reinterpret_cast<uint16_t*>(out_ptr);
+        const float feps = static_cast<float>(eps);
+        const int64_t group_rows = N * num_groups;
+        const int64_t row_grain = std::max<int64_t>(
+            1, tensorplay::parallel::GRAIN_SIZE / std::max<int64_t>(inner_size, 1));
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        const bool use_avx512 = gn_has_avx512f();
+        const bool use_avx2 = !use_avx512 && gn_has_avx2_fma();
+#endif
+        tensorplay::parallel::parallel_for(0, group_rows, row_grain,
+            [&](int64_t rb, int64_t re) {
+            for (int64_t row = rb; row < re; ++row) {
+                const int64_t n = row / num_groups;
+                const int64_t g = row % num_groups;
+                const int64_t c_start = g * channels_per_group;
+                const int64_t offset = n * C * spatial_size + c_start * spatial_size;
+                float mean = 0.0f, inv_std = 0.0f;
+                const tensorplay::BFloat16* wc = w_ptr ? (w_ptr + c_start) : nullptr;
+                const tensorplay::BFloat16* bc = b_ptr ? (b_ptr + c_start) : nullptr;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (use_avx512) {
+                    gn_stats_bf16_avx512(in_u16 + offset, inner_size, feps, &mean, &inv_std);
+                    if (mean_out) normalization_stats_write(*mean_out, row, mean);
+                    if (rstd_out) normalization_stats_write(*rstd_out, row, inv_std);
+                    gn_apply_bf16_avx512(in_u16 + offset, out_u16 + offset,
+                                         channels_per_group, spatial_size,
+                                         mean, inv_std, wc, bc);
+                    continue;
+                }
+                if (use_avx2) {
+                    gn_stats_bf16_avx2(in_u16 + offset, inner_size, feps, &mean, &inv_std);
+                    if (mean_out) normalization_stats_write(*mean_out, row, mean);
+                    if (rstd_out) normalization_stats_write(*rstd_out, row, inv_std);
+                    gn_apply_bf16_avx2(in_u16 + offset, out_u16 + offset,
+                                       channels_per_group, spatial_size,
+                                       mean, inv_std, wc, bc);
+                    continue;
+                }
+#elif defined(__aarch64__)
+                gn_stats_bf16_neon(in_u16 + offset, inner_size, feps, &mean, &inv_std);
+                if (mean_out) normalization_stats_write(*mean_out, row, mean);
+                if (rstd_out) normalization_stats_write(*rstd_out, row, inv_std);
+                gn_apply_bf16_neon(in_u16 + offset, out_u16 + offset,
+                                   channels_per_group, spatial_size,
+                                   mean, inv_std, wc, bc);
+                continue;
+#endif
+                (void)in_u16; (void)out_u16;
+                gn_stats_lowp_scalar(in_ptr + offset, inner_size, feps, &mean, &inv_std);
+                if (mean_out) normalization_stats_write(*mean_out, row, mean);
+                if (rstd_out) normalization_stats_write(*rstd_out, row, inv_std);
+                gn_apply_lowp_scalar(in_ptr + offset, out_ptr + offset,
+                                     channels_per_group, spatial_size,
+                                     mean, inv_std, wc, bc);
+            }
+        });
     } else if (input.dtype() == DType::Float64) {
         double* out_ptr = out.data_ptr<double>();
         const double* in_ptr = input_c.data_ptr<double>();
@@ -1383,7 +2069,7 @@ static Tensor group_norm_cpu_impl(
             }
         }
     } else {
-        TP_THROW(NotImplementedError, "group_norm only supports Float32 and Float64");
+        TP_THROW(NotImplementedError, "group_norm only supports Float32/Float64/Float16/BFloat16");
     }
     
     return out;

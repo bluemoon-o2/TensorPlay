@@ -4,6 +4,7 @@
 #include "Tensor.h"
 #include "Dispatcher.h"
 #include "Exception.h"
+#include "GradMode.h"
 #include "MemoryFormat.h"
 #include "Parallel.h"
 #include "cpu/PoolingKernels.h"
@@ -43,6 +44,972 @@ static std::pair<int64_t, int64_t> get_pair(const std::vector<int64_t>& list, in
     if (list.size() == 1) return {list[0], list[0]};
     return {list[0], list[1]};
 }
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+static inline bool pool_has_avx512() {
+    static const bool ok = __builtin_cpu_supports("avx512f") != 0;
+    return ok;
+}
+static inline bool pool_has_avx2() {
+    static const bool ok = __builtin_cpu_supports("avx2") != 0;
+    return ok;
+}
+
+__attribute__((target("avx512f"), noinline))
+static void avg_pool3d_f32_k2s2_avx512(
+        const float* in, float* out,
+        int64_t nc_begin, int64_t nc_end,
+        int64_t D, int64_t H, int64_t W,
+        int64_t oD, int64_t oH, int64_t oW, float inv_div) {
+    const __m512 vinv512 = _mm512_set1_ps(inv_div);
+    const __m256 vinv256 = _mm256_set1_ps(inv_div);
+    const __m128 vinv128 = _mm_set1_ps(inv_div);
+    const __m512i idx_even = _mm512_set_epi32(
+        30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i idx_odd = _mm512_set_epi32(
+        31, 29, 27, 25, 23, 21, 19, 17, 15, 13, 11, 9, 7, 5, 3, 1);
+    const int64_t in_slice = H * W;
+    const int64_t in_vol = D * in_slice;
+    const int64_t out_vol = oD * oH * oW;
+    for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+        const float* vin = in + nc * in_vol;
+        float* vout = out + nc * out_vol;
+        for (int64_t od = 0; od < oD; ++od) {
+            const float* s0 = vin + (2 * od) * in_slice;
+            const float* s1 = s0 + in_slice;
+            for (int64_t oh = 0; oh < oH; ++oh) {
+                const float* r00 = s0 + (2 * oh) * W;
+                const float* r01 = r00 + W;
+                const float* r10 = s1 + (2 * oh) * W;
+                const float* r11 = r10 + W;
+                float* dst = vout + (od * oH + oh) * oW;
+                int64_t ow = 0;
+                for (; ow + 16 <= oW; ow += 16) {
+                    const __m512 a0 = _mm512_add_ps(
+                        _mm512_add_ps(_mm512_loadu_ps(r00 + 2 * ow), _mm512_loadu_ps(r01 + 2 * ow)),
+                        _mm512_add_ps(_mm512_loadu_ps(r10 + 2 * ow), _mm512_loadu_ps(r11 + 2 * ow)));
+                    const __m512 a1 = _mm512_add_ps(
+                        _mm512_add_ps(_mm512_loadu_ps(r00 + 2 * ow + 16), _mm512_loadu_ps(r01 + 2 * ow + 16)),
+                        _mm512_add_ps(_mm512_loadu_ps(r10 + 2 * ow + 16), _mm512_loadu_ps(r11 + 2 * ow + 16)));
+                    const __m512 ev = _mm512_permutex2var_ps(a0, idx_even, a1);
+                    const __m512 od_v = _mm512_permutex2var_ps(a0, idx_odd, a1);
+                    _mm512_storeu_ps(dst + ow, _mm512_mul_ps(_mm512_add_ps(ev, od_v), vinv512));
+                }
+                for (; ow + 8 <= oW; ow += 8) {
+                    const __m512 a = _mm512_add_ps(
+                        _mm512_add_ps(_mm512_loadu_ps(r00 + 2 * ow), _mm512_loadu_ps(r01 + 2 * ow)),
+                        _mm512_add_ps(_mm512_loadu_ps(r10 + 2 * ow), _mm512_loadu_ps(r11 + 2 * ow)));
+                    const __m256 lo = _mm512_castps512_ps256(a);
+                    const __m256 hi = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(a), 1));
+                    const __m256 h = _mm256_hadd_ps(lo, hi);
+                    const __m256 ordered = _mm256_castsi256_ps(
+                        _mm256_permute4x64_epi64(_mm256_castps_si256(h), 0xD8));
+                    _mm256_storeu_ps(dst + ow, _mm256_mul_ps(ordered, vinv256));
+                }
+                for (; ow + 4 <= oW; ow += 4) {
+                    const __m256 a = _mm256_add_ps(
+                        _mm256_add_ps(_mm256_loadu_ps(r00 + 2 * ow), _mm256_loadu_ps(r01 + 2 * ow)),
+                        _mm256_add_ps(_mm256_loadu_ps(r10 + 2 * ow), _mm256_loadu_ps(r11 + 2 * ow)));
+                    const __m128 lo = _mm256_castps256_ps128(a);
+                    const __m128 hi = _mm256_extractf128_ps(a, 1);
+                    _mm_storeu_ps(dst + ow, _mm_mul_ps(_mm_hadd_ps(lo, hi), vinv128));
+                }
+                for (; ow < oW; ++ow) {
+                    const float sum = r00[2 * ow] + r00[2 * ow + 1] + r01[2 * ow] + r01[2 * ow + 1]
+                                    + r10[2 * ow] + r10[2 * ow + 1] + r11[2 * ow] + r11[2 * ow + 1];
+                    dst[ow] = sum * inv_div;
+                }
+            }
+        }
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+static void avg_pool3d_f32_k2s2_avx2(
+        const float* in, float* out,
+        int64_t nc_begin, int64_t nc_end,
+        int64_t D, int64_t H, int64_t W,
+        int64_t oD, int64_t oH, int64_t oW, float inv_div) {
+    const __m256 vinv256 = _mm256_set1_ps(inv_div);
+    const __m128 vinv128 = _mm_set1_ps(inv_div);
+    const int64_t in_slice = H * W;
+    const int64_t in_vol = D * in_slice;
+    const int64_t out_vol = oD * oH * oW;
+    for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+        const float* vin = in + nc * in_vol;
+        float* vout = out + nc * out_vol;
+        for (int64_t od = 0; od < oD; ++od) {
+            const float* s0 = vin + (2 * od) * in_slice;
+            const float* s1 = s0 + in_slice;
+            for (int64_t oh = 0; oh < oH; ++oh) {
+                const float* r00 = s0 + (2 * oh) * W;
+                const float* r01 = r00 + W;
+                const float* r10 = s1 + (2 * oh) * W;
+                const float* r11 = r10 + W;
+                float* dst = vout + (od * oH + oh) * oW;
+                int64_t ow = 0;
+                for (; ow + 8 <= oW; ow += 8) {
+                    const __m256 lo = _mm256_add_ps(
+                        _mm256_add_ps(_mm256_loadu_ps(r00 + 2 * ow), _mm256_loadu_ps(r01 + 2 * ow)),
+                        _mm256_add_ps(_mm256_loadu_ps(r10 + 2 * ow), _mm256_loadu_ps(r11 + 2 * ow)));
+                    const __m256 hi = _mm256_add_ps(
+                        _mm256_add_ps(_mm256_loadu_ps(r00 + 2 * ow + 8), _mm256_loadu_ps(r01 + 2 * ow + 8)),
+                        _mm256_add_ps(_mm256_loadu_ps(r10 + 2 * ow + 8), _mm256_loadu_ps(r11 + 2 * ow + 8)));
+                    const __m256 h = _mm256_hadd_ps(lo, hi);
+                    const __m256 ordered = _mm256_castsi256_ps(
+                        _mm256_permute4x64_epi64(_mm256_castps_si256(h), 0xD8));
+                    _mm256_storeu_ps(dst + ow, _mm256_mul_ps(ordered, vinv256));
+                }
+                for (; ow + 4 <= oW; ow += 4) {
+                    const __m256 a = _mm256_add_ps(
+                        _mm256_add_ps(_mm256_loadu_ps(r00 + 2 * ow), _mm256_loadu_ps(r01 + 2 * ow)),
+                        _mm256_add_ps(_mm256_loadu_ps(r10 + 2 * ow), _mm256_loadu_ps(r11 + 2 * ow)));
+                    const __m128 lo = _mm256_castps256_ps128(a);
+                    const __m128 hi = _mm256_extractf128_ps(a, 1);
+                    _mm_storeu_ps(dst + ow, _mm_mul_ps(_mm_hadd_ps(lo, hi), vinv128));
+                }
+                for (; ow < oW; ++ow) {
+                    const float sum = r00[2 * ow] + r00[2 * ow + 1] + r01[2 * ow] + r01[2 * ow + 1]
+                                    + r10[2 * ow] + r10[2 * ow + 1] + r11[2 * ow] + r11[2 * ow + 1];
+                    dst[ow] = sum * inv_div;
+                }
+            }
+        }
+    }
+}
+
+__attribute__((target("avx512f"), noinline))
+static void avg_pool2d_f32_k1x2s2_avx512(
+        const float* in, float* out,
+        int64_t row_begin, int64_t row_end,
+        int64_t W_in, int64_t W_out, float inv_div) {
+    const __m512 vinv512 = _mm512_set1_ps(inv_div);
+    const __m256 vinv256 = _mm256_set1_ps(inv_div);
+    const __m512i idx_even = _mm512_set_epi32(
+        30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i idx_odd = _mm512_set_epi32(
+        31, 29, 27, 25, 23, 21, 19, 17, 15, 13, 11, 9, 7, 5, 3, 1);
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const float* src = in + r * W_in;
+        float* dst = out + r * W_out;
+        int64_t w = 0;
+        for (; w + 16 <= W_out; w += 16) {
+            const __m512 v0 = _mm512_loadu_ps(src + 2 * w);
+            const __m512 v1 = _mm512_loadu_ps(src + 2 * w + 16);
+            const __m512 ev = _mm512_permutex2var_ps(v0, idx_even, v1);
+            const __m512 od = _mm512_permutex2var_ps(v0, idx_odd, v1);
+            _mm512_storeu_ps(dst + w, _mm512_mul_ps(_mm512_add_ps(ev, od), vinv512));
+        }
+        for (; w + 8 <= W_out; w += 8) {
+            const __m256 lo = _mm256_loadu_ps(src + 2 * w);
+            const __m256 hi = _mm256_loadu_ps(src + 2 * w + 8);
+            const __m256 h = _mm256_hadd_ps(lo, hi);
+            const __m256 ordered = _mm256_castsi256_ps(
+                _mm256_permute4x64_epi64(_mm256_castps_si256(h), 0xD8));
+            _mm256_storeu_ps(dst + w, _mm256_mul_ps(ordered, vinv256));
+        }
+        for (; w < W_out; ++w) {
+            dst[w] = (src[2 * w] + src[2 * w + 1]) * inv_div;
+        }
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+static void avg_pool2d_f32_k1x2s2_avx2(
+        const float* in, float* out,
+        int64_t row_begin, int64_t row_end,
+        int64_t W_in, int64_t W_out, float inv_div) {
+    const __m256 vinv256 = _mm256_set1_ps(inv_div);
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const float* src = in + r * W_in;
+        float* dst = out + r * W_out;
+        int64_t w = 0;
+        for (; w + 8 <= W_out; w += 8) {
+            const __m256 lo = _mm256_loadu_ps(src + 2 * w);
+            const __m256 hi = _mm256_loadu_ps(src + 2 * w + 8);
+            const __m256 h = _mm256_hadd_ps(lo, hi);
+            const __m256 ordered = _mm256_castsi256_ps(
+                _mm256_permute4x64_epi64(_mm256_castps_si256(h), 0xD8));
+            _mm256_storeu_ps(dst + w, _mm256_mul_ps(ordered, vinv256));
+        }
+        for (; w < W_out; ++w) {
+            dst[w] = (src[2 * w] + src[2 * w + 1]) * inv_div;
+        }
+    }
+}
+
+__attribute__((target("avx512f"), noinline))
+static void avg_pool2d_f32_k2x2s2_avx512(
+        const float* in, float* out,
+        int64_t nc_begin, int64_t nc_end,
+        int64_t H_in, int64_t W_in, int64_t H_out, int64_t W_out, float inv_div) {
+    const __m512 vinv512 = _mm512_set1_ps(inv_div);
+    const __m256 vinv256 = _mm256_set1_ps(inv_div);
+    const __m128 vinv128 = _mm_set1_ps(inv_div);
+    const __m512i idx_even = _mm512_set_epi32(
+        30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i idx_odd = _mm512_set_epi32(
+        31, 29, 27, 25, 23, 21, 19, 17, 15, 13, 11, 9, 7, 5, 3, 1);
+    const int64_t in_plane = H_in * W_in;
+    const int64_t out_plane = H_out * W_out;
+    for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+        const float* pin = in + nc * in_plane;
+        float* pout = out + nc * out_plane;
+        for (int64_t h = 0; h < H_out; ++h) {
+            const float* r0 = pin + (2 * h) * W_in;
+            const float* r1 = r0 + W_in;
+            float* dst = pout + h * W_out;
+            int64_t w = 0;
+            for (; w + 16 <= W_out; w += 16) {
+                const __m512 s0 = _mm512_add_ps(_mm512_loadu_ps(r0 + 2 * w), _mm512_loadu_ps(r1 + 2 * w));
+                const __m512 s1 = _mm512_add_ps(_mm512_loadu_ps(r0 + 2 * w + 16), _mm512_loadu_ps(r1 + 2 * w + 16));
+                const __m512 ev = _mm512_permutex2var_ps(s0, idx_even, s1);
+                const __m512 od = _mm512_permutex2var_ps(s0, idx_odd, s1);
+                _mm512_storeu_ps(dst + w, _mm512_mul_ps(_mm512_add_ps(ev, od), vinv512));
+            }
+            for (; w + 8 <= W_out; w += 8) {
+                const __m512 s = _mm512_add_ps(_mm512_loadu_ps(r0 + 2 * w), _mm512_loadu_ps(r1 + 2 * w));
+                const __m256 s_hi = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s), 1));
+                const __m256 h256 = _mm256_hadd_ps(_mm512_castps512_ps256(s), s_hi);
+                const __m256 ordered = _mm256_castsi256_ps(
+                    _mm256_permute4x64_epi64(_mm256_castps_si256(h256), 0xD8));
+                _mm256_storeu_ps(dst + w, _mm256_mul_ps(ordered, vinv256));
+            }
+            for (; w + 4 <= W_out; w += 4) {
+                const __m256 s = _mm256_add_ps(_mm256_loadu_ps(r0 + 2 * w), _mm256_loadu_ps(r1 + 2 * w));
+                _mm_storeu_ps(dst + w, _mm_mul_ps(_mm_hadd_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps(s, 1)), vinv128));
+            }
+            for (; w < W_out; ++w) {
+                dst[w] = (r0[2 * w] + r0[2 * w + 1] + r1[2 * w] + r1[2 * w + 1]) * inv_div;
+            }
+        }
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+static void avg_pool2d_f32_k2x2s2_avx2(
+        const float* in, float* out,
+        int64_t nc_begin, int64_t nc_end,
+        int64_t H_in, int64_t W_in, int64_t H_out, int64_t W_out, float inv_div) {
+    const __m256 vinv256 = _mm256_set1_ps(inv_div);
+    const __m128 vinv128 = _mm_set1_ps(inv_div);
+    const int64_t in_plane = H_in * W_in;
+    const int64_t out_plane = H_out * W_out;
+    for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+        const float* pin = in + nc * in_plane;
+        float* pout = out + nc * out_plane;
+        for (int64_t h = 0; h < H_out; ++h) {
+            const float* r0 = pin + (2 * h) * W_in;
+            const float* r1 = r0 + W_in;
+            float* dst = pout + h * W_out;
+            int64_t w = 0;
+            for (; w + 8 <= W_out; w += 8) {
+                const __m256 s0 = _mm256_add_ps(_mm256_loadu_ps(r0 + 2 * w), _mm256_loadu_ps(r1 + 2 * w));
+                const __m256 s1 = _mm256_add_ps(_mm256_loadu_ps(r0 + 2 * w + 8), _mm256_loadu_ps(r1 + 2 * w + 8));
+                const __m256 h256 = _mm256_hadd_ps(s0, s1);
+                const __m256 ordered = _mm256_castsi256_ps(
+                    _mm256_permute4x64_epi64(_mm256_castps_si256(h256), 0xD8));
+                _mm256_storeu_ps(dst + w, _mm256_mul_ps(ordered, vinv256));
+            }
+            for (; w + 4 <= W_out; w += 4) {
+                const __m256 s = _mm256_add_ps(_mm256_loadu_ps(r0 + 2 * w), _mm256_loadu_ps(r1 + 2 * w));
+                _mm_storeu_ps(dst + w, _mm_mul_ps(_mm_hadd_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps(s, 1)), vinv128));
+            }
+            for (; w < W_out; ++w) {
+                dst[w] = (r0[2 * w] + r0[2 * w + 1] + r1[2 * w] + r1[2 * w + 1]) * inv_div;
+            }
+        }
+    }
+}
+
+__attribute__((target("avx512f"), always_inline))
+static inline __m512 max_nan_avx512(__m512 a, __m512 b) {
+    const __mmask16 take_b =
+        _mm512_cmp_ps_mask(b, a, _CMP_GT_OQ) |
+        _mm512_cmp_ps_mask(b, b, _CMP_UNORD_Q);
+    return _mm512_mask_blend_ps(take_b, a, b);
+}
+
+__attribute__((target("avx2"), always_inline))
+static inline __m256 max_nan_avx2(__m256 a, __m256 b) {
+    const __m256 take_b = _mm256_or_ps(
+        _mm256_cmp_ps(b, a, _CMP_GT_OQ),
+        _mm256_cmp_ps(b, b, _CMP_UNORD_Q));
+    return _mm256_blendv_ps(a, b, take_b);
+}
+
+__attribute__((target("avx2"), always_inline))
+static inline __m128 max_nan_sse(__m128 a, __m128 b) {
+    const __m128 take_b = _mm_or_ps(
+        _mm_cmpgt_ps(b, a),
+        _mm_cmpunord_ps(b, b));
+    return _mm_blendv_ps(a, b, take_b);
+}
+
+__attribute__((target("avx512f"), noinline))
+static void max_pool2d_f32_k2s2_avx512(
+        const float* in, float* out,
+        int64_t nc_begin, int64_t nc_end,
+        int64_t H_in, int64_t W_in, int64_t H_out, int64_t W_out) {
+    const __m512i idx_even = _mm512_set_epi32(
+        30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i idx_odd = _mm512_set_epi32(
+        31, 29, 27, 25, 23, 21, 19, 17, 15, 13, 11, 9, 7, 5, 3, 1);
+    const int64_t in_plane = H_in * W_in;
+    const int64_t out_plane = H_out * W_out;
+    for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+        const float* pin = in + nc * in_plane;
+        float* pout = out + nc * out_plane;
+        for (int64_t h = 0; h < H_out; ++h) {
+            const float* r0 = pin + (2 * h) * W_in;
+            const float* r1 = r0 + W_in;
+            float* dst = pout + h * W_out;
+            int64_t w = 0;
+            for (; w + 16 <= W_out; w += 16) {
+                const __m512 m0 = max_nan_avx512(_mm512_loadu_ps(r0 + 2 * w), _mm512_loadu_ps(r1 + 2 * w));
+                const __m512 m1 = max_nan_avx512(_mm512_loadu_ps(r0 + 2 * w + 16), _mm512_loadu_ps(r1 + 2 * w + 16));
+                const __m512 ev = _mm512_permutex2var_ps(m0, idx_even, m1);
+                const __m512 od = _mm512_permutex2var_ps(m0, idx_odd, m1);
+                _mm512_storeu_ps(dst + w, max_nan_avx512(ev, od));
+            }
+            for (; w + 8 <= W_out; w += 8) {
+                const __m512 m = max_nan_avx512(_mm512_loadu_ps(r0 + 2 * w), _mm512_loadu_ps(r1 + 2 * w));
+                const __m256 lo = _mm512_castps512_ps256(m);
+                const __m256 hi = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(m), 1));
+                const __m256 ev = _mm256_shuffle_ps(lo, hi, 0x88);
+                const __m256 od = _mm256_shuffle_ps(lo, hi, 0xDD);
+                const __m256 best = max_nan_avx2(ev, od);
+                const __m256 ordered = _mm256_castsi256_ps(
+                    _mm256_permute4x64_epi64(_mm256_castps_si256(best), 0xD8));
+                _mm256_storeu_ps(dst + w, ordered);
+            }
+            for (; w + 4 <= W_out; w += 4) {
+                const __m256 m = max_nan_avx2(_mm256_loadu_ps(r0 + 2 * w), _mm256_loadu_ps(r1 + 2 * w));
+                const __m128 lo = _mm256_castps256_ps128(m);
+                const __m128 hi = _mm256_extractf128_ps(m, 1);
+                const __m128 ev = _mm_shuffle_ps(lo, hi, 0x88);
+                const __m128 od = _mm_shuffle_ps(lo, hi, 0xDD);
+                _mm_storeu_ps(dst + w, max_nan_sse(ev, od));
+            }
+            for (; w < W_out; ++w) {
+                float best = r0[2 * w];
+                const float vals[3] = {r0[2 * w + 1], r1[2 * w], r1[2 * w + 1]};
+                for (int k = 0; k < 3; ++k) {
+                    if ((vals[k] > best) || std::isnan(vals[k])) best = vals[k];
+                }
+                dst[w] = best;
+            }
+        }
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+static void max_pool2d_f32_k2s2_avx2(
+        const float* in, float* out,
+        int64_t nc_begin, int64_t nc_end,
+        int64_t H_in, int64_t W_in, int64_t H_out, int64_t W_out) {
+    const int64_t in_plane = H_in * W_in;
+    const int64_t out_plane = H_out * W_out;
+    for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+        const float* pin = in + nc * in_plane;
+        float* pout = out + nc * out_plane;
+        for (int64_t h = 0; h < H_out; ++h) {
+            const float* r0 = pin + (2 * h) * W_in;
+            const float* r1 = r0 + W_in;
+            float* dst = pout + h * W_out;
+            int64_t w = 0;
+            for (; w + 8 <= W_out; w += 8) {
+                const __m256 lo = max_nan_avx2(_mm256_loadu_ps(r0 + 2 * w), _mm256_loadu_ps(r1 + 2 * w));
+                const __m256 hi = max_nan_avx2(_mm256_loadu_ps(r0 + 2 * w + 8), _mm256_loadu_ps(r1 + 2 * w + 8));
+                const __m256 ev = _mm256_shuffle_ps(lo, hi, 0x88);
+                const __m256 od = _mm256_shuffle_ps(lo, hi, 0xDD);
+                const __m256 best = max_nan_avx2(ev, od);
+                const __m256 ordered = _mm256_castsi256_ps(
+                    _mm256_permute4x64_epi64(_mm256_castps_si256(best), 0xD8));
+                _mm256_storeu_ps(dst + w, ordered);
+            }
+            for (; w + 4 <= W_out; w += 4) {
+                const __m256 m = max_nan_avx2(_mm256_loadu_ps(r0 + 2 * w), _mm256_loadu_ps(r1 + 2 * w));
+                const __m128 lo = _mm256_castps256_ps128(m);
+                const __m128 hi = _mm256_extractf128_ps(m, 1);
+                const __m128 ev = _mm_shuffle_ps(lo, hi, 0x88);
+                const __m128 od = _mm_shuffle_ps(lo, hi, 0xDD);
+                _mm_storeu_ps(dst + w, max_nan_sse(ev, od));
+            }
+            for (; w < W_out; ++w) {
+                float best = r0[2 * w];
+                const float vals[3] = {r0[2 * w + 1], r1[2 * w], r1[2 * w + 1]};
+                for (int k = 0; k < 3; ++k) {
+                    if ((vals[k] > best) || std::isnan(vals[k])) best = vals[k];
+                }
+                dst[w] = best;
+            }
+        }
+    }
+}
+
+__attribute__((target("avx512f"), noinline))
+static void max_pool3d_f32_k2s2_avx512(
+        const float* in, float* out,
+        int64_t nc_begin, int64_t nc_end,
+        int64_t D_in, int64_t H_in, int64_t W_in,
+        int64_t D_out, int64_t H_out, int64_t W_out) {
+    const __m512i idx_even = _mm512_set_epi32(
+        30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i idx_odd = _mm512_set_epi32(
+        31, 29, 27, 25, 23, 21, 19, 17, 15, 13, 11, 9, 7, 5, 3, 1);
+    const int64_t in_slice = H_in * W_in;
+    const int64_t in_vol = D_in * in_slice;
+    const int64_t out_vol = D_out * H_out * W_out;
+    for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+        const float* vin = in + nc * in_vol;
+        float* vout = out + nc * out_vol;
+        for (int64_t d = 0; d < D_out; ++d) {
+            const float* s0 = vin + (2 * d) * in_slice;
+            const float* s1 = s0 + in_slice;
+            for (int64_t h = 0; h < H_out; ++h) {
+                const float* r00 = s0 + (2 * h) * W_in;
+                const float* r01 = r00 + W_in;
+                const float* r10 = s1 + (2 * h) * W_in;
+                const float* r11 = r10 + W_in;
+                float* dst = vout + (d * H_out + h) * W_out;
+                int64_t w = 0;
+                for (; w + 16 <= W_out; w += 16) {
+                    const __m512 m0 = max_nan_avx512(
+                        max_nan_avx512(_mm512_loadu_ps(r00 + 2 * w), _mm512_loadu_ps(r01 + 2 * w)),
+                        max_nan_avx512(_mm512_loadu_ps(r10 + 2 * w), _mm512_loadu_ps(r11 + 2 * w)));
+                    const __m512 m1 = max_nan_avx512(
+                        max_nan_avx512(_mm512_loadu_ps(r00 + 2 * w + 16), _mm512_loadu_ps(r01 + 2 * w + 16)),
+                        max_nan_avx512(_mm512_loadu_ps(r10 + 2 * w + 16), _mm512_loadu_ps(r11 + 2 * w + 16)));
+                    const __m512 ev = _mm512_permutex2var_ps(m0, idx_even, m1);
+                    const __m512 od = _mm512_permutex2var_ps(m0, idx_odd, m1);
+                    _mm512_storeu_ps(dst + w, max_nan_avx512(ev, od));
+                }
+                for (; w + 8 <= W_out; w += 8) {
+                    const __m512 m = max_nan_avx512(
+                        max_nan_avx512(_mm512_loadu_ps(r00 + 2 * w), _mm512_loadu_ps(r01 + 2 * w)),
+                        max_nan_avx512(_mm512_loadu_ps(r10 + 2 * w), _mm512_loadu_ps(r11 + 2 * w)));
+                    const __m256 lo = _mm512_castps512_ps256(m);
+                    const __m256 hi = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(m), 1));
+                    const __m256 ev = _mm256_shuffle_ps(lo, hi, 0x88);
+                    const __m256 od = _mm256_shuffle_ps(lo, hi, 0xDD);
+                    const __m256 best = max_nan_avx2(ev, od);
+                    const __m256 ordered = _mm256_castsi256_ps(
+                        _mm256_permute4x64_epi64(_mm256_castps_si256(best), 0xD8));
+                    _mm256_storeu_ps(dst + w, ordered);
+                }
+                for (; w + 4 <= W_out; w += 4) {
+                    const __m256 m = max_nan_avx2(
+                        max_nan_avx2(_mm256_loadu_ps(r00 + 2 * w), _mm256_loadu_ps(r01 + 2 * w)),
+                        max_nan_avx2(_mm256_loadu_ps(r10 + 2 * w), _mm256_loadu_ps(r11 + 2 * w)));
+                    const __m128 lo = _mm256_castps256_ps128(m);
+                    const __m128 hi = _mm256_extractf128_ps(m, 1);
+                    const __m128 ev = _mm_shuffle_ps(lo, hi, 0x88);
+                    const __m128 od = _mm_shuffle_ps(lo, hi, 0xDD);
+                    _mm_storeu_ps(dst + w, max_nan_sse(ev, od));
+                }
+                for (; w < W_out; ++w) {
+                    float best = r00[2 * w];
+                    const float vals[7] = {
+                        r00[2 * w + 1], r01[2 * w], r01[2 * w + 1],
+                        r10[2 * w], r10[2 * w + 1], r11[2 * w], r11[2 * w + 1]
+                    };
+                    for (int k = 0; k < 7; ++k) {
+                        if ((vals[k] > best) || std::isnan(vals[k])) best = vals[k];
+                    }
+                    dst[w] = best;
+                }
+            }
+        }
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+static void max_pool3d_f32_k2s2_avx2(
+        const float* in, float* out,
+        int64_t nc_begin, int64_t nc_end,
+        int64_t D_in, int64_t H_in, int64_t W_in,
+        int64_t D_out, int64_t H_out, int64_t W_out) {
+    const int64_t in_slice = H_in * W_in;
+    const int64_t in_vol = D_in * in_slice;
+    const int64_t out_vol = D_out * H_out * W_out;
+    for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+        const float* vin = in + nc * in_vol;
+        float* vout = out + nc * out_vol;
+        for (int64_t d = 0; d < D_out; ++d) {
+            const float* s0 = vin + (2 * d) * in_slice;
+            const float* s1 = s0 + in_slice;
+            for (int64_t h = 0; h < H_out; ++h) {
+                const float* r00 = s0 + (2 * h) * W_in;
+                const float* r01 = r00 + W_in;
+                const float* r10 = s1 + (2 * h) * W_in;
+                const float* r11 = r10 + W_in;
+                float* dst = vout + (d * H_out + h) * W_out;
+                int64_t w = 0;
+                for (; w + 8 <= W_out; w += 8) {
+                    const __m256 lo = max_nan_avx2(
+                        max_nan_avx2(_mm256_loadu_ps(r00 + 2 * w), _mm256_loadu_ps(r01 + 2 * w)),
+                        max_nan_avx2(_mm256_loadu_ps(r10 + 2 * w), _mm256_loadu_ps(r11 + 2 * w)));
+                    const __m256 hi = max_nan_avx2(
+                        max_nan_avx2(_mm256_loadu_ps(r00 + 2 * w + 8), _mm256_loadu_ps(r01 + 2 * w + 8)),
+                        max_nan_avx2(_mm256_loadu_ps(r10 + 2 * w + 8), _mm256_loadu_ps(r11 + 2 * w + 8)));
+                    const __m256 ev = _mm256_shuffle_ps(lo, hi, 0x88);
+                    const __m256 od = _mm256_shuffle_ps(lo, hi, 0xDD);
+                    const __m256 best = max_nan_avx2(ev, od);
+                    const __m256 ordered = _mm256_castsi256_ps(
+                        _mm256_permute4x64_epi64(_mm256_castps_si256(best), 0xD8));
+                    _mm256_storeu_ps(dst + w, ordered);
+                }
+                for (; w + 4 <= W_out; w += 4) {
+                    const __m256 m = max_nan_avx2(
+                        max_nan_avx2(_mm256_loadu_ps(r00 + 2 * w), _mm256_loadu_ps(r01 + 2 * w)),
+                        max_nan_avx2(_mm256_loadu_ps(r10 + 2 * w), _mm256_loadu_ps(r11 + 2 * w)));
+                    const __m128 lo = _mm256_castps256_ps128(m);
+                    const __m128 hi = _mm256_extractf128_ps(m, 1);
+                    const __m128 ev = _mm_shuffle_ps(lo, hi, 0x88);
+                    const __m128 od = _mm_shuffle_ps(lo, hi, 0xDD);
+                    _mm_storeu_ps(dst + w, max_nan_sse(ev, od));
+                }
+                for (; w < W_out; ++w) {
+                    float best = r00[2 * w];
+                    const float vals[7] = {
+                        r00[2 * w + 1], r01[2 * w], r01[2 * w + 1],
+                        r10[2 * w], r10[2 * w + 1], r11[2 * w], r11[2 * w + 1]
+                    };
+                    for (int k = 0; k < 7; ++k) {
+                        if ((vals[k] > best) || std::isnan(vals[k])) best = vals[k];
+                    }
+                    dst[w] = best;
+                }
+            }
+        }
+    }
+}
+
+__attribute__((target("avx512f"), noinline))
+static void adaptive_avg_pool2d_f32_planes_avx512(
+        const float* in, float* out,
+        int64_t nc_begin, int64_t nc_end,
+        int64_t H_in, int64_t W_in, int64_t H_out, int64_t W_out,
+        const int64_t* hs, const int64_t* he,
+        const int64_t* ws, const int64_t* we) {
+    const int64_t in_plane = H_in * W_in;
+    const int64_t out_plane = H_out * W_out;
+    for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+        const float* base = in + nc * in_plane;
+        float* obase = out + nc * out_plane;
+        for (int64_t h = 0; h < H_out; ++h) {
+            const int64_t h0 = hs[h], h1 = he[h];
+            const int64_t kh = h1 - h0;
+            float* orow = obase + h * W_out;
+            for (int64_t w = 0; w < W_out; ) {
+                const int64_t w0 = ws[w], w1 = we[w];
+                const int64_t kw = w1 - w0;
+                if (kw == 8 && w + 1 < W_out && ws[w + 1] == w1 && (we[w + 1] - w1) == 8) {
+                    const float inv = 1.0f / static_cast<float>(kh * 8);
+                    __m512 a0 = _mm512_setzero_ps();
+                    __m512 a1 = _mm512_setzero_ps();
+                    int64_t ih = h0;
+                    for (; ih + 2 <= h1; ih += 2) {
+                        a0 = _mm512_add_ps(a0, _mm512_loadu_ps(base + ih * W_in + w0));
+                        a1 = _mm512_add_ps(a1, _mm512_loadu_ps(base + (ih + 1) * W_in + w0));
+                    }
+                    __m512 acc = _mm512_add_ps(a0, a1);
+                    for (; ih < h1; ++ih) {
+                        acc = _mm512_add_ps(acc, _mm512_loadu_ps(base + ih * W_in + w0));
+                    }
+                    const __m256 lo = _mm512_castps512_ps256(acc);
+                    const __m256 hi = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(acc), 1));
+                    __m128 s0 = _mm_add_ps(_mm256_castps256_ps128(lo), _mm256_extractf128_ps(lo, 1));
+                    s0 = _mm_add_ps(s0, _mm_movehl_ps(s0, s0));
+                    s0 = _mm_add_ss(s0, _mm_shuffle_ps(s0, s0, 1));
+                    __m128 s1 = _mm_add_ps(_mm256_castps256_ps128(hi), _mm256_extractf128_ps(hi, 1));
+                    s1 = _mm_add_ps(s1, _mm_movehl_ps(s1, s1));
+                    s1 = _mm_add_ss(s1, _mm_shuffle_ps(s1, s1, 1));
+                    orow[w] = _mm_cvtss_f32(s0) * inv;
+                    orow[w + 1] = _mm_cvtss_f32(s1) * inv;
+                    w += 2;
+                    continue;
+                }
+                const float inv = 1.0f / static_cast<float>(kh * kw);
+                float total = 0.0f;
+                if (kw >= 16) {
+                    __m512 acc = _mm512_setzero_ps();
+                    const int64_t w_vec = w0 + (kw & ~int64_t(15));
+                    for (int64_t ih = h0; ih < h1; ++ih) {
+                        const float* row = base + ih * W_in;
+                        for (int64_t iw = w0; iw < w_vec; iw += 16) {
+                            acc = _mm512_add_ps(acc, _mm512_loadu_ps(row + iw));
+                        }
+                        for (int64_t iw = w_vec; iw < w1; ++iw) total += row[iw];
+                    }
+                    total += _mm512_reduce_add_ps(acc);
+                } else if (kw == 8) {
+                    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                    int64_t ih = h0;
+                    for (; ih + 2 <= h1; ih += 2) {
+                        a0 = _mm256_add_ps(a0, _mm256_loadu_ps(base + ih * W_in + w0));
+                        a1 = _mm256_add_ps(a1, _mm256_loadu_ps(base + (ih + 1) * W_in + w0));
+                    }
+                    __m256 acc = _mm256_add_ps(a0, a1);
+                    for (; ih < h1; ++ih) acc = _mm256_add_ps(acc, _mm256_loadu_ps(base + ih * W_in + w0));
+                    __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+                    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+                    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+                    total = _mm_cvtss_f32(s);
+                } else if (kw >= 8) {
+                    __m256 acc = _mm256_setzero_ps();
+                    const int64_t w_vec = w0 + (kw & ~int64_t(7));
+                    for (int64_t ih = h0; ih < h1; ++ih) {
+                        const float* row = base + ih * W_in;
+                        for (int64_t iw = w0; iw < w_vec; iw += 8) acc = _mm256_add_ps(acc, _mm256_loadu_ps(row + iw));
+                        for (int64_t iw = w_vec; iw < w1; ++iw) total += row[iw];
+                    }
+                    __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+                    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+                    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+                    total += _mm_cvtss_f32(s);
+                } else if (kw >= 4) {
+                    __m128 acc = _mm_setzero_ps();
+                    const int64_t w_vec = w0 + (kw & ~int64_t(3));
+                    for (int64_t ih = h0; ih < h1; ++ih) {
+                        const float* row = base + ih * W_in;
+                        for (int64_t iw = w0; iw < w_vec; iw += 4) acc = _mm_add_ps(acc, _mm_loadu_ps(row + iw));
+                        for (int64_t iw = w_vec; iw < w1; ++iw) total += row[iw];
+                    }
+                    __m128 s = _mm_add_ps(acc, _mm_movehl_ps(acc, acc));
+                    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+                    total += _mm_cvtss_f32(s);
+                } else {
+                    for (int64_t ih = h0; ih < h1; ++ih) {
+                        const float* row = base + ih * W_in;
+                        for (int64_t iw = w0; iw < w1; ++iw) total += row[iw];
+                    }
+                }
+                orow[w] = total * inv;
+                ++w;
+            }
+        }
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+static void adaptive_avg_pool2d_f32_planes_avx2(
+        const float* in, float* out,
+        int64_t nc_begin, int64_t nc_end,
+        int64_t H_in, int64_t W_in, int64_t H_out, int64_t W_out,
+        const int64_t* hs, const int64_t* he,
+        const int64_t* ws, const int64_t* we) {
+    const int64_t in_plane = H_in * W_in;
+    const int64_t out_plane = H_out * W_out;
+    for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+        const float* base = in + nc * in_plane;
+        float* obase = out + nc * out_plane;
+        for (int64_t h = 0; h < H_out; ++h) {
+            const int64_t h0 = hs[h], h1 = he[h];
+            const int64_t kh = h1 - h0;
+            float* orow = obase + h * W_out;
+            for (int64_t w = 0; w < W_out; ++w) {
+                const int64_t w0 = ws[w], w1 = we[w];
+                const int64_t kw = w1 - w0;
+                const float inv = 1.0f / static_cast<float>(kh * kw);
+                float total = 0.0f;
+                if (kw == 8) {
+                    __m256 acc = _mm256_setzero_ps();
+                    for (int64_t ih = h0; ih < h1; ++ih) {
+                        acc = _mm256_add_ps(acc, _mm256_loadu_ps(base + ih * W_in + w0));
+                    }
+                    __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+                    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+                    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+                    total = _mm_cvtss_f32(s);
+                } else if (kw >= 8) {
+                    __m256 acc = _mm256_setzero_ps();
+                    const int64_t w_vec = w0 + ((kw) & ~int64_t(7));
+                    for (int64_t ih = h0; ih < h1; ++ih) {
+                        const float* row = base + ih * W_in;
+                        for (int64_t iw = w0; iw < w_vec; iw += 8) {
+                            acc = _mm256_add_ps(acc, _mm256_loadu_ps(row + iw));
+                        }
+                        for (int64_t iw = w_vec; iw < w1; ++iw) total += row[iw];
+                    }
+                    __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+                    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+                    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+                    total += _mm_cvtss_f32(s);
+                } else if (kw >= 4) {
+                    __m128 acc = _mm_setzero_ps();
+                    const int64_t w_vec = w0 + ((kw) & ~int64_t(3));
+                    for (int64_t ih = h0; ih < h1; ++ih) {
+                        const float* row = base + ih * W_in;
+                        for (int64_t iw = w0; iw < w_vec; iw += 4) {
+                            acc = _mm_add_ps(acc, _mm_loadu_ps(row + iw));
+                        }
+                        for (int64_t iw = w_vec; iw < w1; ++iw) total += row[iw];
+                    }
+                    __m128 s = _mm_add_ps(acc, _mm_movehl_ps(acc, acc));
+                    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+                    total += _mm_cvtss_f32(s);
+                } else {
+                    for (int64_t ih = h0; ih < h1; ++ih) {
+                        const float* row = base + ih * W_in;
+                        for (int64_t iw = w0; iw < w1; ++iw) total += row[iw];
+                    }
+                }
+                orow[w] = total * inv;
+            }
+        }
+    }
+}
+#elif defined(__aarch64__)
+static inline void avg_pool3d_f32_k2s2_neon(
+        const float* in, float* out,
+        int64_t nc_begin, int64_t nc_end,
+        int64_t D, int64_t H, int64_t W,
+        int64_t oD, int64_t oH, int64_t oW, float inv_div) {
+    const float32x4_t vinv = vdupq_n_f32(inv_div);
+    const int64_t in_slice = H * W;
+    const int64_t in_vol = D * in_slice;
+    const int64_t out_vol = oD * oH * oW;
+    for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+        const float* vin = in + nc * in_vol;
+        float* vout = out + nc * out_vol;
+        for (int64_t od = 0; od < oD; ++od) {
+            const float* s0 = vin + (2 * od) * in_slice;
+            const float* s1 = s0 + in_slice;
+            for (int64_t oh = 0; oh < oH; ++oh) {
+                const float* r00 = s0 + (2 * oh) * W;
+                const float* r01 = r00 + W;
+                const float* r10 = s1 + (2 * oh) * W;
+                const float* r11 = r10 + W;
+                float* dst = vout + (od * oH + oh) * oW;
+                int64_t ow = 0;
+                for (; ow + 4 <= oW; ow += 4) {
+                    const float32x4_t a0 = vaddq_f32(
+                        vaddq_f32(vld1q_f32(r00 + 2 * ow), vld1q_f32(r01 + 2 * ow)),
+                        vaddq_f32(vld1q_f32(r10 + 2 * ow), vld1q_f32(r11 + 2 * ow)));
+                    const float32x4_t a1 = vaddq_f32(
+                        vaddq_f32(vld1q_f32(r00 + 2 * ow + 4), vld1q_f32(r01 + 2 * ow + 4)),
+                        vaddq_f32(vld1q_f32(r10 + 2 * ow + 4), vld1q_f32(r11 + 2 * ow + 4)));
+                    vst1q_f32(dst + ow, vmulq_f32(vpaddq_f32(a0, a1), vinv));
+                }
+                for (; ow < oW; ++ow) {
+                    const float sum = r00[2 * ow] + r00[2 * ow + 1] + r01[2 * ow] + r01[2 * ow + 1]
+                                    + r10[2 * ow] + r10[2 * ow + 1] + r11[2 * ow] + r11[2 * ow + 1];
+                    dst[ow] = sum * inv_div;
+                }
+            }
+        }
+    }
+}
+
+static inline void avg_pool2d_f32_k1x2s2_neon(
+        const float* in, float* out,
+        int64_t row_begin, int64_t row_end,
+        int64_t W_in, int64_t W_out, float inv_div) {
+    const float32x4_t vinv = vdupq_n_f32(inv_div);
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const float* src = in + r * W_in;
+        float* dst = out + r * W_out;
+        int64_t w = 0;
+        for (; w + 8 <= W_out; w += 8) {
+            const float32x4_t v0 = vld1q_f32(src + 2 * w);
+            const float32x4_t v1 = vld1q_f32(src + 2 * w + 4);
+            const float32x4_t v2 = vld1q_f32(src + 2 * w + 8);
+            const float32x4_t v3 = vld1q_f32(src + 2 * w + 12);
+            vst1q_f32(dst + w, vmulq_f32(vpaddq_f32(v0, v1), vinv));
+            vst1q_f32(dst + w + 4, vmulq_f32(vpaddq_f32(v2, v3), vinv));
+        }
+        for (; w + 4 <= W_out; w += 4) {
+            const float32x4_t v0 = vld1q_f32(src + 2 * w);
+            const float32x4_t v1 = vld1q_f32(src + 2 * w + 4);
+            vst1q_f32(dst + w, vmulq_f32(vpaddq_f32(v0, v1), vinv));
+        }
+        for (; w < W_out; ++w) {
+            dst[w] = (src[2 * w] + src[2 * w + 1]) * inv_div;
+        }
+    }
+}
+
+static inline void avg_pool2d_f32_k2x2s2_neon(
+        const float* in, float* out,
+        int64_t nc_begin, int64_t nc_end,
+        int64_t H_in, int64_t W_in, int64_t H_out, int64_t W_out, float inv_div) {
+    const float32x4_t vinv = vdupq_n_f32(inv_div);
+    const int64_t in_plane = H_in * W_in;
+    const int64_t out_plane = H_out * W_out;
+    for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+        const float* pin = in + nc * in_plane;
+        float* pout = out + nc * out_plane;
+        for (int64_t h = 0; h < H_out; ++h) {
+            const float* r0 = pin + (2 * h) * W_in;
+            const float* r1 = r0 + W_in;
+            float* dst = pout + h * W_out;
+            int64_t w = 0;
+            for (; w + 4 <= W_out; w += 4) {
+                const float32x4_t s0 = vaddq_f32(vld1q_f32(r0 + 2 * w), vld1q_f32(r1 + 2 * w));
+                const float32x4_t s1 = vaddq_f32(vld1q_f32(r0 + 2 * w + 4), vld1q_f32(r1 + 2 * w + 4));
+                vst1q_f32(dst + w, vmulq_f32(vpaddq_f32(s0, s1), vinv));
+            }
+            for (; w < W_out; ++w) {
+                dst[w] = (r0[2 * w] + r0[2 * w + 1] + r1[2 * w] + r1[2 * w + 1]) * inv_div;
+            }
+        }
+    }
+}
+
+static inline void max_pool2d_f32_k2s2_neon(
+        const float* in, float* out,
+        int64_t nc_begin, int64_t nc_end,
+        int64_t H_in, int64_t W_in, int64_t H_out, int64_t W_out) {
+    const int64_t in_plane = H_in * W_in;
+    const int64_t out_plane = H_out * W_out;
+    for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+        const float* pin = in + nc * in_plane;
+        float* pout = out + nc * out_plane;
+        for (int64_t h = 0; h < H_out; ++h) {
+            const float* r0 = pin + (2 * h) * W_in;
+            const float* r1 = r0 + W_in;
+            float* dst = pout + h * W_out;
+            int64_t w = 0;
+            for (; w + 4 <= W_out; w += 4) {
+                const float32x4_t m0 = vmaxq_f32(vld1q_f32(r0 + 2 * w), vld1q_f32(r1 + 2 * w));
+                const float32x4_t m1 = vmaxq_f32(vld1q_f32(r0 + 2 * w + 4), vld1q_f32(r1 + 2 * w + 4));
+                vst1q_f32(dst + w, vmaxq_f32(vuzp1q_f32(m0, m1), vuzp2q_f32(m0, m1)));
+            }
+            for (; w < W_out; ++w) {
+                float best = r0[2 * w];
+                const float vals[3] = {r0[2 * w + 1], r1[2 * w], r1[2 * w + 1]};
+                for (int k = 0; k < 3; ++k) {
+                    if ((vals[k] > best) || std::isnan(vals[k])) best = vals[k];
+                }
+                dst[w] = best;
+            }
+        }
+    }
+}
+
+static inline void max_pool3d_f32_k2s2_neon(
+        const float* in, float* out,
+        int64_t nc_begin, int64_t nc_end,
+        int64_t D_in, int64_t H_in, int64_t W_in,
+        int64_t D_out, int64_t H_out, int64_t W_out) {
+    const int64_t in_slice = H_in * W_in;
+    const int64_t in_vol = D_in * in_slice;
+    const int64_t out_vol = D_out * H_out * W_out;
+    for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+        const float* vin = in + nc * in_vol;
+        float* vout = out + nc * out_vol;
+        for (int64_t d = 0; d < D_out; ++d) {
+            const float* s0 = vin + (2 * d) * in_slice;
+            const float* s1 = s0 + in_slice;
+            for (int64_t h = 0; h < H_out; ++h) {
+                const float* r00 = s0 + (2 * h) * W_in;
+                const float* r01 = r00 + W_in;
+                const float* r10 = s1 + (2 * h) * W_in;
+                const float* r11 = r10 + W_in;
+                float* dst = vout + (d * H_out + h) * W_out;
+                int64_t w = 0;
+                for (; w + 4 <= W_out; w += 4) {
+                    const float32x4_t m0 = vmaxq_f32(
+                        vmaxq_f32(vld1q_f32(r00 + 2 * w), vld1q_f32(r01 + 2 * w)),
+                        vmaxq_f32(vld1q_f32(r10 + 2 * w), vld1q_f32(r11 + 2 * w)));
+                    const float32x4_t m1 = vmaxq_f32(
+                        vmaxq_f32(vld1q_f32(r00 + 2 * w + 4), vld1q_f32(r01 + 2 * w + 4)),
+                        vmaxq_f32(vld1q_f32(r10 + 2 * w + 4), vld1q_f32(r11 + 2 * w + 4)));
+                    vst1q_f32(dst + w, vmaxq_f32(vuzp1q_f32(m0, m1), vuzp2q_f32(m0, m1)));
+                }
+                for (; w < W_out; ++w) {
+                    float best = r00[2 * w];
+                    const float vals[7] = {
+                        r00[2 * w + 1], r01[2 * w], r01[2 * w + 1],
+                        r10[2 * w], r10[2 * w + 1], r11[2 * w], r11[2 * w + 1]
+                    };
+                    for (int k = 0; k < 7; ++k) {
+                        if ((vals[k] > best) || std::isnan(vals[k])) best = vals[k];
+                    }
+                    dst[w] = best;
+                }
+            }
+        }
+    }
+}
+
+static inline void adaptive_avg_pool2d_f32_planes_neon(
+        const float* in, float* out,
+        int64_t nc_begin, int64_t nc_end,
+        int64_t H_in, int64_t W_in, int64_t H_out, int64_t W_out,
+        const int64_t* hs, const int64_t* he,
+        const int64_t* ws, const int64_t* we) {
+    const int64_t in_plane = H_in * W_in;
+    const int64_t out_plane = H_out * W_out;
+    for (int64_t nc = nc_begin; nc < nc_end; ++nc) {
+        const float* base = in + nc * in_plane;
+        float* obase = out + nc * out_plane;
+        for (int64_t h = 0; h < H_out; ++h) {
+            const int64_t h0 = hs[h], h1 = he[h];
+            const int64_t kh = h1 - h0;
+            float* orow = obase + h * W_out;
+            for (int64_t w = 0; w < W_out; ++w) {
+                const int64_t w0 = ws[w], w1 = we[w];
+                const int64_t kw = w1 - w0;
+                const float inv = 1.0f / static_cast<float>(kh * kw);
+                float total = 0.0f;
+                if (kw == 8) {
+                    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+                    float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+                    int64_t ih = h0;
+                    for (; ih + 2 <= h1; ih += 2) {
+                        const float* r0 = base + ih * W_in + w0;
+                        const float* r1 = r0 + W_in;
+                        a0 = vaddq_f32(a0, vld1q_f32(r0));
+                        a1 = vaddq_f32(a1, vld1q_f32(r0 + 4));
+                        a2 = vaddq_f32(a2, vld1q_f32(r1));
+                        a3 = vaddq_f32(a3, vld1q_f32(r1 + 4));
+                    }
+                    a0 = vaddq_f32(a0, a2);
+                    a1 = vaddq_f32(a1, a3);
+                    for (; ih < h1; ++ih) {
+                        const float* row = base + ih * W_in + w0;
+                        a0 = vaddq_f32(a0, vld1q_f32(row));
+                        a1 = vaddq_f32(a1, vld1q_f32(row + 4));
+                    }
+                    total = vaddvq_f32(vaddq_f32(a0, a1));
+                } else if (kw >= 8) {
+                    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+                    const int64_t w_vec = w0 + (kw & ~int64_t(7));
+                    for (int64_t ih = h0; ih < h1; ++ih) {
+                        const float* row = base + ih * W_in;
+                        for (int64_t iw = w0; iw < w_vec; iw += 8) {
+                            a0 = vaddq_f32(a0, vld1q_f32(row + iw));
+                            a1 = vaddq_f32(a1, vld1q_f32(row + iw + 4));
+                        }
+                        for (int64_t iw = w_vec; iw < w1; ++iw) total += row[iw];
+                    }
+                    total += vaddvq_f32(vaddq_f32(a0, a1));
+                } else if (kw >= 4) {
+                    float32x4_t a0 = vdupq_n_f32(0.0f);
+                    const int64_t w_vec = w0 + (kw & ~int64_t(3));
+                    for (int64_t ih = h0; ih < h1; ++ih) {
+                        const float* row = base + ih * W_in;
+                        for (int64_t iw = w0; iw < w_vec; iw += 4) {
+                            a0 = vaddq_f32(a0, vld1q_f32(row + iw));
+                        }
+                        for (int64_t iw = w_vec; iw < w1; ++iw) total += row[iw];
+                    }
+                    total += vaddvq_f32(a0);
+                } else {
+                    for (int64_t ih = h0; ih < h1; ++ih) {
+                        const float* row = base + ih * W_in;
+                        for (int64_t iw = w0; iw < w1; ++iw) total += row[iw];
+                    }
+                }
+                orow[w] = total * inv;
+            }
+        }
+    }
+}
+#endif
 
 static Tensor& write_pooling_out(const char* op, const Tensor& value, Tensor& out) {
     if (!out.defined()) {
@@ -226,12 +1193,70 @@ Tensor avg_pool3d_cpu(const Tensor& input, const std::vector<int64_t>& kernel_si
             static_cast<int>(input.dtype()));
         return out;
     }
-    const Tensor input_c = input.contiguous();
+    const Tensor input_c = input.is_contiguous() ? input : input.contiguous();
     Tensor out = Tensor::empty({N, C, oD, oH, oW}, input.dtype(), input.device());
+    const int64_t planes = N * C;
+    const bool interior_k2s2 =
+        (input.dtype() == DType::Float32) &&
+        kd == 2 && kh == 2 && kw == 2 &&
+        sd == 2 && sh == 2 && sw == 2 &&
+        pd_ == 0 && ph == 0 && pw == 0 &&
+        2 * oD <= D && 2 * oH <= H && 2 * oW <= W;
+    if (interior_k2s2) {
+        const float* in_ptr = input_c.data_ptr<float>();
+        float* out_ptr = out.data_ptr<float>();
+        const int64_t div = divisor_override.has_value() ? *divisor_override : 8;
+        const float inv_div = 1.0f / static_cast<float>(div);
+        const int64_t in_vol = D * H * W;
+        const int64_t plane_grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(in_vol, 1));
+        auto run_planes = [&](int64_t b, int64_t e) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (pool_has_avx512()) {
+                avg_pool3d_f32_k2s2_avx512(in_ptr, out_ptr, b, e, D, H, W, oD, oH, oW, inv_div);
+                return;
+            }
+            if (pool_has_avx2()) {
+                avg_pool3d_f32_k2s2_avx2(in_ptr, out_ptr, b, e, D, H, W, oD, oH, oW, inv_div);
+                return;
+            }
+#elif defined(__aarch64__)
+            avg_pool3d_f32_k2s2_neon(in_ptr, out_ptr, b, e, D, H, W, oD, oH, oW, inv_div);
+            return;
+#endif
+            for (int64_t nc = b; nc < e; ++nc) {
+                const float* vin = in_ptr + nc * in_vol;
+                float* vout = out_ptr + nc * (oD * oH * oW);
+                for (int64_t od = 0; od < oD; ++od) {
+                    const float* s0 = vin + (2 * od) * H * W;
+                    const float* s1 = s0 + H * W;
+                    for (int64_t oh = 0; oh < oH; ++oh) {
+                        const float* r00 = s0 + (2 * oh) * W;
+                        const float* r01 = r00 + W;
+                        const float* r10 = s1 + (2 * oh) * W;
+                        const float* r11 = r10 + W;
+                        float* dst = vout + (od * oH + oh) * oW;
+                        for (int64_t ow = 0; ow < oW; ++ow) {
+                            dst[ow] = (r00[2*ow] + r00[2*ow+1] + r01[2*ow] + r01[2*ow+1]
+                                     + r10[2*ow] + r10[2*ow+1] + r11[2*ow] + r11[2*ow+1]) * inv_div;
+                        }
+                    }
+                }
+            }
+        };
+        if (planes * in_vol <= 32768) {
+            run_planes(0, planes);
+        } else {
+            parallel_for(0, planes, plane_grain, run_planes);
+        }
+        return out;
+    }
     TP_DISPATCH_FLOATING_TYPES_AND_LONG(input.dtype(), "avg_pool3d", [&]() {
         scalar_t* out_ptr = out.data_ptr<scalar_t>();
         const scalar_t* in_ptr = input_c.data_ptr<scalar_t>();
-        parallel_for(0, N * C * oD * oH, 1, [&](int64_t begin, int64_t end) {
+        const int64_t work_per_row = std::max<int64_t>(1, oW * kd * kh * kw);
+        const int64_t total_rows = planes * oD * oH;
+        const int64_t grain = std::max<int64_t>(1, 32768 / work_per_row);
+        auto run_rows = [&](int64_t begin, int64_t end) {
             for (int64_t idx = begin; idx < end; ++idx) {
                 const int64_t oh = idx % oH;
                 const int64_t od = (idx / oH) % oD;
@@ -259,10 +1284,25 @@ Tensor avg_pool3d_cpu(const Tensor& input, const std::vector<int64_t>& kernel_si
                     out_row[ow] = div > 0 ? sum / static_cast<scalar_t>(div) : scalar_t(0);
                 }
             }
-        });
+        };
+        if (total_rows * work_per_row <= 32768) {
+            run_rows(0, total_rows);
+        } else {
+            parallel_for(0, total_rows, grain, run_rows);
+        }
     });
     return out;
 }
+
+std::tuple<Tensor, Tensor> max_pool2d_with_indices_cpu(
+    const Tensor& input, const std::vector<int64_t>& kernel_size,
+    const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation, bool ceil_mode);
+
+static inline int64_t div_rtn(int64_t a, int64_t b);
+static int64_t pooling_output_shape_aten(int64_t in, int64_t k, int64_t pad,
+                                         int64_t stride, int64_t dilation,
+                                         bool ceil_mode);
 
 Tensor max_pool2d_cpu(const Tensor& input, const std::vector<int64_t>& kernel_size, const std::vector<int64_t>& stride, const std::vector<int64_t>& padding, const std::vector<int64_t>& dilation, bool ceil_mode) {
     if (input.dim() == 3) {
@@ -270,46 +1310,88 @@ Tensor max_pool2d_cpu(const Tensor& input, const std::vector<int64_t>& kernel_si
                               dilation, ceil_mode).squeeze(0);
     }
     if (input.dim() != 4) TP_THROW(RuntimeError, "max_pool2d: Expected 4D input");
-    // The kernel indexes raw NCHW pointers; normalize views (no-op when
-    const Tensor input_c = input.contiguous();
-
-    int64_t N = input_c.size(0);
-    int64_t C = input_c.size(1);
-    int64_t H_in = input_c.size(2);
-    int64_t W_in = input_c.size(3);
-    
-    int64_t kH, kW;
-    std::tie(kH, kW) = get_pair(kernel_size);
-    int64_t sH, sW;
-    std::tie(sH, sW) = get_pair_from_kernel(stride, kernel_size);
-    int64_t pH, pW;
-    std::tie(pH, pW) = get_pair(padding, 0);
-    int64_t dH, dW;
-    std::tie(dH, dW) = get_pair(dilation, 1);
-    
-    int64_t H_out, W_out;
-    if (ceil_mode) {
-        H_out = (int64_t)(std::ceil((float)(H_in + 2 * pH - dH * (kH - 1) - 1) / sH)) + 1;
-        W_out = (int64_t)(std::ceil((float)(W_in + 2 * pW - dW * (kW - 1) - 1) / sW)) + 1;
-    } else {
-        H_out = (H_in + 2 * pH - dH * (kH - 1) - 1) / sH + 1;
-        W_out = (W_in + 2 * pW - dW * (kW - 1) - 1) / sW + 1;
+    // Preserve channels-last output layout via the channels-last vectorized path.
+    if (input.is_contiguous(MemoryFormat::ChannelsLast) &&
+        (input.dtype() == DType::Float32 || input.dtype() == DType::Float64)) {
+        return std::get<0>(max_pool2d_with_indices_cpu(
+            input, kernel_size, stride, padding, dilation, ceil_mode));
     }
+
+    const int64_t N = input.size(0);
+    const int64_t C = input.size(1);
+    const int64_t H_in = input.size(2);
+    const int64_t W_in = input.size(3);
+
+    const auto ks = expand_pool_param(kernel_size, "max_pool2d kernel_size", 2, 1);
+    const auto st = expand_pool_param(stride.empty() ? ks : stride, "max_pool2d stride", 2, ks[0]);
+    const auto pd = expand_pool_param(padding, "max_pool2d padding", 2, 0);
+    const auto dl = expand_pool_param(dilation, "max_pool2d dilation", 2, 1);
+    const int64_t kH = ks[0], kW = ks[1], sH = st[0], sW = st[1];
+    const int64_t pH = pd[0], pW = pd[1], dH = dl[0], dW = dl[1];
+
+    const int64_t H_out = pooling_output_shape_aten(H_in, kH, pH, sH, dH, ceil_mode);
+    const int64_t W_out = pooling_output_shape_aten(W_in, kW, pW, sW, dW, ceil_mode);
 
     if (H_out <= 0 || W_out <= 0) TP_THROW(RuntimeError, "max_pool2d: Calculated output size is too small");
 
-    // Ensure padding doesn't make us start reading out of bounds if ceil_mode used?
-
+    const Tensor input_c = input.is_contiguous() ? input : input.contiguous();
     Tensor out = Tensor::empty({N, C, H_out, W_out}, input.dtype(), input.device());
-    
+    const int64_t planes = N * C;
+
+    if (input.dtype() == DType::Float32 &&
+        kH == 2 && kW == 2 && sH == 2 && sW == 2 &&
+        pH == 0 && pW == 0 && dH == 1 && dW == 1 &&
+        2 * H_out <= H_in && 2 * W_out <= W_in) {
+        const float* in_ptr = input_c.data_ptr<float>();
+        float* out_ptr = out.data_ptr<float>();
+        const int64_t in_plane = H_in * W_in;
+        const int64_t plane_grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(in_plane, 1));
+        auto run_planes = [&](int64_t b, int64_t e) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (pool_has_avx512()) {
+                max_pool2d_f32_k2s2_avx512(in_ptr, out_ptr, b, e, H_in, W_in, H_out, W_out);
+                return;
+            }
+            if (pool_has_avx2()) {
+                max_pool2d_f32_k2s2_avx2(in_ptr, out_ptr, b, e, H_in, W_in, H_out, W_out);
+                return;
+            }
+#elif defined(__aarch64__)
+            max_pool2d_f32_k2s2_neon(in_ptr, out_ptr, b, e, H_in, W_in, H_out, W_out);
+            return;
+#endif
+            for (int64_t nc = b; nc < e; ++nc) {
+                const float* pin = in_ptr + nc * in_plane;
+                float* pout = out_ptr + nc * (H_out * W_out);
+                for (int64_t h = 0; h < H_out; ++h) {
+                    const float* r0 = pin + (2 * h) * W_in;
+                    const float* r1 = r0 + W_in;
+                    float* dst = pout + h * W_out;
+                    for (int64_t w = 0; w < W_out; ++w) {
+                        float best = r0[2 * w];
+                        const float v[3] = {r0[2 * w + 1], r1[2 * w], r1[2 * w + 1]};
+                        for (int k = 0; k < 3; ++k) if ((v[k] > best) || std::isnan(v[k])) best = v[k];
+                        dst[w] = best;
+                    }
+                }
+            }
+        };
+        if (planes * in_plane <= 32768) {
+            run_planes(0, planes);
+        } else {
+            parallel_for(0, planes, plane_grain, run_planes);
+        }
+        return out;
+    }
+
     TP_DISPATCH_ALL_TYPES(input.dtype(), "max_pool2d", [&]() {
         scalar_t* out_ptr = out.data_ptr<scalar_t>();
         const scalar_t* in_ptr = input_c.data_ptr<scalar_t>();
+        const int64_t work_per_row = std::max<int64_t>(1, W_out * kH * kW);
+        const int64_t total_rows = planes * H_out;
+        const int64_t row_grain = std::max<int64_t>(1, 32768 / work_per_row);
 
-        // Parallel over (n, c, h_out); per-row window bounds are hoisted so
-        // the innermost loop is a contiguous, branch-free scan (vectorizes)
-        // when dilation == 1.
-        parallel_for(0, N * C * H_out, 1, [&](int64_t begin, int64_t end) {
+        auto run_rows = [&](int64_t begin, int64_t end) {
             for (int64_t idx = begin; idx < end; ++idx) {
                 const int64_t h = idx % H_out;
                 const int64_t nc = idx / H_out;
@@ -335,10 +1417,10 @@ Tensor max_pool2d_cpu(const Tensor& input, const std::vector<int64_t>& kernel_si
                         const int64_t kw0 = w_start < 0 ? -w_start : 0;
                         const int64_t kw1 = w_start + kW > W_in ? W_in - w_start : kW;
                         for (int64_t kh = kh0; kh < kh1; ++kh) {
-                            const scalar_t* row = in_base + (h_start + kh) * W_in + w_start;
+                            const scalar_t* row = in_base + (h_start + kh * dH) * W_in + w_start;
                             for (int64_t kw = kw0; kw < kw1; ++kw) {
                                 const scalar_t val = row[kw];
-                                if (val > max_val) max_val = val;
+                                if ((val > max_val) || std::isnan(val)) max_val = val;
                             }
                         }
                     } else {
@@ -348,7 +1430,7 @@ Tensor max_pool2d_cpu(const Tensor& input, const std::vector<int64_t>& kernel_si
                                 const int64_t w_in = w_start + kw * dW;
                                 if (w_in >= 0 && w_in < W_in) {
                                     const scalar_t val = row[w_in];
-                                    if (val > max_val) max_val = val;
+                                    if ((val > max_val) || std::isnan(val)) max_val = val;
                                 }
                             }
                         }
@@ -356,9 +1438,14 @@ Tensor max_pool2d_cpu(const Tensor& input, const std::vector<int64_t>& kernel_si
                     out_row[w] = max_val;
                 }
             }
-        });
+        };
+        if (total_rows * work_per_row <= 32768) {
+            run_rows(0, total_rows);
+        } else {
+            parallel_for(0, total_rows, row_grain, run_rows);
+        }
     });
-    
+
     return out;
 }
 
@@ -418,14 +1505,93 @@ Tensor avg_pool2d_cpu(const Tensor& input, const std::vector<int64_t>& kernel_si
 
     // The NCHW scalar frame pools a contiguous buffer; the copy is paid
     // only on this fallback path, never by the channels-last frame above.
-    const Tensor input_c = input.contiguous();
+    const Tensor input_c = input.is_contiguous() ? input : input.contiguous();
     Tensor out = Tensor::empty({N, C, H_out, W_out}, input.dtype(), input.device());
+    const int64_t planes = N * C;
+
+    if (input.dtype() == DType::Float32 && pH == 0 && pW == 0) {
+        if (kH == 1 && kW == 2 && sH == 1 && sW == 2 && H_out == H_in && 2 * W_out <= W_in) {
+            const float* in_ptr = input_c.data_ptr<float>();
+            float* out_ptr = out.data_ptr<float>();
+            const float inv_div = 1.0f / static_cast<float>(divisor_override.has_value() ? *divisor_override : 2);
+            const int64_t total_rows = planes * H_out;
+            const int64_t row_grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(W_in, 1));
+            auto run_rows = [&](int64_t b, int64_t e) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (pool_has_avx512()) {
+                    avg_pool2d_f32_k1x2s2_avx512(in_ptr, out_ptr, b, e, W_in, W_out, inv_div);
+                    return;
+                }
+                if (pool_has_avx2()) {
+                    avg_pool2d_f32_k1x2s2_avx2(in_ptr, out_ptr, b, e, W_in, W_out, inv_div);
+                    return;
+                }
+#elif defined(__aarch64__)
+                avg_pool2d_f32_k1x2s2_neon(in_ptr, out_ptr, b, e, W_in, W_out, inv_div);
+                return;
+#endif
+                for (int64_t r = b; r < e; ++r) {
+                    const float* src = in_ptr + r * W_in;
+                    float* dst = out_ptr + r * W_out;
+                    for (int64_t w = 0; w < W_out; ++w) dst[w] = (src[2 * w] + src[2 * w + 1]) * inv_div;
+                }
+            };
+            if (total_rows * W_in <= 65536) {
+                run_rows(0, total_rows);
+            } else {
+                parallel_for(0, total_rows, row_grain, run_rows);
+            }
+            return out;
+        }
+        if (kH == 2 && kW == 2 && sH == 2 && sW == 2 && 2 * H_out <= H_in && 2 * W_out <= W_in) {
+            const float* in_ptr = input_c.data_ptr<float>();
+            float* out_ptr = out.data_ptr<float>();
+            const float inv_div = 1.0f / static_cast<float>(divisor_override.has_value() ? *divisor_override : 4);
+            const int64_t in_plane = H_in * W_in;
+            const int64_t plane_grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(in_plane, 1));
+            auto run_planes = [&](int64_t b, int64_t e) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (pool_has_avx512()) {
+                    avg_pool2d_f32_k2x2s2_avx512(in_ptr, out_ptr, b, e, H_in, W_in, H_out, W_out, inv_div);
+                    return;
+                }
+                if (pool_has_avx2()) {
+                    avg_pool2d_f32_k2x2s2_avx2(in_ptr, out_ptr, b, e, H_in, W_in, H_out, W_out, inv_div);
+                    return;
+                }
+#elif defined(__aarch64__)
+                avg_pool2d_f32_k2x2s2_neon(in_ptr, out_ptr, b, e, H_in, W_in, H_out, W_out, inv_div);
+                return;
+#endif
+                for (int64_t nc = b; nc < e; ++nc) {
+                    const float* pin = in_ptr + nc * in_plane;
+                    float* pout = out_ptr + nc * (H_out * W_out);
+                    for (int64_t h = 0; h < H_out; ++h) {
+                        const float* r0 = pin + (2 * h) * W_in;
+                        const float* r1 = r0 + W_in;
+                        float* dst = pout + h * W_out;
+                        for (int64_t w = 0; w < W_out; ++w)
+                            dst[w] = (r0[2 * w] + r0[2 * w + 1] + r1[2 * w] + r1[2 * w + 1]) * inv_div;
+                    }
+                }
+            };
+            if (planes * in_plane <= 65536) {
+                run_planes(0, planes);
+            } else {
+                parallel_for(0, planes, plane_grain, run_planes);
+            }
+            return out;
+        }
+    }
 
     TP_DISPATCH_FLOATING_TYPES_AND_LONG(input.dtype(), "avg_pool2d", [&]() {
         scalar_t* out_ptr = out.data_ptr<scalar_t>();
         const scalar_t* in_ptr = input_c.data_ptr<scalar_t>();
+        const int64_t work_per_row = std::max<int64_t>(1, W_out * kH * kW);
+        const int64_t total_rows = planes * H_out;
+        const int64_t row_grain = std::max<int64_t>(1, 32768 / work_per_row);
 
-        parallel_for(0, N * C * H_out, 1, [&](int64_t begin, int64_t end) {
+        auto run_rows = [&](int64_t begin, int64_t end) {
             for (int64_t idx = begin; idx < end; ++idx) {
                 const int64_t h = idx % H_out;
                 const int64_t nc = idx / H_out;
@@ -433,10 +1599,8 @@ Tensor avg_pool2d_cpu(const Tensor& input, const std::vector<int64_t>& kernel_si
                 scalar_t* out_row = out_ptr + idx * W_out;
 
                 const int64_t h_start = h * sH - pH;
-                // Rows clipped to the input (padding rows contribute nothing).
                 const int64_t ih0 = h_start < 0 ? 0 : h_start;
                 const int64_t ih1 = h_start + kH > H_in ? H_in : h_start + kH;
-                // Window extent over input+padding for count_include_pad.
                 const int64_t clip_h = std::min(h_start + kH, H_in + pH) - h_start;
 
                 for (int64_t w = 0; w < W_out; ++w) {
@@ -462,7 +1626,12 @@ Tensor avg_pool2d_cpu(const Tensor& input, const std::vector<int64_t>& kernel_si
                     out_row[w] = sum / divisor;
                 }
             }
-        });
+        };
+        if (total_rows * work_per_row <= 65536) {
+            run_rows(0, total_rows);
+        } else {
+            parallel_for(0, total_rows, row_grain, run_rows);
+        }
     });
     
     return out;
@@ -630,6 +1799,68 @@ Tensor adaptive_avg_pool2d_cpu(const Tensor& input, const std::vector<int64_t>& 
             return out;
         }
 #endif
+    }
+
+    if (input.dtype() == DType::Float32) {
+        const float* in_ptr = input_c.data_ptr<float>();
+        float* out_ptr = out.data_ptr<float>();
+        const int64_t planes = N * C;
+        const int64_t in_plane = H_in * W_in;
+        std::vector<int64_t> hs(static_cast<size_t>(H_out)), he(static_cast<size_t>(H_out));
+        std::vector<int64_t> ws(static_cast<size_t>(W_out)), we(static_cast<size_t>(W_out));
+        for (int64_t h = 0; h < H_out; ++h) {
+            hs[static_cast<size_t>(h)] = (h * H_in) / H_out;
+            he[static_cast<size_t>(h)] = ((h + 1) * H_in + H_out - 1) / H_out;
+        }
+        for (int64_t w = 0; w < W_out; ++w) {
+            ws[static_cast<size_t>(w)] = (w * W_in) / W_out;
+            we[static_cast<size_t>(w)] = ((w + 1) * W_in + W_out - 1) / W_out;
+        }
+        const int64_t plane_grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(in_plane, 1));
+        auto run_planes = [&](int64_t b, int64_t e) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (pool_has_avx512()) {
+                adaptive_avg_pool2d_f32_planes_avx512(
+                    in_ptr, out_ptr, b, e, H_in, W_in, H_out, W_out,
+                    hs.data(), he.data(), ws.data(), we.data());
+                return;
+            }
+            if (pool_has_avx2()) {
+                adaptive_avg_pool2d_f32_planes_avx2(
+                    in_ptr, out_ptr, b, e, H_in, W_in, H_out, W_out,
+                    hs.data(), he.data(), ws.data(), we.data());
+                return;
+            }
+#elif defined(__aarch64__)
+            adaptive_avg_pool2d_f32_planes_neon(
+                in_ptr, out_ptr, b, e, H_in, W_in, H_out, W_out,
+                hs.data(), he.data(), ws.data(), we.data());
+            return;
+#endif
+            for (int64_t nc = b; nc < e; ++nc) {
+                const float* base = in_ptr + nc * in_plane;
+                float* obase = out_ptr + nc * (H_out * W_out);
+                for (int64_t h = 0; h < H_out; ++h) {
+                    const int64_t h0 = hs[static_cast<size_t>(h)], h1 = he[static_cast<size_t>(h)];
+                    float* orow = obase + h * W_out;
+                    for (int64_t w = 0; w < W_out; ++w) {
+                        const int64_t w0 = ws[static_cast<size_t>(w)], w1 = we[static_cast<size_t>(w)];
+                        float sum = 0.0f;
+                        for (int64_t ih = h0; ih < h1; ++ih) {
+                            const float* row = base + ih * W_in;
+                            for (int64_t iw = w0; iw < w1; ++iw) sum += row[iw];
+                        }
+                        orow[w] = sum / static_cast<float>((h1 - h0) * (w1 - w0));
+                    }
+                }
+            }
+        };
+        if (planes * in_plane <= 32768) {
+            run_planes(0, planes);
+        } else {
+            parallel_for(0, planes, plane_grain, run_planes);
+        }
+        return out;
     }
 
     TP_DISPATCH_FLOATING_TYPES_AND_LONG(input.dtype(), "adaptive_avg_pool2d", [&]() {
@@ -1593,12 +2824,189 @@ std::tuple<Tensor, Tensor> max_pool3d_with_indices_cpu(
 Tensor max_pool3d_cpu(const Tensor& input, const std::vector<int64_t>& kernel_size,
                       const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
                       const std::vector<int64_t>& dilation, bool ceil_mode) {
+    if (input.requires_grad() && tensorplay::GradMode::is_enabled()) {
+        return std::get<0>(tpx::ops::max_pool3d_with_indices(
+            input, kernel_size, stride, padding, dilation, ceil_mode));
+    }
     if (input.dim() == 4) {
         return max_pool3d_cpu(input.unsqueeze(0), kernel_size, stride, padding,
                               dilation, ceil_mode).squeeze(0);
     }
-    return std::get<0>(max_pool3d_with_indices_cpu(input, kernel_size, stride,
-                                                   padding, dilation, ceil_mode));
+    if (input.dim() != 5) TP_THROW(RuntimeError, "max_pool3d: Expected 5D input");
+    if (input.is_contiguous(MemoryFormat::ChannelsLast3d) &&
+        (input.dtype() == DType::Float32 || input.dtype() == DType::Float64)) {
+        return std::get<0>(max_pool3d_with_indices_cpu(
+            input, kernel_size, stride, padding, dilation, ceil_mode));
+    }
+    const int64_t N = input.size(0), C = input.size(1);
+    const int64_t D_in = input.size(2), H_in = input.size(3), W_in = input.size(4);
+
+    const auto ks = expand_pool_param(kernel_size, "max_pool3d kernel_size", 3, 1);
+    const auto st = expand_pool_param(stride.empty() ? ks : stride, "max_pool3d stride", 3, ks[0]);
+    const auto pd = expand_pool_param(padding, "max_pool3d padding", 3, 0);
+    const auto dl = expand_pool_param(dilation, "max_pool3d dilation", 3, 1);
+    const int64_t kD = ks[0], kH = ks[1], kW = ks[2];
+    const int64_t sD = st[0], sH = st[1], sW = st[2];
+    const int64_t pD = pd[0], pH = pd[1], pW = pd[2];
+    const int64_t dD = dl[0], dH = dl[1], dW = dl[2];
+
+    const int64_t D_out = pooling_output_shape_aten(D_in, kD, pD, sD, dD, ceil_mode);
+    const int64_t H_out = pooling_output_shape_aten(H_in, kH, pH, sH, dH, ceil_mode);
+    const int64_t W_out = pooling_output_shape_aten(W_in, kW, pW, sW, dW, ceil_mode);
+    if (D_out <= 0 || H_out <= 0 || W_out <= 0)
+        TP_THROW(RuntimeError, "max_pool3d: Calculated output size is too small");
+
+    const Tensor input_c = input.is_contiguous() ? input : input.contiguous();
+    Tensor out = Tensor::empty({N, C, D_out, H_out, W_out}, input.dtype(), input.device());
+    const int64_t planes = N * C;
+    const int64_t in_vol = D_in * H_in * W_in;
+
+    if (input.dtype() == DType::Float32 &&
+        kD == 2 && kH == 2 && kW == 2 &&
+        sD == 2 && sH == 2 && sW == 2 &&
+        pD == 0 && pH == 0 && pW == 0 &&
+        dD == 1 && dH == 1 && dW == 1 &&
+        2 * D_out <= D_in && 2 * H_out <= H_in && 2 * W_out <= W_in) {
+        const float* in_ptr = input_c.data_ptr<float>();
+        float* out_ptr = out.data_ptr<float>();
+        const int64_t plane_grain = std::max<int64_t>(1, 32768 / std::max<int64_t>(in_vol, 1));
+        auto run_planes = [&](int64_t b, int64_t e) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (pool_has_avx512()) {
+                max_pool3d_f32_k2s2_avx512(in_ptr, out_ptr, b, e, D_in, H_in, W_in, D_out, H_out, W_out);
+                return;
+            }
+            if (pool_has_avx2()) {
+                max_pool3d_f32_k2s2_avx2(in_ptr, out_ptr, b, e, D_in, H_in, W_in, D_out, H_out, W_out);
+                return;
+            }
+#elif defined(__aarch64__)
+            max_pool3d_f32_k2s2_neon(in_ptr, out_ptr, b, e, D_in, H_in, W_in, D_out, H_out, W_out);
+            return;
+#endif
+            const int64_t in_slice = H_in * W_in;
+            const int64_t out_vol = D_out * H_out * W_out;
+            for (int64_t nc = b; nc < e; ++nc) {
+                const float* vin = in_ptr + nc * in_vol;
+                float* vout = out_ptr + nc * out_vol;
+                for (int64_t d = 0; d < D_out; ++d) {
+                    const float* s0 = vin + (2 * d) * in_slice;
+                    const float* s1 = s0 + in_slice;
+                    for (int64_t h = 0; h < H_out; ++h) {
+                        const float* r00 = s0 + (2 * h) * W_in;
+                        const float* r01 = r00 + W_in;
+                        const float* r10 = s1 + (2 * h) * W_in;
+                        const float* r11 = r10 + W_in;
+                        float* dst = vout + (d * H_out + h) * W_out;
+                        for (int64_t w = 0; w < W_out; ++w) {
+                            float best = r00[2 * w];
+                            const float vals[7] = {
+                                r00[2 * w + 1], r01[2 * w], r01[2 * w + 1],
+                                r10[2 * w], r10[2 * w + 1], r11[2 * w], r11[2 * w + 1]
+                            };
+                            for (int k = 0; k < 7; ++k) if ((vals[k] > best) || std::isnan(vals[k])) best = vals[k];
+                            dst[w] = best;
+                        }
+                    }
+                }
+            }
+        };
+        if (planes * in_vol <= 32768) {
+            run_planes(0, planes);
+        } else {
+            parallel_for(0, planes, plane_grain, run_planes);
+        }
+        return out;
+    }
+
+    TP_DISPATCH_ALL_TYPES(input.dtype(), "max_pool3d", [&]() {
+        scalar_t* out_ptr = out.data_ptr<scalar_t>();
+        const scalar_t* in_ptr = input_c.data_ptr<scalar_t>();
+        const int64_t out_vol = D_out * H_out * W_out;
+        const int64_t work_per_plane = std::max<int64_t>(1, out_vol * kD * kH * kW);
+        const int64_t plane_grain = std::max<int64_t>(1, 32768 / work_per_plane);
+        const scalar_t init_lo = std::numeric_limits<scalar_t>::is_iec559
+            ? -std::numeric_limits<scalar_t>::infinity()
+            : std::numeric_limits<scalar_t>::lowest();
+        // Hoist interior W bounds where all kw taps are in [0, W_in).
+        const int64_t ow_in0 = dW == 1 ? std::min<int64_t>(W_out, std::max<int64_t>(0, (pW + sW - 1) / sW)) : W_out;
+        int64_t ow_in1 = ow_in0;
+        if (dW == 1) {
+            const int64_t max_w_start = W_in - kW + pW;
+            if (max_w_start >= 0) ow_in1 = std::min<int64_t>(W_out, max_w_start / sW + 1);
+            if (ow_in1 < ow_in0) ow_in1 = ow_in0;
+        }
+        auto run_planes = [&](int64_t b, int64_t e) {
+            for (int64_t nc = b; nc < e; ++nc) {
+                const scalar_t* vol = in_ptr + nc * in_vol;
+                scalar_t* vout = out_ptr + nc * out_vol;
+                for (int64_t d = 0; d < D_out; ++d) {
+                    const int64_t d_start = d * sD - pD;
+                    int64_t kd0 = 0, kd1 = kD;
+                    if (dD == 1) {
+                        if (d_start < 0) kd0 = -d_start;
+                        if (d_start + kD > D_in) kd1 = D_in - d_start;
+                    } else {
+                        while (kd0 < kD && d_start + kd0 * dD < 0) ++kd0;
+                        while (kd1 > kd0 && d_start + (kd1 - 1) * dD >= D_in) --kd1;
+                    }
+                    for (int64_t h = 0; h < H_out; ++h) {
+                        const int64_t h_start = h * sH - pH;
+                        int64_t kh0 = 0, kh1 = kH;
+                        if (dH == 1) {
+                            if (h_start < 0) kh0 = -h_start;
+                            if (h_start + kH > H_in) kh1 = H_in - h_start;
+                        } else {
+                            while (kh0 < kH && h_start + kh0 * dH < 0) ++kh0;
+                            while (kh1 > kh0 && h_start + (kh1 - 1) * dH >= H_in) --kh1;
+                        }
+                        scalar_t* dst = vout + (d * H_out + h) * W_out;
+                        auto eval_w_border = [&](int64_t w) {
+                            const int64_t w_start = w * sW - pW;
+                            scalar_t max_val = init_lo;
+                            for (int64_t kd = kd0; kd < kd1; ++kd) {
+                                const scalar_t* slice = vol + (d_start + kd * dD) * H_in * W_in;
+                                for (int64_t kh = kh0; kh < kh1; ++kh) {
+                                    const scalar_t* row = slice + (h_start + kh * dH) * W_in;
+                                    for (int64_t kw = 0; kw < kW; ++kw) {
+                                        const int64_t wi = w_start + kw * dW;
+                                        if (wi >= 0 && wi < W_in) {
+                                            const scalar_t val = row[wi];
+                                            if ((val > max_val) || std::isnan(val)) max_val = val;
+                                        }
+                                    }
+                                }
+                            }
+                            dst[w] = max_val;
+                        };
+                        for (int64_t w = 0; w < ow_in0; ++w) eval_w_border(w);
+                        for (int64_t w = ow_in0; w < ow_in1; ++w) {
+                            const int64_t w_start = w * sW - pW;
+                            scalar_t max_val = init_lo;
+                            for (int64_t kd = kd0; kd < kd1; ++kd) {
+                                const scalar_t* slice = vol + (d_start + kd * dD) * H_in * W_in;
+                                for (int64_t kh = kh0; kh < kh1; ++kh) {
+                                    const scalar_t* row = slice + (h_start + kh * dH) * W_in + w_start;
+                                    for (int64_t kw = 0; kw < kW; ++kw) {
+                                        const scalar_t val = row[kw];
+                                        if ((val > max_val) || std::isnan(val)) max_val = val;
+                                    }
+                                }
+                            }
+                            dst[w] = max_val;
+                        }
+                        for (int64_t w = ow_in1; w < W_out; ++w) eval_w_border(w);
+                    }
+                }
+            }
+        };
+        if (planes * work_per_plane <= 32768) {
+            run_planes(0, planes);
+        } else {
+            parallel_for(0, planes, plane_grain, run_planes);
+        }
+    });
+    return out;
 }
 
 std::tuple<Tensor, Tensor> max_pool3d_with_indices_cpu(
@@ -2132,12 +3540,32 @@ namespace cpu {
 Tensor max_pool2d_composite(const Tensor& input, const std::vector<int64_t>& kernel_size,
                             const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
                             const std::vector<int64_t>& dilation, bool ceil_mode) {
+    if (input.defined() &&
+        input.device().type() == DeviceType::CPU &&
+        !input.impl()->has_autograd_meta() &&
+        !(input.requires_grad() && GradMode::is_enabled()) &&
+        !isQuantizedType(input.dtype()) &&
+        !input.is_sparse() && !input.impl()->is_sparse() &&
+        !input.impl()->is_nested() && !input.is_batched() &&
+        !input.is_contiguous(MemoryFormat::ChannelsLast)) {
+        return max_pool2d_cpu(input, kernel_size, stride, padding, dilation, ceil_mode);
+    }
     return std::get<0>(tpx::ops::max_pool2d_with_indices(input, kernel_size, stride, padding, dilation, ceil_mode));
 }
 
 Tensor max_pool3d_composite(const Tensor& input, const std::vector<int64_t>& kernel_size,
                             const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
                             const std::vector<int64_t>& dilation, bool ceil_mode) {
+    if (input.defined() &&
+        input.device().type() == DeviceType::CPU &&
+        !input.impl()->has_autograd_meta() &&
+        !(input.requires_grad() && GradMode::is_enabled()) &&
+        !isQuantizedType(input.dtype()) &&
+        !input.is_sparse() && !input.impl()->is_sparse() &&
+        !input.impl()->is_nested() && !input.is_batched() &&
+        !input.is_contiguous(MemoryFormat::ChannelsLast3d)) {
+        return max_pool3d_cpu(input, kernel_size, stride, padding, dilation, ceil_mode);
+    }
     return std::get<0>(tpx::ops::max_pool3d_with_indices(input, kernel_size, stride, padding, dilation, ceil_mode));
 }
 
