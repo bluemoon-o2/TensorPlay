@@ -1821,12 +1821,6 @@ inline float* decode_gqa_shared_workspace(const Device& device,
   auto& entry = (*table)[{dev_idx, key_stream}];
   if (entry.bytes < need_bytes) {
     if (capturing) {
-      for (const auto& kv : *table) {
-        if (kv.first.first == dev_idx && kv.second.bytes >= need_bytes &&
-            kv.second.ptr != nullptr) {
-          return kv.second.ptr;
-        }
-      }
       fallback_owner = Tensor::empty({need_floats}, DType::Float32, device);
       return fallback_owner.data_ptr<float>();
     }
@@ -1898,7 +1892,7 @@ Tensor sdpa_decode_gqa_cuda_body(const Tensor& query,
   const int64_t G = Hq / Hkv;
   if ((!attn_mask.has_value() || !attn_mask->defined()) &&
       (dt == DType::BFloat16 || dt == DType::Float16) &&
-      G >= 4 && Tk >= 512 && B * Hkv >= 16 &&
+      G >= 4 && Tk >= 512 && B * Hkv >= 8 &&
       can_use_cudnn_sdpa(query, key, value, std::nullopt, 0.0,
                          /*is_causal=*/false, /*enable_gqa=*/G > 1,
                          /*debug=*/false)) {
@@ -1923,13 +1917,13 @@ Tensor sdpa_decode_gqa_cuda_body(const Tensor& query,
   const int64_t base_blocks = B * Hkv * num_g_chunks;
 
   // FlashDecoding Split-KV: target >= 384 blocks to saturate 104-AP MetaX C550
-  // & 82-SM Ampere GPUs while allowing up to 32 splits for small-batch long-KV
-  // decode (e.g. B=1, Hkv=8) so every SM stays busy without tail-wave gaps.
+  // & 82-SM Ampere GPUs while avoiding unnecessary reduce-kernel overhead when
+  // base_blocks already saturates all CUs/SMs.
   int num_splits = 1;
   if (base_blocks < 384 && Tk >= 256) {
-    const int max_by_tk = static_cast<int>(Tk / 64);
+    const int max_by_tk = static_cast<int>(Tk / 128);
     const int target = static_cast<int>((384 + base_blocks - 1) / base_blocks);
-    num_splits = std::max(1, std::min(32, std::min(max_by_tk, target)));
+    num_splits = std::max(1, std::min(16, std::min(max_by_tk, target)));
   }
 
   Tensor split_scratch;

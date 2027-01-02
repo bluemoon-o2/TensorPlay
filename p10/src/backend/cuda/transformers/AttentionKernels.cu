@@ -3599,6 +3599,7 @@ __global__ void sdpa_bwd_gqa_scores_from_lse_vec4_kernel(
     float4* __restrict__ scores_to_probs, float4* __restrict__ dprob_to_dscore,
     const float* __restrict__ lse, const float* __restrict__ delta,
     int64_t total_rows, int64_t Tq, int64_t Tk4, float scale, bool is_causal) {
+  constexpr float kLog2e = 1.4426950408889634f;
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t total4 = total_rows * Tk4;
   if (idx >= total4) return;
@@ -3616,23 +3617,24 @@ __global__ void sdpa_bwd_gqa_scores_from_lse_vec4_kernel(
     dprob_to_dscore[idx] = make_float4(0.f, 0.f, 0.f, 0.f);
     return;
   }
+  const float lse_log2 = lse_r * kLog2e;
   const float d_r = delta[row];
   const float4 s = scores_to_probs[idx];
   const float4 dp = dprob_to_dscore[idx];
   float4 p, ds;
   if (!is_causal || key0 + 3 <= q_row) {
-    p.x = expf(s.x - lse_r);
-    p.y = expf(s.y - lse_r);
-    p.z = expf(s.z - lse_r);
-    p.w = expf(s.w - lse_r);
+    p.x = exp2f(fmaf(s.x, kLog2e, -lse_log2));
+    p.y = exp2f(fmaf(s.y, kLog2e, -lse_log2));
+    p.z = exp2f(fmaf(s.z, kLog2e, -lse_log2));
+    p.w = exp2f(fmaf(s.w, kLog2e, -lse_log2));
     ds.x = (p.x == 0.f) ? 0.f : p.x * (dp.x - d_r) * scale;
     ds.y = (p.y == 0.f) ? 0.f : p.y * (dp.y - d_r) * scale;
     ds.z = (p.z == 0.f) ? 0.f : p.z * (dp.z - d_r) * scale;
     ds.w = (p.w == 0.f) ? 0.f : p.w * (dp.w - d_r) * scale;
   } else {
-    p.x = (key0 + 0 <= q_row) ? expf(s.x - lse_r) : 0.f;
-    p.y = (key0 + 1 <= q_row) ? expf(s.y - lse_r) : 0.f;
-    p.z = (key0 + 2 <= q_row) ? expf(s.z - lse_r) : 0.f;
+    p.x = (key0 + 0 <= q_row) ? exp2f(fmaf(s.x, kLog2e, -lse_log2)) : 0.f;
+    p.y = (key0 + 1 <= q_row) ? exp2f(fmaf(s.y, kLog2e, -lse_log2)) : 0.f;
+    p.z = (key0 + 2 <= q_row) ? exp2f(fmaf(s.z, kLog2e, -lse_log2)) : 0.f;
     p.w = 0.f;
     ds.x = (p.x == 0.f) ? 0.f : p.x * (dp.x - d_r) * scale;
     ds.y = (p.y == 0.f) ? 0.f : p.y * (dp.y - d_r) * scale;
@@ -3643,12 +3645,36 @@ __global__ void sdpa_bwd_gqa_scores_from_lse_vec4_kernel(
   dprob_to_dscore[idx] = ds;
 }
 
+__global__ void gqa_fold_dk_dv_f32_vec4_kernel(
+    const float4* __restrict__ dk_in, const float4* __restrict__ dv_in,
+    float4* __restrict__ dk_out, float4* __restrict__ dv_out,
+    int64_t ch, int64_t group, int64_t Tk, int64_t D4) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride_bh = Tk * D4;
+  const int64_t total = ch * stride_bh;
+  if (idx >= total) return;
+  const int64_t bh = idx / stride_bh;
+  const int64_t rem = idx - bh * stride_bh;
+  const int64_t base = bh * group * stride_bh + rem;
+  float4 sk = make_float4(0.f, 0.f, 0.f, 0.f);
+  float4 sv = make_float4(0.f, 0.f, 0.f, 0.f);
+  for (int64_t g = 0; g < group; ++g) {
+    const float4 k = dk_in[base + g * stride_bh];
+    const float4 v = dv_in[base + g * stride_bh];
+    sk.x += k.x; sk.y += k.y; sk.z += k.z; sk.w += k.w;
+    sv.x += v.x; sv.y += v.y; sv.z += v.z; sv.w += v.w;
+  }
+  dk_out[idx] = sk;
+  dv_out[idx] = sv;
+}
+
 // Exact-FP32 cuBLAS strided-batched backward folding GQA group G into M=G*Tq
-// per KV head: eliminates K/V head expansion and all atomicAdd contention on
-// dQ/dK/dV while bounding scratch memory to <= 256 MiB via bhkv chunking.
+// per KV head for S/dP/dQ, while keeping dV/dK batched across ch*G (K=Tq)
+// followed by a fast float4 fold so cuBLAS picks 128x128 kernels instead of
+// tall-skinny align1 split-K kernels.  Scratch stays <= 256 MiB via bhkv chunking.
 std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_fp32_gemm_backward_cuda(
     const Tensor& q_in, const Tensor& k_in, const Tensor& v_in,
-    const Tensor& go_in, const Tensor& lse_in, const Tensor& delta_in,
+    const Tensor& o_in, const Tensor& go_in, const Tensor& lse_in,
     int64_t B, int64_t Hq, int64_t Hkv, int64_t Tq, int64_t Tk, int64_t D,
     double scale, bool is_causal, cudaStream_t stream) {
   const int64_t group = Hq / Hkv;
@@ -3659,6 +3685,19 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_fp32_gemm_backward_cu
   if (M > kMaxScoreElemsPerBuf / Tk) return std::nullopt;
   const int64_t chunk_bh =
       std::max<int64_t>(1, std::min<int64_t>(bhkv, kMaxScoreElemsPerBuf / (M * Tk)));
+
+  Tensor delta_in = Tensor::empty({B, Hq, Tq}, DType::Float32, q_in.device());
+  const int64_t total_delta_rows = B * Hq * Tq;
+  constexpr int kDeltaWarpsFast = 4;
+  sdpa_fp32_bwd_delta_strided_kernel<<<
+      static_cast<unsigned>((total_delta_rows + kDeltaWarpsFast - 1) /
+                            kDeltaWarpsFast),
+      kDeltaWarpsFast * 32, 0, stream>>>(
+      go_in.data_ptr<float>(), o_in.data_ptr<float>(),
+      delta_in.data_ptr<float>(), B, Hq, Tq, D, go_in.stride(0),
+      go_in.stride(1), go_in.stride(2), o_in.stride(0), o_in.stride(1),
+      o_in.stride(2));
+  TP_CUDA_CHECK(cudaGetLastError());
 
   Tensor q_c = q_in.is_contiguous() ? q_in : q_in.contiguous();
   Tensor k_c = k_in.is_contiguous() ? k_in : k_in.contiguous();
@@ -3683,9 +3722,17 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_fp32_gemm_backward_cu
 
   Tensor probs_buf = Tensor::empty({chunk_bh, M, Tk}, DType::Float32, q_in.device());
   Tensor dprob_buf = Tensor::empty({chunk_bh, M, Tk}, DType::Float32, q_in.device());
+  const bool split_gqa_dkdv = (group > 1 && Tq >= 64 && (D & 3) == 0);
+  Tensor dk_tmp_buf, dv_tmp_buf;
+  if (split_gqa_dkdv) {
+    dk_tmp_buf = Tensor::empty({chunk_bh * group, Tk, D}, DType::Float32, q_in.device());
+    dv_tmp_buf = Tensor::empty({chunk_bh * group, Tk, D}, DType::Float32, q_in.device());
+  }
   const long long md = static_cast<long long>(M) * D;
+  const long long tqd = static_cast<long long>(Tq) * D;
   const long long tkd = static_cast<long long>(Tk) * D;
   const long long mtk = static_cast<long long>(M) * Tk;
+  const long long tqtk = static_cast<long long>(Tq) * Tk;
   const float scale_f = static_cast<float>(scale);
   constexpr int kThreads = 256;
 
@@ -3729,14 +3776,43 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_fp32_gemm_backward_cu
     }
     TP_CUDA_CHECK(cudaGetLastError());
 
-    gemm_strided_batched_3d_ops(probs, go_ch, dv_ch, ch, Tk, D, M, mtk, md,
-                                /*transpose_a=*/true, /*transpose_b=*/false,
-                                1.0, 0.0);
     gemm_strided_batched_3d(dprob, k_ch, dq_ch, ch, M, D, Tk, mtk, tkd,
                             1.0, 0.0);
-    gemm_strided_batched_3d_ops(dprob, q_ch, dk_ch, ch, Tk, D, M, mtk, md,
-                                /*transpose_a=*/true, /*transpose_b=*/false,
-                                1.0, 0.0);
+    if (split_gqa_dkdv) {
+      const int64_t ch_g = ch * group;
+      Tensor probs_g = probs.reshape({ch_g, Tq, Tk});
+      Tensor dprob_g = dprob.reshape({ch_g, Tq, Tk});
+      Tensor go_g = go_ch.reshape({ch_g, Tq, D});
+      Tensor q_g = q_ch.reshape({ch_g, Tq, D});
+      Tensor dk_tmp =
+          (ch == chunk_bh) ? dk_tmp_buf : dk_tmp_buf.slice(0, 0, ch_g);
+      Tensor dv_tmp =
+          (ch == chunk_bh) ? dv_tmp_buf : dv_tmp_buf.slice(0, 0, ch_g);
+      gemm_strided_batched_3d_ops(probs_g, go_g, dv_tmp, ch_g, Tk, D, Tq, tqtk,
+                                  tqd, /*transpose_a=*/true,
+                                  /*transpose_b=*/false, 1.0, 0.0);
+      gemm_strided_batched_3d_ops(dprob_g, q_g, dk_tmp, ch_g, Tk, D, Tq, tqtk,
+                                  tqd, /*transpose_a=*/true,
+                                  /*transpose_b=*/false, 1.0, 0.0);
+      const int64_t d4 = D >> 2;
+      const int64_t fold_total = ch * Tk * d4;
+      gqa_fold_dk_dv_f32_vec4_kernel<<<
+          static_cast<unsigned>((fold_total + kThreads - 1) / kThreads),
+          kThreads, 0, stream>>>(
+          reinterpret_cast<const float4*>(dk_tmp.data_ptr<float>()),
+          reinterpret_cast<const float4*>(dv_tmp.data_ptr<float>()),
+          reinterpret_cast<float4*>(dk_ch.data_ptr<float>()),
+          reinterpret_cast<float4*>(dv_ch.data_ptr<float>()),
+          ch, group, Tk, d4);
+      TP_CUDA_CHECK(cudaGetLastError());
+    } else {
+      gemm_strided_batched_3d_ops(probs, go_ch, dv_ch, ch, Tk, D, M, mtk, md,
+                                  /*transpose_a=*/true, /*transpose_b=*/false,
+                                  1.0, 0.0);
+      gemm_strided_batched_3d_ops(dprob, q_ch, dk_ch, ch, Tk, D, M, mtk, md,
+                                  /*transpose_a=*/true, /*transpose_b=*/false,
+                                  1.0, 0.0);
+    }
   }
   return std::make_tuple(std::move(dQ), std::move(dK), std::move(dV));
 }
@@ -3758,13 +3834,21 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> sdpa_fp32_tiled_backward_cuda(
   if (D > 256 || B > 65535 || Hq > 65535 || Hq % Hkv != 0) {
     return std::nullopt;
   }
+  const bool has_softcap = softcap > 0.0;
+  if (has_softcap && mask.mode != 0) return std::nullopt;
+  const int64_t group = Hq / Hkv;
+  if (!has_softcap && mask.mode == 0 && group == 1 && Tq == 1 && Tk == 1) {
+    // A single query attending to one key always has softmax probability 1,
+    // so dQ and dK are identically zero and dV equals grad_output.
+    return std::make_tuple(
+        Tensor::zeros({B, Hq, 1, D}, DType::Float32, query.device()),
+        Tensor::zeros({B, Hkv, 1, D}, DType::Float32, query.device()),
+        grad_output.clone());
+  }
   int max_smem = 0;
   TP_CUDA_CHECK(cudaDeviceGetAttribute(
       &max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin,
       getCurrentCUDAStream().device_index()));
-  const bool has_softcap = softcap > 0.0;
-  if (has_softcap && mask.mode != 0) return std::nullopt;
-  const int64_t group = Hq / Hkv;
 #if !defined(USE_DCU)
   if (!has_softcap && mask.mode == 0 && (D >= 128 || (group > 1 && Tq == 1))) {
     auto feature_contiguous_fast = [](const Tensor& t) {
@@ -3774,22 +3858,9 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> sdpa_fp32_tiled_backward_cuda(
     const Tensor go_fast = feature_contiguous_fast(grad_output);
     const Tensor lse_fast =
         logsumexp.is_contiguous() ? logsumexp : logsumexp.contiguous();
-    Tensor delta_fast = Tensor::empty({B, Hq, Tq}, DType::Float32, query.device());
-    cudaStream_t stream_fast = getCurrentCUDAStream().stream();
-    const int64_t total_rows_fast = B * Hq * Tq;
-    constexpr int kDeltaWarpsFast = 4;
-    sdpa_fp32_bwd_delta_strided_kernel<<<
-        static_cast<unsigned>((total_rows_fast + kDeltaWarpsFast - 1) /
-                              kDeltaWarpsFast),
-        kDeltaWarpsFast * 32, 0, stream_fast>>>(
-        go_fast.data_ptr<float>(), o_fast.data_ptr<float>(),
-        delta_fast.data_ptr<float>(), B, Hq, Tq, D, go_fast.stride(0),
-        go_fast.stride(1), go_fast.stride(2), o_fast.stride(0), o_fast.stride(1),
-        o_fast.stride(2));
-    TP_CUDA_CHECK(cudaGetLastError());
     auto gemm_bwd = try_sdpa_fp32_gemm_backward_cuda(
-        query, key, value, go_fast, lse_fast, delta_fast, B, Hq, Hkv, Tq, Tk, D,
-        scale, is_causal, stream_fast);
+        query, key, value, o_fast, go_fast, lse_fast, B, Hq, Hkv, Tq, Tk, D,
+        scale, is_causal, getCurrentCUDAStream().stream());
     if (gemm_bwd.has_value()) return *gemm_bwd;
   }
 #endif
@@ -6130,6 +6201,18 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_backward_cuda(
   launch.lse_out = &lse;
   Tensor out = std::get<0>(
       sdpa_fused_forward_cuda(query, key, value, launch, scale, enable_gqa));
+  if (!composite::softcap_active(softcap) && Tq == 1 && !is_causal &&
+      Tk >= 512 && B * Hq >= 256 &&
+      can_use_cudnn_sdpa(query, key, value, std::nullopt, 0.0,
+                         /*is_causal=*/false, /*enable_gqa=*/enable_gqa,
+                         /*debug=*/false)) {
+    Tensor dQ, dK, dV;
+    if (try_cudnn_sdpa_backward(grad_output, query, key, value, out, lse,
+                                Tensor(), Tensor(), std::nullopt, 0.0,
+                                /*is_causal=*/false, scale, dQ, dK, dV)) {
+      return std::make_tuple(std::move(dQ), std::move(dK), std::move(dV));
+    }
+  }
   // The shared backward takes the flash/sequence-major layout; the public
   // entry point is head-major, so the operands and the returned gradients are
   // transposed around the call.
