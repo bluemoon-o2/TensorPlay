@@ -18,6 +18,7 @@
 namespace fe = cudnn_frontend;
 #endif
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <map>
@@ -25,6 +26,7 @@ namespace fe = cudnn_frontend;
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace tensorplay {
@@ -94,13 +96,6 @@ static void* conv3d_shared_workspace(int device, size_t bytes, bool* borrowed) {
     auto& entry = (*table)[{device, key_stream}];
     if (entry.size == 0) {
         if (capturing) {
-            for (const auto& kv : *table) {
-                if (kv.first.first == device && kv.second.size >= bytes &&
-                    kv.second.ptr != nullptr) {
-                    *borrowed = true;
-                    return kv.second.ptr;
-                }
-            }
             return nullptr;
         }
         entry.buf = Tensor({static_cast<int64_t>(kConv3dSharedWorkspaceBytes)},
@@ -507,24 +502,150 @@ inline bool conv3d_run_v8(const Tensor& input, const Tensor& weight,
                 return nullptr;
             };
 
-            auto heuristics = fe::EngineHeuristicsBuilder()
-                                  .setOperationGraph(op_graph)
-                                  .setHeurMode(CUDNN_HEUR_MODE_INSTANT)
-                                  .build();
-            auto& configs = heuristics.getEngineConfig(heuristics.getEngineConfigCount());
+            auto query_mode = [&](cudnnBackendHeurMode_t mode) {
+                try {
+                    auto h = fe::EngineHeuristicsBuilder()
+                                 .setOperationGraph(op_graph)
+                                 .setHeurMode(mode)
+                                 .build();
+                    const int64_t count = h.getEngineConfigCount();
+                    if (count <= 0) return fe::EngineConfigList{};
+                    return h.getEngineConfig(count);
+                } catch (...) {
+                    return fe::EngineConfigList{};
+                }
+            };
+            const double flops = 2.0 * static_cast<double>(N) *
+                                 static_cast<double>(K) *
+                                 static_cast<double>(Do) *
+                                 static_cast<double>(Ho) *
+                                 static_cast<double>(Wo) *
+                                 (static_cast<double>(C) / static_cast<double>(groups)) *
+                                 static_cast<double>(kD) *
+                                 static_cast<double>(kH) *
+                                 static_cast<double>(kW);
+            const bool tune = !tensorplay::cuda::isCapturing() && flops >= 5e7;
+            fe::EngineConfigList configs;
+#if defined(CUDNN_HEUR_MODE_B) && !defined(USE_METAX)
+            if (tune && groups == 1 &&
+                dilation[0] == 1 && dilation[1] == 1 && dilation[2] == 1) {
+                configs = query_mode(CUDNN_HEUR_MODE_B);
+            }
+#endif
+            if (configs.empty()) {
+                configs = query_mode(CUDNN_HEUR_MODE_INSTANT);
+            }
+            if (configs.empty()) {
+                configs = query_mode(CUDNN_HEUR_MODE_FALLBACK);
+            }
             auto filtered = usable(configs);
-            plan = first_buildable(filtered);
-            if (!plan) {
-                // The instant list can be tensor-core engines only; the
-                // fallback list carries the plain ones a float call without
-                // TF32 needs.
-                auto fallback = fe::EngineHeuristicsBuilder()
-                                    .setOperationGraph(op_graph)
-                                    .setHeurMode(CUDNN_HEUR_MODE_FALLBACK)
-                                    .build();
-                auto& plain = fallback.getEngineConfig(fallback.getEngineConfigCount());
-                auto plain_filtered = usable(plain);
-                plan = first_buildable(plain_filtered);
+            fe::EngineConfigList instant_filtered;
+#if defined(CUDNN_HEUR_MODE_B) && !defined(USE_METAX)
+            if (tune && groups == 1 &&
+                dilation[0] == 1 && dilation[1] == 1 && dilation[2] == 1) {
+                auto instant_cfgs = query_mode(CUDNN_HEUR_MODE_INSTANT);
+                instant_filtered = usable(instant_cfgs);
+            }
+#endif
+            if (filtered.empty()) {
+                auto plain = query_mode(CUDNN_HEUR_MODE_FALLBACK);
+                filtered = usable(plain);
+            }
+            if (filtered.empty()) filtered = configs;
+            if (!tune || (filtered.size() == 1 && instant_filtered.empty())) {
+                plan = first_buildable(filtered);
+                if (!plan) {
+                    auto plain = query_mode(CUDNN_HEUR_MODE_FALLBACK);
+                    auto plain_filtered = usable(plain);
+                    plan = first_buildable(plain_filtered);
+                }
+            } else {
+                std::vector<std::shared_ptr<fe::ExecutionPlan>> candidates;
+                std::unordered_set<std::string> seen_tags;
+                std::shared_ptr<fe::ExecutionPlan> smallest;
+                auto append_unique = [&](fe::EngineConfigList& list, size_t cap) {
+                    size_t added = 0;
+                    for (auto& ec : list) {
+                        if (added >= cap) break;
+                        try {
+                            auto cand = std::make_shared<fe::ExecutionPlan>(
+                                fe::ExecutionPlanBuilder()
+                                    .setHandle(handle)
+                                    .setEngineConfig(ec)
+                                    .build());
+                            if (!seen_tags.insert(cand->getTag()).second) continue;
+                            if (static_cast<size_t>(cand->getWorkspaceSize()) <=
+                                kConvAutotuneWorkspaceCap) {
+                                candidates.push_back(std::move(cand));
+                                ++added;
+                            } else if (!smallest ||
+                                       cand->getWorkspaceSize() <
+                                           smallest->getWorkspaceSize()) {
+                                smallest = std::move(cand);
+                            }
+                        } catch (...) {
+                        }
+                    }
+                };
+                constexpr size_t kConv3dFirstUseLimit = 16;
+                append_unique(filtered, kConv3dFirstUseLimit);
+                if (!instant_filtered.empty()) {
+                    constexpr size_t kInstantReserve = 8;
+                    append_unique(instant_filtered, kInstantReserve);
+                }
+                if (candidates.empty()) {
+                    plan = smallest;
+                } else if (candidates.size() == 1) {
+                    plan = candidates[0];
+                } else {
+                    const std::string ranked_head = candidates.front()->getTag();
+                    size_t max_ws = 0;
+                    for (auto& cand : candidates) {
+                        max_ws = std::max(
+                            max_ws, static_cast<size_t>(cand->getWorkspaceSize()));
+                    }
+                    bool tune_ws_borrowed = false;
+                    void* tune_ws_ptr = conv3d_shared_workspace(
+                        static_cast<int>(input.device().index()), max_ws,
+                        &tune_ws_borrowed);
+                    DataPtr tune_temp_ws;
+                    if (max_ws > 0 && !tune_ws_borrowed) {
+                        tune_temp_ws = getAllocator(DeviceType::CUDA)->allocate(
+                            max_ws, input.device());
+                        tune_ws_ptr = tune_temp_ws.get();
+                    }
+                    fe::executionPlans_t plans;
+                    plans.reserve(candidates.size());
+                    for (auto& cand : candidates) plans.push_back(std::move(*cand));
+                    void* tune_ptrs[3] = {
+                        input.data_ptr(), weight.data_ptr(), out.data_ptr()};
+                    int64_t tune_uids[3] = {'x', 'w', 'y'};
+                    auto tune_vp = fe::VariantPackBuilder()
+                                       .setWorkspacePointer(max_ws ? tune_ws_ptr : nullptr)
+                                       .setDataPointers(3, tune_ptrs)
+                                       .setUids(3, tune_uids)
+                                       .build();
+                    auto timed = fe::time_sorted_plan<
+                        fe::CudnnFindSamplingTechnique::CUDNN_FIND_SAMPLE_MEDIAN_OF_THREE>(
+                        handle, std::move(plans), tune_vp, 10000);
+                    if (!timed.empty()) {
+                        const fe::ExecutionPlan* chosen = &timed.front();
+                        float head_time = 0.0f;
+                        const fe::ExecutionPlan* head_plan = nullptr;
+                        for (auto& p : timed) {
+                            if (p.getTag() == ranked_head) {
+                                head_time = p.getExecutionTime();
+                                head_plan = &p;
+                                break;
+                            }
+                        }
+                        if (head_plan != nullptr &&
+                            chosen->getExecutionTime() > 0.995f * head_time) {
+                            chosen = head_plan;
+                        }
+                        plan = std::make_shared<fe::ExecutionPlan>(*chosen);
+                    }
+                }
             }
             if (!plan) {
                 return false;

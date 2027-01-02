@@ -1580,7 +1580,7 @@ void apply_geqrf(const Tensor& QR_cm, const Tensor& tau) {
     Tensor work = Tensor::empty({std::max(lwork, 1)}, QR_cm.dtype(),
                                 QR_cm.device());
     scalar_t* work_ptr = ptr_as<scalar_t>(work);
-    Tensor dev_info = Tensor::zeros({batch}, DType::Int32, QR_cm.device());
+    Tensor dev_info = Tensor::empty({batch}, DType::Int32, QR_cm.device());
     auto* info_data = dev_info.data_ptr<int32_t>();
     for (int64_t i = 0; i < batch; ++i) {
         CUSOLVER_CHECK(Tr::geqrf(handle, m, n, &a[i * ms], lda,
@@ -1608,7 +1608,7 @@ void apply_orgqr(Tensor& Q_cm, const Tensor& tau) {
     Tensor work = Tensor::empty({std::max(lwork, 1)}, Q_cm.dtype(),
                                 Q_cm.device());
     scalar_t* work_ptr = ptr_as<scalar_t>(work);
-    Tensor dev_info = Tensor::zeros({batch}, DType::Int32, Q_cm.device());
+    Tensor dev_info = Tensor::empty({batch}, DType::Int32, Q_cm.device());
     auto* info_data = dev_info.data_ptr<int32_t>();
     for (int64_t i = 0; i < batch; ++i) {
         CUSOLVER_CHECK(Tr::orgqr(handle, m, n, k, &a[i * ms], lda,
@@ -1685,7 +1685,9 @@ std::tuple<Tensor, Tensor> linalg_qr_kernel_cuda_impl(const Tensor& A,
     const auto batch = batch_shape_of(A);
     const bool reduced = mode != "complete";
     const bool compute_q = mode != "r" && mode != "R";
-    Tensor tau = Tensor::zeros(cat_batch(batch, {k}), A.dtype(), A.device());
+    Tensor tau = (k > 0 && A.numel() > 0)
+                     ? Tensor::empty(cat_batch(batch, {k}), A.dtype(), A.device())
+                     : Tensor::zeros(cat_batch(batch, {k}), A.dtype(), A.device());
     if (k > 0 && A.numel() > 0) {
         apply_geqrf<scalar_t>(QR, tau);
     }

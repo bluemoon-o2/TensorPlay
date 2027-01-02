@@ -170,10 +170,9 @@ Tensor norm2_global_fast_typed(const Tensor& self) {
     constexpr int block_size = 256;
     const auto stream = getCurrentCUDAStream().stream();
 
-    constexpr int64_t single_block_limit = 64 * 1024;
+    constexpr int64_t single_block_limit = 8 * 1024;
     if (n <= single_block_limit) {
-        const int single_block_threads = n > 64 * 1024 ? 512 : block_size;
-        norm2_single_block_kernel<InputT, AccT, InputT><<<1, single_block_threads, 0, stream>>>(
+        norm2_single_block_kernel<InputT, AccT, InputT><<<1, block_size, 0, stream>>>(
             n, static_cast<const InputT*>(self.data_ptr()),
             static_cast<InputT*>(result.data_ptr()));
         CUDA_CHECK(cudaGetLastError());
