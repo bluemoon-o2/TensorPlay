@@ -3594,9 +3594,9 @@ __global__ void sdpa_bwd_gqa_scores_from_lse_kernel(
   const int64_t stat_row =
       (stat_stride == q_mod) ? row : ((row / q_mod) * stat_stride + q_local + q_row_offset);
   const float lse_r = lse[stat_row];
-  const float p = isfinite(lse_r) ? expf(scores_to_probs[idx] - lse_r) : 0.f;
+  const float p = (lse_r != -INFINITY) ? expf(scores_to_probs[idx] - lse_r) : 0.f;
   scores_to_probs[idx] = p;
-  dprob_to_dscore[idx] = (p == 0.f) ? 0.f : (p * (dprob_to_dscore[idx] - delta[stat_row]) * scale);
+  dprob_to_dscore[idx] = (lse_r == -INFINITY) ? 0.f : (p * (dprob_to_dscore[idx] - delta[stat_row]) * scale);
 }
 
 __global__ void sdpa_bwd_gqa_scores_from_lse_vec4_kernel(
@@ -3620,7 +3620,7 @@ __global__ void sdpa_bwd_gqa_scores_from_lse_vec4_kernel(
   const int64_t stat_row =
       (stat_stride == q_mod) ? row : ((row / q_mod) * stat_stride + q_local + q_row_offset);
   const float lse_r = lse[stat_row];
-  if (!isfinite(lse_r)) {
+  if (lse_r == -INFINITY) {
     scores_to_probs[idx] = make_float4(0.f, 0.f, 0.f, 0.f);
     dprob_to_dscore[idx] = make_float4(0.f, 0.f, 0.f, 0.f);
     return;
@@ -3635,18 +3635,18 @@ __global__ void sdpa_bwd_gqa_scores_from_lse_vec4_kernel(
     p.y = exp2f(fmaf(s.y, kLog2e, -lse_log2));
     p.z = exp2f(fmaf(s.z, kLog2e, -lse_log2));
     p.w = exp2f(fmaf(s.w, kLog2e, -lse_log2));
-    ds.x = (p.x == 0.f) ? 0.f : p.x * (dp.x - d_r) * scale;
-    ds.y = (p.y == 0.f) ? 0.f : p.y * (dp.y - d_r) * scale;
-    ds.z = (p.z == 0.f) ? 0.f : p.z * (dp.z - d_r) * scale;
-    ds.w = (p.w == 0.f) ? 0.f : p.w * (dp.w - d_r) * scale;
+    ds.x = p.x * (dp.x - d_r) * scale;
+    ds.y = p.y * (dp.y - d_r) * scale;
+    ds.z = p.z * (dp.z - d_r) * scale;
+    ds.w = p.w * (dp.w - d_r) * scale;
   } else {
     p.x = (key0 + 0 <= q_row) ? exp2f(fmaf(s.x, kLog2e, -lse_log2)) : 0.f;
     p.y = (key0 + 1 <= q_row) ? exp2f(fmaf(s.y, kLog2e, -lse_log2)) : 0.f;
     p.z = (key0 + 2 <= q_row) ? exp2f(fmaf(s.z, kLog2e, -lse_log2)) : 0.f;
     p.w = 0.f;
-    ds.x = (p.x == 0.f) ? 0.f : p.x * (dp.x - d_r) * scale;
-    ds.y = (p.y == 0.f) ? 0.f : p.y * (dp.y - d_r) * scale;
-    ds.z = (p.z == 0.f) ? 0.f : p.z * (dp.z - d_r) * scale;
+    ds.x = (key0 + 0 <= q_row) ? p.x * (dp.x - d_r) * scale : 0.f;
+    ds.y = (key0 + 1 <= q_row) ? p.y * (dp.y - d_r) * scale : 0.f;
+    ds.z = (key0 + 2 <= q_row) ? p.z * (dp.z - d_r) * scale : 0.f;
     ds.w = 0.f;
   }
   scores_to_probs[idx] = p;
@@ -3729,7 +3729,7 @@ __global__ void gqa_fold_dk_dv_f32_vec4_kernel(
 // followed by a fast float4 fold so cuBLAS picks 128x128 kernels instead of
 // tall-skinny align1 split-K kernels.  For long square causal attention, a
 // 2-half query-tile split skips the masked upper-right quarter of all GEMMs
-// and score traffic.  Score buffers stay <= 256 MiB via bhkv chunking, plus
+// and score traffic.  Score buffers stay <= 512 MiB via bhkv chunking, plus
 // temporary dk_tmp/dv_tmp when split_gqa_dkdv and compact half buffers when
 // splitting grouped causal queries.
 std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_fp32_gemm_backward_cuda(
@@ -3740,7 +3740,7 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_fp32_gemm_backward_cu
   const int64_t group = Hq / Hkv;
   const int64_t bhkv = B * Hkv;
   const int64_t M = group * Tq;
-  constexpr int64_t kMaxScoreElemsPerBuf = 32LL * 1024 * 1024;  // 128 MiB/buf
+  constexpr int64_t kMaxScoreElemsPerBuf = 64LL * 1024 * 1024;  // 256 MiB/buf
   if (M <= 0 || Tk <= 0 || D <= 0 || bhkv <= 0) return std::nullopt;
   if (M > kMaxScoreElemsPerBuf / Tk) return std::nullopt;
   const int64_t chunk_bh =

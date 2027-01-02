@@ -4071,6 +4071,38 @@ def _grouped_scaled_dot_product_attention(query, key, value, is_causal, softcap=
                     query, key, value, is_causal=is_causal)
                 return output
         elif query.device.type == "cuda":
+            # For non-causal FP32 grouped training within 64M score elements
+            # (<= 256 MiB), saving probabilities per forward avoids recomputing
+            # QK^T in backward and keeps batched dV/dK on 128x128 kernels.
+            if (
+                not is_causal
+                and dt == tensorplay.float32
+                and head_dim >= 128
+                and query.size(2) >= 64
+                and key.size(2) >= 64
+                and query.size(1) > key.size(1)
+                and query.size(0) * query.size(1) * query.size(2) * key.size(2)
+                <= 64 * 1024 * 1024
+                and tensorplay.is_grad_enabled()
+                and (
+                    query.requires_grad
+                    or key.requires_grad
+                    or value.requires_grad
+                )
+                and not tensorplay.compiler.is_compiling()
+            ):
+                bsz, hq, tq, dim = query.shape
+                hkv = key.size(1)
+                tk = key.size(2)
+                grp = hq // hkv
+                inv_sqrt_d = 1.0 / (dim ** 0.5)
+                q_5d = (query * inv_sqrt_d).reshape(bsz, hkv, grp, tq, dim)
+                k_5d = key.unsqueeze(2)
+                v_5d = value.unsqueeze(2)
+                scores = tensorplay.matmul(q_5d, k_5d.transpose(-1, -2))
+                probs = scores.softmax(-1)
+                out = tensorplay.matmul(probs, v_5d)
+                return out.reshape(bsz, hq, tq, dim)
             if (
                 (
                     dt == tensorplay.float32
