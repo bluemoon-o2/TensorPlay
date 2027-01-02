@@ -1387,7 +1387,7 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
             }
             std::sort(eager_screen.begin(), eager_screen.end());
             std::sort(cap_screen.begin(), cap_screen.end());
-            const int kTrials = (gemm_macs >= 32e9) ? 2 : 3;
+            const int kTrials = 3;
             int best_eager = -1;
             double best_eager_ms = std::numeric_limits<double>::infinity();
             int best_capture = -1;
@@ -1718,7 +1718,7 @@ std::shared_ptr<BatchedGemmPlan> get_batched_gemm_plan(
             &ws_limit, sizeof(ws_limit)));
 
     if (built) {
-        constexpr int kMaxBatchedCandidates = 32;
+        constexpr int kMaxBatchedCandidates = 64;
         plan->candidates.resize(kMaxBatchedCandidates);
         int returned = 0;
         if (cublasLtMatmulAlgoGetHeuristic(
@@ -1829,7 +1829,7 @@ bool try_batched_lt_gemm(const Tensor& self_3d, const Tensor& other_3d,
         int best = -1;
         double best_ms = std::numeric_limits<double>::infinity();
         const int kTrials = 3;
-        for (size_t i = 0; i < std::min<size_t>(6, screen.size()); ++i) {
+        for (size_t i = 0; i < std::min<size_t>(8, screen.size()); ++i) {
             const int idx = screen[i].second;
             const double avg = timeLtCandidate(
                 exec_lt, plan->candidates[static_cast<size_t>(idx)].algo,

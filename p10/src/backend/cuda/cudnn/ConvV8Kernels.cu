@@ -20,6 +20,7 @@ namespace fe = cudnn_frontend;
 #include <array>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 #include <string>
 #include <cstdio>
 #include <cstdlib>
@@ -297,6 +298,15 @@ static void* conv_shared_workspace(int device, size_t bytes, bool* borrowed) {
     static auto* table = new std::map<std::pair<int, void*>, Entry>();
     const bool capturing = tensorplay::cuda::isCapturing();
     void* key_stream = capturing ? nullptr : getCurrentCUDAStream().stream();
+    static thread_local int t_last_dev = -1;
+    static thread_local void* t_last_stream = nullptr;
+    static thread_local void* t_last_ptr = nullptr;
+    static thread_local size_t t_last_size = 0;
+    if (!capturing && device == t_last_dev && key_stream == t_last_stream &&
+        t_last_ptr != nullptr && bytes <= t_last_size) {
+        *borrowed = true;
+        return t_last_ptr;
+    }
     std::lock_guard<std::mutex> lock(ws_mutex);
     auto& entry = (*table)[{device, key_stream}];
     if (entry.size == 0) {
@@ -314,6 +324,12 @@ static void* conv_shared_workspace(int device, size_t bytes, bool* borrowed) {
                            DType::UInt8, Device(DeviceType::CUDA, device));
         entry.ptr = entry.buf.data_ptr();
         entry.size = kConvSharedWorkspaceBytes;
+    }
+    if (!capturing) {
+        t_last_dev = device;
+        t_last_stream = key_stream;
+        t_last_ptr = entry.ptr;
+        t_last_size = entry.size;
     }
     *borrowed = true;
     return entry.ptr;
@@ -621,17 +637,13 @@ static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const 
         }
         auto filtered = usable_engine_configs(engine_configs, deterministic,
                                               allow_tf32, dtype);
+        fe::EngineConfigList instant_filtered;
 #if defined(CUDNN_HEUR_MODE_B) && !defined(USE_METAX)
-        if (tune && groups == 1 && dilation[0] == 1 && dilation[1] == 1 &&
-            filtered.size() < candidate_limit) {
+        if (tune && groups == 1 && dilation[0] == 1 && dilation[1] == 1) {
             auto instant_cfgs =
                 query_heuristics_configs(op_graph, CUDNN_HEUR_MODE_INSTANT);
-            auto instant_filtered = usable_engine_configs(
+            instant_filtered = usable_engine_configs(
                 instant_cfgs, deterministic, allow_tf32, dtype);
-            for (auto& ec : instant_filtered) {
-                if (filtered.size() >= candidate_limit * 2) break;
-                filtered.push_back(std::move(ec));
-            }
         }
 #endif
         if (filtered.empty()) {
@@ -649,7 +661,7 @@ static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const 
                     .setEngineConfig(ec)
                     .build());
         };
-        if (!tune || filtered.size() == 1) {
+        if (!tune || (filtered.size() == 1 && instant_filtered.empty())) {
             // The heuristic ranks engines by expected quality, and the leading
             // entry is the plan the fast paths converge on.  Weaving a scratch
             // bound into that choice would skip the leading plans whenever
@@ -680,6 +692,7 @@ static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const 
             TP_THROW(RuntimeError, "cuDNN: no executable engine configs for conv2d");
         }
         std::vector<std::shared_ptr<fe::ExecutionPlan>> candidates;
+        std::unordered_set<std::string> seen_tags;
         // Benchmarking keeps every ranked plan whose scratch fits the bound
         // as a candidate; a plan that builds but asks for more scratch than
         // the bound is only kept as a last resort for shapes where every
@@ -691,24 +704,36 @@ static Tensor conv2d_cuda_impl(const Tensor& input, const Tensor& weight, const 
                 smallest = std::move(plan);
             }
         };
-        for (auto& ec : filtered) {
-            try {
-                auto candidate = build_plan(ec);
-                if (candidate->getWorkspaceSize() <= workspace_limit) {
-                    candidates.push_back(std::move(candidate));
-                } else {
-                    remember_smallest(std::move(candidate));
+        auto append_unique = [&](fe::EngineConfigList& list, size_t cap) {
+            size_t added = 0;
+            for (auto& ec : list) {
+                if (added >= cap) break;
+                try {
+                    auto candidate = build_plan(ec);
+                    const std::string tag = candidate->getTag();
+                    if (!seen_tags.insert(tag).second) continue;
+                    if (candidate->getWorkspaceSize() <= workspace_limit) {
+                        candidates.push_back(std::move(candidate));
+                        ++added;
+                    } else {
+                        remember_smallest(std::move(candidate));
+                    }
+                } catch (...) {
+                    // Config failed to build an executable plan; skip it.
                 }
-            } catch (...) {
-                // Config failed to build an executable plan; skip it.
             }
+        };
+        append_unique(filtered, candidate_limit);
+        if (!instant_filtered.empty()) {
+            // Always evaluate the top instant-tree configs alongside the
+            // learned heuristic so the default instant choice cannot be
+            // displaced by candidate truncation.
+            constexpr size_t kInstantReserve = 8;
+            append_unique(instant_filtered, kInstantReserve);
         }
         if (candidates.empty()) {
             if (smallest) return smallest;
             TP_THROW(RuntimeError, "cuDNN: no executable engine configs for conv2d");
-        }
-        if (candidates.size() > candidate_limit) {
-            candidates.resize(candidate_limit);
         }
         if (candidates.size() == 1) return candidates[0];
 

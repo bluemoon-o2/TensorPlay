@@ -427,8 +427,13 @@ __global__ void softmax_wave_packed_forward(
   for (int g = 0; g < kGroups; ++g) {
 #pragma unroll
     for (int k = 0; k < kVec; ++k) {
-      const acc_t e = softmax_fast_exp(values[g][k] - max_value);
-      if (!LOG_MODE) values[g][k] = e;
+      const acc_t shifted = values[g][k] - max_value;
+      const acc_t e = softmax_fast_exp(shifted);
+      if constexpr (LOG_MODE) {
+        values[g][k] = shifted;
+      } else {
+        values[g][k] = e;
+      }
       sum += e;
     }
   }
@@ -440,9 +445,11 @@ __global__ void softmax_wave_packed_forward(
     SoftmaxWavePacket<scalar_t, kVec> packet;
 #pragma unroll
     for (int k = 0; k < kVec; ++k) {
-      packet.v[k] = static_cast<scalar_t>(
-          LOG_MODE ? values[g][k] - max_value - normalizer
-                   : values[g][k] * normalizer);
+      if constexpr (LOG_MODE) {
+        packet.v[k] = static_cast<scalar_t>(values[g][k] - normalizer);
+      } else {
+        packet.v[k] = static_cast<scalar_t>(values[g][k] * normalizer);
+      }
     }
     auto* dst_ptr = reinterpret_cast<SoftmaxWavePacket<scalar_t, kVec>*>(
         row_dst + g * kPacket + lane * kVec);
@@ -478,9 +485,9 @@ void launch_wave_softmax(out_t* dst, const scalar_t* src, int64_t batch_count,
         ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0) {
       const int rows = static_cast<int>(batch_count);
       const int groups = static_cast<int>(element_count / kPacketElems16);
-      constexpr int kRowsPerBlock = 4;
-      const int blocks = (rows + kRowsPerBlock - 1) / kRowsPerBlock;
-      const dim3 packed_threads(kWaveLanes, kRowsPerBlock, 1);
+      const int rows_per_block = (groups <= 2 && rows >= 2048) ? 8 : 4;
+      const int blocks = (rows + rows_per_block - 1) / rows_per_block;
+      const dim3 packed_threads(kWaveLanes, rows_per_block, 1);
       const int64_t l2_bytes = softmax_l2_cache_bytes(currentDevice());
       const bool streaming =
           l2_bytes > 0 &&
@@ -523,9 +530,9 @@ void launch_wave_softmax(out_t* dst, const scalar_t* src, int64_t batch_count,
         (reinterpret_cast<uintptr_t>(src) & 7) == 0) {
       const int rows = static_cast<int>(batch_count);
       const int groups = static_cast<int>(element_count / kPacketElems);
-      constexpr int kRowsPerBlock = 4;
-      const int blocks = (rows + kRowsPerBlock - 1) / kRowsPerBlock;
-      const dim3 packed_threads(kWaveLanes, kRowsPerBlock, 1);
+      const int rows_per_block = (groups <= 2 && rows >= 2048) ? 8 : 4;
+      const int blocks = (rows + rows_per_block - 1) / rows_per_block;
+      const dim3 packed_threads(kWaveLanes, rows_per_block, 1);
       const int64_t l2_bytes = softmax_l2_cache_bytes(currentDevice());
       const bool streaming =
           l2_bytes > 0 &&
@@ -789,7 +796,7 @@ __device__ __forceinline__ SoftmaxMS<compute_t> softmax_block_reduce_ms(
 template <typename scalar_t, typename compute_t, int PACKS, bool LOG_MODE,
           typename out_t, bool FULL_ROW = false>
 #if defined(USE_ROCM) || defined(USE_DCU)
-__global__ void __launch_bounds__(PACKS <= 2 ? 256 : 512)
+__global__ void __launch_bounds__(512)
 softmax_reg_packed_kernel(out_t* __restrict__ out,
                           const scalar_t* __restrict__ in,
                           int classes, int packets) {
@@ -1036,7 +1043,7 @@ bool try_reg_softmax(const Tensor& self, Tensor& result,
                                            static_cast<int>(softmax_size),
                                            packets);
       }
-    } else if (packets <= 512) {
+    } else if (packets <= 1024) {
       const int threads = static_cast<int>(wave_round((packets + 1) / 2));
       if (packets == 2 * threads) {
         softmax_reg_packed_kernel<scalar_t, compute_t, 2, LOG_MODE, out_t, true>
