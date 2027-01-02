@@ -1216,10 +1216,14 @@ Tensor randperm_kernel_cuda(int64_t n, DType dtype, Device device) {
         // exact uniformity.
         const double nd = static_cast<double>(n);
         const double log_term = std::log(0.9) * 12.0;
-        const int bits = (n == 1)
+        const int raw_bits = (n == 1)
             ? 1
             : std::min(64, std::max(1, static_cast<int>(std::ceil(
                   std::log2(nd - (6.0 * nd * nd + 1.0) / log_term)))));
+        // For moderate sizes, 32-bit random keys halve key traffic and radix
+        // passes while the island-shuffle pass preserves exact uniformity
+        // across any colliding keys (expected ~116 pairs at n = 1M).
+        const int bits = (n <= 10000000 && raw_bits > 32) ? 32 : raw_bits;
         if (bits <= 32) {
             const uint32_t mask = (bits == 32) ? ~uint32_t{0} : ((uint32_t{1} << bits) - 1);
             Tensor keys_in = Tensor::empty({n}, DType::Int32, device);

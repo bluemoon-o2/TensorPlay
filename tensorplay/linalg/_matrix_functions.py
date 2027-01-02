@@ -93,46 +93,14 @@ def _matrix_norm_1(A):
 def matrix_exp(A):
     """matrix_exp(A) -> Tensor
 
-    Square matrix exponential via the degree-13 Pade approximant with
-    scaling and squaring: ``A`` is halved until its 1-norm falls under the
-    approximant's accuracy threshold, then the result is squared back.
+    Square matrix exponential computed via the native operator (scaling and
+    squaring with factored Taylor polynomials for single CUDA float matrices
+    and diagonal Pade approximants otherwise).
     """
     check_floating(A, "matrix_exp")
     if A.dim() < 2 or A.shape[-1] != A.shape[-2]:
         raise ValueError("linalg.matrix_exp: input must contain square matrices")
-    n = A.shape[-1]
-    if n == 0:
-        return A.clone()
-    batch = list(A.shape[:-2])
-    dtype = A.dtype
-    eye = tensorplay.eye(n, dtype=dtype, device=A.device)
-    if batch:
-        eye = eye.expand(batch + [n, n]).contiguous()
-    theta13 = 5.371920351148152
-    b = [64764752532480000., 32382376266240000., 7771770303897600.,
-         1187353796428800., 129060195264000., 10559470521600.,
-         670442572800., 33522128640., 1323241920., 40840800., 960960.,
-         16380., 182., 1.]
-
-    norm = _matrix_norm_1(A)
-    s = 0
-    if norm > theta13:
-        s = max(1, int(tensorplay.ceil(tensorplay.log2(norm / theta13)).item()))
-        A_scaled = A / (2.0 ** s)
-    else:
-        A_scaled = A
-
-    A2 = A_scaled @ A_scaled
-    A4 = A2 @ A2
-    A6 = A2 @ A4
-    U = A_scaled @ (A6 @ (b[13] * A6 + b[11] * A4 + b[9] * A2)
-                    + b[7] * A6 + b[5] * A4 + b[3] * A2 + b[1] * eye)
-    V = A6 @ (b[12] * A6 + b[10] * A4 + b[8] * A2) \
-        + b[6] * A6 + b[4] * A4 + b[2] * A2 + b[0] * eye
-    result = solve(-U + V, U + V)
-    for _ in range(s):
-        result = result @ result
-    return result
+    return tensorplay._C.linalg_matrix_exp(A)
 
 
 def matrix_sqrth(A):

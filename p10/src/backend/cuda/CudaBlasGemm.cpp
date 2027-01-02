@@ -667,7 +667,7 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
     plan->candidates.resize(returned);
     plan->full_candidates_loaded = (req_candidates >= 64);
     // Split-K configs can crowd out fast non-workspace tiles on tall-K,
-    // small-M shapes; reserve up to 16 unique zero-workspace candidates so
+    // small-M shapes; reserve up to 32 unique zero-workspace candidates so
     // both families compete fairly during tuning.
     if (req_candidates >= 64 && macs < 20e9) {
         append_zero_ws_candidates(*plan, 32);
