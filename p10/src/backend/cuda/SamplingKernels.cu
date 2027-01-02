@@ -11,6 +11,8 @@
 #include <vector>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 
 #define CUDA_CHECK(condition) \
   do { \
@@ -1004,6 +1006,386 @@ __global__ void fused_sample_kernel(
   }
 }
 
+// Inverse of ordered_key for any 32-bit IEEE float.
+__device__ __forceinline__ float ordered_deconvert(unsigned int k) {
+  return __uint_as_float((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k);
+}
+
+// Finds the k-th largest bin in a 256-bin shared histogram using warps 0..7.
+// On exit, *desired and *desired_mask hold the updated MSB prefix and *k_rem
+// holds the remaining rank inside the chosen bin. Requires blockDim.x == 512.
+__device__ __forceinline__ void pick_desc_hist_bin(
+    const unsigned int* __restrict__ hist, int shift,
+    unsigned int* warp_totals, unsigned int* warp_offsets,
+    unsigned int* s_desired, unsigned int* s_desired_mask, int* s_k_rem) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  if (warp < 8) {
+    const int bin = 255 - tid;
+    const unsigned int count = hist[bin];
+    unsigned int incl = count;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const unsigned int y = __shfl_up_sync(0xffffffffu, incl, off);
+      if (lane >= off) incl += y;
+    }
+    if (lane == 31) warp_totals[warp] = incl;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    unsigned int run = 0u;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      const unsigned int t = warp_totals[w];
+      warp_offsets[w] = run;
+      run += t;
+    }
+  }
+  __syncthreads();
+  if (warp < 8) {
+    const int bin = 255 - tid;
+    const unsigned int count = hist[bin];
+    unsigned int incl = count;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const unsigned int y = __shfl_up_sync(0xffffffffu, incl, off);
+      if (lane >= off) incl += y;
+    }
+    const unsigned int global_incl = incl + warp_offsets[warp];
+    const unsigned int global_excl = global_incl - count;
+    const unsigned int k_cur = static_cast<unsigned int>(*s_k_rem);
+    if (global_excl < k_cur && global_incl >= k_cur) {
+      *s_desired |= static_cast<unsigned int>(bin) << shift;
+      *s_desired_mask |= 0xffu << shift;
+      *s_k_rem = static_cast<int>(k_cur - global_excl);
+    }
+  }
+  __syncthreads();
+}
+
+// Single-block fused top-k (+ optional top-p) sampler for wide vocabularies
+// (k <= 256, 8+ rows). Pass 1 computes each thread's maximum via coalesced
+// float4 loads with zero atomics; the k-th largest thread maximum is a safe
+// lower bound on the row's top-k threshold. Pass 2 gathers candidates >= that
+// bound into shared memory (falling back to an exact in-CTA 4-pass radix
+// select if a cluster/tie overflows 1024 candidates or NaN is present), then
+// runs softmax/top-p/multinomial over only the k kept entries.
+__global__ void __launch_bounds__(512)
+sample_topk_fused_kernel(
+    const float* __restrict__ logits,
+    const float* __restrict__ uniforms,
+    int64_t* __restrict__ dest,
+    int64_t cols, int top_k, float top_p, float inv_temp, bool use_p) {
+  constexpr int kThreads = 512;
+  constexpr int kMaxCand = 1024;
+  constexpr int kMaxTopK = 256;
+  constexpr int kNumWarps = kThreads / 32;
+
+  __shared__ int s_idxs[kThreads];
+  __shared__ unsigned int hist[256];
+  __shared__ unsigned int warp_totals[8];
+  __shared__ unsigned int warp_offsets[8];
+  __shared__ unsigned int s_desired;
+  __shared__ unsigned int s_desired_mask;
+  __shared__ int s_k_rem;
+  __shared__ int s_cand_count;
+  __shared__ int s_n_above;
+  __shared__ int s_n_eq;
+  __shared__ float cand_vals[kMaxCand];
+  __shared__ int cand_idxs[kMaxCand];
+  __shared__ float sel_vals[kMaxTopK];
+  __shared__ float sel_probs[kMaxTopK];
+  __shared__ int sel_idxs[kMaxTopK];
+  __shared__ float s_max_red[kNumWarps];
+  __shared__ int s_idx_red[kNumWarps];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const float* row_in = logits + row * cols;
+  const bool vec4_ok = ((reinterpret_cast<uintptr_t>(row_in) & 15u) == 0u);
+  const int64_t nvec = vec4_ok ? (cols >> 2) : 0;
+  const int64_t tail_start = nvec << 2;
+  const float4* row_v4 = reinterpret_cast<const float4*>(row_in);
+
+  // Pass 1: per-thread max over coalesced float4 loads (no atomics).
+  float my_max = -INFINITY;
+  int local_nan = 0;
+  if (vec4_ok) {
+    for (int64_t i = tid; i < nvec; i += kThreads) {
+      const float4 v = row_v4[i];
+      if (v.x != v.x || v.y != v.y || v.z != v.z || v.w != v.w) local_nan = 1;
+      my_max = fmaxf(my_max, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+    }
+  }
+  for (int64_t i = tail_start + tid; i < cols; i += kThreads) {
+    const float v = row_in[i];
+    if (v != v) local_nan = 1;
+    my_max = fmaxf(my_max, v);
+  }
+  const int has_nan = __syncthreads_or(local_nan);
+
+  int sel_count = 0;
+  if (!has_nan) {
+    // k-th largest among the 512 thread maxima via 4-pass 8-bit radix select.
+    const unsigned int my_key = ordered_key(my_max);
+    if (tid == 0) {
+      s_desired = 0u;
+      s_desired_mask = 0u;
+      s_k_rem = top_k;
+      s_cand_count = 0;
+    }
+    __syncthreads();
+    for (int pass = 0; pass < 4; ++pass) {
+      const int shift = 24 - pass * 8;
+      if (tid < 256) hist[tid] = 0u;
+      __syncthreads();
+      if ((my_key & s_desired_mask) == s_desired) {
+        atomicAdd(&hist[(my_key >> shift) & 0xffu], 1u);
+      }
+      __syncthreads();
+      pick_desc_hist_bin(hist, shift, warp_totals, warp_offsets,
+                         &s_desired, &s_desired_mask, &s_k_rem);
+    }
+    const float bound = ordered_deconvert(s_desired);
+
+    // Pass 2: gather all entries >= bound (guaranteed to contain >= top_k).
+    if (vec4_ok) {
+      for (int64_t i = tid; i < nvec; i += kThreads) {
+        const float4 v = row_v4[i];
+        const int base = static_cast<int>(i << 2);
+        if (v.x >= bound) {
+          const int slot = atomicAdd(&s_cand_count, 1);
+          if (slot < kMaxCand) { cand_vals[slot] = v.x; cand_idxs[slot] = base; }
+        }
+        if (v.y >= bound) {
+          const int slot = atomicAdd(&s_cand_count, 1);
+          if (slot < kMaxCand) { cand_vals[slot] = v.y; cand_idxs[slot] = base + 1; }
+        }
+        if (v.z >= bound) {
+          const int slot = atomicAdd(&s_cand_count, 1);
+          if (slot < kMaxCand) { cand_vals[slot] = v.z; cand_idxs[slot] = base + 2; }
+        }
+        if (v.w >= bound) {
+          const int slot = atomicAdd(&s_cand_count, 1);
+          if (slot < kMaxCand) { cand_vals[slot] = v.w; cand_idxs[slot] = base + 3; }
+        }
+      }
+    }
+    for (int64_t i = tail_start + tid; i < cols; i += kThreads) {
+      const float v = row_in[i];
+      if (v >= bound) {
+        const int slot = atomicAdd(&s_cand_count, 1);
+        if (slot < kMaxCand) { cand_vals[slot] = v; cand_idxs[slot] = static_cast<int>(i); }
+      }
+    }
+    __syncthreads();
+
+    const int cand_n = s_cand_count;
+    if (cand_n <= kMaxCand) {
+      sel_count = cand_n < top_k ? cand_n : top_k;
+      for (int t = 0; t < sel_count; ++t) {
+        float best_v = -INFINITY;
+        int best_slot = -1;
+        int best_i = 0x7fffffff;
+        for (int s = tid; s < cand_n; s += kThreads) {
+          const int ci = cand_idxs[s];
+          if (ci >= 0) {
+            const float cv = cand_vals[s];
+            if (cv > best_v || (best_slot < 0) || (cv == best_v && ci < best_i)) {
+              best_v = cv;
+              best_i = ci;
+              best_slot = s;
+            }
+          }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+          const int oi = __shfl_down_sync(0xffffffffu, best_i, off);
+          const int os = __shfl_down_sync(0xffffffffu, best_slot, off);
+          if (os >= 0 && (best_slot < 0 || ov > best_v || (ov == best_v && oi < best_i))) {
+            best_v = ov;
+            best_i = oi;
+            best_slot = os;
+          }
+        }
+        if (lane == 0) {
+          s_max_red[warp] = best_v;
+          s_idx_red[warp] = best_slot;
+          s_idxs[warp] = best_i;
+        }
+        __syncthreads();
+        if (warp == 0) {
+          float bv = lane < kNumWarps ? s_max_red[lane] : -INFINITY;
+          int bs = lane < kNumWarps ? s_idx_red[lane] : -1;
+          int bi = lane < kNumWarps ? s_idxs[lane] : 0x7fffffff;
+          #pragma unroll
+          for (int off = kNumWarps / 2; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            const int os = __shfl_down_sync(0xffffffffu, bs, off);
+            const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+            if (os >= 0 && (bs < 0 || ov > bv || (ov == bv && oi < bi))) {
+              bv = ov;
+              bs = os;
+              bi = oi;
+            }
+          }
+          if (lane == 0) {
+            sel_vals[t] = bv;
+            sel_idxs[t] = bi;
+            if (bs >= 0) cand_idxs[bs] = -1;
+          }
+        }
+        __syncthreads();
+      }
+    }
+  }
+
+  // Exact fallback when NaNs are present or >1024 entries tied/clustered >= bound.
+  if (sel_count == 0) {
+    if (tid == 0) {
+      s_desired = 0u;
+      s_desired_mask = 0u;
+      s_k_rem = top_k;
+      s_n_above = 0;
+      s_n_eq = 0;
+    }
+    __syncthreads();
+    for (int pass = 0; pass < 4; ++pass) {
+      const int shift = 24 - pass * 8;
+      if (tid < 256) hist[tid] = 0u;
+      __syncthreads();
+      const unsigned int desired = s_desired;
+      const unsigned int mask = s_desired_mask;
+      if (vec4_ok) {
+        for (int64_t i = tid; i < nvec; i += kThreads) {
+          const float4 v = row_v4[i];
+          const unsigned int k0 = ordered_key(v.x);
+          const unsigned int k1 = ordered_key(v.y);
+          const unsigned int k2 = ordered_key(v.z);
+          const unsigned int k3 = ordered_key(v.w);
+          if ((k0 & mask) == desired) atomicAdd(&hist[(k0 >> shift) & 0xffu], 1u);
+          if ((k1 & mask) == desired) atomicAdd(&hist[(k1 >> shift) & 0xffu], 1u);
+          if ((k2 & mask) == desired) atomicAdd(&hist[(k2 >> shift) & 0xffu], 1u);
+          if ((k3 & mask) == desired) atomicAdd(&hist[(k3 >> shift) & 0xffu], 1u);
+        }
+      }
+      for (int64_t i = tail_start + tid; i < cols; i += kThreads) {
+        const unsigned int k = ordered_key(row_in[i]);
+        if ((k & mask) == desired) atomicAdd(&hist[(k >> shift) & 0xffu], 1u);
+      }
+      __syncthreads();
+      pick_desc_hist_bin(hist, shift, warp_totals, warp_offsets,
+                         &s_desired, &s_desired_mask, &s_k_rem);
+    }
+    const unsigned int kth_key = s_desired;
+    for (int64_t i = tid; i < cols; i += kThreads) {
+      const float v = row_in[i];
+      const unsigned int k = ordered_key(v);
+      if (k > kth_key) {
+        const int slot = atomicAdd(&s_n_above, 1);
+        if (slot < top_k) { sel_vals[slot] = v; sel_idxs[slot] = static_cast<int>(i); }
+      }
+    }
+    __syncthreads();
+    const int n_above = s_n_above < top_k ? s_n_above : top_k;
+    const int eq_need = top_k - n_above;
+    if (eq_need > 0) {
+      for (int64_t i = tid; i < cols; i += kThreads) {
+        const float v = row_in[i];
+        if (ordered_key(v) == kth_key) {
+          const int slot = atomicAdd(&s_n_eq, 1);
+          if (slot < eq_need) {
+            sel_vals[n_above + slot] = v;
+            sel_idxs[n_above + slot] = static_cast<int>(i);
+          }
+        }
+      }
+      __syncthreads();
+    }
+    sel_count = n_above + (s_n_eq < eq_need ? s_n_eq : eq_need);
+    if (tid == 0) {
+      // Sort descending so softmax/top-p runs on the exact same order.
+      for (int i = 1; i < sel_count; ++i) {
+        const float kv = sel_vals[i];
+        const int ki = sel_idxs[i];
+        int j = i - 1;
+        while (j >= 0 && (sel_vals[j] < kv || (sel_vals[j] == kv && sel_idxs[j] > ki))) {
+          sel_vals[j + 1] = sel_vals[j];
+          sel_idxs[j + 1] = sel_idxs[j];
+          --j;
+        }
+        sel_vals[j + 1] = kv;
+        sel_idxs[j + 1] = ki;
+      }
+    }
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    if (sel_count <= 0) {
+      dest[row] = 0;
+      return;
+    }
+    const float m = sel_vals[0];
+    if (!(m > -INFINITY) || (m != m)) {
+      dest[row] = static_cast<int64_t>(sel_idxs[0] >= 0 ? sel_idxs[0] : 0);
+      return;
+    }
+    float sum = 0.f;
+    for (int i = 0; i < sel_count; ++i) {
+      const float e = expf((sel_vals[i] - m) * inv_temp);
+      sel_probs[i] = e;
+      sum += e;
+    }
+    if (!(sum > 0.f)) {
+      dest[row] = static_cast<int64_t>(sel_idxs[0] >= 0 ? sel_idxs[0] : 0);
+      return;
+    }
+    const float inv_sum = 1.f / sum;
+    for (int i = 0; i < sel_count; ++i) sel_probs[i] *= inv_sum;
+
+    int keep_n = sel_count;
+    if (use_p) {
+      float cum = 0.f;
+      int cut = sel_count - 1;
+      for (int i = 0; i < sel_count; ++i) {
+        cum += sel_probs[i];
+        if (cum >= top_p) {
+          cut = i;
+          break;
+        }
+      }
+      const float cut_val = sel_vals[cut];
+      keep_n = cut + 1;
+      while (keep_n < sel_count && sel_vals[keep_n] == cut_val) {
+        ++keep_n;
+      }
+      float kept_sum = 0.f;
+      for (int i = 0; i < keep_n; ++i) kept_sum += sel_probs[i];
+      if (kept_sum > 0.f) {
+        const float inv_kept = 1.f / kept_sum;
+        for (int i = 0; i < keep_n; ++i) sel_probs[i] *= inv_kept;
+      }
+    }
+
+    const float u = uniforms[row];
+    float acc = 0.f;
+    int picked = keep_n - 1;
+    for (int i = 0; i < keep_n; ++i) {
+      acc += sel_probs[i];
+      if (acc >= u) {
+        picked = i;
+        break;
+      }
+    }
+    dest[row] = static_cast<int64_t>(sel_idxs[picked]);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Host wrappers
 // ---------------------------------------------------------------------------
@@ -1115,6 +1497,16 @@ Tensor sample_kernel_cuda(const Tensor& logits, double temperature, int64_t top_
     const bool use_p = top_p < 1.0;
     const bool plain = !use_k && !use_p;
     const float inv_temp = static_cast<float>(1.0 / temperature);
+    if (use_k && top_k <= 256 && rows >= 8 && cols >= 4096 &&
+        cols <= std::numeric_limits<int32_t>::max()) {
+      sample_topk_fused_kernel<<<static_cast<unsigned>(rows), 512, 0,
+                                 getCurrentCUDAStream().stream()>>>(
+          input.data_ptr<float>(), uniforms.data_ptr<float>(),
+          result.data_ptr<int64_t>(), cols, static_cast<int>(top_k),
+          static_cast<float>(top_p), inv_temp, use_p);
+      TP_CUDA_CHECK(cudaGetLastError());
+      return result;
+    }
     const size_t smem_fast = static_cast<size_t>(kThreads + nchunks + 1) * sizeof(float);
     if (nchunks <= 512 && smem_fast <= 48 * 1024) {
       Tensor stats = Tensor::empty({rows * nchunks * 2}, DType::Float32, input.device());

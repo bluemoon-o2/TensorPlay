@@ -300,6 +300,139 @@ welford_rows_float_vec4_kernel(
     }
 }
 
+// Sub-warp / single-warp vectorized reduction for short aligned float32 rows
+// (16 <= slice < 512, slice % 4 == 0). Avoids scalar per-element divisions,
+// shared memory, and block barriers on high-row-count shapes such as (M, N, 64).
+template <int LanesPerRow, int VecsPerLane, bool FullTile>
+__global__ void __launch_bounds__(256)
+welford_rows_float_subwarp_vec4_kernel(
+        const float* __restrict__ input, int64_t rows, int slice,
+        FloatMomentOps ops, float* __restrict__ moment,
+        float* __restrict__ mean) {
+    static_assert(256 % LanesPerRow == 0, "block size divides rows per block");
+    constexpr int kRowsPerBlock = 256 / LanesPerRow;
+    const int row_in_block = static_cast<int>(threadIdx.x) / LanesPerRow;
+    const int lane_in_row = static_cast<int>(threadIdx.x) & (LanesPerRow - 1);
+    const int64_t row =
+        static_cast<int64_t>(blockIdx.x) * kRowsPerBlock + row_in_block;
+    const int nvec = slice >> 2;
+
+    FloatMoment value{};
+    if (row < rows) {
+        const auto* vecs = reinterpret_cast<const float4*>(input + row * slice);
+        float4 loaded[VecsPerLane];
+        int count = 0;
+        if constexpr (FullTile) {
+            #pragma unroll
+            for (int k = 0; k < VecsPerLane; ++k) {
+                loaded[k] = vecs[lane_in_row + k * LanesPerRow];
+            }
+            count = VecsPerLane * 4;
+        } else {
+            #pragma unroll
+            for (int k = 0; k < VecsPerLane; ++k) {
+                const int idx = lane_in_row + k * LanesPerRow;
+                if (idx < nvec) {
+                    loaded[k] = vecs[idx];
+                    count += 4;
+                }
+            }
+        }
+
+        if constexpr (FullTile) {
+            constexpr int kElems = VecsPerLane * 4;
+            constexpr float kInvElems = 1.0f / static_cast<float>(kElems);
+            const float ref = loaded[0].x;
+            float sum_d =
+                (loaded[0].y - ref) + (loaded[0].z - ref) + (loaded[0].w - ref);
+            #pragma unroll
+            for (int k = 1; k < VecsPerLane; ++k) {
+                sum_d += (loaded[k].x - ref) + (loaded[k].y - ref) +
+                         (loaded[k].z - ref) + (loaded[k].w - ref);
+            }
+            const float local_mean = fmaf(sum_d, kInvElems, ref);
+            float local_m2 = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < VecsPerLane; ++k) {
+                const float d0 = loaded[k].x - local_mean;
+                const float d1 = loaded[k].y - local_mean;
+                const float d2 = loaded[k].z - local_mean;
+                const float d3 = loaded[k].w - local_mean;
+                local_m2 = fmaf(d0, d0, local_m2);
+                local_m2 = fmaf(d1, d1, local_m2);
+                local_m2 = fmaf(d2, d2, local_m2);
+                local_m2 = fmaf(d3, d3, local_m2);
+            }
+            if (isfinite(ref) && isfinite(local_mean) && isfinite(local_m2)) {
+                value = {local_mean, local_m2, kElems, static_cast<float>(kElems)};
+            } else {
+                #pragma unroll
+                for (int k = 0; k < VecsPerLane; ++k) {
+                    value = ops.reduce(value, loaded[k].x, 0);
+                    value = ops.reduce(value, loaded[k].y, 0);
+                    value = ops.reduce(value, loaded[k].z, 0);
+                    value = ops.reduce(value, loaded[k].w, 0);
+                }
+            }
+        } else if (count > 0) {
+            const float ref = loaded[0].x;
+            float sum_d =
+                (loaded[0].y - ref) + (loaded[0].z - ref) + (loaded[0].w - ref);
+            #pragma unroll
+            for (int k = 1; k < VecsPerLane; ++k) {
+                if (lane_in_row + k * LanesPerRow < nvec) {
+                    sum_d += (loaded[k].x - ref) + (loaded[k].y - ref) +
+                             (loaded[k].z - ref) + (loaded[k].w - ref);
+                }
+            }
+            const float local_mean =
+                fmaf(sum_d, 1.0f / static_cast<float>(count), ref);
+            float local_m2 = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < VecsPerLane; ++k) {
+                if (lane_in_row + k * LanesPerRow < nvec) {
+                    const float d0 = loaded[k].x - local_mean;
+                    const float d1 = loaded[k].y - local_mean;
+                    const float d2 = loaded[k].z - local_mean;
+                    const float d3 = loaded[k].w - local_mean;
+                    local_m2 = fmaf(d0, d0, local_m2);
+                    local_m2 = fmaf(d1, d1, local_m2);
+                    local_m2 = fmaf(d2, d2, local_m2);
+                    local_m2 = fmaf(d3, d3, local_m2);
+                }
+            }
+            if (isfinite(ref) && isfinite(local_mean) && isfinite(local_m2)) {
+                value = {local_mean, local_m2, count, static_cast<float>(count)};
+            } else {
+                #pragma unroll
+                for (int k = 0; k < VecsPerLane; ++k) {
+                    if (lane_in_row + k * LanesPerRow < nvec) {
+                        value = ops.reduce(value, loaded[k].x, 0);
+                        value = ops.reduce(value, loaded[k].y, 0);
+                        value = ops.reduce(value, loaded[k].z, 0);
+                        value = ops.reduce(value, loaded[k].w, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int offset = LanesPerRow / 2; offset > 0; offset >>= 1) {
+        const FloatMoment other =
+            reduction::reduce_warp_shuffle_down(value, TP_WARP_MASK, offset);
+        if constexpr (FullTile) {
+            value = combine_equal_count(value, other);
+        } else {
+            value = ops.combine(value, other);
+        }
+    }
+    if (lane_in_row == 0 && row < rows) {
+        moment[row] = ops.project(value);
+        if (mean != nullptr) mean[row] = ops.project_second(value);
+    }
+}
+
 Tensor welford_rows_float(
         const Tensor& input, const ReductionSpec& spec, const RowMomentPlan& plan,
         bool keepdim, int64_t correction, bool take_sqrt, Tensor* mean = nullptr) {
@@ -316,6 +449,34 @@ Tensor welford_rows_float(
     const FloatMomentOps ops{static_cast<float>(correction), take_sqrt};
     const auto stream = getCurrentCUDAStream().stream();
     const unsigned grid = static_cast<unsigned>(plan.rows);
+    const bool subwarp_ok =
+        slice >= 16 && slice < 512 && (slice % 4 == 0) &&
+        (reinterpret_cast<uintptr_t>(in_ptr) % alignof(float4) == 0);
+    if (subwarp_ok) {
+        if (slice == 32) {
+            const unsigned g = static_cast<unsigned>((plan.rows + 31) / 32);
+            welford_rows_float_subwarp_vec4_kernel<8, 1, true><<<g, 256, 0, stream>>>(
+                in_ptr, plan.rows, slice, ops, moment_ptr, mean_ptr);
+        } else if (slice == 64) {
+            const unsigned g = static_cast<unsigned>((plan.rows + 15) / 16);
+            welford_rows_float_subwarp_vec4_kernel<16, 1, true><<<g, 256, 0, stream>>>(
+                in_ptr, plan.rows, slice, ops, moment_ptr, mean_ptr);
+        } else if (slice == 128) {
+            const unsigned g = static_cast<unsigned>((plan.rows + 7) / 8);
+            welford_rows_float_subwarp_vec4_kernel<32, 1, true><<<g, 256, 0, stream>>>(
+                in_ptr, plan.rows, slice, ops, moment_ptr, mean_ptr);
+        } else if (slice == 256) {
+            const unsigned g = static_cast<unsigned>((plan.rows + 7) / 8);
+            welford_rows_float_subwarp_vec4_kernel<32, 2, true><<<g, 256, 0, stream>>>(
+                in_ptr, plan.rows, slice, ops, moment_ptr, mean_ptr);
+        } else {
+            const unsigned g = static_cast<unsigned>((plan.rows + 7) / 8);
+            welford_rows_float_subwarp_vec4_kernel<32, 4, false><<<g, 256, 0, stream>>>(
+                in_ptr, plan.rows, slice, ops, moment_ptr, mean_ptr);
+        }
+        checkCuda(cudaGetLastError(), "CUDA moment row reduction launch");
+        return moment;
+    }
     const bool vec4_ok =
         slice >= 512 && slice <= 8192 && (slice % 4 == 0) &&
         (reinterpret_cast<uintptr_t>(in_ptr) % alignof(float4) == 0);
