@@ -1,5 +1,6 @@
 #include "CudaDispatchHelpers.cuh"
 #include "Convolution.h"
+#include "StreamingAccess.cuh"
 
 #include <cuda_runtime.h>
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(USE_ROCM) && !defined(USE_DCU) && !defined(USE_COREX)
@@ -318,7 +319,7 @@ __device__ __forceinline__ void depthwise_load_row_lcr(
     out_r = r;
 }
 
-template <typename T, bool ALIGNED_PAIR>
+template <typename T, bool ALIGNED_PAIR, bool STREAMING = false>
 __device__ __forceinline__ void depthwise_load_pair_f32(
     const T* __restrict__ row_ptr, bool valid_row, int W, int col0,
     float& v0, float& v1) {
@@ -331,20 +332,25 @@ __device__ __forceinline__ void depthwise_load_pair_f32(
         if (col0 >= 0 && col0 + 1 < W) {
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(USE_ROCM) && !defined(USE_DCU) && !defined(USE_COREX)
             if constexpr (std::is_same_v<T, tensorplay::Half>) {
-                const float2 f = __half22float2(
-                    *reinterpret_cast<const __half2*>(row_ptr + col0));
+                const uint32_t raw = STREAMING
+                    ? tp_ldcs(reinterpret_cast<const uint32_t*>(row_ptr + col0))
+                    : *reinterpret_cast<const uint32_t*>(row_ptr + col0);
+                const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&raw));
                 v0 = f.x;
                 v1 = f.y;
                 return;
             } else if constexpr (std::is_same_v<T, tensorplay::BFloat16>) {
-                const float2 f = __bfloat1622float2(
-                    *reinterpret_cast<const __nv_bfloat162*>(row_ptr + col0));
+                const uint32_t raw = STREAMING
+                    ? tp_ldcs(reinterpret_cast<const uint32_t*>(row_ptr + col0))
+                    : *reinterpret_cast<const uint32_t*>(row_ptr + col0);
+                const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw));
                 v0 = f.x;
                 v1 = f.y;
                 return;
             } else {
-                const float2 f =
-                    *reinterpret_cast<const float2*>(row_ptr + col0);
+                const float2 f = STREAMING
+                    ? tp_ldcs(reinterpret_cast<const float2*>(row_ptr + col0))
+                    : *reinterpret_cast<const float2*>(row_ptr + col0);
                 v0 = f.x;
                 v1 = f.y;
                 return;
@@ -372,16 +378,18 @@ __device__ __forceinline__ void depthwise_store_pair_f32(
         if (col0 + 1 < W) {
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(USE_ROCM) && !defined(USE_DCU) && !defined(USE_COREX)
             if constexpr (std::is_same_v<T, tensorplay::Half>) {
-                *reinterpret_cast<__half2*>(row_ptr + col0) =
-                    __float22half2_rn(make_float2(v0, v1));
+                const __half2 p = __float22half2_rn(make_float2(v0, v1));
+                tp_stcs(reinterpret_cast<uint32_t*>(row_ptr + col0),
+                        *reinterpret_cast<const uint32_t*>(&p));
                 return;
             } else if constexpr (std::is_same_v<T, tensorplay::BFloat16>) {
-                *reinterpret_cast<__nv_bfloat162*>(row_ptr + col0) =
-                    __float22bfloat162_rn(make_float2(v0, v1));
+                const __nv_bfloat162 p = __float22bfloat162_rn(make_float2(v0, v1));
+                tp_stcs(reinterpret_cast<uint32_t*>(row_ptr + col0),
+                        *reinterpret_cast<const uint32_t*>(&p));
                 return;
             } else {
-                *reinterpret_cast<float2*>(row_ptr + col0) =
-                    make_float2(v0, v1);
+                tp_stcs(reinterpret_cast<float2*>(row_ptr + col0),
+                        make_float2(v0, v1));
                 return;
             }
 #else
@@ -440,8 +448,11 @@ __device__ __forceinline__ float depthwise_shfl_down_off(float v, int off) {
 // Each block handles one (c, n) plane; each warp processes 2 adjacent columns
 // per lane (covering W <= 64 in a single pass on warp32) keeping a 3-row
 // sliding window of dy in registers via warp shuffles.
+constexpr int kDepthwiseWgradThreads = 128;
+
 template <typename T, bool ALIGNED_PAIR>
-__global__ void depthwise_conv2d_grad_input_3x3_s1_nchw_kernel(
+__global__ void __launch_bounds__(128)
+depthwise_conv2d_grad_input_3x3_s1_nchw_kernel(
     int H, int W, int OH, int OW, int ph, int pw, int channels,
     const T* __restrict__ grad_output, const T* __restrict__ weight,
     T* __restrict__ grad_input) {
@@ -525,11 +536,13 @@ __global__ void depthwise_conv2d_grad_input_3x3_s1_nchw_kernel(
 }
 
 // Specialized NCHW 3x3 stride-1 dilation-1 filter gradient with deterministic
-// batch splitting across grid.y.  Each warp processes 2 adjacent columns per
-// lane (covering OW <= 64 in a single pass on warp32) keeping a 3-row sliding
-// window of x in registers via warp shuffles.
+// batch splitting across grid.y (128-thread / 4-warp blocks matching dgrad's
+// occupancy and grid geometry).  Each warp processes 2 adjacent columns per
+// lane (covering OW <= 64 in a single pass on warp32), streams read-once dy
+// via tp_ldcs, and overlaps the next x row load under the r0/r1 FMAs.
 template <typename T, bool WRITE_PARTIALS, bool ALIGNED_PAIR>
-__global__ void depthwise_conv2d_grad_weight_3x3_s1_nchw_kernel(
+__global__ void __launch_bounds__(kDepthwiseWgradThreads)
+depthwise_conv2d_grad_weight_3x3_s1_nchw_kernel(
     int batch, int channels, int multiplier, int H, int W, int OH, int OW,
     int ph, int pw, int split_n,
     const T* __restrict__ grad_output, const T* __restrict__ input,
@@ -547,7 +560,7 @@ __global__ void depthwise_conv2d_grad_weight_3x3_s1_nchw_kernel(
 
     const int lane = static_cast<int>(threadIdx.x) & (kDepthwiseWarpSize - 1);
     const int warp = static_cast<int>(threadIdx.x) / kDepthwiseWarpSize;
-    const int warps = static_cast<int>(blockDim.x) / kDepthwiseWarpSize;
+    constexpr int warps = kDepthwiseWgradThreads / kDepthwiseWarpSize;
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
     float acc3 = 0.0f, acc4 = 0.0f, acc5 = 0.0f;
@@ -575,9 +588,9 @@ __global__ void depthwise_conv2d_grad_weight_3x3_s1_nchw_kernel(
                         (static_cast<int64_t>(n) * channels + in_channel) * in_plane;
                     for (int ow_base = 0; ow_base < OW; ow_base += kColsPerPass) {
                         const int ow0 = ow_base + lane * 2;
+                        const int col0 = ow0 + col_bias;
                         float l0, c0_0, c1_0, r1_0;
                         float l1, c0_1, c1_1, r1_1;
-                        float l2, c0_2, c1_2, r1_2;
                         const int hi0 = oh_begin - ph;
                         const bool v0 = (hi0 >= 0 && hi0 < H);
                         depthwise_load_row_pair_lcr<T, ALIGNED_PAIR>(
@@ -589,24 +602,49 @@ __global__ void depthwise_conv2d_grad_weight_3x3_s1_nchw_kernel(
                             v1 ? x + static_cast<int64_t>(hi1) * W : x,
                             v1, W, ow_base, col_bias, lane, l1, c0_1, c1_1, r1_1);
                         for (int oh = oh_begin; oh < oh_end; ++oh) {
-                            const int hi2 = oh + 2 - ph;
-                            const bool v2 = (hi2 >= 0 && hi2 < H);
-                            depthwise_load_row_pair_lcr<T, ALIGNED_PAIR>(
-                                v2 ? x + static_cast<int64_t>(hi2) * W : x,
-                                v2, W, ow_base, col_bias, lane, l2, c0_2, c1_2, r1_2);
                             float dy0, dy1;
-                            depthwise_load_pair_f32<T, ALIGNED_PAIR>(
+                            depthwise_load_pair_f32<T, ALIGNED_PAIR, true>(
                                 dy + static_cast<int64_t>(oh) * OW,
                                 true, OW, ow0, dy0, dy1);
-                            acc0 = fmaf(dy0, l0, fmaf(dy1, c0_0, acc0));
-                            acc1 = fmaf(dy0, c0_0, fmaf(dy1, c1_0, acc1));
-                            acc2 = fmaf(dy0, c1_0, fmaf(dy1, r1_0, acc2));
-                            acc3 = fmaf(dy0, l1, fmaf(dy1, c0_1, acc3));
-                            acc4 = fmaf(dy0, c0_1, fmaf(dy1, c1_1, acc4));
-                            acc5 = fmaf(dy0, c1_1, fmaf(dy1, r1_1, acc5));
-                            acc6 = fmaf(dy0, l2, fmaf(dy1, c0_2, acc6));
-                            acc7 = fmaf(dy0, c0_2, fmaf(dy1, c1_2, acc7));
-                            acc8 = fmaf(dy0, c1_2, fmaf(dy1, r1_2, acc8));
+                            const int hi2 = oh + 2 - ph;
+                            const bool v2 = (hi2 >= 0 && hi2 < H);
+                            const T* x2_row = v2 ? x + static_cast<int64_t>(hi2) * W : x;
+                            float c0_2, c1_2;
+                            depthwise_load_pair_f32<T, ALIGNED_PAIR, false>(
+                                x2_row, v2, W, col0, c0_2, c1_2);
+                            // Accumulate rows 0 and 1 while x2_row is in flight.
+                            acc0 = fmaf(dy0, l0, acc0);
+                            acc0 = fmaf(dy1, c0_0, acc0);
+                            acc1 = fmaf(dy0, c0_0, acc1);
+                            acc1 = fmaf(dy1, c1_0, acc1);
+                            acc2 = fmaf(dy0, c1_0, acc2);
+                            acc2 = fmaf(dy1, r1_0, acc2);
+                            acc3 = fmaf(dy0, l1, acc3);
+                            acc3 = fmaf(dy1, c0_1, acc3);
+                            acc4 = fmaf(dy0, c0_1, acc4);
+                            acc4 = fmaf(dy1, c1_1, acc4);
+                            acc5 = fmaf(dy0, c1_1, acc5);
+                            acc5 = fmaf(dy1, r1_1, acc5);
+                            float l2 = depthwise_shfl_up(c1_2, lane);
+                            if (lane == 0) {
+                                const int wl = ow_base + col_bias - 1;
+                                l2 = (v2 && wl >= 0 && wl < W)
+                                         ? static_cast<float>(x2_row[wl])
+                                         : 0.0f;
+                            }
+                            float r1_2 = depthwise_shfl_down(c0_2, lane);
+                            if (lane == kDepthwiseWarpSize - 1) {
+                                const int wr = ow_base + kColsPerPass + col_bias;
+                                r1_2 = (v2 && wr >= 0 && wr < W)
+                                           ? static_cast<float>(x2_row[wr])
+                                           : 0.0f;
+                            }
+                            acc6 = fmaf(dy0, l2, acc6);
+                            acc6 = fmaf(dy1, c0_2, acc6);
+                            acc7 = fmaf(dy0, c0_2, acc7);
+                            acc7 = fmaf(dy1, c1_2, acc7);
+                            acc8 = fmaf(dy0, c1_2, acc8);
+                            acc8 = fmaf(dy1, r1_2, acc8);
                             l0 = l1; c0_0 = c0_1; c1_0 = c1_1; r1_0 = r1_1;
                             l1 = l2; c0_1 = c0_2; c1_1 = c1_2; r1_1 = r1_2;
                         }
@@ -624,7 +662,7 @@ __global__ void depthwise_conv2d_grad_weight_3x3_s1_nchw_kernel(
             acc[t] += depthwise_shfl_down_off(acc[t], off);
         }
     }
-    __shared__ float warp_sums[(kDepthwiseThreads / kDepthwiseWarpSize) * 9];
+    __shared__ float warp_sums[warps * 9];
     if (lane == 0) {
 #pragma unroll
         for (int t = 0; t < 9; ++t) {
@@ -635,6 +673,7 @@ __global__ void depthwise_conv2d_grad_weight_3x3_s1_nchw_kernel(
     if (threadIdx.x < 9) {
         const int t = static_cast<int>(threadIdx.x);
         float total = 0.0f;
+#pragma unroll
         for (int w = 0; w < warps; ++w) {
             total += warp_sums[w * 9 + t];
         }
@@ -1280,8 +1319,8 @@ Tensor conv2d_depthwise_grad_weight_cuda(
     if (rr == 3 && ss == 3 && sh == 1 && sw == 1 && dh == 1 && dw == 1 &&
         oh >= 2 && ow >= 8 && K <= 65535 && batch > 0) {
         int split_n = 1;
-        if (batch > 1 && K < 1024) {
-            const int want = static_cast<int>((1024 + K - 1) / K);
+        if (batch > 1 && K < 4096) {
+            const int want = static_cast<int>((4096 + K - 1) / K);
             split_n = std::min(batch, std::min(want, 32));
         }
         const int64_t n_per_split = (batch + split_n - 1) / split_n;
@@ -1305,13 +1344,13 @@ Tensor conv2d_depthwise_grad_weight_cuda(
             if (split_n > 1) {
                 if (aligned_pair) {
                     depthwise_conv2d_grad_weight_3x3_s1_nchw_kernel<T, true, true>
-                        <<<fast_grid, kDepthwiseThreads, 0, stream>>>(
+                        <<<fast_grid, kDepthwiseWgradThreads, 0, stream>>>(
                             batch, channels, mult, h_extent, w_extent, oh, ow,
                             ph, pw, split_n, dy.data_ptr<T>(), x.data_ptr<T>(),
                             part_ptr, nullptr);
                 } else {
                     depthwise_conv2d_grad_weight_3x3_s1_nchw_kernel<T, true, false>
-                        <<<fast_grid, kDepthwiseThreads, 0, stream>>>(
+                        <<<fast_grid, kDepthwiseWgradThreads, 0, stream>>>(
                             batch, channels, mult, h_extent, w_extent, oh, ow,
                             ph, pw, split_n, dy.data_ptr<T>(), x.data_ptr<T>(),
                             part_ptr, nullptr);
@@ -1326,13 +1365,13 @@ Tensor conv2d_depthwise_grad_weight_cuda(
             } else {
                 if (aligned_pair) {
                     depthwise_conv2d_grad_weight_3x3_s1_nchw_kernel<T, false, true>
-                        <<<fast_grid, kDepthwiseThreads, 0, stream>>>(
+                        <<<fast_grid, kDepthwiseWgradThreads, 0, stream>>>(
                             batch, channels, mult, h_extent, w_extent, oh, ow,
                             ph, pw, 1, dy.data_ptr<T>(), x.data_ptr<T>(),
                             nullptr, grad_weight.data_ptr<T>());
                 } else {
                     depthwise_conv2d_grad_weight_3x3_s1_nchw_kernel<T, false, false>
-                        <<<fast_grid, kDepthwiseThreads, 0, stream>>>(
+                        <<<fast_grid, kDepthwiseWgradThreads, 0, stream>>>(
                             batch, channels, mult, h_extent, w_extent, oh, ow,
                             ph, pw, 1, dy.data_ptr<T>(), x.data_ptr<T>(),
                             nullptr, grad_weight.data_ptr<T>());

@@ -663,6 +663,11 @@ __global__ void instance_norm_bwd_reg_vec_kernel(
 
     GNVec<T, V> x_reg[kSlots];
     GNVec<T, V> dy_reg[kSlots];
+    ACC x0 = ACC(0);
+    if constexpr (!HasSavedStats) {
+        const ACC x0_raw = static_cast<ACC>(X[row * spatial]);
+        x0 = ::isfinite(x0_raw) ? x0_raw : ACC(0);
+    }
     ACC sum_x = ACC(0), sum_dy = ACC(0);
 #pragma unroll
     for (int s = 0; s < kSlots; ++s) {
@@ -683,7 +688,7 @@ __global__ void instance_norm_bwd_reg_vec_kernel(
 #pragma unroll
             for (int k = 0; k < V; ++k) {
                 if constexpr (!HasSavedStats) {
-                    sum_x += static_cast<ACC>(xp.v[k]);
+                    sum_x += static_cast<ACC>(xp.v[k]) - x0;
                 }
                 sum_dy += static_cast<ACC>(dp.v[k]);
             }
@@ -728,7 +733,9 @@ __global__ void instance_norm_bwd_reg_vec_kernel(
     block_reduce2(sum_x, sum_dy);
 
     const ACC scale = ACC(1) / static_cast<ACC>(spatial);
-    const ACC mm = HasSavedStats ? mean_buf[row] : (sum_x * scale);
+    const ACC base = HasSavedStats ? mean_buf[row] : x0;
+    const ACC d_mean = HasSavedStats ? ACC(0) : (sum_x * scale);
+    const ACC mm = base + d_mean;
     __syncthreads();
 
     ACC sq_diff = ACC(0), sum_dy_xmu = ACC(0);
@@ -738,7 +745,7 @@ __global__ void instance_norm_bwd_reg_vec_kernel(
         if (j < nv) {
 #pragma unroll
             for (int k = 0; k < V; ++k) {
-                const ACC xmu = static_cast<ACC>(x_reg[s].v[k]) - mm;
+                const ACC xmu = (static_cast<ACC>(x_reg[s].v[k]) - base) - d_mean;
                 if constexpr (!HasSavedStats) {
                     sq_diff += xmu * xmu;
                 }
@@ -771,7 +778,7 @@ __global__ void instance_norm_bwd_reg_vec_kernel(
             GNVec<T, V> o;
 #pragma unroll
             for (int k = 0; k < V; ++k) {
-                const ACC xmu = static_cast<ACC>(x_reg[s].v[k]) - mm;
+                const ACC xmu = (static_cast<ACC>(x_reg[s].v[k]) - base) - d_mean;
                 o.v[k] = static_cast<T>(
                     c1 * static_cast<ACC>(dy_reg[s].v[k]) + a2 * xmu + c3);
             }

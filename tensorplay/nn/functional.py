@@ -2383,6 +2383,8 @@ def cosine_similarity(x1: Tensor, x2: Tensor, dim: int = 1, eps: float = 1e-8) -
     float64 for float32), so that squaring large values cannot overflow the
     accumulator and turn the result into NaN.
     """
+    if x1.device.type == "cuda" and x2.device.type == "cuda":
+        return tensorplay._C.cosine_similarity(x1, x2, dim, eps)
     if (
         x1.device.type == "cpu"
         and x2.device.type == "cpu"

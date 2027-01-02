@@ -18,6 +18,7 @@
 #include <array>
 #include <climits>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <limits>
 #include <optional>
@@ -412,6 +413,139 @@ void launch_avg_pool3d_forward(const Tensor& input, Tensor& output,
     }
 }
 
+// Atomic-free gather backward for 1D depth-window stride-1 avg_pool3d
+// (kH == kW == 1, sD == sH == sW == 1, pH == pW == 0, !ceil_mode).
+// Each block processes one (nc, d) slice with uniform [od_start, od_end) loop
+// bounds and coalesced hw indexing; skips Tensor::zeros and all global atomics.
+template <typename scalar_t, typename acc_t>
+__global__ void avg_pool3d_depth1d_s1_bwd_kernel(
+    const scalar_t* __restrict__ grad_output,
+    scalar_t* __restrict__ grad_input,
+    int32_t in_d, int32_t out_d, int32_t hw,
+    int32_t kD, int32_t pD,
+    bool count_include_pad, bool has_div_override, acc_t div_override,
+    bool uniform_div, acc_t inv_div) {
+    const int32_t hw_idx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (hw_idx >= hw) return;
+    const int32_t nc_d = static_cast<int32_t>(blockIdx.y);
+    const int32_t nc = nc_d / in_d;
+    const int32_t d = nc_d - nc * in_d;
+    const int32_t od_start = max(0, d + pD - kD + 1);
+    const int32_t od_end = min(out_d, d + pD + 1);
+    const int64_t out_base = static_cast<int64_t>(nc) * out_d * hw + hw_idx;
+    acc_t sum = acc_t(0);
+    if (uniform_div) {
+        for (int32_t od = od_start; od < od_end; ++od) {
+            sum += static_cast<acc_t>(grad_output[out_base + static_cast<int64_t>(od) * hw]);
+        }
+        sum *= inv_div;
+    } else {
+        for (int32_t od = od_start; od < od_end; ++od) {
+            const int32_t ds_raw = od - pD;
+            const int32_t de_raw = min(ds_raw + kD, in_d + pD);
+            const acc_t div = has_div_override
+                ? div_override
+                : static_cast<acc_t>(count_include_pad
+                    ? (de_raw - ds_raw)
+                    : (min(de_raw, in_d) - max(ds_raw, 0)));
+            sum += static_cast<acc_t>(grad_output[out_base + static_cast<int64_t>(od) * hw]) / div;
+        }
+    }
+    grad_input[static_cast<int64_t>(nc_d) * hw + hw_idx] = static_cast<scalar_t>(sum);
+}
+
+template <typename scalar_t>
+void launch_avg_pool3d_depth1d_s1_backward(
+    const Tensor& grad_output, Tensor& grad_input, const Pool3dParams& params,
+    bool count_include_pad, std::optional<int64_t> divisor_override) {
+    using acc_t = typename PoolAccum<scalar_t>::type;
+    const int64_t nc = grad_input.size(0) * grad_input.size(1);
+    const int64_t in_d = grad_input.size(2);
+    const int64_t out_d = grad_output.size(2);
+    const int64_t hw = grad_input.size(3) * grad_input.size(4);
+    if (nc == 0 || in_d == 0 || hw == 0) return;
+    const bool has_div = divisor_override.has_value();
+    const bool uniform_div =
+        has_div ||
+        (count_include_pad && in_d == out_d && params.kernel[0] == 2 * params.padding[0] + 1);
+    const acc_t div_ov = has_div ? static_cast<acc_t>(*divisor_override) : acc_t(1);
+    const acc_t inv_div = uniform_div
+        ? static_cast<acc_t>(1.0 / static_cast<double>(has_div ? *divisor_override : params.kernel[0]))
+        : acc_t(1);
+    const dim3 grid(static_cast<unsigned>((hw + 255) / 256),
+                    static_cast<unsigned>(nc * in_d));
+    avg_pool3d_depth1d_s1_bwd_kernel<scalar_t, acc_t>
+        <<<grid, 256, 0, getCurrentCUDAStream().stream()>>>(
+            grad_output.data_ptr<scalar_t>(), grad_input.data_ptr<scalar_t>(),
+            static_cast<int32_t>(in_d), static_cast<int32_t>(out_d),
+            static_cast<int32_t>(hw),
+            static_cast<int32_t>(params.kernel[0]),
+            static_cast<int32_t>(params.padding[0]),
+            count_include_pad, has_div, div_ov, uniform_div, inv_div);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) {
+        TP_THROW(RuntimeError,
+                 std::string("avg_pool3d_backward CUDA kernel: ") +
+                 cudaGetErrorString(error));
+    }
+}
+
+// Gather backward for exact 2x2x2 non-overlapping zero-padding avg_pool3d:
+// one grad_output read per 8 grad_input writes with coalesced pair stores
+// (uint32_t for 2-byte types, float2 for float32) and no atomics/zeroing.
+template <typename scalar_t, typename acc_t, typename PairT>
+__device__ __forceinline__ PairT pack_pair(scalar_t v);
+
+template <>
+__device__ __forceinline__ uint32_t pack_pair<tensorplay::Half, float, uint32_t>(
+    tensorplay::Half v) {
+    uint16_t b = 0;
+    memcpy(&b, &v, sizeof(b));
+    return static_cast<uint32_t>(b) | (static_cast<uint32_t>(b) << 16);
+}
+
+template <>
+__device__ __forceinline__ uint32_t pack_pair<tensorplay::BFloat16, float, uint32_t>(
+    tensorplay::BFloat16 v) {
+    uint16_t b = 0;
+    memcpy(&b, &v, sizeof(b));
+    return static_cast<uint32_t>(b) | (static_cast<uint32_t>(b) << 16);
+}
+
+template <>
+__device__ __forceinline__ float2 pack_pair<float, float, float2>(float v) {
+    return make_float2(v, v);
+}
+
+template <typename scalar_t, typename acc_t, typename PairT>
+__global__ void avg_pool3d_k2s2_bwd_vec_kernel(
+    int32_t total_out, const scalar_t* __restrict__ grad_output,
+    PairT* __restrict__ grad_input_pair,
+    int32_t out_h, int32_t out_w,
+    acc_t inv_div, acc_t div_val, bool exact_mul) {
+    const int32_t out_hw = out_h * out_w;
+    const int32_t step = static_cast<int32_t>(blockDim.x) * gridDim.x;
+    for (int32_t idx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total_out; idx += step) {
+        const int32_t nc_od = idx / out_hw;
+        const int32_t rem = idx - nc_od * out_hw;
+        const int32_t oh = rem / out_w;
+        const int32_t ow = rem - oh * out_w;
+        const acc_t g = static_cast<acc_t>(grad_output[idx]);
+        const scalar_t val = static_cast<scalar_t>(exact_mul ? (g * inv_div) : (g / div_val));
+        const PairT pair = pack_pair<scalar_t, acc_t, PairT>(val);
+        // in_w / 2 == out_w, so PairT stride per input row is out_w and per input depth is 2 * out_hw.
+        const int64_t d_stride = static_cast<int64_t>(out_hw) * 2;
+        const int64_t base =
+            static_cast<int64_t>(nc_od) * (d_stride * 2) +
+            static_cast<int64_t>(oh) * (out_w * 2) + ow;
+        grad_input_pair[base] = pair;
+        grad_input_pair[base + out_w] = pair;
+        grad_input_pair[base + d_stride] = pair;
+        grad_input_pair[base + d_stride + out_w] = pair;
+    }
+}
+
 // Gather backward for non-overlapping zero-padding avg_pool3d (e.g. k2s2):
 // zero atomics and zero pre-zeroing of grad_input.
 template <typename scalar_t, typename acc_t>
@@ -460,6 +594,60 @@ void launch_avg_pool3d_nonoverlap_backward(
     using acc_t = typename PoolAccum<scalar_t>::type;
     const int64_t total_in = grad_input.numel();
     if (total_in == 0) return;
+    const int64_t in_d = grad_input.size(-3);
+    const int64_t in_h = grad_input.size(-2);
+    const int64_t in_w = grad_input.size(-1);
+    const int64_t out_d = grad_output.size(-3);
+    const int64_t out_h = grad_output.size(-2);
+    const int64_t out_w = grad_output.size(-1);
+    const int64_t total_out = grad_output.numel();
+    const bool k2s2_exact =
+        params.kernel[0] == 2 && params.kernel[1] == 2 && params.kernel[2] == 2 &&
+        params.stride[0] == 2 && params.stride[1] == 2 && params.stride[2] == 2 &&
+        in_d == out_d * 2 && in_h == out_h * 2 && in_w == out_w * 2 &&
+        total_out > 0 && total_out <= INT32_MAX;
+    if constexpr (std::is_same_v<scalar_t, tensorplay::Half> ||
+                  std::is_same_v<scalar_t, tensorplay::BFloat16>) {
+        if (k2s2_exact &&
+            (reinterpret_cast<uintptr_t>(grad_input.data_ptr()) & 3u) == 0u) {
+            const int64_t blocks = std::min<int64_t>((total_out + 255) / 256, 65535);
+            const acc_t inv_div = static_cast<acc_t>(1.0 / static_cast<double>(divisor_val));
+            avg_pool3d_k2s2_bwd_vec_kernel<scalar_t, acc_t, uint32_t>
+                <<<static_cast<unsigned>(blocks), 256, 0, getCurrentCUDAStream().stream()>>>(
+                    static_cast<int32_t>(total_out), grad_output.data_ptr<scalar_t>(),
+                    static_cast<uint32_t*>(grad_input.data_ptr()),
+                    static_cast<int32_t>(out_h),
+                    static_cast<int32_t>(out_w), inv_div, static_cast<acc_t>(divisor_val),
+                    divisor_val == 8);
+            const auto error = cudaGetLastError();
+            if (error != cudaSuccess) {
+                TP_THROW(RuntimeError,
+                         std::string("avg_pool3d_backward CUDA kernel: ") +
+                         cudaGetErrorString(error));
+            }
+            return;
+        }
+    } else if constexpr (std::is_same_v<scalar_t, float>) {
+        if (k2s2_exact &&
+            (reinterpret_cast<uintptr_t>(grad_input.data_ptr()) & 7u) == 0u) {
+            const int64_t blocks = std::min<int64_t>((total_out + 255) / 256, 65535);
+            const acc_t inv_div = static_cast<acc_t>(1.0 / static_cast<double>(divisor_val));
+            avg_pool3d_k2s2_bwd_vec_kernel<float, float, float2>
+                <<<static_cast<unsigned>(blocks), 256, 0, getCurrentCUDAStream().stream()>>>(
+                    static_cast<int32_t>(total_out), grad_output.data_ptr<float>(),
+                    static_cast<float2*>(grad_input.data_ptr()),
+                    static_cast<int32_t>(out_h),
+                    static_cast<int32_t>(out_w), inv_div, static_cast<float>(divisor_val),
+                    divisor_val == 8);
+            const auto error = cudaGetLastError();
+            if (error != cudaSuccess) {
+                TP_THROW(RuntimeError,
+                         std::string("avg_pool3d_backward CUDA kernel: ") +
+                         cudaGetErrorString(error));
+            }
+            return;
+        }
+    }
     const int64_t blocks = std::min<int64_t>((total_in + 255) / 256, 65535);
     const acc_t inv_div = static_cast<acc_t>(1.0 / static_cast<double>(divisor_val));
     avg_pool3d_nonoverlap_bwd_kernel<scalar_t, acc_t>
@@ -622,6 +810,40 @@ Tensor avg_pool3d_backward_native_cuda(
                 break;
             case DType::BFloat16:
                 launch_avg_pool3d_nonoverlap_backward<tensorplay::BFloat16>(grad_output_c, grad_input, params, div_val);
+                break;
+            default:
+                TP_THROW(NotImplementedError,
+                         "avg_pool3d_backward CUDA supports Float32/Float64/Float16/BFloat16 only");
+        }
+        return grad_input;
+    }
+    const bool depth1d_s1 =
+        !ceil_mode &&
+        params.kernel[1] == 1 && params.kernel[2] == 1 &&
+        params.stride[0] == 1 && params.stride[1] == 1 && params.stride[2] == 1 &&
+        params.padding[1] == 0 && params.padding[2] == 0 &&
+        input.size(0) * input.size(1) * input.size(2) <= 65535 &&
+        input.size(3) * input.size(4) <= INT32_MAX &&
+        input.numel() <= INT32_MAX && grad_output.numel() <= INT32_MAX;
+    if (depth1d_s1) {
+        Tensor grad_input = Tensor::empty(
+            static_cast<std::vector<int64_t>>(input.shape()), input.dtype(), input.device());
+        switch (input.dtype()) {
+            case DType::Float32:
+                launch_avg_pool3d_depth1d_s1_backward<float>(
+                    grad_output_c, grad_input, params, count_include_pad, divisor_override);
+                break;
+            case DType::Float64:
+                launch_avg_pool3d_depth1d_s1_backward<double>(
+                    grad_output_c, grad_input, params, count_include_pad, divisor_override);
+                break;
+            case DType::Float16:
+                launch_avg_pool3d_depth1d_s1_backward<tensorplay::Half>(
+                    grad_output_c, grad_input, params, count_include_pad, divisor_override);
+                break;
+            case DType::BFloat16:
+                launch_avg_pool3d_depth1d_s1_backward<tensorplay::BFloat16>(
+                    grad_output_c, grad_input, params, count_include_pad, divisor_override);
                 break;
             default:
                 TP_THROW(NotImplementedError,
