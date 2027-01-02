@@ -396,8 +396,8 @@ __global__ void glu_fused_vec16_kernel(int n_vecs, int block_vecs,
                   static_cast<int>(threadIdx.x);
          vi < n_vecs; vi += stride) {
         union { uint4 u; T v[kVec]; } a, b, r;
-        a.u = src[vi];
-        b.u = src[vi + block_vecs];
+        a.u = tp_ldcs(src + vi);
+        b.u = tp_ldcs(src + vi + block_vecs);
 #pragma unroll
         for (int k = 0; k < kVec; ++k) {
             const float bv = static_cast<float>(b.v[k]);
@@ -408,7 +408,7 @@ __global__ void glu_fused_vec16_kernel(int n_vecs, int block_vecs,
 #endif
             r.v[k] = static_cast<T>(static_cast<float>(a.v[k]) * sig);
         }
-        out[vi] = r.u;
+        tp_stcs(out + vi, r.u);
     }
 }
 

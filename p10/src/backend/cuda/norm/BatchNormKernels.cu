@@ -2047,7 +2047,12 @@ void launch_bn_bwd_reduce_vec16(
     if (bias_g) grad_bias = Tensor::empty({C}, stat_dt, dev);
     const int sms = bn_sm_count();
     int32_t splits = 1;
-    if (N >= 4 && C < 2 * sms && static_cast<int64_t>(N) * spatial_vecs >= 2048) {
+    // Skip split-atomic reduction on moderate channel counts (e.g. C=64 on 82
+    // SMs) where 2x memset + atomicAdd + finalize launches outweigh the 22%
+    // SM gap; keep splits for very narrow C or very large reductions.
+    if (N >= 4 &&
+        ((C < sms / 2 && static_cast<int64_t>(N) * spatial_vecs >= 2048) ||
+         (C < 2 * sms && static_cast<int64_t>(N) * spatial_vecs >= 32768))) {
         splits = std::min<int32_t>(
             std::min<int32_t>(N, 8),
             std::max<int32_t>(2, (4 * sms + C - 1) / C));

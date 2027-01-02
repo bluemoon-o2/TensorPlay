@@ -638,6 +638,239 @@ __global__ void group_norm_dx_apply_vec_impl(int64_t inner, int64_t spatial,
     }
 }
 
+// Single-pass register-buffered backward for instance_norm (cpg == 1):
+// loads X and dY once, computes centered variance and centered dY*(X-mean)
+// directly from registers (immune to large-offset cancellation), and writes
+// dX straight from registers.
+template <typename T, typename ACC, int V, int kThreads, int kSlots, bool HasSavedStats>
+__global__ void instance_norm_bwd_reg_vec_kernel(
+    int64_t spatial, int64_t C, ACC eps,
+    detail::IntDividerU32 c_div,
+    const T* __restrict__ dY, const T* __restrict__ X,
+    ACC* __restrict__ mean_buf, ACC* __restrict__ rstd_buf,
+    const T* __restrict__ gamma,
+    ACC* __restrict__ ds_centered_buf, ACC* __restrict__ db_buf,
+    T* __restrict__ dX,
+    bool write_param_sums) {
+    __shared__ ACC s0[kThreads / 32];
+    __shared__ ACC s1[kThreads / 32];
+    const int64_t row = blockIdx.x;
+    const int64_t c = static_cast<int64_t>(c_div.mod(static_cast<uint32_t>(row)));
+    const int64_t nv = spatial / V;
+    const GNVec<T, V>* dyv = reinterpret_cast<const GNVec<T, V>*>(dY + row * spatial);
+    const GNVec<T, V>* xv = reinterpret_cast<const GNVec<T, V>*>(X + row * spatial);
+    GNVec<T, V>* dxv = dX ? reinterpret_cast<GNVec<T, V>*>(dX + row * spatial) : nullptr;
+
+    GNVec<T, V> x_reg[kSlots];
+    GNVec<T, V> dy_reg[kSlots];
+    ACC sum_x = ACC(0), sum_dy = ACC(0);
+#pragma unroll
+    for (int s = 0; s < kSlots; ++s) {
+        const int64_t j = static_cast<int64_t>(threadIdx.x) + s * kThreads;
+        if (j < nv) {
+            GNVec<T, V> xp, dp;
+            if constexpr (sizeof(T) * V == 16) {
+                const uint4 xw = tp_ldcs(reinterpret_cast<const uint4*>(xv + j));
+                const uint4 dw = tp_ldcs(reinterpret_cast<const uint4*>(dyv + j));
+                xp = *reinterpret_cast<const GNVec<T, V>*>(&xw);
+                dp = *reinterpret_cast<const GNVec<T, V>*>(&dw);
+            } else {
+                xp = xv[j];
+                dp = dyv[j];
+            }
+            x_reg[s] = xp;
+            dy_reg[s] = dp;
+#pragma unroll
+            for (int k = 0; k < V; ++k) {
+                if constexpr (!HasSavedStats) {
+                    sum_x += static_cast<ACC>(xp.v[k]);
+                }
+                sum_dy += static_cast<ACC>(dp.v[k]);
+            }
+        }
+    }
+    auto block_reduce2 = [&](ACC& a, ACC& b) {
+#if defined(USE_ROCM)
+        constexpr unsigned long long kMask = 0xffffffffffffffffull;
+#else
+        constexpr unsigned kMask = 0xffffffffu;
+#endif
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int wid = static_cast<int>(threadIdx.x) >> 5;
+        constexpr int kWarps = kThreads / 32;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            a += __shfl_down_sync(kMask, a, offset);
+            b += __shfl_down_sync(kMask, b, offset);
+        }
+        if (lane == 0) {
+            s0[wid] = a;
+            s1[wid] = b;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            a = lane < kWarps ? s0[lane] : ACC(0);
+            b = lane < kWarps ? s1[lane] : ACC(0);
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                a += __shfl_down_sync(kMask, a, offset);
+                b += __shfl_down_sync(kMask, b, offset);
+            }
+            if (lane == 0) {
+                s0[0] = a;
+                s1[0] = b;
+            }
+        }
+        __syncthreads();
+        a = s0[0];
+        b = s1[0];
+    };
+    block_reduce2(sum_x, sum_dy);
+
+    const ACC scale = ACC(1) / static_cast<ACC>(spatial);
+    const ACC mm = HasSavedStats ? mean_buf[row] : (sum_x * scale);
+    __syncthreads();
+
+    ACC sq_diff = ACC(0), sum_dy_xmu = ACC(0);
+#pragma unroll
+    for (int s = 0; s < kSlots; ++s) {
+        const int64_t j = static_cast<int64_t>(threadIdx.x) + s * kThreads;
+        if (j < nv) {
+#pragma unroll
+            for (int k = 0; k < V; ++k) {
+                const ACC xmu = static_cast<ACC>(x_reg[s].v[k]) - mm;
+                if constexpr (!HasSavedStats) {
+                    sq_diff += xmu * xmu;
+                }
+                sum_dy_xmu += static_cast<ACC>(dy_reg[s].v[k]) * xmu;
+            }
+        }
+    }
+    block_reduce2(sq_diff, sum_dy_xmu);
+
+    const ACC r = HasSavedStats
+        ? rstd_buf[row]
+        : layer_norm::ln_rsqrt(sq_diff * scale + eps);
+    if (threadIdx.x == 0 && write_param_sums) {
+        if constexpr (!HasSavedStats) {
+            mean_buf[row] = mm;
+            rstd_buf[row] = r;
+        }
+        ds_centered_buf[row] = sum_dy_xmu;
+        db_buf[row] = sum_dy;
+    }
+    if (!dxv) return;
+    const ACC gv = gamma ? static_cast<ACC>(gamma[c]) : ACC(1);
+    const ACC c1 = r * gv;
+    const ACC a2 = -(sum_dy_xmu * gv) * r * r * r * scale;
+    const ACC c3 = -(sum_dy * gv) * r * scale;
+#pragma unroll
+    for (int s = 0; s < kSlots; ++s) {
+        const int64_t j = static_cast<int64_t>(threadIdx.x) + s * kThreads;
+        if (j < nv) {
+            GNVec<T, V> o;
+#pragma unroll
+            for (int k = 0; k < V; ++k) {
+                const ACC xmu = static_cast<ACC>(x_reg[s].v[k]) - mm;
+                o.v[k] = static_cast<T>(
+                    c1 * static_cast<ACC>(dy_reg[s].v[k]) + a2 * xmu + c3);
+            }
+            if constexpr (sizeof(T) * V == 16) {
+                tp_stcs(reinterpret_cast<uint4*>(dxv + j),
+                        *reinterpret_cast<const uint4*>(&o));
+            } else {
+                dxv[j] = o;
+            }
+        }
+    }
+}
+
+template <typename ACC>
+__global__ void __launch_bounds__(512)
+instance_norm_gamma_beta_sums_impl(int64_t N, int64_t C,
+                                   const ACC* __restrict__ rstd,
+                                   const ACC* __restrict__ ds_centered,
+                                   const ACC* __restrict__ db,
+                                   ACC* __restrict__ dgamma,
+                                   ACC* __restrict__ dbeta) {
+    constexpr int kThreadsX = 32;
+    constexpr int kThreadsY = 16;
+    __shared__ ACC gamma_sums[2 * kThreadsY][kThreadsX + 1];
+    __shared__ ACC beta_sums[2 * kThreadsY][kThreadsX + 1];
+    const int64_t c = static_cast<int64_t>(blockIdx.x) * kThreadsX + threadIdx.x;
+    ACC gamma0 = ACC(0), gamma1 = ACC(0);
+    ACC beta0 = ACC(0), beta1 = ACC(0);
+    if (c < C) {
+        for (int64_t n = threadIdx.y; n < N; n += 2 * kThreadsY) {
+            const int64_t nc = n * C + c;
+            gamma0 += ds_centered[nc] * rstd[nc];
+            beta0 += db[nc];
+            const int64_t n1 = n + kThreadsY;
+            if (n1 < N) {
+                const int64_t nc1 = n1 * C + c;
+                gamma1 += ds_centered[nc1] * rstd[nc1];
+                beta1 += db[nc1];
+            }
+        }
+    }
+    gamma_sums[threadIdx.y][threadIdx.x] = gamma0;
+    gamma_sums[kThreadsY + threadIdx.y][threadIdx.x] = gamma1;
+    beta_sums[threadIdx.y][threadIdx.x] = beta0;
+    beta_sums[kThreadsY + threadIdx.y][threadIdx.x] = beta1;
+    __syncthreads();
+    if (threadIdx.y == 0 && c < C) {
+        ACC gamma_total = ACC(0), beta_total = ACC(0);
+#pragma unroll
+        for (int y = 0; y < 2 * kThreadsY; ++y) {
+            gamma_total += gamma_sums[y][threadIdx.x];
+            beta_total += beta_sums[y][threadIdx.x];
+        }
+        if (dgamma) dgamma[c] = gamma_total;
+        if (dbeta) dbeta[c] = beta_total;
+    }
+}
+
+template <typename T, typename ACC, int V>
+bool try_launch_instance_norm_bwd_reg(
+    int64_t N, int64_t C, int64_t spatial, ACC eps,
+    const T* dy_p, const T* x_p,
+    ACC* mean_p, ACC* rstd_p, bool has_saved_stats,
+    const T* gw_p, ACC* ds_p, ACC* db_p, T* dx_p,
+    bool write_param_sums, cudaStream_t stream) {
+    const int64_t nv = spatial / V;
+    if (nv <= 0 || nv > 1024) return false;
+    if (N * C > std::numeric_limits<int32_t>::max() ||
+        C > std::numeric_limits<int32_t>::max()) {
+        return false;
+    }
+    const detail::IntDividerU32 c_div(static_cast<uint32_t>(C));
+    const unsigned grid = static_cast<unsigned>(N * C);
+#define TP_IN_BWD_LAUNCH(TH, SL)                                              \
+    if (has_saved_stats) {                                                    \
+        instance_norm_bwd_reg_vec_kernel<T, ACC, V, TH, SL, true>             \
+            <<<grid, TH, 0, stream>>>(spatial, C, eps, c_div, dy_p, x_p,      \
+                                      mean_p, rstd_p, gw_p, ds_p, db_p, dx_p, \
+                                      write_param_sums);                      \
+    } else {                                                                  \
+        instance_norm_bwd_reg_vec_kernel<T, ACC, V, TH, SL, false>            \
+            <<<grid, TH, 0, stream>>>(spatial, C, eps, c_div, dy_p, x_p,      \
+                                      mean_p, rstd_p, gw_p, ds_p, db_p, dx_p, \
+                                      write_param_sums);                      \
+    }
+    if (nv <= 128) {
+        TP_IN_BWD_LAUNCH(128, 1);
+    } else if (nv <= 256) {
+        TP_IN_BWD_LAUNCH(256, 1);
+    } else if (nv <= 512) {
+        TP_IN_BWD_LAUNCH(256, 2);
+    } else {
+        TP_IN_BWD_LAUNCH(256, 4);
+    }
+#undef TP_IN_BWD_LAUNCH
+    check_normalization_cuda_launch("instance_norm backward fused");
+    return true;
+}
+
 template <typename T, typename ACC, int V, bool ChannelPacked>
 __global__ void group_norm_dx_fused_vec_impl(
     int64_t inner, int64_t spatial, int64_t cpg, int64_t num_groups,
@@ -1503,6 +1736,24 @@ static std::tuple<Tensor, Tensor, Tensor> group_norm_backward_cuda_impl(
         }                                                                       \
         if (vec_ok) {                                                           \
             const bool ch_packed = (spatial % kVec == 0);                       \
+            const bool need_param_sums = (need_dw || need_db);                  \
+            const ctype* gw_p = weight_contig.has_value() &&                    \
+                weight_contig->defined()                                        \
+                ? weight_contig->data_ptr<ctype>() : nullptr;                   \
+            const bool used_in_reg =                                            \
+                (cpg == 1 && ch_packed && (need_dx || need_param_sums)) &&      \
+                try_launch_instance_norm_bwd_reg<ctype, acc_t, kVec>(           \
+                    N, C, spatial, static_cast<acc_t>(eps), dy_p, x_p,          \
+                    mean_p, rstd_p, mean_saved_contig.defined(),                \
+                    gw_p, ds_p, db_p, dx_p, need_param_sums, stream);           \
+            if (used_in_reg) {                                                  \
+                if (need_param_sums) {                                          \
+                    instance_norm_gamma_beta_sums_impl<acc_t>                   \
+                        <<<(C + 31) / 32, dim3(32, 16), 0, stream>>>(           \
+                            N, C, rstd_p, ds_p, db_p, gwv_p, gbv_p);            \
+                    check_normalization_cuda_launch("group_norm backward parameters"); \
+                }                                                               \
+            } else {                                                            \
             const int64_t spatial_vecs = ch_packed ? (spatial / kVec) : 1;      \
             const bool fast_div =                                               \
                 ch_packed && spatial_vecs > 0 &&                                \
@@ -1527,9 +1778,6 @@ static std::tuple<Tensor, Tensor, Tensor> group_norm_backward_cuda_impl(
             }                                                                    \
             check_normalization_cuda_launch("group_norm backward sums");      \
             if (need_dx) {                                                      \
-                const ctype* gw_p = weight_contig.has_value() &&               \
-                    weight_contig->defined()                                   \
-                    ? weight_contig->data_ptr<ctype>() : nullptr;              \
                 if (ch_packed) {                                                \
                     group_norm_dx_fused_vec_impl<ctype, acc_t, kVec, true>       \
                         <<<N * num_groups, moments_threads, 0, stream>>>(       \
@@ -1549,6 +1797,7 @@ static std::tuple<Tensor, Tensor, Tensor> group_norm_backward_cuda_impl(
                         N, C, num_groups, cpg, mean_p, rstd_p,                  \
                         ds_p, db_p, gwv_p, gbv_p);                              \
                 check_normalization_cuda_launch("group_norm backward parameters"); \
+            }                                                                   \
             }                                                                   \
         } else {                                                                \
             if (!mean_saved_contig.defined()) {                                 \

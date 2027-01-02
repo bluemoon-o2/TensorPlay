@@ -109,8 +109,16 @@ Tensor cosine_similarity_native(const Tensor& x1, const Tensor& x2,
     // in its own type.
     Tensor a = tpx::to(x1, common);
     Tensor b = tpx::to(x2, common);
+    // Keep CUDA reductions and normalization in the operand dtype (avoiding
+    // FP64 upcasts on Float32 and full-tensor FP32 casts on Float16/BFloat16);
+    // the norm kernels already accumulate in float for reduced floating types.
+    if (a.device().type() == DeviceType::CUDA) {
+        const Tensor n1 = ops::clamp_min(ops::norm(a, {dim}, 2.0, true), Scalar(eps));
+        const Tensor n2 = ops::clamp_min(ops::norm(b, {dim}, 2.0, true), Scalar(eps));
+        return ops::sum(ops::mul(ops::div(a, n1), ops::div(b, n2)), {dim}, false);
+    }
     const bool double_acc =
-        (a.device().type() == DeviceType::CPU || a.device().type() == DeviceType::CUDA) &&
+        a.device().type() == DeviceType::CPU &&
         common != DType::Float16 && common != DType::BFloat16;
     const DType acc = double_acc ? DType::Float64 : DType::Float32;
     const Tensor n1 = tpx::to(ops::clamp_min(ops::norm(tpx::to(a, acc), {dim}, 2.0, true), Scalar(eps)), common);

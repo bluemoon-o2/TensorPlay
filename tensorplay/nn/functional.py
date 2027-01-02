@@ -2280,31 +2280,31 @@ def local_response_norm(
     if input.numel() == 0:
         return input
 
-    # Windowed sum of squares along the channel axis (dim 1), equivalent to
+    # Windowed average of squares along the channel axis (dim 1); odd kernel
+    # sizes pass symmetric padding directly to avg_pool to skip the pad kernel.
     div = input.mul(input)
     pad_left = size // 2
     pad_right = (size - 1) // 2
+    symmetric = pad_left == pad_right
+    if dim == 3:
+        div = div.unsqueeze(1)
+        if symmetric:
+            div = avg_pool2d(div, (size, 1), stride=1, padding=(pad_left, 0))
+        else:
+            div = pad(div, (0, 0, pad_left, pad_right))
+            div = avg_pool2d(div, (size, 1), stride=1)
+        div = div.squeeze(1)
+    else:
+        sizes = input.size()
+        div = div.view(sizes[0], 1, sizes[1], sizes[2], -1)
+        if symmetric:
+            div = avg_pool3d(div, (size, 1, 1), stride=1, padding=(pad_left, 0, 0))
+        else:
+            div = pad(div, (0, 0, 0, 0, pad_left, pad_right))
+            div = avg_pool3d(div, (size, 1, 1), stride=1)
+        div = div.squeeze(1).view(sizes)
 
-    def _zero_channels(n: int, ref: Tensor) -> Tensor:
-        shape = list(ref.shape)
-        shape[1] = n
-        return tensorplay.zeros(shape, dtype=ref.dtype, device=ref.device)
-
-    # The leading zero channel beyond ``pad_left`` makes the prefix sums
-    # 1-indexed, so the window covering output channel ``i`` -- padded
-    # channels ``[i, i + size)`` -- is exactly ``cs[i + size] - cs[i]``.
-    parts = [_zero_channels(pad_left + 1, div), div]
-    if pad_right:
-        parts.append(_zero_channels(pad_right, div))
-    padded = tensorplay.cat(parts, dim=1)
-
-    cs = padded.cumsum(1)
-    c = input.size(1)
-    hi = tensorplay.narrow(cs, 1, size, c)
-    lo = tensorplay.narrow(cs, 1, 0, c)
-    window_sum = hi - lo
-
-    div = window_sum.mul(alpha / size).add(k).pow(beta)
+    div = div.mul(alpha).add(k).pow(beta)
     return input / div
 
 
