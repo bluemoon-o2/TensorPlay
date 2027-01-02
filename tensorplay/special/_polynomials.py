@@ -36,12 +36,16 @@ __all__ = [
 ]
 
 
-def _accept_scalar_operands(op):
+def _accept_scalar_operands(op, name):
+    scalar_op_name = f"special_{name}"
+
     @wraps(op)
     def polynomial(x, n):
         import tensorplay as tp
 
         if isinstance(x, tp.Tensor) and isinstance(n, Number):
+            if x.device.type == "cuda" and not isinstance(n, complex):
+                return getattr(tp, scalar_op_name)(x, n)
             n = tp.tensor(n, device=x.device)
         elif isinstance(n, tp.Tensor) and isinstance(x, Number):
             x = tp.tensor(x, device=n.device)
@@ -51,4 +55,4 @@ def _accept_scalar_operands(op):
 
 
 for _name in __all__:
-    globals()[_name] = _accept_scalar_operands(globals()[_name])
+    globals()[_name] = _accept_scalar_operands(globals()[_name], _name)

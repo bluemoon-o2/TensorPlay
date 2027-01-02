@@ -338,6 +338,31 @@ Tensor shifted_chebyshev_polynomial_v_cuda(const Tensor& x, const Tensor& n) {
 Tensor shifted_chebyshev_polynomial_w_cuda(const Tensor& x, const Tensor& n) {
     return binary_float_cuda(x, n, ShiftedChebyshevWFn{}, "shifted_chebyshev_polynomial_w");
 }
+
+Tensor special_chebyshev_polynomial_t_n_scalar_cuda(const Tensor& x, const Scalar& n) {
+    return special_detail::binary_float_scalar_rhs_cuda(x, n, ChebyshevTFn{}, "chebyshev_polynomial_t");
+}
+Tensor special_chebyshev_polynomial_u_n_scalar_cuda(const Tensor& x, const Scalar& n) {
+    return special_detail::binary_float_scalar_rhs_cuda(x, n, ChebyshevUFn{}, "chebyshev_polynomial_u");
+}
+Tensor special_chebyshev_polynomial_v_n_scalar_cuda(const Tensor& x, const Scalar& n) {
+    return special_detail::binary_float_scalar_rhs_cuda(x, n, ChebyshevVFn{}, "chebyshev_polynomial_v");
+}
+Tensor special_chebyshev_polynomial_w_n_scalar_cuda(const Tensor& x, const Scalar& n) {
+    return special_detail::binary_float_scalar_rhs_cuda(x, n, ChebyshevWFn{}, "chebyshev_polynomial_w");
+}
+Tensor special_shifted_chebyshev_polynomial_t_n_scalar_cuda(const Tensor& x, const Scalar& n) {
+    return special_detail::binary_float_scalar_rhs_cuda(x, n, ShiftedChebyshevTFn{}, "shifted_chebyshev_polynomial_t");
+}
+Tensor special_shifted_chebyshev_polynomial_u_n_scalar_cuda(const Tensor& x, const Scalar& n) {
+    return special_detail::binary_float_scalar_rhs_cuda(x, n, ShiftedChebyshevUFn{}, "shifted_chebyshev_polynomial_u");
+}
+Tensor special_shifted_chebyshev_polynomial_v_n_scalar_cuda(const Tensor& x, const Scalar& n) {
+    return special_detail::binary_float_scalar_rhs_cuda(x, n, ShiftedChebyshevVFn{}, "shifted_chebyshev_polynomial_v");
+}
+Tensor special_shifted_chebyshev_polynomial_w_n_scalar_cuda(const Tensor& x, const Scalar& n) {
+    return special_detail::binary_float_scalar_rhs_cuda(x, n, ShiftedChebyshevWFn{}, "shifted_chebyshev_polynomial_w");
+}
 }  // namespace
 
 TENSORPLAY_LIBRARY_IMPL(CUDA, SpecialBinaryKernels) {
@@ -349,6 +374,14 @@ TENSORPLAY_LIBRARY_IMPL(CUDA, SpecialBinaryKernels) {
     m.impl("shifted_chebyshev_polynomial_u", shifted_chebyshev_polynomial_u_cuda);
     m.impl("shifted_chebyshev_polynomial_v", shifted_chebyshev_polynomial_v_cuda);
     m.impl("shifted_chebyshev_polynomial_w", shifted_chebyshev_polynomial_w_cuda);
+    m.impl("special_chebyshev_polynomial_t.n_scalar", special_chebyshev_polynomial_t_n_scalar_cuda);
+    m.impl("special_chebyshev_polynomial_u.n_scalar", special_chebyshev_polynomial_u_n_scalar_cuda);
+    m.impl("special_chebyshev_polynomial_v.n_scalar", special_chebyshev_polynomial_v_n_scalar_cuda);
+    m.impl("special_chebyshev_polynomial_w.n_scalar", special_chebyshev_polynomial_w_n_scalar_cuda);
+    m.impl("special_shifted_chebyshev_polynomial_t.n_scalar", special_shifted_chebyshev_polynomial_t_n_scalar_cuda);
+    m.impl("special_shifted_chebyshev_polynomial_u.n_scalar", special_shifted_chebyshev_polynomial_u_n_scalar_cuda);
+    m.impl("special_shifted_chebyshev_polynomial_v.n_scalar", special_shifted_chebyshev_polynomial_v_n_scalar_cuda);
+    m.impl("special_shifted_chebyshev_polynomial_w.n_scalar", special_shifted_chebyshev_polynomial_w_n_scalar_cuda);
 }
 
 }  // namespace tensorplay::cuda

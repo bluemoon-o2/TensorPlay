@@ -3,6 +3,7 @@
 #include "CUDALoops.cuh"
 #include "CUDARuntime.h"
 #include "Exception.h"
+#include "Scalar.h"
 #include "Tensor.h"
 #include "TypePromotion.h"
 #include "Utils.h"
@@ -417,6 +418,129 @@ Tensor binary_float_cuda(const Tensor& lhs_in, const Tensor& rhs_in, F function,
             break;
         default:
             gpu_kernel(iter, FloatMathBinary<F, float>{function});
+            break;
+    }
+    return output;
+}
+
+template <typename T, typename F>
+__global__ void special_binary_scalar_rhs_val_pack_kernel(
+        int64_t n, const T* __restrict__ a, float rf, double rd,
+        T* __restrict__ out, F function) {
+    constexpr int Vec = static_cast<int>(16 / sizeof(T));
+    static_assert(sizeof(T) * Vec == 16, "pack width must fill one 16-byte access");
+    struct alignas(16) Pack {
+        T v[Vec];
+    };
+    const int64_t packs = n / Vec;
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < packs; i += stride) {
+        const Pack pa = *reinterpret_cast<const Pack*>(a + i * Vec);
+        Pack py;
+        #pragma unroll
+        for (int j = 0; j < Vec; ++j) {
+            if constexpr (std::is_same_v<T, double>) {
+                py.v[j] = function(pa.v[j], rd);
+            } else if constexpr (has_runf_n<F, float, float>::value) {
+                py.v[j] = static_cast<T>(function.runf(static_cast<float>(pa.v[j]), rf));
+            } else {
+                py.v[j] = static_cast<T>(function(static_cast<double>(static_cast<float>(pa.v[j])), rd));
+            }
+        }
+        *reinterpret_cast<Pack*>(out + i * Vec) = py;
+    }
+}
+
+template <typename T, typename F>
+inline bool try_special_binary_scalar_rhs_val_pack(
+        const Tensor& lhs, Tensor& output, float rf, double rd, F function) {
+    constexpr int Vec = static_cast<int>(16 / sizeof(T));
+    const int64_t n = output.numel();
+    if (n < kSpecialPackMinElems || (n % Vec) != 0) return false;
+    if (!lhs.is_contiguous() || !output.is_contiguous()) return false;
+    const uintptr_t align_mask = sizeof(T) * Vec - 1;
+    if ((reinterpret_cast<uintptr_t>(lhs.const_data_ptr<T>()) |
+         reinterpret_cast<uintptr_t>(output.data_ptr<T>())) & align_mask) {
+        return false;
+    }
+    const int threads = 128;
+    const int64_t packs = n / Vec;
+    int64_t blocks = (packs + threads - 1) / threads;
+    if (blocks > 65535) blocks = 65535;
+    special_binary_scalar_rhs_val_pack_kernel<T, F>
+        <<<static_cast<unsigned>(blocks), threads, 0,
+           getCurrentCUDAStream().stream()>>>(
+            n, lhs.const_data_ptr<T>(), rf, rd, output.data_ptr<T>(), function);
+    return true;
+}
+
+template <typename F, typename T>
+struct FloatMathUnaryScalarRhs {
+    F function;
+    float rf;
+    double rd;
+
+    __device__ T operator()(T value) const {
+        if constexpr (std::is_same_v<T, double>) {
+            return function(value, rd);
+        } else if constexpr (has_runf_n<F, float, float>::value) {
+            return static_cast<T>(function.runf(static_cast<float>(value), rf));
+        } else {
+            return static_cast<T>(function(static_cast<double>(static_cast<float>(value)), rd));
+        }
+    }
+};
+
+template <typename F>
+Tensor binary_float_scalar_rhs_cuda(const Tensor& lhs_in, const Scalar& rhs_s,
+                                    F function, const char*) {
+    const DType input_dtype = lhs_in.dtype();
+    const DType output_dtype = isFloatingType(input_dtype) ? input_dtype : DType::Float32;
+    Tensor lhs = (input_dtype == output_dtype) ? lhs_in : lhs_in.to(output_dtype);
+    Tensor output = Tensor::empty(shape_of(lhs), output_dtype, lhs.device());
+    if (output.numel() == 0) {
+        return output;
+    }
+    const double rd = rhs_s.toDouble();
+    const float rf = static_cast<float>(rd);
+    switch (output_dtype) {
+        case DType::Float32:
+            if (try_special_binary_scalar_rhs_val_pack<float>(lhs, output, rf, rd, function))
+                return output;
+            break;
+        case DType::Float64:
+            if (try_special_binary_scalar_rhs_val_pack<double>(lhs, output, rf, rd, function))
+                return output;
+            break;
+        case DType::Float16:
+            if (try_special_binary_scalar_rhs_val_pack<Half>(lhs, output, rf, rd, function))
+                return output;
+            break;
+        case DType::BFloat16:
+            if (try_special_binary_scalar_rhs_val_pack<BFloat16>(lhs, output, rf, rd, function))
+                return output;
+            break;
+        default:
+            break;
+    }
+    TensorIterator iter = TensorIteratorConfig()
+        .check_all_same_dtype(true)
+        .add_output(output)
+        .add_input(lhs)
+        .build();
+    switch (output_dtype) {
+        case DType::Float64:
+            gpu_kernel(iter, FloatMathUnaryScalarRhs<F, double>{function, rf, rd});
+            break;
+        case DType::Float16:
+            gpu_kernel(iter, FloatMathUnaryScalarRhs<F, Half>{function, rf, rd});
+            break;
+        case DType::BFloat16:
+            gpu_kernel(iter, FloatMathUnaryScalarRhs<F, BFloat16>{function, rf, rd});
+            break;
+        default:
+            gpu_kernel(iter, FloatMathUnaryScalarRhs<F, float>{function, rf, rd});
             break;
     }
     return output;

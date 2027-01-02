@@ -148,6 +148,19 @@ Tensor laguerre_polynomial_l_cuda(const Tensor& x, const Tensor& n) {
 Tensor legendre_polynomial_p_cuda(const Tensor& x, const Tensor& n) {
     return binary_float_cuda(x, n, LegendrePFn{}, "legendre_polynomial_p");
 }
+
+Tensor special_hermite_polynomial_h_n_scalar_cuda(const Tensor& x, const Scalar& n) {
+    return special_detail::binary_float_scalar_rhs_cuda(x, n, HermiteHFn{}, "hermite_polynomial_h");
+}
+Tensor special_hermite_polynomial_he_n_scalar_cuda(const Tensor& x, const Scalar& n) {
+    return special_detail::binary_float_scalar_rhs_cuda(x, n, HermiteHeFn{}, "hermite_polynomial_he");
+}
+Tensor special_laguerre_polynomial_l_n_scalar_cuda(const Tensor& x, const Scalar& n) {
+    return special_detail::binary_float_scalar_rhs_cuda(x, n, LaguerreLFn{}, "laguerre_polynomial_l");
+}
+Tensor special_legendre_polynomial_p_n_scalar_cuda(const Tensor& x, const Scalar& n) {
+    return special_detail::binary_float_scalar_rhs_cuda(x, n, LegendrePFn{}, "legendre_polynomial_p");
+}
 }  // namespace
 
 TENSORPLAY_LIBRARY_IMPL(CUDA, SpecialBinaryKernels) {
@@ -155,6 +168,10 @@ TENSORPLAY_LIBRARY_IMPL(CUDA, SpecialBinaryKernels) {
     m.impl("hermite_polynomial_he", hermite_polynomial_he_cuda);
     m.impl("laguerre_polynomial_l", laguerre_polynomial_l_cuda);
     m.impl("legendre_polynomial_p", legendre_polynomial_p_cuda);
+    m.impl("special_hermite_polynomial_h.n_scalar", special_hermite_polynomial_h_n_scalar_cuda);
+    m.impl("special_hermite_polynomial_he.n_scalar", special_hermite_polynomial_he_n_scalar_cuda);
+    m.impl("special_laguerre_polynomial_l.n_scalar", special_laguerre_polynomial_l_n_scalar_cuda);
+    m.impl("special_legendre_polynomial_p.n_scalar", special_legendre_polynomial_p_n_scalar_cuda);
 }
 
 }  // namespace tensorplay::cuda
