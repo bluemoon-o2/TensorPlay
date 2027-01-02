@@ -2731,9 +2731,12 @@ struct PureTensorTypeBinder {
 };
 
 // Thin METH_FASTCALL | METH_KEYWORDS shim over the generated Tensor.std /
-// Tensor.var descriptors that translates the legacy `unbiased` keyword
-// argument into `correction` (True -> 1, False -> 0, None -> None) while
-// rejecting calls that supply both `unbiased` and `correction`.
+// Tensor.var descriptors that:
+// 1. Wraps a leading positional non-bool int as a 1-element dim list so
+//    x.var(-1) / x.std(-1) binds to the dim overload instead of int correction.
+// 2. Translates the legacy `unbiased` keyword argument into `correction`
+//    (True -> 1, False -> 0, None -> None) while rejecting calls that supply
+//    both `unbiased` and `correction`.
 PyObject* g_generated_std_descr = nullptr;
 PyObject* g_generated_var_descr = nullptr;
 PyObject* g_correction_kw_name = nullptr;
@@ -2745,13 +2748,25 @@ PyObject* call_stat_method_with_unbiased(
     const Py_ssize_t nkw = (kwnames == nullptr) ? 0 : PyTuple_GET_SIZE(kwnames);
     Py_ssize_t unbiased_idx = -1;
     bool has_correction = false;
+    bool has_dim_kw = false;
     for (Py_ssize_t i = 0; i < nkw; ++i) {
         PyObject* name = PyTuple_GET_ITEM(kwnames, i);
         if (PyUnicode_CompareWithASCIIString(name, "unbiased") == 0) {
             unbiased_idx = i;
         } else if (PyUnicode_CompareWithASCIIString(name, "correction") == 0) {
             has_correction = true;
+        } else if (PyUnicode_CompareWithASCIIString(name, "dim") == 0) {
+            has_dim_kw = true;
         }
+    }
+
+    PyObject* wrapped_dim = nullptr;
+    if (!has_dim_kw && nargs >= 1 && !PyBool_Check(args[0]) &&
+        PyLong_Check(args[0])) {
+        wrapped_dim = PyList_New(1);
+        if (wrapped_dim == nullptr) return nullptr;
+        Py_INCREF(args[0]);
+        PyList_SET_ITEM(wrapped_dim, 0, args[0]);
     }
 
     const Py_ssize_t total = nargs + 1 + nkw;
@@ -2763,16 +2778,23 @@ PyObject* call_stat_method_with_unbiased(
         call_args = heap.data();
     }
     call_args[0] = self_obj;
-    for (Py_ssize_t i = 0; i < nargs; ++i) call_args[i + 1] = args[i];
+    for (Py_ssize_t i = 0; i < nargs; ++i) {
+        call_args[i + 1] =
+            (i == 0 && wrapped_dim != nullptr) ? wrapped_dim : args[i];
+    }
 
     if (unbiased_idx < 0) {
         for (Py_ssize_t i = 0; i < nkw; ++i) {
             call_args[nargs + 1 + i] = args[nargs + i];
         }
-        return PyObject_Vectorcall(orig_descr, call_args, nargs + 1, kwnames);
+        PyObject* result =
+            PyObject_Vectorcall(orig_descr, call_args, nargs + 1, kwnames);
+        Py_XDECREF(wrapped_dim);
+        return result;
     }
 
     if (has_correction) {
+        Py_XDECREF(wrapped_dim);
         PyErr_Format(PyExc_TypeError,
                      "%s() cannot specify both 'unbiased' and 'correction'",
                      op_name);
@@ -2786,9 +2808,13 @@ PyObject* call_stat_method_with_unbiased(
         correction_val = Py_None;
     } else if (PyBool_Check(unbiased_val)) {
         correction_val = PyLong_FromLongLong(unbiased_val == Py_True ? 1LL : 0LL);
-        if (correction_val == nullptr) return nullptr;
+        if (correction_val == nullptr) {
+            Py_XDECREF(wrapped_dim);
+            return nullptr;
+        }
         owns_correction = true;
     } else {
+        Py_XDECREF(wrapped_dim);
         PyErr_Format(PyExc_TypeError,
                      "%s(): argument 'unbiased' must be bool, not %.200s",
                      op_name, Py_TYPE(unbiased_val)->tp_name);
@@ -2798,6 +2824,7 @@ PyObject* call_stat_method_with_unbiased(
     PyObject* new_kwnames = PyTuple_New(nkw);
     if (new_kwnames == nullptr) {
         if (owns_correction) Py_DECREF(correction_val);
+        Py_XDECREF(wrapped_dim);
         return nullptr;
     }
     for (Py_ssize_t i = 0; i < nkw; ++i) {
@@ -2814,6 +2841,7 @@ PyObject* call_stat_method_with_unbiased(
         PyObject_Vectorcall(orig_descr, call_args, nargs + 1, new_kwnames);
     Py_DECREF(new_kwnames);
     if (owns_correction) Py_DECREF(correction_val);
+    Py_XDECREF(wrapped_dim);
     return result;
 }
 
