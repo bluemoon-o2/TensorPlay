@@ -4107,10 +4107,20 @@ def _plain_scaled_dot_product_attention(query, key, value, is_causal, softcap=No
         and _fused_attention_element_type(query, key, value) is not None
         and key.size(-1) == query.size(-1) == value.size(-1)
         and key.size(0) == query.size(0) == value.size(0)
-        # The schedules behind the entry read one token count for all three
-        # operands, so a context of another length is not a shape it can
-        # express; such a call asks the public entry instead.
-        and key.size(2) == query.size(2)
+        # Half-precision single-query decode also shares this saved-LSE entry
+        # across arbitrary context lengths so backward reuses forward stats
+        # instead of recomputing forward attention; other mismatched lengths
+        # go to the public entry.
+        and (
+            key.size(2) == query.size(2)
+            or (
+                query.size(2) == 1
+                and key.size(2) > 0
+                and query.size(-1) in (32, 64, 96, 128, 192, 256)
+                and _fused_attention_element_type(query, key, value)
+                in (tensorplay.float16, tensorplay.bfloat16)
+            )
+        )
         and value.size(2) == key.size(2)
         and key.size(1) == query.size(1) == value.size(1)
     ):
