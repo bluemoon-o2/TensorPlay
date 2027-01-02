@@ -5,6 +5,7 @@
 
 #include "Tensor.h"
 #include "CUDARuntime.h"
+#include "StreamingAccess.cuh"
 #include "CUDAReduce.cuh"
 #include "Dispatcher.h"
 #include "DropoutBuffers.h"
@@ -619,6 +620,9 @@ __global__ void native_dropout_kernel(int64_t numel, PhiloxCudaState philox_args
                                       float p, float scale,
                                       const scalar_t* in, scalar_t* out,
                                       bool* mask) {
+    using acc_t = typename std::conditional<std::is_same<scalar_t, double>::value,
+                                            double, float>::type;
+    const acc_t s = static_cast<acc_t>(scale);
     uint64_t seed;
     uint64_t offset;
     if (philox_args.captured) {
@@ -646,9 +650,76 @@ __global__ void native_dropout_kernel(int64_t numel, PhiloxCudaState philox_args
             if (li < numel) {
                 const bool keep = rands[ii] >= p;
                 mask[li] = keep;
-                out[li] = keep ? static_cast<scalar_t>(static_cast<double>(in[li]) * scale)
+                out[li] = keep ? static_cast<scalar_t>(static_cast<acc_t>(in[li]) * s)
                                : static_cast<scalar_t>(0.0);
             }
+        }
+    }
+}
+
+// Vectorized 16-byte forward dropout for float16/bfloat16 (kVec=8) and
+// float32 (kVec=4): moves 16B input/output packets and packed 8B/4B bool mask
+// stores with evict-first cache hints to saturate memory bandwidth.
+template <typename scalar_t, int kVec>
+__global__ void native_dropout_vec_kernel(int64_t nvec, PhiloxCudaState philox_args,
+                                          float p, float scale,
+                                          const uint4* __restrict__ in,
+                                          uint4* __restrict__ out,
+                                          bool* __restrict__ mask) {
+    uint64_t seed;
+    uint64_t offset;
+    if (philox_args.captured) {
+        seed = *philox_args.seed_dev;
+        offset = *philox_args.offset_dev + philox_args.offset_intragraph;
+    } else {
+        seed = philox_args.seed;
+        offset = philox_args.offset;
+    }
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    curandStatePhilox4_32_10_t state;
+    curand_init(seed, idx, offset, &state);
+
+    const int64_t total_threads =
+        static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t i = idx; i < nvec; i += total_threads) {
+        const float4 r0 = curand_uniform4(&state);
+        union { uint4 u; scalar_t v[kVec]; } src, dst;
+        src.u = tp_ldcs(in + i);
+        if constexpr (kVec == 8) {
+            const float4 r1 = curand_uniform4(&state);
+            const float rands[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
+            uint32_t m0 = 0u, m1 = 0u;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const bool keep = rands[k] >= p;
+                m0 |= static_cast<uint32_t>(keep) << (k * 8);
+                dst.v[k] = keep
+                    ? static_cast<scalar_t>(static_cast<float>(src.v[k]) * scale)
+                    : static_cast<scalar_t>(0.0f);
+            }
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const bool keep = rands[k + 4] >= p;
+                m1 |= static_cast<uint32_t>(keep) << (k * 8);
+                dst.v[k + 4] = keep
+                    ? static_cast<scalar_t>(static_cast<float>(src.v[k + 4]) * scale)
+                    : static_cast<scalar_t>(0.0f);
+            }
+            tp_stcs(out + i, dst.u);
+            tp_stcs(reinterpret_cast<uint2*>(mask) + i, uint2{m0, m1});
+        } else {
+            const float rands[4] = {r0.x, r0.y, r0.z, r0.w};
+            uint32_t m0 = 0u;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const bool keep = rands[k] >= p;
+                m0 |= static_cast<uint32_t>(keep) << (k * 8);
+                dst.v[k] = keep
+                    ? static_cast<scalar_t>(static_cast<float>(src.v[k]) * scale)
+                    : static_cast<scalar_t>(0.0f);
+            }
+            tp_stcs(out + i, dst.u);
+            tp_stcs(reinterpret_cast<uint32_t*>(mask) + i, m0);
         }
     }
 }
@@ -794,6 +865,33 @@ std::tuple<Tensor, Tensor> native_dropout_cuda(const Tensor& input, double p,
 
     auto launch = [&](auto type_tag) {
         using scalar_t = decltype(type_tag);
+        if constexpr (sizeof(scalar_t) == 2 || sizeof(scalar_t) == 4) {
+            constexpr int kVec = 16 / static_cast<int>(sizeof(scalar_t));
+            const uintptr_t data_align =
+                reinterpret_cast<uintptr_t>(source.data_ptr()) |
+                reinterpret_cast<uintptr_t>(out.data_ptr());
+            const bool mask_aligned =
+                (reinterpret_cast<uintptr_t>(mask_data) & static_cast<uintptr_t>(kVec - 1)) == 0;
+            if ((n % kVec == 0) && ((data_align & 15u) == 0) && mask_aligned &&
+                source.data_ptr() != out.data_ptr()) {
+                const int64_t nvec = n / kVec;
+                dim3 vgrid(static_cast<uint32_t>(
+                    std::min<int64_t>(grid.x, (nvec + kDropoutBlockSize - 1) / kDropoutBlockSize)));
+                if (vgrid.x < 1) vgrid.x = 1;
+                native_dropout_vec_kernel<scalar_t, kVec>
+                    <<<vgrid, block, 0, getCurrentCUDAStream().stream()>>>(
+                        nvec, philox_args, pf, scale,
+                        reinterpret_cast<const uint4*>(source.data_ptr<scalar_t>()),
+                        reinterpret_cast<uint4*>(out.data_ptr<scalar_t>()),
+                        mask_data);
+                cudaError_t error = cudaGetLastError();
+                if (error != cudaSuccess) {
+                    TP_THROW(RuntimeError,
+                             std::string("CUDA Error: ") + cudaGetErrorString(error));
+                }
+                return;
+            }
+        }
         native_dropout_kernel<scalar_t><<<grid, block, 0, getCurrentCUDAStream().stream()>>>(
             n, philox_args, pf, scale,
             source.data_ptr<scalar_t>(), out.data_ptr<scalar_t>(), mask_data);

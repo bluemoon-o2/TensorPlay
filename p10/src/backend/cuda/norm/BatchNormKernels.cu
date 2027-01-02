@@ -31,6 +31,8 @@
 #include <type_traits>
 #include <vector>
 #include "CudaDispatchHelpers.cuh"
+#include "IntegerDivider.cuh"
+#include "StreamingAccess.cuh"
 
 namespace tensorplay {
 namespace cuda {
@@ -1753,6 +1755,165 @@ std::tuple<Tensor, Tensor> running_statistics(
     return std::make_tuple(mean, invstd);
 }
 
+// Single-launch vectorized inference batch norm: fuses running-stat rsqrt,
+// affine scale/shift precomputation (a = gamma * invstd, b = beta - mean * a),
+// and 16-byte packet streaming so eval skips the 4 temp ops in
+// running_statistics().
+template <typename T, typename StatT, int kVec, bool Streaming>
+__global__ void bn_eval_vec16_kernel(
+    const T* __restrict__ in,
+    T* __restrict__ out,
+    const StatT* __restrict__ weight,
+    const StatT* __restrict__ bias,
+    const StatT* __restrict__ running_mean,
+    const StatT* __restrict__ running_var,
+    uint32_t total_c_vecs,
+    uint32_t c_count,
+    uint32_t spatial_vecs,
+    detail::IntDividerU32 spatial_div,
+    float eps) {
+    const uint32_t c = blockIdx.y;
+    const float g = weight ? static_cast<float>(weight[c]) : 1.0f;
+    const float b0 = bias ? static_cast<float>(bias[c]) : 0.0f;
+    const float m = static_cast<float>(running_mean[c]);
+    const float inv = rsqrtf(static_cast<float>(running_var[c]) + eps);
+    const float a = g * inv;
+    const float b = b0 - m * a;
+    const uint4* in_v = reinterpret_cast<const uint4*>(in);
+    uint4* out_v = reinterpret_cast<uint4*>(out);
+    const uint32_t stride = blockDim.x * gridDim.x;
+    for (uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total_c_vecs; idx += stride) {
+        const detail::DivModU32 dm = spatial_div.divmod(idx);
+        const uint64_t off =
+            (static_cast<uint64_t>(dm.div) * c_count + c) * spatial_vecs + dm.mod;
+        union { uint4 u; T v[kVec]; } src, dst;
+        src.u = Streaming ? tp_ldcs(in_v + off) : in_v[off];
+#pragma unroll
+        for (int k = 0; k < kVec; ++k) {
+            dst.v[k] = static_cast<T>(fmaf(static_cast<float>(src.v[k]), a, b));
+        }
+        tp_stcs(out_v + off, dst.u);
+    }
+}
+
+template <typename T, typename StatT>
+void launch_bn_eval_vec16(
+    const Tensor& input,
+    Tensor& output,
+    const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias,
+    const Tensor& running_mean,
+    const Tensor& running_var,
+    double eps,
+    uint32_t spatial_vecs,
+    uint32_t total_c_vecs,
+    cudaStream_t stream) {
+    constexpr int kVec = 16 / static_cast<int>(sizeof(T));
+    const StatT* wp = (weight.has_value() && weight->defined())
+        ? weight->data_ptr<StatT>() : nullptr;
+    const StatT* bp = (bias.has_value() && bias->defined())
+        ? bias->data_ptr<StatT>() : nullptr;
+    const uint32_t c_count = static_cast<uint32_t>(input.size(1));
+    const detail::IntDividerU32 spatial_div(spatial_vecs);
+    constexpr int kThreads = 256;
+    const uint32_t raw_blocks = (total_c_vecs + kThreads - 1) / kThreads;
+    const uint32_t blocks_x = raw_blocks < 1 ? 1u : (raw_blocks > 16u ? 16u : raw_blocks);
+    const dim3 grid(blocks_x, c_count);
+    static thread_local int cached_dev = -1;
+    static thread_local int64_t cached_l2 = 0;
+    const int dev = currentDevice();
+    if (cached_dev != dev) {
+        int l2 = 0;
+        if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess) {
+            cudaGetLastError();
+            l2 = 0;
+        }
+        cached_dev = dev;
+        cached_l2 = l2 > 0 ? static_cast<int64_t>(l2) : 0;
+    }
+    const bool streaming =
+        cached_l2 > 0 &&
+        input.numel() * (2 * static_cast<int64_t>(sizeof(T))) >= 4 * cached_l2;
+    if (streaming) {
+        bn_eval_vec16_kernel<T, StatT, kVec, true><<<grid, kThreads, 0, stream>>>(
+            input.data_ptr<T>(), output.data_ptr<T>(), wp, bp,
+            running_mean.data_ptr<StatT>(), running_var.data_ptr<StatT>(),
+            total_c_vecs, c_count, spatial_vecs, spatial_div, static_cast<float>(eps));
+    } else {
+        bn_eval_vec16_kernel<T, StatT, kVec, false><<<grid, kThreads, 0, stream>>>(
+            input.data_ptr<T>(), output.data_ptr<T>(), wp, bp,
+            running_mean.data_ptr<StatT>(), running_var.data_ptr<StatT>(),
+            total_c_vecs, c_count, spatial_vecs, spatial_div, static_cast<float>(eps));
+    }
+    check_cuda_launch("batch_norm_eval_vec16");
+}
+
+bool try_batch_norm_eval_vec16(
+    const Tensor& input,
+    const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias,
+    const std::optional<Tensor>& running_mean,
+    const std::optional<Tensor>& running_var,
+    double eps,
+    Tensor& output) {
+    if (!input.is_contiguous() || input.dim() < 3) return false;
+    if (!defined(running_mean) || !defined(running_var)) return false;
+    const DType dt = input.dtype();
+    if (dt != DType::Float16 && dt != DType::BFloat16 && dt != DType::Float32) {
+        return false;
+    }
+    const int64_t N = input.size(0);
+    const int64_t C = input.size(1);
+    if (N <= 0 || C <= 0 || C > 65535) return false;
+    const Device dev = input.device();
+    if (!running_mean->is_contiguous() || !running_var->is_contiguous()) return false;
+    if (running_mean->device() != dev || running_var->device() != dev) return false;
+    if (running_mean->numel() != C || running_var->numel() != C) return false;
+    const DType st = running_mean->dtype();
+    if (running_var->dtype() != st) return false;
+    if (st != dt && st != DType::Float32) return false;
+    if (defined(weight) && (!weight->is_contiguous() || weight->dtype() != st ||
+                            weight->device() != dev || weight->numel() != C)) {
+        return false;
+    }
+    if (defined(bias) && (!bias->is_contiguous() || bias->dtype() != st ||
+                          bias->device() != dev || bias->numel() != C)) {
+        return false;
+    }
+    const int64_t es = static_cast<int64_t>(input.itemsize());
+    const int64_t kVec = 16 / es;
+    const int64_t spatial = input.numel() / (N * C);
+    if (spatial <= 0 || (spatial % kVec) != 0) return false;
+    const int64_t spatial_vecs = spatial / kVec;
+    const int64_t total_c_vecs = N * spatial_vecs;
+    if (spatial_vecs > std::numeric_limits<int32_t>::max() ||
+        total_c_vecs > std::numeric_limits<int32_t>::max()) {
+        return false;
+    }
+    output = Tensor::empty_like(input);
+    const uintptr_t addr_mask =
+        reinterpret_cast<uintptr_t>(input.data_ptr()) |
+        reinterpret_cast<uintptr_t>(output.data_ptr());
+    if ((addr_mask & 15u) != 0) return false;
+    const cudaStream_t stream = getCurrentCUDAStream().stream();
+#define TP_BN_EVAL_DISPATCH(T, STAT_T) \
+    launch_bn_eval_vec16<T, STAT_T>( \
+        input, output, weight, bias, *running_mean, *running_var, eps, \
+        static_cast<uint32_t>(spatial_vecs), static_cast<uint32_t>(total_c_vecs), stream); \
+    return true
+    if (dt == DType::Float16) {
+        if (st == DType::Float16) { TP_BN_EVAL_DISPATCH(Half, Half); }
+        TP_BN_EVAL_DISPATCH(Half, float);
+    } else if (dt == DType::BFloat16) {
+        if (st == DType::BFloat16) { TP_BN_EVAL_DISPATCH(BFloat16, BFloat16); }
+        TP_BN_EVAL_DISPATCH(BFloat16, float);
+    } else {
+        TP_BN_EVAL_DISPATCH(float, float);
+    }
+#undef TP_BN_EVAL_DISPATCH
+}
+
 }  // namespace
 
 Tensor batch_norm_cuda(
@@ -1764,6 +1925,13 @@ Tensor batch_norm_cuda(
     bool training,
     double momentum,
     double eps) {
+    if (!training) {
+        Tensor eval_out;
+        if (try_batch_norm_eval_vec16(input, weight, bias, running_mean,
+                                      running_var, eps, eval_out)) {
+            return eval_out;
+        }
+    }
 #ifdef USE_CUDNN
     if (cudnn_serves(input, weight, bias, running_mean, running_var, training,
                      eps, /*allow_fp16=*/true)) {

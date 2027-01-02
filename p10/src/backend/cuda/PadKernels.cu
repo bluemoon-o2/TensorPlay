@@ -12,6 +12,8 @@
 #include <vector>
 #include <algorithm>
 #include "Atomic.cuh"
+#include "IntegerDivider.cuh"
+#include "StreamingAccess.cuh"
 
 namespace tensorplay {
 namespace cuda {
@@ -217,22 +219,64 @@ __global__ void pad_last_two_dim_plan_kernel(const T* __restrict__ src,
                                             int64_t total, unsigned w_out,
                                             unsigned h_out, unsigned w_in,
                                             unsigned h_in, int left_w,
-                                            int left_h, int mode) {
+                                            int left_h, int mode,
+                                            detail::IntDividerU32 w_out_div,
+                                            detail::IntDividerU32 h_out_div) {
     constexpr int kPacket = 16 / sizeof(T);
     const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
     const int64_t packets = (total + kPacket - 1) / kPacket;
+    const bool nonneg_pad = (left_w >= 0 && left_h >= 0);
+    const unsigned lw = static_cast<unsigned>(left_w);
+    const unsigned lh = static_cast<unsigned>(left_h);
     for (int64_t k = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          k < packets; k += step) {
         const unsigned first = static_cast<unsigned>(k * kPacket);
         const int64_t remain = total - static_cast<int64_t>(first);
         if (remain <= 0) continue;
         const int keep = remain < kPacket ? static_cast<int>(remain) : kPacket;
-        const unsigned col_start = first - (first / w_out) * w_out;
-        unsigned row_index = first / w_out;
+        const detail::DivModU32 row_dm = w_out_div.divmod(first);
+        unsigned row_index = row_dm.div;
+        const unsigned col_start = row_dm.mod;
+        // Fast path: packet lies wholly within one output row.
+        if (keep == kPacket && col_start + kPacket <= w_out) {
+            const detail::DivModU32 plane_dm = h_out_div.divmod(row_index);
+            const unsigned plane = plane_dm.div;
+            const unsigned oh = plane_dm.mod;
+            // Pure interior packet: skip coordinate clamping/reflection altogether.
+            if (nonneg_pad && oh >= lh && oh - lh < h_in &&
+                col_start >= lw && w_in >= kPacket &&
+                col_start - lw <= w_in - kPacket) {
+                const T* in_ptr = src +
+                    (static_cast<int64_t>(plane) * h_in + (oh - lh)) * w_in +
+                    (col_start - lw);
+                if ((reinterpret_cast<uintptr_t>(in_ptr) & 15u) == 0) {
+                    tp_stcs(reinterpret_cast<uint4*>(dst + first),
+                            *reinterpret_cast<const uint4*>(in_ptr));
+                    continue;
+                }
+                __align__(16) T packet[kPacket];
+#pragma unroll
+                for (int t = 0; t < kPacket; ++t) packet[t] = in_ptr[t];
+                tp_stcs(reinterpret_cast<uint4*>(dst + first),
+                        *reinterpret_cast<const uint4*>(packet));
+                continue;
+            }
+            const T* row = src +
+                (static_cast<int64_t>(plane) * h_in +
+                 pad_map_coord(oh, left_h, h_in, mode)) * w_in;
+            __align__(16) T packet[kPacket];
+#pragma unroll
+            for (int t = 0; t < kPacket; ++t) {
+                packet[t] = row[pad_map_coord(col_start + t, left_w, w_in, mode)];
+            }
+            tp_stcs(reinterpret_cast<uint4*>(dst + first),
+                    *reinterpret_cast<const uint4*>(packet));
+            continue;
+        }
         const auto row_at = [&](unsigned idx) {
-            const unsigned oh = idx % h_out;
-            return src + (static_cast<int64_t>(idx / h_out) * h_in +
-                          pad_map_coord(oh, left_h, h_in, mode)) *
+            const detail::DivModU32 pdm = h_out_div.divmod(idx);
+            return src + (static_cast<int64_t>(pdm.div) * h_in +
+                          pad_map_coord(pdm.mod, left_h, h_in, mode)) *
                              w_in;
         };
         const T* row = row_at(row_index);
@@ -249,8 +293,8 @@ __global__ void pad_last_two_dim_plan_kernel(const T* __restrict__ src,
             ++col;
         }
         if (keep == kPacket) {
-            *reinterpret_cast<uint4*>(dst + first) =
-                *reinterpret_cast<const uint4*>(packet);
+            tp_stcs(reinterpret_cast<uint4*>(dst + first),
+                    *reinterpret_cast<const uint4*>(packet));
         } else {
             for (int q = 0; q < keep; ++q) dst[first + q] = packet[q];
         }
@@ -265,9 +309,9 @@ bool pad_last_two_dims(const Tensor& src, Tensor& out, const PadPlan& p,
     for (int i = 2; i < p.k_padded; ++i) {
         if (p.pad_pairs[2 * i] != 0 || p.pad_pairs[2 * i + 1] != 0) return false;
     }
-    // The walk keeps its flat index in thirty-two bits, so the whole output and
-    // every extent it divides by have to fit in one.
+    // The walk keeps its flat index and divider inputs in 31 bits.
     if (out.numel() >= (int64_t(1) << 31)) return false;
+    if ((reinterpret_cast<uintptr_t>(out.data_ptr()) & 15u) != 0) return false;
     const int64_t es = static_cast<int64_t>(src.itemsize());
     if (es != 1 && es != 2 && es != 4 && es != 8) return false;
     const int64_t total = out.numel();
@@ -277,6 +321,9 @@ bool pad_last_two_dims(const Tensor& src, Tensor& out, const PadPlan& p,
     const unsigned grid = static_cast<unsigned>(std::min<int64_t>(blocks, 65535));
     const unsigned w_out = static_cast<unsigned>(p.dst_sizes[p.ndim - 1]);
     const unsigned h_out = static_cast<unsigned>(p.dst_sizes[p.ndim - 2]);
+    if (w_out == 0 || h_out == 0) return false;
+    const detail::IntDividerU32 w_out_div(w_out);
+    const detail::IntDividerU32 h_out_div(h_out);
     const unsigned w_in = static_cast<unsigned>(p.src_sizes[p.ndim - 1]);
     const unsigned h_in = static_cast<unsigned>(p.src_sizes[p.ndim - 2]);
     const int left_w = p.pad_pairs[0];
@@ -285,7 +332,7 @@ bool pad_last_two_dims(const Tensor& src, Tensor& out, const PadPlan& p,
 #define TP_PAD_TWO_DIMS(ctype) \
     pad_last_two_dim_plan_kernel<ctype><<<grid, kThreads, 0, stream>>>( \
         static_cast<const ctype*>(src.data_ptr()), static_cast<ctype*>(out.data_ptr()), \
-        total, w_out, h_out, w_in, h_in, left_w, left_h, mode)
+        total, w_out, h_out, w_in, h_in, left_w, left_h, mode, w_out_div, h_out_div)
     switch (es) {
         case 1: TP_PAD_TWO_DIMS(uint8_t); break;
         case 2: TP_PAD_TWO_DIMS(uint16_t); break;

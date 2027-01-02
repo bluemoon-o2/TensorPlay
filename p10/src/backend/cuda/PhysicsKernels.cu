@@ -827,6 +827,80 @@ __device__ __forceinline__ float block_reduce_sum_f32(float val, float* smem) {
 // Single-pass 128-bit vectorized online-softmax cross entropy forward kernel.
 // Reads each logits row exactly once using uint4 loads and rescales the running
 // denominator only when a 4/8-element chunk exceeds the thread's running max.
+// Warp-per-row 128-bit vectorized online-softmax CE forward for compact
+// vocabularies (zero shared memory, zero block barriers, 4 rows/block).
+template <typename LogitT, typename TargetT, int Vec>
+__global__ void fused_ce_fwd_warp_vec_kernel(
+    const LogitT* __restrict__ logits,
+    const TargetT* __restrict__ target,
+    float* __restrict__ tok_loss_out,
+    float* __restrict__ max_out,
+    float* __restrict__ sum_out,
+    int64_t R,
+    int64_t V,
+    int64_t ignore_index) {
+  const int lane = threadIdx.x & (warpSize - 1);
+  const int warp = threadIdx.x / warpSize;
+  const int warps_per_block = blockDim.x / warpSize;
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * warps_per_block + warp;
+  if (row >= R) return;
+  const int64_t tgt = static_cast<int64_t>(target[row]);
+  if (tgt == ignore_index) {
+    if (lane == 0) {
+      max_out[row] = 0.0f;
+      sum_out[row] = 1.0f;
+      tok_loss_out[row] = 0.0f;
+    }
+    return;
+  }
+
+  const int64_t base = row * V;
+  const int64_t nvec = V / Vec;
+  const uint4* row_vec = reinterpret_cast<const uint4*>(logits + base);
+
+  float local_max = -FLT_MAX;
+  float local_sum = 0.0f;
+  for (int64_t i = lane; i < nvec; i += warpSize) {
+    const uint4 raw = row_vec[i];
+    const LogitT* elem = reinterpret_cast<const LogitT*>(&raw);
+    float vals[Vec];
+    float cmax = to_f32(elem[0]);
+    vals[0] = cmax;
+#pragma unroll
+    for (int k = 1; k < Vec; ++k) {
+      const float x = to_f32(elem[k]);
+      vals[k] = x;
+      cmax = x > cmax ? x : cmax;
+    }
+    if (cmax > local_max) {
+      local_sum = (local_max == -FLT_MAX)
+          ? 0.0f
+          : local_sum * __expf(local_max - cmax);
+      local_max = cmax;
+    }
+    float csum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < Vec; ++k) {
+      csum += __expf(vals[k] - local_max);
+    }
+    local_sum += csum;
+  }
+
+  const float peak = warp_reduce_max(local_max);
+  const float scaled = (local_max > -FLT_MAX)
+      ? local_sum * __expf(local_max - peak)
+      : 0.0f;
+  const float total = warp_reduce_sum(scaled);
+
+  if (lane == 0) {
+    const int64_t safe_t = tgt < 0 ? 0 : (tgt >= V ? V - 1 : tgt);
+    const float t_logit = to_f32(logits[base + safe_t]);
+    max_out[row] = peak;
+    sum_out[row] = total;
+    tok_loss_out[row] = logf(total) + peak - t_logit;
+  }
+}
+
 template <typename LogitT, typename TargetT, int Vec>
 __global__ void fused_ce_fwd_vec_kernel(
     const LogitT* __restrict__ logits,
@@ -1379,12 +1453,42 @@ std::tuple<Tensor, Tensor, Tensor> fused_ce_fwd_cuda(
   const bool ptr_aligned =
       (reinterpret_cast<uintptr_t>(l_c.data_ptr()) & 15) == 0;
 
+#if !defined(USE_ROCM) && !defined(USE_COREX) && !defined(__ILUVATAR__)
+  constexpr bool kCeUseWarp32 = true;
+#else
+  constexpr bool kCeUseWarp32 = false;
+#endif
+
 #define LAUNCH_CE_FWD(LOGIT_T)                                                \
   do {                                                                        \
     constexpr int kVec = static_cast<int>(16 / sizeof(LOGIT_T));              \
     const bool use_vec = ptr_aligned && (sizeof(LOGIT_T) <= 4) &&             \
                          (V % kVec == 0);                                     \
-    if (use_vec) {                                                            \
+    if (kCeUseWarp32 && use_vec && (V / kVec) <= 256) {                       \
+      constexpr int kWarpBlock = 128;                                         \
+      constexpr int kRowsPerBlock = kWarpBlock / 32;                          \
+      const dim3 wgrid(static_cast<unsigned int>(                             \
+          (R + kRowsPerBlock - 1) / kRowsPerBlock));                          \
+      if (is_i64) {                                                           \
+        fused_ce_fwd_warp_vec_kernel<LOGIT_T, int64_t, kVec>                  \
+            <<<wgrid, kWarpBlock, 0, stream>>>(                               \
+                reinterpret_cast<const LOGIT_T*>(l_c.data_ptr()),             \
+                static_cast<const int64_t*>(t_c.data_ptr()),                  \
+                static_cast<float*>(tok_loss.data_ptr()),                     \
+                static_cast<float*>(maxes.data_ptr()),                        \
+                static_cast<float*>(sums.data_ptr()),                         \
+                R, V, ignore_index);                                          \
+      } else {                                                                \
+        fused_ce_fwd_warp_vec_kernel<LOGIT_T, int32_t, kVec>                  \
+            <<<wgrid, kWarpBlock, 0, stream>>>(                               \
+                reinterpret_cast<const LOGIT_T*>(l_c.data_ptr()),             \
+                static_cast<const int32_t*>(t_c.data_ptr()),                  \
+                static_cast<float*>(tok_loss.data_ptr()),                     \
+                static_cast<float*>(maxes.data_ptr()),                        \
+                static_cast<float*>(sums.data_ptr()),                         \
+                R, V, ignore_index);                                          \
+      }                                                                       \
+    } else if (use_vec) {                                                            \
       if (is_i64) {                                                           \
         fused_ce_fwd_vec_kernel<LOGIT_T, int64_t, kVec>                       \
             <<<grid, kCeThreads, 0, stream>>>(                                \
