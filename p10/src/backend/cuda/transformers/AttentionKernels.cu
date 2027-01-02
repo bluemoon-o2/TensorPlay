@@ -3090,6 +3090,245 @@ void dispatch_sdpa_fp32_tiled_fwd_nomaskcap(
   }
 }
 
+template <int MaskMode>
+__device__ inline float sdpa_f32_nan_max(float a, float b) {
+  return (a != a) ? a : ((b != b) ? b : (a > b ? a : b));
+}
+
+template <int MaskMode>
+__global__ void sdpa_fwd_scores_softmax_reg_f32_kernel(
+    float* __restrict__ scores, float* __restrict__ lse_out,
+    int64_t total_rows, int64_t bh0, int64_t Hq, int64_t group, int64_t Tq,
+    int64_t Tk, bool is_causal, const float* __restrict__ mask_ptr,
+    int64_t m_bs, int64_t m_hs, int64_t m_rs, int64_t m_cs) {
+  constexpr int kMaxPerLane = 16;  // covers Tk <= 512
+  constexpr unsigned kFullMask = 0xffffffffu;
+  constexpr float kLog2e = 1.4426950408889634f;
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int64_t row =
+      (static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+  if (row >= total_rows) return;
+  const int64_t M = group * Tq;
+  const int64_t bh = row / M;
+  const int64_t rem = row - bh * M;
+  const int64_t g = rem / Tq;
+  const int64_t q_loc = rem - g * Tq;
+  const float* fm_row = nullptr;
+  if constexpr (MaskMode == 2) {
+    const int64_t bhq = (bh0 + bh) * group + g;
+    const int64_t b = bhq / Hq;
+    const int64_t hq = bhq - b * Hq;
+    fm_row = mask_ptr + b * m_bs + hq * m_hs + q_loc * m_rs;
+  }
+  float* s_row = scores + row * Tk;
+  float vals[kMaxPerLane];
+  float m_loc = -INFINITY;
+  int n_vals = 0;
+  for (int64_t k = lane; k < Tk; k += 32) {
+    float v;
+    if constexpr (MaskMode == 2) {
+      v = s_row[k] + fm_row[k * m_cs];
+    } else {
+      v = (!is_causal || k <= q_loc) ? s_row[k] : -INFINITY;
+    }
+    vals[n_vals++] = v;
+    m_loc = sdpa_f32_nan_max<MaskMode>(m_loc, v);
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float other = __shfl_xor_sync(kFullMask, m_loc, off, 32);
+    m_loc = sdpa_f32_nan_max<MaskMode>(m_loc, other);
+  }
+  if (m_loc == -INFINITY) {
+    for (int i = 0; i < n_vals; ++i) {
+      s_row[lane + static_cast<int64_t>(i) * 32] = 0.f;
+    }
+    if (lane == 0 && lse_out != nullptr) {
+      lse_out[row] = -INFINITY;
+    }
+    return;
+  }
+  const bool finite_max = isfinite(m_loc);
+  float l_loc = 0.f;
+  for (int i = 0; i < n_vals; ++i) {
+    const float sc = vals[i];
+    const float p = finite_max
+                        ? ((sc == -INFINITY) ? 0.f : exp2f((sc - m_loc) * kLog2e))
+                        : expf(sc - m_loc);
+    vals[i] = p;
+    l_loc += p;
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    l_loc += __shfl_xor_sync(kFullMask, l_loc, off, 32);
+  }
+  const float inv_sum = 1.f / l_loc;
+  for (int i = 0; i < n_vals; ++i) {
+    s_row[lane + static_cast<int64_t>(i) * 32] = vals[i] * inv_sum;
+  }
+  if (lane == 0 && lse_out != nullptr) {
+    lse_out[row] = m_loc + logf(l_loc);
+  }
+}
+
+template <int MaskMode>
+__global__ void sdpa_fwd_scores_softmax_f32_kernel(
+    float* __restrict__ scores, float* __restrict__ lse_out,
+    int64_t total_rows, int64_t bh0, int64_t Hq, int64_t group, int64_t Tq,
+    int64_t Tk, bool is_causal, const float* __restrict__ mask_ptr,
+    int64_t m_bs, int64_t m_hs, int64_t m_rs, int64_t m_cs) {
+  constexpr unsigned kFullMask = 0xffffffffu;
+  constexpr float kLog2e = 1.4426950408889634f;
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int64_t row =
+      (static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+  if (row >= total_rows) return;
+  const int64_t M = group * Tq;
+  const int64_t bh = row / M;
+  const int64_t rem = row - bh * M;
+  const int64_t g = rem / Tq;
+  const int64_t q_loc = rem - g * Tq;
+  const float* fm_row = nullptr;
+  if constexpr (MaskMode == 2) {
+    const int64_t bhq = (bh0 + bh) * group + g;
+    const int64_t b = bhq / Hq;
+    const int64_t hq = bhq - b * Hq;
+    fm_row = mask_ptr + b * m_bs + hq * m_hs + q_loc * m_rs;
+  }
+  float* s_row = scores + row * Tk;
+  float m_loc = -INFINITY;
+  for (int64_t k = lane; k < Tk; k += 32) {
+    float v;
+    if constexpr (MaskMode == 2) {
+      v = s_row[k] + fm_row[k * m_cs];
+    } else {
+      v = (!is_causal || k <= q_loc) ? s_row[k] : -INFINITY;
+    }
+    m_loc = sdpa_f32_nan_max<MaskMode>(m_loc, v);
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float other = __shfl_xor_sync(kFullMask, m_loc, off, 32);
+    m_loc = sdpa_f32_nan_max<MaskMode>(m_loc, other);
+  }
+  if (m_loc == -INFINITY) {
+    for (int64_t k = lane; k < Tk; k += 32) {
+      s_row[k] = 0.f;
+    }
+    if (lane == 0 && lse_out != nullptr) {
+      lse_out[row] = -INFINITY;
+    }
+    return;
+  }
+  const bool finite_max = isfinite(m_loc);
+  float l_loc = 0.f;
+  for (int64_t k = lane; k < Tk; k += 32) {
+    float v;
+    if constexpr (MaskMode == 2) {
+      v = s_row[k] + fm_row[k * m_cs];
+    } else {
+      v = (!is_causal || k <= q_loc) ? s_row[k] : -INFINITY;
+    }
+    const float p = finite_max
+                        ? ((v == -INFINITY) ? 0.f : exp2f((v - m_loc) * kLog2e))
+                        : expf(v - m_loc);
+    s_row[k] = p;
+    l_loc += p;
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    l_loc += __shfl_xor_sync(kFullMask, l_loc, off, 32);
+  }
+  const float inv_sum = 1.f / l_loc;
+  for (int64_t k = lane; k < Tk; k += 32) {
+    s_row[k] *= inv_sum;
+  }
+  if (lane == 0 && lse_out != nullptr) {
+    lse_out[row] = m_loc + logf(l_loc);
+  }
+}
+
+bool try_sdpa_fp32_gemm_forward_cuda(
+    const Tensor& q_in, const Tensor& k_in, const Tensor& v_in,
+    Tensor& out, float* lse_ptr, int64_t B, int64_t Hq, int64_t Hkv,
+    int64_t Tq, int64_t Tk, int64_t D, float scale, bool is_causal,
+    const Fp32MaskDesc& mask, cudaStream_t stream) {
+  if (mask.mode != 0 && mask.mode != 2) return false;
+  if (D < 64 || D > 256 || Tq < 128 || Tk < 128) return false;
+  // Keep FP32 mask-free D=64/128 on the native Flash path; route non-Flash
+  // head dims (e.g. 80, 96) and additive float-masked attention to SGEMM.
+  if (mask.mode == 0 && (D == 64 || D == 128)) return false;
+  const int64_t group = Hq / Hkv;
+  const int64_t bhkv = B * Hkv;
+  const int64_t M = group * Tq;
+  constexpr int64_t kMaxFwdScoreElems = 32LL * 1024 * 1024;  // 128 MiB
+  if (bhkv <= 0 || M <= 0 || Tk <= 0) return false;
+  if (M > kMaxFwdScoreElems / Tk) return false;
+  if (B * Hq * Tq > kMaxFwdScoreElems / Tk) return false;
+  const int64_t chunk_bh =
+      std::max<int64_t>(1, std::min<int64_t>(bhkv, kMaxFwdScoreElems / (M * Tk)));
+
+  Tensor q_c = q_in.is_contiguous() ? q_in : q_in.contiguous();
+  Tensor k_c = k_in.is_contiguous() ? k_in : k_in.contiguous();
+  Tensor v_c = v_in.is_contiguous() ? v_in : v_in.contiguous();
+  Tensor q_cat = q_c.reshape({bhkv, M, D});
+  Tensor k_cat = k_c.reshape({bhkv, Tk, D});
+  Tensor v_cat = v_c.reshape({bhkv, Tk, D});
+  Tensor out_cat = out.reshape({bhkv, M, D});
+  Tensor scores_buf =
+      Tensor::empty({chunk_bh * M * Tk}, DType::Float32, q_in.device());
+
+  const long long md = static_cast<long long>(M) * D;
+  const long long tkd = static_cast<long long>(Tk) * D;
+  const long long mtk = static_cast<long long>(M) * Tk;
+  constexpr int kWarpsPerBlock = 4;
+  constexpr int kThreads = kWarpsPerBlock * 32;
+  const float* mask_ptr =
+      (mask.mode == 2) ? static_cast<const float*>(mask.ptr) : nullptr;
+
+  for (int64_t bh0 = 0; bh0 < bhkv; bh0 += chunk_bh) {
+    const int64_t ch = std::min<int64_t>(chunk_bh, bhkv - bh0);
+    const bool full = (ch == bhkv && bh0 == 0);
+    Tensor q_ch = full ? q_cat : q_cat.slice(0, bh0, bh0 + ch);
+    Tensor k_ch = full ? k_cat : k_cat.slice(0, bh0, bh0 + ch);
+    Tensor v_ch = full ? v_cat : v_cat.slice(0, bh0, bh0 + ch);
+    Tensor o_ch = full ? out_cat : out_cat.slice(0, bh0, bh0 + ch);
+    Tensor scores =
+        scores_buf.slice(0, 0, ch * M * Tk).reshape({ch, M, Tk});
+    gemm_strided_batched_3d_op(q_ch, k_ch, scores, ch, M, Tk, D, md, tkd,
+                               /*transpose_b=*/true, scale, 0.0);
+    const int64_t total_rows = ch * M;
+    const unsigned blocks = static_cast<unsigned>(
+        (total_rows + kWarpsPerBlock - 1) / kWarpsPerBlock);
+    float* lse_ch = lse_ptr ? (lse_ptr + bh0 * M) : nullptr;
+    if (mask.mode == 2) {
+      if (Tk <= 512) {
+        sdpa_fwd_scores_softmax_reg_f32_kernel<2><<<blocks, kThreads, 0, stream>>>(
+            scores.data_ptr<float>(), lse_ch, total_rows, bh0, Hq, group, Tq,
+            Tk, false, mask_ptr, mask.bs, mask.hs, mask.rs, mask.cs);
+      } else {
+        sdpa_fwd_scores_softmax_f32_kernel<2><<<blocks, kThreads, 0, stream>>>(
+            scores.data_ptr<float>(), lse_ch, total_rows, bh0, Hq, group, Tq,
+            Tk, false, mask_ptr, mask.bs, mask.hs, mask.rs, mask.cs);
+      }
+    } else {
+      if (Tk <= 512) {
+        sdpa_fwd_scores_softmax_reg_f32_kernel<0><<<blocks, kThreads, 0, stream>>>(
+            scores.data_ptr<float>(), lse_ch, total_rows, bh0, Hq, group, Tq,
+            Tk, is_causal, nullptr, 0, 0, 0, 0);
+      } else {
+        sdpa_fwd_scores_softmax_f32_kernel<0><<<blocks, kThreads, 0, stream>>>(
+            scores.data_ptr<float>(), lse_ch, total_rows, bh0, Hq, group, Tq,
+            Tk, is_causal, nullptr, 0, 0, 0, 0);
+      }
+    }
+    TP_CUDA_CHECK(cudaGetLastError());
+    gemm_strided_batched_3d(scores, v_ch, o_ch, ch, M, D, Tk, mtk, tkd,
+                            1.0, 0.0);
+  }
+  return true;
+}
+
 std::tuple<Tensor, Tensor> sdpa_fp32_tiled_forward_cuda(
     const Tensor& query, const Tensor& key, const Tensor& value,
     bool is_causal, std::optional<double> scale, bool enable_gqa,
@@ -3117,6 +3356,12 @@ std::tuple<Tensor, Tensor> sdpa_fp32_tiled_forward_cuda(
   const float cap = has_softcap ? static_cast<float>(*softcap) : 0.f;
   float* lse_ptr = compute_lse ? lse.data_ptr<float>() : nullptr;
   cudaStream_t stream = getCurrentCUDAStream().stream();
+
+  if (!has_softcap &&
+      try_sdpa_fp32_gemm_forward_cuda(q, k, v, out, lse_ptr, B, Hq, Hkv, Tq,
+                                      Tk, D, s, is_causal, mask, stream)) {
+    return {out, lse};
+  }
 
   if (has_softcap) {
 #if !defined(USE_DCU)
@@ -3724,6 +3969,87 @@ __global__ void gqa_fold_dk_dv_f32_vec4_kernel(
   dv_out[out_idx] = sv;
 }
 
+__global__ void sdpa_bwd_scores_from_lse_fmask_kernel(
+    float* __restrict__ scores_to_probs, float* __restrict__ dprob_to_dscore,
+    const float* __restrict__ lse, const float* __restrict__ delta,
+    int64_t total_rows, int64_t bh0, int64_t Hq, int64_t group, int64_t Tq,
+    int64_t Tk, float scale, const float* __restrict__ mask_ptr,
+    int64_t m_bs, int64_t m_hs, int64_t m_rs, int64_t m_cs) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total = total_rows * Tk;
+  if (idx >= total) return;
+  const int64_t row = idx / Tk;
+  const int64_t key = idx - row * Tk;
+  const int64_t M = group * Tq;
+  const int64_t bh = row / M;
+  const int64_t rem = row - bh * M;
+  const int64_t g = rem / Tq;
+  const int64_t q_loc = rem - g * Tq;
+  const int64_t bhq = (bh0 + bh) * group + g;
+  const int64_t b = bhq / Hq;
+  const int64_t hq = bhq - b * Hq;
+  const float sc =
+      scores_to_probs[idx] +
+      mask_ptr[b * m_bs + hq * m_hs + q_loc * m_rs + key * m_cs];
+  const float lse_r = lse[row];
+  const bool zero = (lse_r == -INFINITY || sc == -INFINITY);
+  const float p = zero ? 0.f : expf(sc - lse_r);
+  scores_to_probs[idx] = p;
+  dprob_to_dscore[idx] = zero ? 0.f : (p * (dprob_to_dscore[idx] - delta[row]) * scale);
+}
+
+__global__ void sdpa_bwd_scores_from_lse_fmask_vec4_kernel(
+    float4* __restrict__ scores_to_probs, float4* __restrict__ dprob_to_dscore,
+    const float* __restrict__ lse, const float* __restrict__ delta,
+    int64_t total_rows, int64_t bh0, int64_t Hq, int64_t group, int64_t Tq,
+    int64_t Tk4, float scale, const float* __restrict__ mask_ptr,
+    int64_t m_bs, int64_t m_hs, int64_t m_rs) {
+  constexpr float kLog2e = 1.4426950408889634f;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total4 = total_rows * Tk4;
+  if (idx >= total4) return;
+  const int64_t row = idx / Tk4;
+  const int64_t k4 = idx - row * Tk4;
+  const float lse_r = lse[row];
+  if (lse_r == -INFINITY) {
+    scores_to_probs[idx] = make_float4(0.f, 0.f, 0.f, 0.f);
+    dprob_to_dscore[idx] = make_float4(0.f, 0.f, 0.f, 0.f);
+    return;
+  }
+  const int64_t M = group * Tq;
+  const int64_t bh = row / M;
+  const int64_t rem = row - bh * M;
+  const int64_t g = rem / Tq;
+  const int64_t q_loc = rem - g * Tq;
+  const int64_t bhq = (bh0 + bh) * group + g;
+  const int64_t b = bhq / Hq;
+  const int64_t hq = bhq - b * Hq;
+  const float4 fm = *reinterpret_cast<const float4*>(
+      mask_ptr + b * m_bs + hq * m_hs + q_loc * m_rs + (k4 << 2));
+  const float4 s = scores_to_probs[idx];
+  const float4 dp = dprob_to_dscore[idx];
+  const float d_r = delta[row];
+  const float lse_log2 = lse_r * kLog2e;
+  const bool finite_lse = isfinite(lse_r);
+  float4 p, ds;
+  auto step = [&](float sv, float mv, float dpv, float& pv, float& dsv) {
+    const float sc = sv + mv;
+    if (sc == -INFINITY) {
+      pv = 0.f;
+      dsv = 0.f;
+    } else {
+      pv = finite_lse ? exp2f(fmaf(sc, kLog2e, -lse_log2)) : expf(sc - lse_r);
+      dsv = pv * (dpv - d_r) * scale;
+    }
+  };
+  step(s.x, fm.x, dp.x, p.x, ds.x);
+  step(s.y, fm.y, dp.y, p.y, ds.y);
+  step(s.z, fm.z, dp.z, p.z, ds.z);
+  step(s.w, fm.w, dp.w, p.w, ds.w);
+  scores_to_probs[idx] = p;
+  dprob_to_dscore[idx] = ds;
+}
+
 // Exact-FP32 cuBLAS strided-batched backward folding GQA group G into M=G*Tq
 // per KV head for S/dP/dQ, while keeping dV/dK batched across ch*G (K=Tq)
 // followed by a fast float4 fold so cuBLAS picks 128x128 kernels instead of
@@ -3736,7 +4062,8 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_fp32_gemm_backward_cu
     const Tensor& q_in, const Tensor& k_in, const Tensor& v_in,
     const Tensor& o_in, const Tensor& go_in, const Tensor& lse_in,
     int64_t B, int64_t Hq, int64_t Hkv, int64_t Tq, int64_t Tk, int64_t D,
-    double scale, bool is_causal, cudaStream_t stream) {
+    double scale, bool is_causal, const Fp32MaskDesc& mask,
+    cudaStream_t stream) {
   const int64_t group = Hq / Hkv;
   const int64_t bhkv = B * Hkv;
   const int64_t M = group * Tq;
@@ -3781,7 +4108,8 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_fp32_gemm_backward_cu
   Tensor dv_cat = dV.reshape({bhkv, Tk, D});
 
   const bool split_causal_2 =
-      is_causal && (Tq == Tk) && (Tq >= 512) && ((Tq % 8) == 0) && ((D & 3) == 0);
+      mask.mode == 0 && is_causal && (Tq == Tk) && (Tq >= 512) &&
+      ((Tq % 8) == 0) && ((D & 3) == 0);
   const int64_t q_len_half = split_causal_2 ? (Tq >> 1) : Tq;
   const int64_t m_half = group * q_len_half;
   const bool split_gqa_dkdv = (group > 1 && q_len_half >= 64 && (D & 3) == 0);
@@ -3988,7 +4316,34 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_fp32_gemm_backward_cu
                                /*transpose_b=*/true, 1.0, 0.0);
 
     const int64_t total_rows = ch * M;
-    if ((Tk & 3) == 0) {
+    if (mask.mode == 2) {
+      const float* mask_ptr = static_cast<const float*>(mask.ptr);
+      const bool aligned_m =
+          (Tk & 3) == 0 && mask.cs == 1 && (mask.rs & 3) == 0 &&
+          (mask.hs & 3) == 0 && (mask.bs & 3) == 0 &&
+          ((reinterpret_cast<uintptr_t>(mask_ptr) & 15) == 0);
+      if (aligned_m) {
+        const int64_t tk4 = Tk >> 2;
+        const int64_t total4 = total_rows * tk4;
+        sdpa_bwd_scores_from_lse_fmask_vec4_kernel<<<
+            static_cast<unsigned>((total4 + kThreads - 1) / kThreads), kThreads,
+            0, stream>>>(
+            reinterpret_cast<float4*>(probs.data_ptr<float>()),
+            reinterpret_cast<float4*>(dprob.data_ptr<float>()),
+            lse_ch.data_ptr<float>(), delta_ch.data_ptr<float>(),
+            total_rows, bh0, Hq, group, Tq, tk4, scale_f, mask_ptr,
+            mask.bs, mask.hs, mask.rs);
+      } else {
+        const int64_t total = total_rows * Tk;
+        sdpa_bwd_scores_from_lse_fmask_kernel<<<
+            static_cast<unsigned>((total + kThreads - 1) / kThreads), kThreads,
+            0, stream>>>(
+            probs.data_ptr<float>(), dprob.data_ptr<float>(),
+            lse_ch.data_ptr<float>(), delta_ch.data_ptr<float>(),
+            total_rows, bh0, Hq, group, Tq, Tk, scale_f, mask_ptr,
+            mask.bs, mask.hs, mask.rs, mask.cs);
+      }
+    } else if ((Tk & 3) == 0) {
       const int64_t tk4 = Tk >> 2;
       const int64_t total4 = total_rows * tk4;
       sdpa_bwd_gqa_scores_from_lse_vec4_kernel<<<
@@ -4080,7 +4435,12 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> sdpa_fp32_tiled_backward_cuda(
       &max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin,
       getCurrentCUDAStream().device_index()));
 #if !defined(USE_DCU)
-  if (!has_softcap && mask.mode == 0 && (D >= 128 || (group > 1 && Tq == 1))) {
+  const bool gemm_bwd_eligible =
+      !has_softcap && (mask.mode == 0 || mask.mode == 2) &&
+      (D >= 128 || (group > 1 && Tq == 1) ||
+       (D >= 64 && Tq >= 128 && Tk >= 128 &&
+        B * Hq * Tq * Tk <= 32LL * 1024 * 1024));
+  if (gemm_bwd_eligible) {
     auto feature_contiguous_fast = [](const Tensor& t) {
       return t.stride(3) == 1 ? t : t.contiguous();
     };
@@ -4090,7 +4450,7 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> sdpa_fp32_tiled_backward_cuda(
         logsumexp.is_contiguous() ? logsumexp : logsumexp.contiguous();
     auto gemm_bwd = try_sdpa_fp32_gemm_backward_cuda(
         query, key, value, o_fast, go_fast, lse_fast, B, Hq, Hkv, Tq, Tk, D,
-        scale, is_causal, getCurrentCUDAStream().stream());
+        scale, is_causal, mask, getCurrentCUDAStream().stream());
     if (gemm_bwd.has_value()) return *gemm_bwd;
   }
 #endif
@@ -4789,32 +5149,39 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel_cuda_with_lse(
       logsumexp.numel() == query_c.size(0) * query_c.size(1) * query_c.size(2) &&
       (query_c.dtype() == DType::Float16 || query_c.dtype() == DType::BFloat16)) {
 #if defined(TP_HAS_NATIVE_CUTE_FLASH)
+    const double s = composite::attention::resolve_scale(
+        std::nullopt, query_c.size(3));
+    const bool valid_cudnn_bwd_shape =
+        query_c.size(2) > 0 && key_c.size(2) > 0 &&
+        query_c.size(0) == key_c.size(0) &&
+        key_c.size(1) > 0 && query_c.size(1) % key_c.size(1) == 0 &&
+        key_c.shape() == value_c.shape() &&
+        query_c.shape() == output_c.shape() &&
+        query_c.shape() == grad_output_c.shape();
+    const bool try_cudnn_bwd =
+        valid_cudnn_bwd_shape &&
+        ((!is_causal && query_c.size(2) == 1 && key_c.size(2) >= 512 &&
+          query_c.size(0) * query_c.size(1) >= 256) ||
+         !flash_bwd_schedule_serves(query_c.size(3)));
+    if (try_cudnn_bwd &&
+        can_use_cudnn_sdpa(query_c, key_c, value_c, std::nullopt, 0.0,
+                           is_causal,
+                           /*enable_gqa=*/query_c.size(1) != key_c.size(1),
+                           /*debug=*/false)) {
+      Tensor dQ, dK, dV;
+      if (try_cudnn_sdpa_backward(grad_output_c, query_c, key_c, value_c,
+                                  output_c, logsumexp, Tensor(), Tensor(),
+                                  std::nullopt, 0.0, is_causal,
+                                  s, dQ, dK, dV)) {
+        return std::make_tuple(std::move(dQ), std::move(dK), std::move(dV));
+      }
+    }
     if (flash_bwd_schedule_serves(query_c.size(3))) {
       int major = 0;
       TP_CUDA_CHECK(cudaDeviceGetAttribute(
           &major, cudaDevAttrComputeCapabilityMajor,
           getCurrentCUDAStream().device_index()));
-      if (major >= 8 && query_c.size(2) > 0 && key_c.size(2) > 0 &&
-          query_c.size(0) == key_c.size(0) &&
-          key_c.size(1) > 0 && query_c.size(1) % key_c.size(1) == 0 &&
-          key_c.shape() == value_c.shape() && query_c.shape() == output_c.shape() &&
-          query_c.shape() == grad_output_c.shape()) {
-        const double s = composite::attention::resolve_scale(
-            std::nullopt, query_c.size(3));
-        if (!is_causal && query_c.size(2) == 1 && key_c.size(2) >= 512 &&
-            query_c.size(0) * query_c.size(1) >= 256 &&
-            can_use_cudnn_sdpa(query_c, key_c, value_c, std::nullopt, 0.0,
-                               /*is_causal=*/false,
-                               /*enable_gqa=*/query_c.size(1) != key_c.size(1),
-                               /*debug=*/false)) {
-          Tensor dQ, dK, dV;
-          if (try_cudnn_sdpa_backward(grad_output_c, query_c, key_c, value_c,
-                                      output_c, logsumexp, Tensor(), Tensor(),
-                                      std::nullopt, 0.0, /*is_causal=*/false,
-                                      s, dQ, dK, dV)) {
-            return std::make_tuple(std::move(dQ), std::move(dK), std::move(dV));
-          }
-        }
+      if (major >= 8 && valid_cudnn_bwd_shape) {
         return sdpa_flash_backward_cute(
             grad_output_c, query_c, key_c, value_c, output_c, logsumexp,
             query_c.size(3), s, /*is_dropout=*/false, is_causal, 0.0, Tensor(),
@@ -5759,6 +6126,21 @@ std::tuple<Tensor, Tensor> sdpa_kernel_cuda_with_lse(
   }
 #endif
   if (impl == 0 && query.dim() == 4 && key.dim() == 4 && value.dim() == 4 &&
+      (query.dtype() == DType::Float16 || query.dtype() == DType::BFloat16) &&
+      can_use_cudnn_sdpa(query, key, value, /*attn_mask=*/std::nullopt,
+                         /*dropout_p=*/0.0, is_causal,
+                         /*enable_gqa=*/query.size(1) != key.size(1),
+                         /*debug=*/false)) {
+    Tensor out, lse, seed, offset;
+    const double s = 1.0 / std::sqrt(static_cast<double>(query.size(3)));
+    if (try_cudnn_sdpa_forward(query, key, value, /*attn_bias=*/std::nullopt,
+                               /*compute_logsumexp=*/true, /*dropout_p=*/0.0,
+                               is_causal, s, out, lse, seed, offset)) {
+      if (lse.dim() == 4 && lse.size(3) == 1) lse = lse.squeeze(3);
+      return {out, lse};
+    }
+  }
+  if (impl == 0 && query.dim() == 4 && key.dim() == 4 && value.dim() == 4 &&
       query.dtype() == DType::Float32 && key.dtype() == DType::Float32 &&
       value.dtype() == DType::Float32 &&
       query.size(0) == key.size(0) && key.size(0) == value.size(0) &&
@@ -6437,7 +6819,23 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> try_sdpa_backward_cuda(
       grad_output.device() != query.device()) {
     return std::nullopt;
   }
-  if (!flash_bwd_schedule_serves(D)) return std::nullopt;
+  if (!flash_bwd_schedule_serves(D)) {
+    if (!composite::softcap_active(softcap) &&
+        can_use_cudnn_sdpa(query, key, value, std::nullopt, 0.0, is_causal,
+                           enable_gqa, /*debug=*/false)) {
+      Tensor out, lse, seed, offset, dQ, dK, dV;
+      const double s = composite::attention::resolve_scale(scale, D);
+      if (try_cudnn_sdpa_forward(query, key, value, std::nullopt,
+                                 /*compute_logsumexp=*/true, 0.0, is_causal, s,
+                                 out, lse, seed, offset) &&
+          try_cudnn_sdpa_backward(grad_output, query, key, value, out, lse,
+                                  seed, offset, std::nullopt, 0.0, is_causal, s,
+                                  dQ, dK, dV)) {
+        return std::make_tuple(std::move(dQ), std::move(dK), std::move(dV));
+      }
+    }
+    return std::nullopt;
+  }
   int major = 0;
   TP_CUDA_CHECK(cudaDeviceGetAttribute(
       &major, cudaDevAttrComputeCapabilityMajor,
